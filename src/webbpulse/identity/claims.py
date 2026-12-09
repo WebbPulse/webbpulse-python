@@ -9,6 +9,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
@@ -26,6 +27,7 @@ __all__ = [
     "NoClaimsSection",
     "UnparseableRequestContext",
     "authorizer_claims",
+    "claims_unexpired",
     "coerce_claims",
     "email_unverified",
     "gate_claims",
@@ -460,6 +462,26 @@ def gate_claims(request: Request) -> dict[str, Any] | None:
     return dict(claims)
 
 
+def claims_unexpired(claims: Mapping[str, Any], *, now: float | None = None) -> bool:
+    """Whether the claims carry a numeric `exp` that is still in the future.
+
+    Accepts an integer, a float or the gateway's quoted integer. A missing `exp`, a
+    boolean or any other value fails closed.
+
+    Args:
+        claims: Coerced or wire-form claims.
+        now: The current Unix time. Defaults to `time.time()`.
+
+    Returns:
+        True only when `exp` is numeric and greater than `now`.
+    """
+    expires = _coerce_int(claims.get("exp"))
+    if isinstance(expires, bool) or not isinstance(expires, int | float):
+        return False
+    current = time.time() if now is None else now
+    return expires > current
+
+
 def identity_claims(request: Request) -> AuthorizerClaims | None:
     """The verified claims for this request in whichever shape arrived, or `None`.
 
@@ -467,15 +489,32 @@ def identity_claims(request: Request) -> AuthorizerClaims | None:
     `authorizer.lambda` context second, coercing both through `coerce_claims`. `None` means
     no authorizer ran, which is not the same as a refused request: use this where a route
     tolerates an unauthenticated caller, and `authorizer_claims` where it does not.
+
+    Claims that fail `claims_unexpired` also answer `None`, logged as
+    `identity.claims_expired`. A cached authorizer result can outlive its token, so the
+    claims are only trusted while their own `exp` is in the future; a missing or
+    non-numeric `exp` fails closed rather than being trusted forever.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The coerced, unexpired claims, or `None` when there are none to trust.
     """
     try:
-        return read_authorizer_claims(request)
+        claims = read_authorizer_claims(request)
     except ClaimsUnavailable:
-        pass
-    gate = gate_claims(request)
-    if gate is None:
+        gate = gate_claims(request)
+        if gate is None:
+            return None
+        claims = AuthorizerClaims(gate)
+    if not claims_unexpired(claims):
+        _log.warning(
+            "Refusing authorizer claims that are expired or carry no numeric exp.",
+            extra={"event": "identity.claims_expired", "sub": str(claims.get("sub", "") or "")},
+        )
         return None
-    return AuthorizerClaims(gate)
+    return claims
 
 
 def identity_subject(request: Request) -> str:

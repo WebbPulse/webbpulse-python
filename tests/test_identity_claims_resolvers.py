@@ -19,6 +19,7 @@ from webbpulse.identity.claims import (
     GATE_CLAIMS_KEY,
     AuthorizerClaims,
     authorizer_claims,
+    claims_unexpired,
     gate_claims,
     identity_claims,
     identity_subject,
@@ -31,7 +32,7 @@ NATIVE_CLAIMS = {
     "sub": "user-abc-123",
     "email": "someone@example.com",
     "email_verified": "true",
-    "exp": "1757400000",
+    "exp": "4102444800",
     "scope": "openid profile",
 }
 
@@ -39,7 +40,7 @@ GATE_PAYLOAD = {
     "sub": "user-gate-9",
     "email": "gated@example.com",
     "email_verified": "true",
-    "exp": "1757400000",
+    "exp": "4102444800",
     "amr": '["pwd"]',
 }
 
@@ -54,12 +55,13 @@ def make_request(headers: dict[str, str]) -> Any:
 
 def native_header(claims: dict[str, Any]) -> dict[str, str]:
     """The request-context header a JWT authorizer produces for `claims`."""
-    return {HEADER: json.dumps({"authorizer": {"jwt": {"claims": claims}}})}
+    return {HEADER: json.dumps({"authorizer": {"jwt": {"claims": {"exp": 4102444800, **claims}}}})}
 
 
 def gate_header(payload: Any, *, encode: bool = True) -> dict[str, str]:
     """The request-context header the staging gate's Lambda authorizer produces."""
-    value = json.dumps(payload) if encode else payload
+    unexpired = {"exp": 4102444800, **payload} if isinstance(payload, dict) else payload
+    value = json.dumps(unexpired) if encode else payload
     return {HEADER: json.dumps({"authorizer": {"lambda": {GATE_CLAIMS_KEY: value}}})}
 
 
@@ -127,7 +129,7 @@ def test_identity_claims_falls_back_to_the_gate() -> None:
     assert claims is not None
     assert claims["sub"] == "user-gate-9"
     assert claims["email_verified"] is True
-    assert claims["exp"] == 1757400000
+    assert claims["exp"] == 4102444800
     assert claims["amr"] == ["pwd"]
 
 
@@ -135,7 +137,7 @@ def test_gate_claims_arrive_as_an_authorizer_claims_mapping() -> None:
     """The gate path returns the same type as the native path, wire form included."""
     claims = identity_claims(make_request(gate_header(GATE_PAYLOAD)))
     assert isinstance(claims, AuthorizerClaims)
-    assert claims.raw["exp"] == "1757400000"
+    assert claims.raw["exp"] == "4102444800"
 
 
 def test_identity_claims_answers_none_when_no_authorizer_ran() -> None:
@@ -234,3 +236,82 @@ def test_the_claims_dependency_runs_behind_a_mounted_route() -> None:
     response = _mounted(authorizer_claims(), key="claims").get("/who", headers=native_header(NATIVE_CLAIMS))
     assert response.status_code == 200
     assert response.json()["claims"]["sub"] == "user-abc-123"
+
+
+PAST = 1_600_000_000
+
+
+def raw_native_header(claims: dict[str, Any]) -> dict[str, str]:
+    """The request-context header for exactly `claims`, with no `exp` added."""
+    return {HEADER: json.dumps({"authorizer": {"jwt": {"claims": claims}}})}
+
+
+def raw_gate_header(payload: dict[str, Any]) -> dict[str, str]:
+    """The staging gate's header for exactly `payload`, with no `exp` added."""
+    return {HEADER: json.dumps({"authorizer": {"lambda": {GATE_CLAIMS_KEY: json.dumps(payload)}}})}
+
+
+@pytest.mark.parametrize("build", [raw_native_header, raw_gate_header], ids=["native", "gate"])
+@pytest.mark.parametrize(
+    ("exp", "why"),
+    [
+        (PAST, "expired"),
+        (str(PAST), "expired, quoted by the gateway"),
+        (None, "missing"),
+        ("soon", "non-numeric"),
+        (True, "a boolean"),
+        ([4102444800], "a list"),
+    ],
+)
+def test_identity_claims_refuses_claims_without_a_live_exp(build: Any, exp: Any, why: str) -> None:
+    """An expired, missing or non-numeric `exp` fails closed on both authorizer shapes."""
+    claims: dict[str, Any] = {"sub": "user-abc-123"}
+    if exp is not None:
+        claims["exp"] = exp
+    request = make_request(build(claims))
+
+    assert identity_claims(request) is None, why
+    assert identity_subject(request) == "", why
+
+
+@pytest.mark.parametrize("build", [raw_native_header, raw_gate_header], ids=["native", "gate"])
+@pytest.mark.parametrize("exp", [4102444800, "4102444800", 4102444800.5])
+def test_identity_claims_admits_claims_with_a_future_exp(build: Any, exp: Any) -> None:
+    """A numeric `exp` in the future, integer, quoted or float, is admitted."""
+    request = make_request(build({"sub": "user-abc-123", "exp": exp}))
+
+    claims = identity_claims(request)
+
+    assert claims is not None
+    assert claims["sub"] == "user-abc-123"
+
+
+def test_expired_claims_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A refusal is visible in the log under its own event name."""
+    with caplog.at_level(logging.WARNING, logger="webbpulse.identity.claims"):
+        identity_claims(make_request(raw_native_header({"sub": "user-abc-123", "exp": PAST})))
+
+    assert any(record.__dict__.get("event") == "identity.claims_expired" for record in caplog.records)
+
+
+def test_the_subject_dependency_refuses_expired_claims() -> None:
+    """A cached authorizer result that outlived its token answers 401, not the subject."""
+    response = _mounted(subject_dependency()).get("/who", headers=raw_native_header({"sub": "u", "exp": PAST}))
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("claims", "now", "expected"),
+    [
+        ({"exp": 100}, 99.0, True),
+        ({"exp": 100}, 100.0, False),
+        ({"exp": 100}, 101.0, False),
+        ({"exp": "100"}, 99.0, True),
+        ({}, 0.0, False),
+        ({"exp": ""}, 0.0, False),
+        ({"exp": False}, -1.0, False),
+    ],
+)
+def test_claims_unexpired_compares_exp_to_now(claims: dict[str, Any], now: float, expected: bool) -> None:
+    """`exp` equal to now is already expired, matching the JWT specification's "on or after"."""
+    assert claims_unexpired(claims, now=now) is expected

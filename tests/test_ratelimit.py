@@ -1111,7 +1111,7 @@ def _principal_headers(source_ip: str, *, sub: str | None = None, bearer: str | 
     """Request context headers for one caller, with verified claims when `sub` is given."""
     from webbpulse.testing import make_request_context_headers
 
-    extra = {"authorizer": {"jwt": {"claims": {"sub": sub}}}} if sub else None
+    extra = {"authorizer": {"jwt": {"claims": {"sub": sub, "exp": 4102444800}}}} if sub else None
     headers = make_request_context_headers(source_ip, extra=extra)
     if bearer:
         headers["authorization"] = f"Bearer {bearer}"
@@ -1128,6 +1128,17 @@ def test_identity_from_principal_keys_a_verified_user_by_sub() -> None:
     """A verified `sub` wins over the source IP."""
     request = _principal_request(_principal_headers("198.51.100.70", sub="user-1"))
     assert ratelimit.identity_from_principal(request) == "user:user-1"
+
+
+def test_identity_from_principal_ignores_expired_claims() -> None:
+    """A cached authorizer result past its `exp` keys on the IP, not the stale user."""
+    from webbpulse.testing import make_request_context_headers
+
+    headers = make_request_context_headers(
+        "198.51.100.72",
+        extra={"authorizer": {"jwt": {"claims": {"sub": "user-1", "exp": 1_600_000_000}}}},
+    )
+    assert ratelimit.identity_from_principal(_principal_request(headers)) != "user:user-1"
 
 
 def test_identity_from_principal_keeps_a_key_shaped_bearer_on_the_ip() -> None:

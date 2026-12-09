@@ -1103,7 +1103,9 @@ def _context_request(claims: dict[str, Any] | None = None, **headers: str) -> An
 
     values = dict(headers)
     if claims is not None:
-        values["x-amzn-request-context"] = json.dumps({"authorizer": {"jwt": {"claims": claims}}})
+        values["x-amzn-request-context"] = json.dumps(
+            {"authorizer": {"jwt": {"claims": {"exp": 4102444800, **claims}}}}
+        )
     raw = [(key.lower().replace("_", "-").encode(), value.encode()) for key, value in values.items()]
     return Request({"type": "http", "method": "GET", "path": "/", "headers": raw, "query_string": b""})
 
@@ -1195,7 +1197,9 @@ class TestResourceServerCheck:
         """The gateway request context for these claims."""
         import json
 
-        return {"x-amzn-request-context": json.dumps({"authorizer": {"jwt": {"claims": claims}}})}
+        return {
+            "x-amzn-request-context": json.dumps({"authorizer": {"jwt": {"claims": {"exp": 4102444800, **claims}}}})
+        }
 
     def test_device_claims_are_refused_without_the_check(self, harness: Harness) -> None:
         """Left unwired, the dependency fails closed for device tokens and stays open for browsers."""
