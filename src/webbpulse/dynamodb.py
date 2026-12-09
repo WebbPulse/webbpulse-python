@@ -1,7 +1,9 @@
 """A thin repository base over a DynamoDB table. No ORM.
 
 `Repository` wraps one table with pagination, float-to-Decimal encoding and TTL helpers,
-and callers keep passing DynamoDB's own vocabulary. Nothing opens a connection at import.
+and callers keep passing DynamoDB's own vocabulary. `TableSpec` declares a table once for
+every environment, `create_tables` builds the declared tables on DynamoDB Local, and
+`TableResolver` turns logical names into prefixed tables. Nothing opens a connection at import.
 """
 
 from __future__ import annotations
@@ -10,18 +12,31 @@ import base64
 import binascii
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache, wraps
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
+    from mypy_boto3_dynamodb.client import DynamoDBClient
     from mypy_boto3_dynamodb.service_resource import DynamoDBServiceResource, Table
+    from mypy_boto3_dynamodb.type_defs import (
+        AttributeDefinitionTypeDef,
+        CreateTableInputTypeDef,
+        GlobalSecondaryIndexTypeDef,
+        KeySchemaElementTypeDef,
+        ProjectionTypeDef,
+        ProvisionedThroughputTypeDef,
+        UpdateTimeToLiveInputTypeDef,
+    )
 
 __all__ = [
     "BATCH_GET_LIMIT",
+    "DEFAULT_BILLING_MODE",
     "MAX_START_KEY_LENGTH",
     "TABLE_PREFIX_ENV",
     "TRANSACT_WRITE_LIMIT",
@@ -29,20 +44,32 @@ __all__ = [
     "UNPROCESSED_RETRY_ATTEMPTS",
     "UNPROCESSED_RETRY_BASE_DELAY",
     "WRITE_METHODS",
+    "BillingMode",
     "ConditionFailed",
     "DynamoError",
     "IdempotencyStore",
+    "IndexSpec",
     "InvalidStartKey",
     "ItemNotFound",
+    "KeyAttribute",
+    "KeyType",
     "Page",
     "PageCall",
+    "ProjectionType",
+    "ProvisionedCapacity",
     "ReadOnlyTable",
+    "RealAwsRefused",
     "Repository",
+    "StreamViewType",
+    "TableResolver",
+    "TableSpec",
     "TransactionCanceled",
     "UnprocessedItems",
+    "create_tables",
     "decode_start_key",
     "encode_numbers",
     "encode_start_key",
+    "is_aws_endpoint",
     "iter_all_pages",
     "new_ulid",
     "now_iso",
@@ -594,6 +621,509 @@ def _resource(region_name: str | None, endpoint_url: str | None) -> DynamoDBServ
 def reset_resource_cache() -> None:
     """Clear the cached resource. Tests need this between moto contexts."""
     _resource.cache_clear()
+
+
+type KeyType = Literal["S", "N", "B"]
+"""A DynamoDB key attribute's scalar type: string, number or binary."""
+
+type ProjectionType = Literal["ALL", "KEYS_ONLY", "INCLUDE"]
+"""Which attributes a global secondary index copies from the table."""
+
+type StreamViewType = Literal["KEYS_ONLY", "NEW_IMAGE", "OLD_IMAGE", "NEW_AND_OLD_IMAGES"]
+"""What a DynamoDB stream record carries for each changed item."""
+
+type BillingMode = Literal["PAY_PER_REQUEST", "PROVISIONED"]
+"""How a table is billed. The estate default is `PAY_PER_REQUEST`, which costs nothing at rest."""
+
+DEFAULT_BILLING_MODE: Final[BillingMode] = "PAY_PER_REQUEST"
+
+_TTL_ACTIVE_STATUSES: Final = frozenset({"ENABLED", "ENABLING"})
+
+_AWS_HOST_SUFFIXES: Final = (
+    ".amazonaws.com",
+    ".amazonaws.com.cn",
+    ".amazonaws.eu",
+    ".api.aws",
+    ".c2s.ic.gov",
+    ".sc2s.sgov.gov",
+)
+"""Host suffixes of AWS's own endpoints, in every partition, including dual-stack and FIPS."""
+
+
+class RealAwsRefused(PermissionError):
+    """`create_tables` was pointed at a real AWS endpoint without `allow_aws=True`.
+
+    Deployed tables belong to Terraform, so a local bootstrap that resolved the default
+    endpoint because an override was missing must fail loudly instead of creating tables in
+    whichever account the ambient credentials reach. It is a `PermissionError` and not a
+    `DynamoError`, the way `ReadOnlyTable` is, so a broad data-layer handler cannot hide it.
+    """
+
+    def __init__(self, endpoint_url: str) -> None:
+        """Name the endpoint that was refused.
+
+        Args:
+            endpoint_url: The endpoint the DynamoDB client would have sent `CreateTable` to.
+        """
+        super().__init__(
+            f"create_tables refuses the AWS endpoint {endpoint_url!r}: set an endpoint override "
+            "such as DynamoDB Local, or pass allow_aws=True when creating real tables is intended."
+        )
+        self.endpoint_url = endpoint_url
+
+
+@dataclass(frozen=True, slots=True)
+class KeyAttribute:
+    """One key attribute of a table or index: its name and its DynamoDB scalar type.
+
+    Attributes:
+        name: The attribute name.
+        type: The scalar type, `S` unless the key is a number or binary.
+    """
+
+    name: str
+    type: KeyType = "S"
+
+    def definition(self) -> AttributeDefinitionTypeDef:
+        """The `AttributeDefinitions` entry for this attribute.
+
+        Returns:
+            The attribute's name and type in the `CreateTable` shape.
+        """
+        return {"AttributeName": self.name, "AttributeType": self.type}
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionedCapacity:
+    """Read and write capacity units for a `PROVISIONED` table and each of its indexes.
+
+    Attributes:
+        read_capacity_units: Read capacity units, at least one.
+        write_capacity_units: Write capacity units, at least one.
+    """
+
+    read_capacity_units: int
+    write_capacity_units: int
+
+    def __post_init__(self) -> None:
+        """Reject a capacity DynamoDB would refuse at create time.
+
+        Raises:
+            ValueError: When either value is below one.
+        """
+        if self.read_capacity_units < 1 or self.write_capacity_units < 1:
+            raise ValueError("Provisioned capacity units must each be at least 1.")
+
+    def request(self) -> ProvisionedThroughputTypeDef:
+        """The `ProvisionedThroughput` entry for this capacity.
+
+        Returns:
+            The capacity in the `CreateTable` shape.
+        """
+        return {"ReadCapacityUnits": self.read_capacity_units, "WriteCapacityUnits": self.write_capacity_units}
+
+
+@dataclass(frozen=True, slots=True)
+class IndexSpec:
+    """One global secondary index: its name, its keys and its projection.
+
+    Attributes:
+        name: The index name, as queries pass it in `IndexName`.
+        hash_key: The index partition key.
+        range_key: The index sort key, or `None` for a hash-only index.
+        projection: Which attributes the index copies.
+        non_key_attributes: The extra attributes an `INCLUDE` projection copies.
+    """
+
+    name: str
+    hash_key: KeyAttribute
+    range_key: KeyAttribute | None = None
+    projection: ProjectionType = "ALL"
+    non_key_attributes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject a projection DynamoDB would refuse at create time.
+
+        Raises:
+            ValueError: When an `INCLUDE` projection names no attributes, or another
+                projection names some.
+        """
+        if (self.projection == "INCLUDE") != bool(self.non_key_attributes):
+            raise ValueError(
+                f"Index {self.name!r}: non_key_attributes go with an INCLUDE projection, and only with one."
+            )
+
+    @property
+    def key_attributes(self) -> tuple[KeyAttribute, ...]:
+        """The index's key attributes, partition first."""
+        return (self.hash_key,) if self.range_key is None else (self.hash_key, self.range_key)
+
+    def request(self, capacity: ProvisionedCapacity | None = None) -> GlobalSecondaryIndexTypeDef:
+        """The `GlobalSecondaryIndexes` entry for this index.
+
+        Args:
+            capacity: The table's provisioned capacity, which each index of a `PROVISIONED`
+                table repeats, or `None` for an on-demand table.
+
+        Returns:
+            The index in the `CreateTable` shape.
+        """
+        projection: ProjectionTypeDef = {"ProjectionType": self.projection}
+        if self.non_key_attributes:
+            projection["NonKeyAttributes"] = list(self.non_key_attributes)
+        request: GlobalSecondaryIndexTypeDef = {
+            "IndexName": self.name,
+            "KeySchema": _key_schema(self.hash_key, self.range_key),
+            "Projection": projection,
+        }
+        if capacity is not None:
+            request["ProvisionedThroughput"] = capacity.request()
+        return request
+
+
+@dataclass(frozen=True, slots=True)
+class TableSpec:
+    """One table's keys, indexes, TTL, stream and billing, independent of its environment.
+
+    The spec names the table logically. The physical name is `table_name(logical_name,
+    prefix)`, so one declaration serves DynamoDB Local, moto, staging and production, and the
+    `CreateTable` request it builds is the one a deployed table must match.
+
+    Attributes:
+        logical_name: The table name without the environment prefix.
+        partition_key: The table partition key, `id` of type `S` unless given.
+        sort_key: The table sort key, or `None` for a hash-only table.
+        gsis: The global secondary indexes.
+        ttl_attribute: The epoch-seconds attribute DynamoDB expires items by, or `None`.
+        stream_view_type: What a stream record carries, or `None` for no stream.
+        billing_mode: `PAY_PER_REQUEST` unless the table is deliberately provisioned.
+        provisioned_capacity: The capacity a `PROVISIONED` table and its indexes get.
+    """
+
+    logical_name: str
+    partition_key: KeyAttribute = KeyAttribute("id")
+    sort_key: KeyAttribute | None = None
+    gsis: tuple[IndexSpec, ...] = ()
+    ttl_attribute: str | None = None
+    stream_view_type: StreamViewType | None = None
+    billing_mode: BillingMode = DEFAULT_BILLING_MODE
+    provisioned_capacity: ProvisionedCapacity | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a spec DynamoDB would refuse at create time, at import instead.
+
+        Raises:
+            ValueError: When the logical name is empty, one attribute is declared with two
+                types, two indexes share a name, or the capacity does not match the billing mode.
+        """
+        if not self.logical_name:
+            raise ValueError("A TableSpec needs a logical_name.")
+        self.attribute_definitions()
+        names = [index.name for index in self.gsis]
+        if len(names) != len(set(names)):
+            raise ValueError(f"{self.logical_name}: index names must be unique, got {names}.")
+        if (self.billing_mode == "PROVISIONED") != (self.provisioned_capacity is not None):
+            raise ValueError(
+                f"{self.logical_name}: provisioned_capacity goes with PROVISIONED billing, and only with it."
+            )
+
+    @property
+    def key_attribute_names(self) -> tuple[str, ...]:
+        """The table's own key attribute names, partition first."""
+        if self.sort_key is None:
+            return (self.partition_key.name,)
+        return (self.partition_key.name, self.sort_key.name)
+
+    def index(self, name: str) -> IndexSpec:
+        """The index declared under `name`.
+
+        Args:
+            name: The index name.
+
+        Returns:
+            The matching index spec.
+
+        Raises:
+            KeyError: When the table declares no index of that name.
+        """
+        for index in self.gsis:
+            if index.name == name:
+                return index
+        raise KeyError(f"{self.logical_name} has no index {name!r}")
+
+    def table_name(self, prefix: str = "") -> str:
+        """The physical table name under `prefix`, by the estate's `<prefix>-<logical>` rule.
+
+        Args:
+            prefix: The environment prefix. Empty leaves the logical name unchanged.
+
+        Returns:
+            The physical table name.
+        """
+        return table_name(self.logical_name, prefix)
+
+    def key_schema(self) -> list[KeySchemaElementTypeDef]:
+        """The table's own `KeySchema`, partition first.
+
+        Returns:
+            The key schema in the `CreateTable` shape.
+        """
+        return _key_schema(self.partition_key, self.sort_key)
+
+    def attribute_definitions(self) -> list[AttributeDefinitionTypeDef]:
+        """Every key attribute of the table and its indexes, once each, in declaration order.
+
+        Returns:
+            The attribute definitions in the `CreateTable` shape.
+
+        Raises:
+            ValueError: When one attribute name is declared with two different types.
+        """
+        seen: dict[str, KeyAttribute] = {}
+        table_keys = (self.partition_key,) if self.sort_key is None else (self.partition_key, self.sort_key)
+        index_keys = [attribute for index in self.gsis for attribute in index.key_attributes]
+        for attribute in (*table_keys, *index_keys):
+            existing = seen.setdefault(attribute.name, attribute)
+            if existing.type != attribute.type:
+                raise ValueError(
+                    f"{self.logical_name}: attribute {attribute.name!r} declared as both "
+                    f"{existing.type} and {attribute.type}."
+                )
+        return [attribute.definition() for attribute in seen.values()]
+
+    def global_secondary_indexes(self) -> list[GlobalSecondaryIndexTypeDef]:
+        """Every global secondary index, in the `CreateTable` shape.
+
+        Returns:
+            One entry per index, carrying the table's capacity when it is provisioned.
+        """
+        return [index.request(self.provisioned_capacity) for index in self.gsis]
+
+    def create_table_request(self, prefix: str = "") -> CreateTableInputTypeDef:
+        """The `dynamodb:CreateTable` keyword arguments for this table under `prefix`.
+
+        The TTL is not part of `CreateTable`; `time_to_live_request` builds it separately.
+
+        Args:
+            prefix: The environment prefix. Empty leaves the logical name unchanged.
+
+        Returns:
+            The request, ready for `client.create_table(**request)`.
+        """
+        request: CreateTableInputTypeDef = {
+            "TableName": self.table_name(prefix),
+            "BillingMode": self.billing_mode,
+            "KeySchema": self.key_schema(),
+            "AttributeDefinitions": self.attribute_definitions(),
+        }
+        if self.provisioned_capacity is not None:
+            request["ProvisionedThroughput"] = self.provisioned_capacity.request()
+        if self.gsis:
+            request["GlobalSecondaryIndexes"] = self.global_secondary_indexes()
+        if self.stream_view_type is not None:
+            request["StreamSpecification"] = {"StreamEnabled": True, "StreamViewType": self.stream_view_type}
+        return request
+
+    def time_to_live_request(self, prefix: str = "") -> UpdateTimeToLiveInputTypeDef | None:
+        """The `dynamodb:UpdateTimeToLive` keyword arguments, or `None` when the table has no TTL.
+
+        Args:
+            prefix: The environment prefix. Empty leaves the logical name unchanged.
+
+        Returns:
+            The request enabling TTL on `ttl_attribute`, or `None`.
+        """
+        if self.ttl_attribute is None:
+            return None
+        return {
+            "TableName": self.table_name(prefix),
+            "TimeToLiveSpecification": {"Enabled": True, "AttributeName": self.ttl_attribute},
+        }
+
+
+def _key_schema(hash_key: KeyAttribute, range_key: KeyAttribute | None) -> list[KeySchemaElementTypeDef]:
+    """A `KeySchema` from a partition key and an optional sort key.
+
+    Args:
+        hash_key: The partition key.
+        range_key: The sort key, or `None`.
+
+    Returns:
+        The key schema, partition first.
+    """
+    schema: list[KeySchemaElementTypeDef] = [{"AttributeName": hash_key.name, "KeyType": "HASH"}]
+    if range_key is not None:
+        schema.append({"AttributeName": range_key.name, "KeyType": "RANGE"})
+    return schema
+
+
+def is_aws_endpoint(endpoint_url: str) -> bool:
+    """Whether `endpoint_url` is one of AWS's own endpoints rather than an override.
+
+    Args:
+        endpoint_url: The endpoint a client sends requests to.
+
+    Returns:
+        True for an AWS host in any partition, False for anything else, such as DynamoDB Local.
+    """
+    host = (urlsplit(endpoint_url).hostname or "").lower().rstrip(".")
+    return host.endswith(_AWS_HOST_SUFFIXES)
+
+
+def create_tables(
+    client: DynamoDBClient,
+    specs: Iterable[TableSpec],
+    prefix: str,
+    *,
+    wait: bool = True,
+    allow_aws: bool = False,
+) -> list[str]:
+    """Create every table in `specs` that does not exist yet, then make sure its TTL is on.
+
+    Re-running is safe: an existing table is left as it is, and its TTL is only enabled when
+    DynamoDB does not already report it enabled on the declared attribute. A table that
+    exists with different keys is not detected; that drift is Terraform's to report.
+
+    Args:
+        client: A DynamoDB client, normally pointed at DynamoDB Local.
+        specs: The tables to create.
+        prefix: The environment prefix the physical names take.
+        wait: Wait for each created table to become active before enabling its TTL. DynamoDB
+            Local and moto create tables active at once, so `False` only saves the polling.
+        allow_aws: Permit an AWS endpoint. Without it a client that reached the default
+            endpoint, because no override was set, is refused. Tests under moto, which
+            intercepts the AWS endpoint, pass `True`.
+
+    Returns:
+        The physical names of the tables this call created, in `specs` order.
+
+    Raises:
+        RealAwsRefused: When the client targets AWS and `allow_aws` is False.
+    """
+    endpoint_url = client.meta.endpoint_url
+    if not allow_aws and is_aws_endpoint(endpoint_url):
+        raise RealAwsRefused(endpoint_url)
+    spec_list = list(specs)
+    existing = {name for page in client.get_paginator("list_tables").paginate() for name in page["TableNames"]}
+    created: list[str] = []
+    for spec in spec_list:
+        name = spec.table_name(prefix)
+        if name in existing:
+            continue
+        client.create_table(**spec.create_table_request(prefix))
+        existing.add(name)
+        created.append(name)
+    if wait:
+        waiter = client.get_waiter("table_exists")
+        for name in created:
+            waiter.wait(TableName=name)
+    for spec in spec_list:
+        _ensure_time_to_live(client, spec, prefix)
+    return created
+
+
+def _ensure_time_to_live(client: DynamoDBClient, spec: TableSpec, prefix: str) -> None:
+    """Enable the spec's TTL unless DynamoDB already reports it on the declared attribute.
+
+    Args:
+        client: The DynamoDB client.
+        spec: The table whose TTL to converge.
+        prefix: The environment prefix.
+    """
+    request = spec.time_to_live_request(prefix)
+    if request is None:
+        return
+    current = client.describe_time_to_live(TableName=request["TableName"]).get("TimeToLiveDescription", {})
+    if (
+        current.get("TimeToLiveStatus") in _TTL_ACTIVE_STATUSES
+        and current.get("AttributeName") == request["TimeToLiveSpecification"]["AttributeName"]
+    ):
+        return
+    client.update_time_to_live(**request)
+
+
+class TableResolver:
+    """Physical table names, `Table` resources and readiness for one environment.
+
+    It replaces the per-product client modules: the resource is the package's cached one, keyed
+    by region and endpoint, so every resolver and `Repository` in a process shares it, and
+    `reset_resource_cache` resets them all.
+    """
+
+    def __init__(
+        self,
+        prefix: str | None = None,
+        *,
+        region_name: str | None = None,
+        endpoint_url: str | None = None,
+    ) -> None:
+        """Remember the environment; nothing connects until a table is used.
+
+        Args:
+            prefix: The environment prefix. `None` reads `DYNAMODB_TABLE_PREFIX` on every call,
+                the way `table_name` does.
+            region_name: The AWS region, or `None` for boto3's own resolution.
+            endpoint_url: An endpoint override such as DynamoDB Local, or `None` for AWS.
+        """
+        self.prefix = prefix
+        self.region_name = region_name
+        self.endpoint_url = endpoint_url
+
+    @property
+    def resource(self) -> DynamoDBServiceResource:
+        """The cached DynamoDB service resource for this region and endpoint."""
+        return _resource(self.region_name, self.endpoint_url)
+
+    @property
+    def client(self) -> DynamoDBClient:
+        """The low-level client behind `resource`."""
+        return self.resource.meta.client
+
+    def name(self, table: str | TableSpec) -> str:
+        """The physical name of a table in this environment.
+
+        Args:
+            table: A logical table name or the table's spec.
+
+        Returns:
+            The prefixed physical name.
+        """
+        logical = table.logical_name if isinstance(table, TableSpec) else table
+        return table_name(logical, self.prefix)
+
+    def table(self, table: str | TableSpec) -> Table:
+        """The boto3 `Table` resource for a table in this environment.
+
+        Args:
+            table: A logical table name or the table's spec.
+
+        Returns:
+            The `Table`, which makes no request until it is used.
+        """
+        return self.resource.Table(self.name(table))
+
+    def check_ready(self, *tables: str | TableSpec) -> bool:
+        """Whether every named table answers `DescribeTable`, which is what `/ready` reports.
+
+        Args:
+            *tables: The logical names or specs to check, at least one.
+
+        Returns:
+            True when each table exists and DynamoDB is reachable, False otherwise.
+
+        Raises:
+            ValueError: When no table is named.
+        """
+        if not tables:
+            raise ValueError("check_ready needs at least one table to describe.")
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        try:
+            for table in tables:
+                self.client.describe_table(TableName=self.name(table))
+        except (BotoCoreError, ClientError):
+            return False
+        return True
 
 
 class Repository:

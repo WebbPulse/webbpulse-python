@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from pydantic import BaseModel, Field
 
-from webbpulse.identity.storage import USERS_TABLE, TableAttribute, TableIndex, TableSpec
+from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec
+from webbpulse.identity.storage import USERS_TABLE
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Mapping, Sequence
@@ -258,9 +259,8 @@ def users_repository(
 
 USERS_TABLE_SPEC: Final = TableSpec(
     logical_name=USERS_TABLE,
-    attributes=(TableAttribute("id", "S"), TableAttribute("email_lower", "S")),
-    hash_key="id",
-    global_secondary_indexes=(TableIndex(name=EMAIL_INDEX, hash_key="email_lower"),),
+    partition_key=KeyAttribute("id"),
+    gsis=(IndexSpec(name=EMAIL_INDEX, hash_key=KeyAttribute("email_lower")),),
 )
 """The `users` table as `create_identity_tables` creates it: keyed by `id`, indexed by
 `email_lower`, no TTL."""

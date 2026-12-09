@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from webbpulse.dynamodb import KeyAttribute
 from webbpulse.identity import (
     API_KEY_TENANT_INDEX,
     API_KEY_USER_INDEX,
@@ -170,50 +171,48 @@ def test_logical_names_are_the_package_constants() -> None:
 
 def test_index_names_are_the_package_constants() -> None:
     """Each index is named by the constant the query that uses it passes."""
-    refresh = {index.name for index in BY_NAME[REFRESH_TOKENS_TABLE].global_secondary_indexes}
+    refresh = {index.name for index in BY_NAME[REFRESH_TOKENS_TABLE].gsis}
     assert refresh == {REFRESH_FAMILY_INDEX, REFRESH_USER_INDEX}
-    assert [index.name for index in BY_NAME[PASSKEYS_TABLE].global_secondary_indexes] == [PASSKEY_CREDENTIAL_INDEX]
-    assert [index.name for index in BY_NAME[OAUTH_LINKS_TABLE].global_secondary_indexes] == [OAUTH_LINK_USER_INDEX]
-    assert [index.name for index in BY_NAME[API_KEYS_TABLE].global_secondary_indexes] == [
+    assert [index.name for index in BY_NAME[PASSKEYS_TABLE].gsis] == [PASSKEY_CREDENTIAL_INDEX]
+    assert [index.name for index in BY_NAME[OAUTH_LINKS_TABLE].gsis] == [OAUTH_LINK_USER_INDEX]
+    assert [index.name for index in BY_NAME[API_KEYS_TABLE].gsis] == [
         API_KEY_USER_INDEX,
         API_KEY_TENANT_INDEX,
     ]
-    assert [index.name for index in BY_NAME[SHARE_TOKENS_TABLE].global_secondary_indexes] == [
+    assert [index.name for index in BY_NAME[SHARE_TOKENS_TABLE].gsis] == [
         SHARE_TOKEN_TENANT_INDEX,
         SHARE_TOKEN_TARGET_INDEX,
     ]
 
 
+def _name(attribute: KeyAttribute | None) -> str | None:
+    """The attribute's name, or `None` for an absent sort key."""
+    return None if attribute is None else attribute.name
+
+
 @pytest.mark.parametrize("logical", sorted(MODULE_TABLES))
 def test_spec_matches_the_terraform_module(logical: str) -> None:
-    """Key schema, attributes, indexes and TTL match the module's `tables` default."""
+    """Key schema, attributes, indexes and TTL match the module's `tables` default.
+
+    Attribute definitions are compared as a set: Terraform's `attribute` blocks and
+    DynamoDB's `AttributeDefinitions` are both unordered.
+    """
     expected = MODULE_TABLES[logical]
     spec = BY_NAME[logical]
-    assert [(a.name, a.type) for a in spec.attributes] == expected["attributes"]
-    assert spec.hash_key == expected["hash_key"]
-    assert spec.range_key == expected["range_key"]
+    defined = [(a["AttributeName"], a["AttributeType"]) for a in spec.attribute_definitions()]
+    assert sorted(defined) == sorted(expected["attributes"])
+    assert spec.partition_key.name == expected["hash_key"]
+    assert _name(spec.sort_key) == expected["range_key"]
     assert spec.ttl_attribute == expected["ttl_attribute"]
     assert [
-        (index.name, index.hash_key, index.range_key, index.projection_type) for index in spec.global_secondary_indexes
+        (index.name, index.hash_key.name, _name(index.range_key), index.projection) for index in spec.gsis
     ] == expected["global_secondary_indexes"]
-
-
-@pytest.mark.parametrize("logical", sorted(MODULE_TABLES))
-def test_every_key_attribute_is_defined(logical: str) -> None:
-    """DynamoDB rejects a key naming an attribute the table never defines."""
-    spec = BY_NAME[logical]
-    defined = {attribute.name for attribute in spec.attributes}
-    assert spec.hash_key in defined
-    assert spec.range_key is None or spec.range_key in defined
-    for index in spec.global_secondary_indexes:
-        assert index.hash_key in defined
-        assert index.range_key is None or index.range_key in defined
 
 
 @pytest.mark.parametrize("logical", sorted(MODULE_TABLES))
 def test_no_attribute_is_defined_twice(logical: str) -> None:
     """A repeated attribute definition is a `CreateTable` validation error."""
-    names = [attribute.name for attribute in BY_NAME[logical].attributes]
+    names = [attribute["AttributeName"] for attribute in BY_NAME[logical].attribute_definitions()]
     assert len(names) == len(set(names))
 
 
@@ -272,7 +271,7 @@ def test_create_table_request_is_the_boto3_shape() -> None:
 @pytest.mark.parametrize("logical", sorted(MODULE_TABLES))
 def test_every_request_is_on_demand(logical: str) -> None:
     """The module bills every identity table on demand, so the local copy does too."""
-    assert BY_NAME[logical].create_table_request()["BillingMode"] == BILLING_MODE == "PAY_PER_REQUEST"
+    assert BY_NAME[logical].create_table_request().get("BillingMode") == BILLING_MODE == "PAY_PER_REQUEST"
 
 
 def test_a_table_with_no_index_omits_the_key_entirely() -> None:

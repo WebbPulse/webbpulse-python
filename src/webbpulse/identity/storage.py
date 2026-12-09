@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
-from webbpulse.dynamodb import now_iso
+from webbpulse.dynamodb import DEFAULT_BILLING_MODE, IndexSpec, KeyAttribute, TableSpec, now_iso
 from webbpulse.identity.crypto import SCHEME_KMS_ENVELOPE
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -104,7 +104,7 @@ PASSKEY_CREDENTIAL_INDEX: Final = "credential_id-index"
 IDENTITY_TTL_ATTRIBUTE: Final = "expires_at"
 """The TTL attribute on every identity table that has one. Only session state expires."""
 
-BILLING_MODE: Final = "PAY_PER_REQUEST"
+BILLING_MODE: Final = DEFAULT_BILLING_MODE
 """On-demand billing, matching the platform module's default for every identity table."""
 
 type IdentityTokenPurpose = Literal["verify_email", "reset_password", "mfa_ticket", "desktop_handoff", "change_email"]
@@ -1829,92 +1829,19 @@ def constant_time_equals(left: str, right: str) -> bool:
     return hmac.compare_digest(left, right)
 
 
-@dataclass(frozen=True, slots=True)
-class TableAttribute:
-    """One key attribute definition: its name and its DynamoDB scalar type."""
+TableAttribute = KeyAttribute
+"""The identity name for `webbpulse.dynamodb.KeyAttribute`, kept so existing imports resolve."""
 
-    name: str
-    type: Literal["S", "N", "B"]
-
-
-@dataclass(frozen=True, slots=True)
-class TableIndex:
-    """One global secondary index: its name, its key schema and its projection."""
-
-    name: str
-    hash_key: str
-    range_key: str | None = None
-    projection_type: Literal["ALL", "KEYS_ONLY", "INCLUDE"] = "ALL"
-    non_key_attributes: tuple[str, ...] = ()
-
-    def to_request(self) -> dict[str, Any]:
-        """The `GlobalSecondaryIndexes` entry for this index, as `create_table` wants it."""
-        key_schema = [{"AttributeName": self.hash_key, "KeyType": "HASH"}]
-        if self.range_key is not None:
-            key_schema.append({"AttributeName": self.range_key, "KeyType": "RANGE"})
-        projection: dict[str, Any] = {"ProjectionType": self.projection_type}
-        if self.non_key_attributes:
-            projection["NonKeyAttributes"] = list(self.non_key_attributes)
-        return {"IndexName": self.name, "KeySchema": key_schema, "Projection": projection}
-
-
-@dataclass(frozen=True, slots=True)
-class TableSpec:
-    """One identity table, in the shape the platform module provisions it.
-
-    The authority is `platform-modules/aws//modules/identity`, whose `tables` default is
-    this same set. A local bootstrap built from these specs creates tables a deployed
-    service would recognise, so a query that works locally is not one the deployed table
-    cannot serve.
-    """
-
-    logical_name: str
-    attributes: tuple[TableAttribute, ...]
-    hash_key: str
-    range_key: str | None = None
-    global_secondary_indexes: tuple[TableIndex, ...] = ()
-    ttl_attribute: str | None = None
-
-    def table_name(self, prefix: str = "") -> str:
-        """The physical table name under `prefix`, by the estate's `<prefix>-<logical>` rule."""
-        from webbpulse.dynamodb import table_name
-
-        return table_name(self.logical_name, prefix)
-
-    def create_table_request(self, prefix: str = "") -> dict[str, Any]:
-        """The `dynamodb:CreateTable` keyword arguments for this table under `prefix`.
-
-        Billing is always `PAY_PER_REQUEST`, matching the module's default: the identity
-        access patterns are point lookups whose volume tracks sign-ins. The TTL is not part
-        of `CreateTable` and is applied separately through `update_time_to_live`.
-        """
-        key_schema = [{"AttributeName": self.hash_key, "KeyType": "HASH"}]
-        if self.range_key is not None:
-            key_schema.append({"AttributeName": self.range_key, "KeyType": "RANGE"})
-        request: dict[str, Any] = {
-            "TableName": self.table_name(prefix),
-            "BillingMode": BILLING_MODE,
-            "KeySchema": key_schema,
-            "AttributeDefinitions": [
-                {"AttributeName": attribute.name, "AttributeType": attribute.type} for attribute in self.attributes
-            ],
-        }
-        if self.global_secondary_indexes:
-            request["GlobalSecondaryIndexes"] = [index.to_request() for index in self.global_secondary_indexes]
-        return request
-
-    def time_to_live_request(self, prefix: str = "") -> dict[str, Any] | None:
-        """The `dynamodb:UpdateTimeToLive` keyword arguments, or `None` when the table has no TTL."""
-        if self.ttl_attribute is None:
-            return None
-        return {
-            "TableName": self.table_name(prefix),
-            "TimeToLiveSpecification": {"Enabled": True, "AttributeName": self.ttl_attribute},
-        }
+TableIndex = IndexSpec
+"""The identity name for `webbpulse.dynamodb.IndexSpec`, kept so existing imports resolve."""
 
 
 def _build_tables() -> tuple[TableSpec, ...]:
     """Build the twelve identity table specs, resolving the names each module owns.
+
+    The authority is `platform-modules/aws//modules/identity`, whose `tables` default is this
+    same set, so a local bootstrap built from these specs creates tables a deployed service
+    would recognise.
 
     The API key, OAuth and lockout table names live in sibling modules that import this one,
     so they are resolved here rather than at import time.
@@ -1927,78 +1854,60 @@ def _build_tables() -> tuple[TableSpec, ...]:
     return (
         TableSpec(
             logical_name=CREDENTIALS_TABLE,
-            attributes=(TableAttribute("user_id", "S"), TableAttribute("credential_type", "S")),
-            hash_key="user_id",
-            range_key="credential_type",
+            partition_key=KeyAttribute("user_id"),
+            sort_key=KeyAttribute("credential_type"),
         ),
         TableSpec(
             logical_name=REFRESH_TOKENS_TABLE,
-            attributes=(
-                TableAttribute("token_hash", "S"),
-                TableAttribute("family_id", "S"),
-                TableAttribute("generation", "N"),
-                TableAttribute("user_id", "S"),
-            ),
-            hash_key="token_hash",
-            global_secondary_indexes=(
-                TableIndex(name=REFRESH_FAMILY_INDEX, hash_key="family_id", range_key="generation"),
-                TableIndex(
+            partition_key=KeyAttribute("token_hash"),
+            gsis=(
+                IndexSpec(
+                    name=REFRESH_FAMILY_INDEX,
+                    hash_key=KeyAttribute("family_id"),
+                    range_key=KeyAttribute("generation", "N"),
+                ),
+                IndexSpec(
                     name=REFRESH_USER_INDEX,
-                    hash_key="user_id",
-                    range_key="family_id",
-                    projection_type="KEYS_ONLY",
+                    hash_key=KeyAttribute("user_id"),
+                    range_key=KeyAttribute("family_id"),
+                    projection="KEYS_ONLY",
                 ),
             ),
             ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
         ),
         TableSpec(
             logical_name=LOGIN_ATTEMPTS_TABLE,
-            attributes=(TableAttribute("identity_key", "S"), TableAttribute("attempted_at", "S")),
-            hash_key="identity_key",
-            range_key="attempted_at",
+            partition_key=KeyAttribute("identity_key"),
+            sort_key=KeyAttribute("attempted_at"),
             ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
         ),
         TableSpec(
             logical_name=IDENTITY_TOKENS_TABLE,
-            attributes=(TableAttribute("token_hash", "S"),),
-            hash_key="token_hash",
+            partition_key=KeyAttribute("token_hash"),
             ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
         ),
+        TableSpec(logical_name=TOTP_FACTORS_TABLE, partition_key=KeyAttribute("user_id")),
         TableSpec(
-            logical_name=TOTP_FACTORS_TABLE,
-            attributes=(TableAttribute("user_id", "S"),),
-            hash_key="user_id",
-        ),
-        TableSpec(
-            logical_name=RECOVERY_CODES_TABLE,
-            attributes=(TableAttribute("user_id", "S"), TableAttribute("code_hash", "S")),
-            hash_key="user_id",
-            range_key="code_hash",
+            logical_name=RECOVERY_CODES_TABLE, partition_key=KeyAttribute("user_id"), sort_key=KeyAttribute("code_hash")
         ),
         TableSpec(
             logical_name=PASSKEYS_TABLE,
-            attributes=(TableAttribute("user_id", "S"), TableAttribute("credential_id", "S")),
-            hash_key="user_id",
-            range_key="credential_id",
-            global_secondary_indexes=(TableIndex(name=PASSKEY_CREDENTIAL_INDEX, hash_key="credential_id"),),
+            partition_key=KeyAttribute("user_id"),
+            sort_key=KeyAttribute("credential_id"),
+            gsis=(IndexSpec(name=PASSKEY_CREDENTIAL_INDEX, hash_key=KeyAttribute("credential_id")),),
         ),
         TableSpec(
             logical_name=WEBAUTHN_CHALLENGES_TABLE,
-            attributes=(TableAttribute("challenge_id", "S"),),
-            hash_key="challenge_id",
+            partition_key=KeyAttribute("challenge_id"),
             ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
         ),
         TableSpec(
-            logical_name=OAUTH_STATES_TABLE,
-            attributes=(TableAttribute("state", "S"),),
-            hash_key="state",
-            ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
+            logical_name=OAUTH_STATES_TABLE, partition_key=KeyAttribute("state"), ttl_attribute=IDENTITY_TTL_ATTRIBUTE
         ),
         TableSpec(
             logical_name=OAUTH_LINKS_TABLE,
-            attributes=(TableAttribute("provider_subject", "S"), TableAttribute("user_id", "S")),
-            hash_key="provider_subject",
-            global_secondary_indexes=(TableIndex(name=OAUTH_LINK_USER_INDEX, hash_key="user_id"),),
+            partition_key=KeyAttribute("provider_subject"),
+            gsis=(IndexSpec(name=OAUTH_LINK_USER_INDEX, hash_key=KeyAttribute("user_id")),),
         ),
         API_KEY_TABLE,
         SHARE_TOKEN_TABLE,

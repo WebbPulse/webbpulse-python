@@ -36,14 +36,16 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from webbpulse.dynamodb import (
     ConditionFailed,
+    IndexSpec,
     InvalidStartKey,
+    KeyAttribute,
     ReadOnlyTable,
+    TableSpec,
     decode_start_key,
     encode_start_key,
     new_ulid,
 )
 from webbpulse.identity.api_keys import API_KEY_PREFIX, PREFIX_DISPLAY_LENGTH
-from webbpulse.identity.storage import TableAttribute, TableIndex, TableSpec
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -519,17 +521,15 @@ def audit_table_spec(
     partition instead.
     """
     names = attributes or AuditAttributes()
-    keys = [TableAttribute(names.tenant_id, "S"), TableAttribute(names.event_id, "S")]
-    indexes: tuple[TableIndex, ...] = ()
+    event_id = KeyAttribute(names.event_id)
+    indexes: tuple[IndexSpec, ...] = ()
     if target_index is not None:
-        keys.append(TableAttribute(names.target_key, "S"))
-        indexes = (TableIndex(name=target_index, hash_key=names.target_key, range_key=names.event_id),)
+        indexes = (IndexSpec(name=target_index, hash_key=KeyAttribute(names.target_key), range_key=event_id),)
     return TableSpec(
         logical_name=logical_name,
-        attributes=tuple(keys),
-        hash_key=names.tenant_id,
-        range_key=names.event_id,
-        global_secondary_indexes=indexes,
+        partition_key=KeyAttribute(names.tenant_id),
+        sort_key=event_id,
+        gsis=indexes,
         ttl_attribute=names.expires_at,
     )
 

@@ -25,13 +25,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
-from webbpulse.dynamodb import ReadOnlyTable, now_iso
+from webbpulse.dynamodb import IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.storage import (
     IDENTITY_TTL_ATTRIBUTE,
-    TableAttribute,
-    TableIndex,
-    TableSpec,
     constant_time_equals,
 )
 
@@ -599,16 +596,14 @@ class DynamoShareTokenStore(ShareTokenStore):
 
 SHARE_TOKEN_TABLE: Final = TableSpec(
     logical_name=SHARE_TOKENS_TABLE,
-    attributes=(
-        TableAttribute("token_hash", "S"),
-        TableAttribute("tenant_id", "S"),
-        TableAttribute("created_at", "S"),
-        TableAttribute("target_key", "S"),
-    ),
-    hash_key="token_hash",
-    global_secondary_indexes=(
-        TableIndex(name=SHARE_TOKEN_TENANT_INDEX, hash_key="tenant_id", range_key="created_at"),
-        TableIndex(name=SHARE_TOKEN_TARGET_INDEX, hash_key="tenant_id", range_key="target_key"),
+    partition_key=KeyAttribute("token_hash"),
+    gsis=(
+        IndexSpec(
+            name=SHARE_TOKEN_TENANT_INDEX, hash_key=KeyAttribute("tenant_id"), range_key=KeyAttribute("created_at")
+        ),
+        IndexSpec(
+            name=SHARE_TOKEN_TARGET_INDEX, hash_key=KeyAttribute("tenant_id"), range_key=KeyAttribute("target_key")
+        ),
     ),
     ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
 )

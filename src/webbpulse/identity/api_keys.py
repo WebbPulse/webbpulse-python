@@ -23,12 +23,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
-from webbpulse.dynamodb import ReadOnlyTable, now_iso
+from webbpulse.dynamodb import IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.storage import (
-    TableAttribute,
-    TableIndex,
-    TableSpec,
     constant_time_equals,
 )
 
@@ -607,16 +604,10 @@ class DynamoApiKeyStore(ApiKeyStore):
 
 API_KEY_TABLE: Final = TableSpec(
     logical_name=API_KEYS_TABLE,
-    attributes=(
-        TableAttribute("key_hash", "S"),
-        TableAttribute("user_id", "S"),
-        TableAttribute("tenant_id", "S"),
-        TableAttribute("created_at", "S"),
-    ),
-    hash_key="key_hash",
-    global_secondary_indexes=(
-        TableIndex(name=API_KEY_USER_INDEX, hash_key="user_id", range_key="created_at"),
-        TableIndex(name=API_KEY_TENANT_INDEX, hash_key="tenant_id", range_key="created_at"),
+    partition_key=KeyAttribute("key_hash"),
+    gsis=(
+        IndexSpec(name=API_KEY_USER_INDEX, hash_key=KeyAttribute("user_id"), range_key=KeyAttribute("created_at")),
+        IndexSpec(name=API_KEY_TENANT_INDEX, hash_key=KeyAttribute("tenant_id"), range_key=KeyAttribute("created_at")),
     ),
 )
 """The `api-keys` table spec, in the shape the platform identity module provisions it.
