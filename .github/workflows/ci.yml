@@ -27,9 +27,14 @@ jobs:
       coverage-source: "webbpulse"
       typecheck-command: mypy
 
+  workflow-lint:
+    name: Lint workflows
+    uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
+
   sso-changes:
     name: Detect SSO changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
@@ -105,8 +110,9 @@ jobs:
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
-    needs: [ci, sso-changes, sso-keycloak]
+    needs: [ci, workflow-lint, sso-changes, sso-keycloak]
     if: always()
+    timeout-minutes: 5
     steps:
       - name: Fail unless every upstream job succeeded or was skipped
         env:
