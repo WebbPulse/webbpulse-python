@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from pydantic import BaseModel, Field
 
@@ -83,6 +83,14 @@ class DynamoUsersRepository[UserT: User]:
     use. The model defaults to `User` and is overridable, so a product with extra fields
     passes its own subclass rather than reimplementing every method.
     """
+
+    sparse_attributes: ClassVar[frozenset[str]] = frozenset()
+    """Attributes left off the stored item while they hold `None` or an empty collection.
+
+    Empty by default, so every field is written. A subclass names the fields whose absence
+    means something: one keying a GSI, where DynamoDB refuses a stored null, or one read
+    with `attribute_exists` or written with `if_not_exists`, where a stored null counts as
+    present. `update` removes such an attribute rather than storing the empty value."""
 
     def __init__(
         self,
@@ -169,7 +177,15 @@ class DynamoUsersRepository[UserT: User]:
         Every attribute name is aliased, because DynamoDB reserves ordinary words such as
         `name` and `status` and rejects an expression using them directly. Setting `email`
         rewrites the indexed `email_lower` alongside it, so the lookup index can never
-        disagree with the address on the row.
+        disagree with the address on the row. A `sparse_attributes` member given `None` or an
+        empty collection is removed from the row rather than set.
+
+        Args:
+            user_id: The id of the row to change.
+            **attributes: The attribute names and the values to store under them.
+
+        Returns:
+            The row as stored after the change, or as it was when nothing was given.
 
         Raises:
             KeyError: When no row has this id, rather than creating one: an update naming a
@@ -188,12 +204,22 @@ class DynamoUsersRepository[UserT: User]:
             return stored
 
         names = {f"#n{index}": key for index, key in enumerate(values)}
-        expression_values = {f":v{index}": value for index, value in enumerate(values.values())}
-        assignments = ", ".join(f"#n{index} = :v{index}" for index in range(len(values)))
+        expression_values: dict[str, Any] = {}
+        assignments: list[str] = []
+        removals: list[str] = []
+        for index, (key, value) in enumerate(values.items()):
+            if self._is_sparse_and_empty(key, value):
+                removals.append(f"#n{index}")
+            else:
+                expression_values[f":v{index}"] = value
+                assignments.append(f"#n{index} = :v{index}")
+        clauses = [f"SET {', '.join(assignments)}"] if assignments else []
+        if removals:
+            clauses.append(f"REMOVE {', '.join(removals)}")
 
         item = self._repository.update(
             {"id": user_id},
-            update_expression=f"SET {assignments}",
+            update_expression=" ".join(clauses),
             expression_values=expression_values,
             expression_names=names,
             return_values="ALL_NEW",
@@ -214,10 +240,32 @@ class DynamoUsersRepository[UserT: User]:
         return True
 
     def _as_item(self, user: UserT) -> dict[str, Any]:
-        """A user as the stored item, carrying the index's lowercased address."""
-        item = user.model_dump(mode="json")
+        """A user as the stored item, carrying the index's lowercased address.
+
+        A `sparse_attributes` member holding `None` or an empty collection is left off.
+        """
+        item = {
+            key: value
+            for key, value in user.model_dump(mode="json").items()
+            if not self._is_sparse_and_empty(key, value)
+        }
         item["email_lower"] = user.email_lower
         return item
+
+    def _is_sparse_and_empty(self, attribute: str, value: object) -> bool:
+        """Whether `attribute` is sparse and `value` is one it is left off the row for.
+
+        Args:
+            attribute: The attribute name.
+            value: The value about to be stored under it.
+
+        Returns:
+            `True` when the attribute is in `sparse_attributes` and the value is `None` or an
+            empty list, tuple, set or mapping.
+        """
+        if attribute not in self.sparse_attributes:
+            return False
+        return value is None or (isinstance(value, (list, tuple, set, frozenset, dict)) and not value)
 
     def _as_user(self, item: Mapping[str, Any]) -> UserT:
         """One stored item as the repository's model."""

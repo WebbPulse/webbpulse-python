@@ -7,7 +7,7 @@ three products were writing the same 135 lines. This implements all of them and 
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from webbpulse.identity.claims import EMAIL_NOT_VERIFIED
 from webbpulse.identity.hooks import AuthenticationRefused, BaseIdentityHooks
@@ -39,6 +39,11 @@ class DynamoUsersHooks[UserT: User](BaseIdentityHooks):
     `BaseIdentityHooks`'s empty mapping, which is correct for a product with no roles;
     anything else overrides it and nothing else.
     """
+
+    allow_unverified: ClassVar[bool] = False
+    """Whether an account whose address is unconfirmed may sign in. `False` refuses it with
+    `EMAIL_NOT_VERIFIED`; a product that issues unverified sessions and gates its routes on
+    the `email_verified` claim instead sets it `True`, and keeps every other refusal."""
 
     def __init__(
         self,
@@ -91,11 +96,19 @@ class DynamoUsersHooks[UserT: User](BaseIdentityHooks):
 
         Returns `None` to permit and raises to refuse, which is the protocol's shape and the
         one where forgetting to return lands on the refusing side. A product with further
-        flags overrides this, calls `super()` first, and adds its own refusals.
+        flags overrides this, calls `super()`, and adds its own refusals. An unverified
+        address is permitted only when `allow_unverified` is set.
+
+        Args:
+            user: The users row, as `load_user_by_id` or `load_user_by_email` returned it.
+
+        Raises:
+            AuthenticationRefused: `ACCOUNT_DISABLED` for a switched-off account, or
+                `EMAIL_NOT_VERIFIED` for an unconfirmed address unless `allow_unverified`.
         """
         if user.get("disabled"):
             raise AuthenticationRefused(REFUSAL_MESSAGE, error_code=ACCOUNT_DISABLED)
-        if not user.get("email_verified"):
+        if not self.allow_unverified and not user.get("email_verified"):
             raise AuthenticationRefused(REFUSAL_MESSAGE, error_code=EMAIL_NOT_VERIFIED)
 
     def create_user(self, *, email: str, attributes: Mapping[str, Any]) -> Mapping[str, Any]:
