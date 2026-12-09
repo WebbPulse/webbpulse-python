@@ -5,6 +5,21 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.124.0
+
+### Added
+
+- `TailSamplingSpanProcessor(max_export_batch_size=256, max_queue_size=2048, clock=None)`, with `queued_spans` and `dropped_spans`; `configure_tracing(max_export_batch_size=..., max_queue_size=...)`; and `instrument_fastapi(record_parentless_aws_calls=False)` (PLAT-314).
+- `webbpulse.identity.is_recently_authenticated`, a pure step-up freshness predicate, with the `amr_of` and `auth_time_of` claim readers and `SECOND_FACTOR_METHODS` (`otp`, `recovery`, `swk`, `hwk`) (PLAT-210).
+- `require_recent_auth(..., methods=...)` optionally demands one of those `amr` values. The default `None` keeps the freshness-only check (PLAT-210).
+
+### Changed
+
+- `force_flush` exports kept spans in chunks against a deadline instead of one exporter call per trace, so a cold start's buffered spans no longer stall the first request. Spans it does not reach stay queued for the next flush, and a full queue drops and counts them (PLAT-314).
+- The per-request flush defaults to a hard 50 ms budget instead of the 1 s export timeout. An explicit `flush_timeout_millis`/`timeout_millis` is still honoured as the budget (PLAT-314).
+- Once `instrument_fastapi` has run, the root sampler drops parentless AWS SDK spans, such as lifespan and import-time calls. Pass `record_parentless_aws_calls=True` to keep them (PLAT-314).
+- `require_recent_auth`, the OAuth link step-up and the email change step-up evaluate freshness through `is_recently_authenticated` (PLAT-210).
+
 ## 0.123.0
 
 ### Added
