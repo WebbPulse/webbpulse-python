@@ -15,7 +15,9 @@ from webbpulse.tenancy import core
 from webbpulse.tenancy.core import (
     ORG_PERMISSIONS,
     ORG_ROLES,
+    ORG_STATUSES,
     ROLE_PERMISSIONS,
+    SUSPENDED_ORG_PERMISSIONS,
     Forbidden,
     InvalidOrgId,
     InvalidSlug,
@@ -26,7 +28,9 @@ from webbpulse.tenancy.core import (
     OrgId,
     OrgPermission,
     OrgRole,
+    OrgStatus,
     assert_not_last_owner,
+    can_in_org,
     new_org_id,
     org_key_prefix,
     org_s3_prefix,
@@ -177,6 +181,29 @@ def test_require_permission_follows_the_matrix(role: OrgRole) -> None:
             with pytest.raises(Forbidden) as caught:
                 require_permission(ctx, permission)
             assert caught.value.permission == permission
+
+
+def test_suspended_permissions_match_the_typescript_package() -> None:
+    """A suspended org keeps the reads and `billing:manage`, as `@webbpulse/tenancy` does."""
+    assert {"org:read", "members:read", "billing:read", "billing:manage", "data:read"} == SUSPENDED_ORG_PERMISSIONS
+
+
+@pytest.mark.parametrize("status", ORG_STATUSES)
+@pytest.mark.parametrize("role", ORG_ROLES)
+def test_can_in_org_narrows_the_role_by_status(role: OrgRole, status: OrgStatus) -> None:
+    """Active and pending orgs follow the role, suspended ones narrow it, deleting ones allow nothing."""
+    allowed = {permission for permission in ORG_PERMISSIONS if can_in_org(role, status, permission)}
+    if status in {"pending", "active"}:
+        assert allowed == EXPECTED_MATRIX[role]
+    elif status == "suspended":
+        assert allowed == EXPECTED_MATRIX[role] & SUSPENDED_ORG_PERMISSIONS
+    else:
+        assert allowed == set()
+
+
+def test_only_owner_and_billing_can_manage_billing_in_a_suspended_org() -> None:
+    """The roles that may pay to lift a suspension are exactly owner and billing."""
+    assert {role for role in ORG_ROLES if can_in_org(role, "suspended", "billing:manage")} == {"owner", "billing"}
 
 
 def test_last_owner_cannot_be_demoted_or_removed() -> None:

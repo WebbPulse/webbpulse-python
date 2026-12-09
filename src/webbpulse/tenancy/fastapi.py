@@ -2,13 +2,18 @@
 
 `org_context_dependency` turns the `{org_id}` path parameter and the caller's verified claims
 into an `OrgContext`, answering 404 for an org the caller cannot see so that existence never
-leaks. `require_org_permission` guards a route on the shared role matrix, and
+leaks. `require_org_permission` guards a route on the shared role matrix and declares the route's
+permissions where `declared_org_permissions` can read them, and
 `scoped_session_dependency` returns a boto3 session whose role carries the session tag `org_id`,
 so IAM fences the request to the org's keys, prefix and KMS context as well.
 
 The existing `tenant_id` names (`webbpulse.identity.scopes.require_tenant`, the API-key claim and
 the `webbpulse.audit` hash key) are unchanged and carry the `org_id` value; an API key bound to
 another org is refused here with the same 404.
+
+A suspended org answers reads and refuses writes, except on a route that declares
+`billing:manage` through `require_org_permission`, so its owner or billing member can still pay to
+lift the suspension.
 """
 
 from __future__ import annotations
@@ -18,8 +23,10 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
+from weakref import WeakKeyDictionary
 
 from fastapi import Depends, HTTPException, Request
+from fastapi.routing import APIRoute
 
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.scopes import UNAUTHENTICATED_ERROR_CODE, claims_or_api_key, tenant_matches
@@ -29,6 +36,8 @@ from webbpulse.tenancy.core import (
     OrgContext,
     OrgDirectory,
     OrgPermission,
+    OrgRole,
+    can_in_org,
     parse_org_id,
 )
 
@@ -41,7 +50,9 @@ __all__ = [
     "ORG_CONTEXT_STATE",
     "ORG_SUSPENDED_ERROR_CODE",
     "SAFE_METHODS",
+    "SUSPENDED_WRITE_PERMISSION",
     "AssumeRoleClient",
+    "declared_org_permissions",
     "org_context_dependency",
     "require_org_permission",
     "scoped_session_dependency",
@@ -62,9 +73,14 @@ NOT_FOUND_ERROR_CODE: Final = "NOT_FOUND"
 ORG_CONTEXT_STATE: Final = "webbpulse_org_context"
 """The `request.state` attribute `org_context_dependency` stores the resolved context under."""
 
+SUSPENDED_WRITE_PERMISSION: Final[OrgPermission] = "billing:manage"
+"""The permission whose routes still accept writes in a suspended org, for roles that hold it."""
+
 _HIDDEN_STATUSES: Final = frozenset({"deleting", "deleted"})
 
 _ORG_ID_TAG: Final = "org_id"
+
+_DECLARED_PERMISSIONS: Final[WeakKeyDictionary[Callable[..., Any], frozenset[OrgPermission]]] = WeakKeyDictionary()
 
 
 class AssumeRoleClient(Protocol):
@@ -92,6 +108,45 @@ def _unauthenticated() -> HTTPException:
     )
 
 
+def declared_org_permissions(route: object) -> frozenset[OrgPermission]:
+    """The permissions a route declares through `require_org_permission`.
+
+    Every `require_org_permission` dependency in the route's own tree counts: its parameters,
+    its `dependencies=`, those of the `APIRouter` it is declared on, and their sub-dependencies.
+    Declare on the route or its router: a declaration made only on the app or in
+    `include_router(dependencies=...)` is not on the route itself in every FastAPI version, so it
+    may not be seen, and the suspended-org exemption then fails closed.
+
+    Args:
+        route: The route, such as `request.scope["route"]`.
+
+    Returns:
+        The union of the declared permissions, empty for anything that is not an `APIRoute`.
+    """
+    if not isinstance(route, APIRoute):
+        return frozenset()
+    declared: set[OrgPermission] = set()
+    pending = [route.dependant]
+    while pending:
+        dependant = pending.pop()
+        if dependant.call is not None:
+            declared.update(_DECLARED_PERMISSIONS.get(dependant.call, frozenset()))
+        pending.extend(dependant.dependencies)
+    return frozenset(declared)
+
+
+def _suspended_write_allowed(route: object, role: OrgRole) -> bool:
+    """Whether a write to a suspended org may proceed on `route` for `role`.
+
+    Only a route declaring `SUSPENDED_WRITE_PERMISSION` qualifies, and only when the role keeps
+    every permission the route declares in a suspended org.
+    """
+    declared = declared_org_permissions(route)
+    return SUSPENDED_WRITE_PERMISSION in declared and all(
+        can_in_org(role, "suspended", permission) for permission in declared
+    )
+
+
 def org_context_dependency(
     directory: OrgDirectory,
     *,
@@ -106,7 +161,10 @@ def org_context_dependency(
     - A malformed org id, an API key bound to another org, an unknown org, an org that is
       `deleting` or `deleted`, or a caller who is not a member: 404, all with one body, so a
       caller cannot learn which orgs exist.
-    - A write (any method outside `SAFE_METHODS`) to a `suspended` org: 403 `org_suspended`.
+    - A write (any method outside `SAFE_METHODS`) to a `suspended` org: 403 `org_suspended`,
+      unless the route declares `billing:manage` through `require_org_permission` and the
+      caller's role keeps every permission the route declares while suspended (owner and
+      billing, per `SUSPENDED_ORG_PERMISSIONS`).
 
     The resolved context is also stored on `request.state` under `ORG_CONTEXT_STATE`.
 
@@ -140,7 +198,11 @@ def org_context_dependency(
         membership = await directory.get_membership(org_id, user_id)
         if membership is None:
             raise _not_found()
-        if org.status == "suspended" and request.method.upper() not in SAFE_METHODS:
+        if (
+            org.status == "suspended"
+            and request.method.upper() not in SAFE_METHODS
+            and not _suspended_write_allowed(request.scope.get("route"), membership.role)
+        ):
             raise HTTPException(
                 status_code=403,
                 detail={"message": forbidden("change", "a suspended org"), "error_code": ORG_SUSPENDED_ERROR_CODE},
@@ -185,6 +247,10 @@ def require_org_permission(
 ) -> Callable[..., Awaitable[OrgContext]]:
     """Build a dependency refusing a caller whose role lacks any of `permissions`, with a 403.
 
+    The permissions are also the route's declaration, read by `declared_org_permissions`. A
+    route declaring `billing:manage` this way still accepts writes from roles that hold it when
+    the org is suspended, which is how billing checkout and portal routes stay reachable.
+
     Args:
         permissions: Every permission the route needs.
         context_dependency: The dependency `org_context_dependency` built. Without it the
@@ -207,6 +273,7 @@ def require_org_permission(
         return ctx
 
     dependency.__name__ = "require_org_permission"
+    _DECLARED_PERMISSIONS[dependency] = frozenset(permissions)
     return dependency
 
 
