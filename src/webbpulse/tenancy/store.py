@@ -1,0 +1,875 @@
+"""DynamoDB adapters for the tenancy layer: org-scoped tables and the org directory.
+
+`OrgScopedRepository` wraps a `webbpulse.dynamodb.Repository` over an org-scoped table and
+builds every partition key, table and index, with `partition_key()`, so no caller can name a
+key outside its own org. `DynamoOrgDirectory` is the unscoped directory the service role
+reads and writes: orgs, slug claims, the user-to-org mirror, external id links and billing
+state. `DynamoWebhookEventStore` claims webhook event ids in the same directory table.
+
+The `OrgScopedTable` and `OrgDirectory` Protocols live in `webbpulse.tenancy.core`, so a
+product that vendors the core implements them without this module, and are re-exported here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Final
+
+from webbpulse.dynamodb import (
+    ConditionFailed,
+    IndexSpec,
+    KeyAttribute,
+    TableSpec,
+    TransactionCanceled,
+    decode_start_key,
+    encode_start_key,
+    ttl_in,
+)
+from webbpulse.tenancy.core import (
+    ExternalIdConflict,
+    ExternalKind,
+    Membership,
+    MembershipConflict,
+    Org,
+    OrgContext,
+    OrgDirectory,
+    OrgId,
+    OrgItem,
+    OrgNotFound,
+    OrgPage,
+    OrgRole,
+    OrgScopedTable,
+    OrgStatus,
+    SlugUnavailable,
+    assert_not_last_owner,
+    new_org_id,
+    org_key_prefix,
+    parse_org_id,
+    partition_key,
+    validate_slug,
+)
+
+if TYPE_CHECKING:  # pragma: no cover
+    from webbpulse.dynamodb import Repository
+
+__all__ = [
+    "DIRECTORY_TABLE_NAME",
+    "MAX_QUERY_LIMIT",
+    "MEMBER_ENTITY",
+    "WEBHOOK_EVENT_TTL_SECONDS",
+    "DynamoOrgDirectory",
+    "DynamoWebhookEventStore",
+    "IndexKeys",
+    "OrgDirectory",
+    "OrgScopedRepository",
+    "OrgScopedTable",
+    "directory_table_spec",
+    "index_keys",
+    "org_scoped_table_spec",
+]
+
+MEMBER_ENTITY: Final = "MEMBER"
+"""The entity org-scoped membership items live under: `<org_id>#MEMBER`, sort key `<user_id>`."""
+
+MAX_QUERY_LIMIT: Final = 1000
+"""The largest page an org-scoped query reads."""
+
+WEBHOOK_EVENT_TTL_SECONDS: Final = 30 * 24 * 60 * 60
+"""How long a claimed webhook event id is remembered: thirty days."""
+
+DIRECTORY_TABLE_NAME: Final = "org-directory"
+"""The default logical name of the org directory table."""
+
+_TTL_ATTRIBUTE: Final = "expires_at"
+
+_PK: Final = "pk"
+_SK: Final = "sk"
+_ORG_SK: Final = "ORG"
+_SLUG_SK: Final = "SLUG"
+_EXTERNAL_SK: Final = "EXTERNAL"
+_EVENT_SK: Final = "EVENT"
+_MEMBER_VERSION: Final = "member_version"
+_BILLING: Final = "billing"
+_BILLING_EVENT_CREATED: Final = "billing_event_created"
+_DELETED: Final[OrgStatus] = "deleted"
+_ORG_FIELDS: Final = frozenset(Org.model_fields)
+_MEMBERSHIP_FIELDS: Final = frozenset(Membership.model_fields)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexKeys:
+    """The key attributes of one global secondary index on an org-scoped table.
+
+    Attributes:
+        partition: The index partition key attribute, such as `gsi1pk`. Its value must lead
+            with `<org_id>#`.
+        sort: The index sort key attribute, such as `gsi1sk`, or `None` for a hash-only index.
+    """
+
+    partition: str
+    sort: str | None = None
+
+
+def org_scoped_table_spec(logical_name: str, *, gsi_count: int = 0) -> TableSpec:
+    """Declare an org-scoped table: `pk` and `sk`, plus `gsi1` to `gsiN` keyed `gsiNpk`/`gsiNsk`.
+
+    Args:
+        logical_name: The table name without the environment prefix.
+        gsi_count: How many global secondary indexes to declare, from 0 to 20.
+
+    Returns:
+        The table spec.
+
+    Raises:
+        ValueError: When `gsi_count` is out of range.
+    """
+    if not 0 <= gsi_count <= 20:
+        raise ValueError(f"gsi_count must be between 0 and 20, got {gsi_count}.")
+    gsis = tuple(
+        IndexSpec(
+            name=f"gsi{number}",
+            hash_key=KeyAttribute(f"gsi{number}pk"),
+            range_key=KeyAttribute(f"gsi{number}sk"),
+        )
+        for number in range(1, gsi_count + 1)
+    )
+    return TableSpec(
+        logical_name=logical_name,
+        partition_key=KeyAttribute(_PK),
+        sort_key=KeyAttribute(_SK),
+        gsis=gsis,
+    )
+
+
+def directory_table_spec(logical_name: str = DIRECTORY_TABLE_NAME) -> TableSpec:
+    """Declare the org directory table: `pk` and `sk`, with webhook claims expiring on `expires_at`.
+
+    Args:
+        logical_name: The table name without the environment prefix.
+
+    Returns:
+        The table spec.
+    """
+    return TableSpec(
+        logical_name=logical_name,
+        partition_key=KeyAttribute(_PK),
+        sort_key=KeyAttribute(_SK),
+        ttl_attribute=_TTL_ATTRIBUTE,
+    )
+
+
+def index_keys(spec: TableSpec) -> dict[str, IndexKeys]:
+    """The `OrgScopedRepository` index registration for every index a table spec declares.
+
+    Args:
+        spec: The org-scoped table's spec.
+
+    Returns:
+        Each index name mapped to its key attribute names.
+    """
+    return {
+        index.name: IndexKeys(
+            partition=index.hash_key.name,
+            sort=index.range_key.name if index.range_key is not None else None,
+        )
+        for index in spec.gsis
+    }
+
+
+def _iso(moment: datetime) -> str:
+    """Render an aware datetime as a fixed-width UTC ISO string, which sorts as time does."""
+    if moment.tzinfo is None:
+        raise ValueError("A naive datetime is ambiguous; pass an aware one.")
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _now() -> datetime:
+    """The current UTC time."""
+    return datetime.now(UTC)
+
+
+class OrgScopedRepository(OrgScopedTable):
+    """An `OrgScopedTable` over one `webbpulse.dynamodb.Repository`.
+
+    Items carry generic `pk` and `sk` attributes. The repository writes both, so an item
+    passed to `put` may not carry them, and every registered index partition attribute an
+    item carries must lead with the caller's `<org_id>#`. Reads double check the prefix, so
+    even a mis-keyed item written by other code never crosses into another org's results.
+    Blocking DynamoDB calls run in a worker thread.
+    """
+
+    def __init__(
+        self,
+        repository: Repository,
+        *,
+        indexes: Mapping[str, IndexKeys] | None = None,
+        partition_attribute: str = _PK,
+        sort_attribute: str = _SK,
+    ) -> None:
+        """Wrap `repository`, naming the table's key attributes and its indexes.
+
+        Args:
+            repository: The repository over the org-scoped table.
+            indexes: Each global secondary index by name, with its key attributes.
+            partition_attribute: The table's partition key attribute.
+            sort_attribute: The table's sort key attribute.
+        """
+        self.repository = repository
+        self.indexes: Mapping[str, IndexKeys] = dict(indexes or {})
+        self.partition_attribute = partition_attribute
+        self.sort_attribute = sort_attribute
+
+    @classmethod
+    def from_spec(cls, repository: Repository, spec: TableSpec) -> OrgScopedRepository:
+        """Wrap `repository`, taking the key attributes and indexes from the table's spec.
+
+        Args:
+            repository: The repository over the org-scoped table.
+            spec: The table's spec, normally from `org_scoped_table_spec`.
+
+        Returns:
+            The org-scoped repository.
+
+        Raises:
+            ValueError: When the spec has no sort key.
+        """
+        if spec.sort_key is None:
+            raise ValueError(f"{spec.logical_name}: an org-scoped table needs a sort key.")
+        return cls(
+            repository,
+            indexes=index_keys(spec),
+            partition_attribute=spec.partition_key.name,
+            sort_attribute=spec.sort_key.name,
+        )
+
+    def _key(self, ctx: OrgContext, entity: str, sk: str, parts: Sequence[str]) -> dict[str, str]:
+        """The full primary key of one item in the caller's org."""
+        if not sk:
+            raise ValueError("A sort key must be non-empty.")
+        return {self.partition_attribute: partition_key(ctx.org_id, entity, *parts), self.sort_attribute: sk}
+
+    def _owned(self, ctx: OrgContext, item: OrgItem) -> bool:
+        """Whether an item read back belongs to the caller's org."""
+        return str(item.get(self.partition_attribute, "")).startswith(org_key_prefix(ctx.org_id))
+
+    async def get(self, ctx: OrgContext, entity: str, sk: str, *parts: str) -> OrgItem | None:
+        """Read one item in the caller's org.
+
+        Args:
+            ctx: The request's org context.
+            entity: The entity name, such as `WORKSPACE`.
+            sk: The item's sort key.
+            parts: Parent identifiers in the partition key.
+
+        Returns:
+            The item, or `None` when absent.
+        """
+        key = self._key(ctx, entity, sk, parts)
+        item = await asyncio.to_thread(self.repository.get, key)
+        if item is None or not self._owned(ctx, item):
+            return None
+        return item
+
+    async def query(
+        self,
+        ctx: OrgContext,
+        entity: str,
+        *,
+        parts: Sequence[str] = (),
+        sk_prefix: str | None = None,
+        index: str | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> OrgPage[OrgItem]:
+        """Read one page of an entity's partition, or an index partition, in the caller's org.
+
+        On an index, the index partition value is `partition_key(org_id, entity, *parts)`,
+        so an index query is fenced to the caller's org exactly as a table query is. The
+        cursor is bound to the partition and index it came from, so it cannot be replayed
+        against another org.
+
+        Args:
+            ctx: The request's org context.
+            entity: The entity name.
+            parts: Parent identifiers in the partition key.
+            sk_prefix: Restrict to sort keys starting with this value.
+            index: A registered index name, or `None` for the table.
+            cursor: The cursor a previous page returned.
+            limit: The most items to read, from 1 to `MAX_QUERY_LIMIT`.
+
+        Returns:
+            The page and the cursor for the next one.
+
+        Raises:
+            ValueError: When `index` is not registered, `limit` is out of range, or the index
+                has no sort key and `sk_prefix` was given.
+            webbpulse.dynamodb.InvalidStartKey: When `cursor` was not minted for this query.
+        """
+        from boto3.dynamodb.conditions import ConditionBase, Key
+
+        if not 0 < limit <= MAX_QUERY_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_QUERY_LIMIT}, got {limit}.")
+        pk = partition_key(ctx.org_id, entity, *parts)
+        partition_name = self.partition_attribute
+        sort_name: str | None = self.sort_attribute
+        if index is not None:
+            keys = self.indexes.get(index)
+            if keys is None:
+                raise ValueError(f"Index {index!r} is not registered on this repository.")
+            partition_name, sort_name = keys.partition, keys.sort
+        condition: ConditionBase = Key(partition_name).eq(pk)
+        if sk_prefix is not None:
+            if sort_name is None:
+                raise ValueError(f"Index {index!r} has no sort key to match a prefix against.")
+            condition = condition & Key(sort_name).begins_with(sk_prefix)
+        scope = f"{index or ''}|{pk}"
+        start_key = decode_start_key(cursor, scope=scope)
+        page = await asyncio.to_thread(
+            self.repository.query,
+            condition,
+            index_name=index,
+            limit=limit,
+            start_key=start_key,
+        )
+        items = tuple(item for item in page.items if self._owned(ctx, item))
+        return OrgPage(items=items, cursor=encode_start_key(page.last_evaluated_key, scope=scope))
+
+    async def put(
+        self,
+        ctx: OrgContext,
+        entity: str,
+        sk: str,
+        item: Mapping[str, object],
+        *parts: str,
+        condition: str | None = None,
+    ) -> None:
+        """Write one item in the caller's org.
+
+        Args:
+            ctx: The request's org context.
+            entity: The entity name.
+            sk: The item's sort key.
+            item: The item's attributes, without its primary key.
+            parts: Parent identifiers in the partition key.
+            condition: A `ConditionExpression`, such as `attribute_not_exists(pk)`.
+
+        Raises:
+            ValueError: When `item` carries a primary key attribute, or an index partition
+                attribute outside the caller's org.
+            webbpulse.dynamodb.ConditionFailed: When `condition` did not hold.
+        """
+        reserved = {self.partition_attribute, self.sort_attribute} & set(item)
+        if reserved:
+            raise ValueError(f"An org-scoped item may not set its own key attributes: {sorted(reserved)}.")
+        prefix = org_key_prefix(ctx.org_id)
+        for keys in self.indexes.values():
+            value = item.get(keys.partition)
+            if value is not None and not (isinstance(value, str) and value.startswith(prefix)):
+                raise ValueError(f"Index attribute {keys.partition!r} must lead with the caller's org id.")
+        record: OrgItem = {**item, **self._key(ctx, entity, sk, parts)}
+        await asyncio.to_thread(self.repository.put, record, condition=condition)
+
+    async def delete(self, ctx: OrgContext, entity: str, sk: str, *parts: str) -> None:
+        """Delete one item in the caller's org. Deleting an absent item is not an error.
+
+        Args:
+            ctx: The request's org context.
+            entity: The entity name.
+            sk: The item's sort key.
+            parts: Parent identifiers in the partition key.
+        """
+        await asyncio.to_thread(self.repository.delete, self._key(ctx, entity, sk, parts))
+
+
+class DynamoOrgDirectory(OrgDirectory):
+    """The org directory over a DynamoDB directory table, for the service role only.
+
+    Directory items, keyed `pk` and `sk`:
+
+    - `ORG#<org_id>` / `ORG`: the org, its membership version and its billing state.
+    - `SLUG#<slug>` / `SLUG`: the slug claim. Never deleted, so a slug is never reused.
+    - `USER#<user_id>` / `ORG#<org_id>`: the membership mirror behind `orgs_for_user`.
+    - `EXTERNAL#<kind>#<external_id>` / `EXTERNAL`: an external id routed to its org.
+
+    Memberships are also written to the org-scoped `<org_id>#MEMBER` / `<user_id>` item in
+    `members`, in the same transaction as the mirror. Every membership change bumps a version
+    on the org item under a condition, so two concurrent changes cannot both pass the
+    last-owner check.
+    """
+
+    def __init__(self, directory: Repository, members: Repository) -> None:
+        """Wrap the directory table and the org-scoped table memberships live in.
+
+        Args:
+            directory: The repository over the directory table.
+            members: The repository over the org-scoped table holding `<org_id>#MEMBER` items.
+        """
+        self.directory = directory
+        self.members = members
+
+    @staticmethod
+    def _org_key(org_id: OrgId) -> dict[str, str]:
+        """The directory key of an org item."""
+        return {_PK: f"ORG#{org_id}", _SK: _ORG_SK}
+
+    @staticmethod
+    def _slug_key(slug: str) -> dict[str, str]:
+        """The directory key of a slug claim."""
+        return {_PK: f"SLUG#{slug}", _SK: _SLUG_SK}
+
+    @staticmethod
+    def _mirror_key(user_id: str, org_id: OrgId) -> dict[str, str]:
+        """The directory key of a user's membership mirror item."""
+        return {_PK: f"USER#{user_id}", _SK: f"ORG#{org_id}"}
+
+    @staticmethod
+    def _external_key(kind: ExternalKind, external_id: str) -> dict[str, str]:
+        """The directory key of an external id link."""
+        if not external_id:
+            raise ValueError("An external id must be non-empty.")
+        return {_PK: f"EXTERNAL#{kind}#{external_id}", _SK: _EXTERNAL_SK}
+
+    @staticmethod
+    def _member_key(org_id: OrgId, user_id: str) -> dict[str, str]:
+        """The org-scoped key of a membership item."""
+        if not user_id:
+            raise ValueError("A user id must be non-empty.")
+        return {_PK: partition_key(org_id, MEMBER_ENTITY), _SK: user_id}
+
+    @staticmethod
+    def _org_from_item(item: Mapping[str, Any]) -> Org:
+        """Build an `Org` from its directory item."""
+        return Org.model_validate({name: item[name] for name in _ORG_FIELDS if item.get(name) is not None})
+
+    @staticmethod
+    def _membership_from_item(item: Mapping[str, Any]) -> Membership:
+        """Build a `Membership` from a scoped or mirror item."""
+        return Membership.model_validate({name: item[name] for name in _MEMBERSHIP_FIELDS})
+
+    @staticmethod
+    def _membership_item(membership: Membership) -> dict[str, str]:
+        """The attributes a membership item stores."""
+        return {
+            "org_id": membership.org_id,
+            "user_id": membership.user_id,
+            "role": membership.role,
+            "created_at": _iso(membership.created_at),
+        }
+
+    async def _org_item(self, org_id: OrgId) -> OrgItem | None:
+        """Read an org's raw directory item."""
+        return await asyncio.to_thread(self.directory.get, self._org_key(parse_org_id(org_id)), consistent=True)
+
+    async def _live_org_item(self, org_id: OrgId) -> OrgItem:
+        """Read an org's raw directory item, refusing an absent or deleted org."""
+        item = await self._org_item(org_id)
+        if item is None or item.get("status") == _DELETED:
+            raise OrgNotFound(f"No live org {org_id}.")
+        return item
+
+    async def create_org(self, *, slug: str, name: str, owner_user_id: str) -> Org:
+        """Create a `pending` org, claim its slug and make `owner_user_id` its owner.
+
+        Args:
+            slug: The org's immutable slug.
+            name: The display name.
+            owner_user_id: The creating user, who becomes the only owner.
+
+        Returns:
+            The new org.
+
+        Raises:
+            webbpulse.tenancy.core.InvalidSlug: When the slug is malformed.
+            SlugUnavailable: When any org, live or deleted, has ever held the slug.
+            ValueError: When `name` or `owner_user_id` is empty.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        validate_slug(slug)
+        if not name.strip():
+            raise ValueError("An org needs a display name.")
+        if not owner_user_id:
+            raise ValueError("An org needs an owner.")
+        created = _now()
+        org = Org(org_id=new_org_id(created), slug=slug, name=name, status="pending", created_at=created)
+        owner = Membership(org_id=org.org_id, user_id=owner_user_id, role="owner", created_at=created)
+        org_item: OrgItem = {
+            **self._org_key(org.org_id),
+            "org_id": org.org_id,
+            "slug": slug,
+            "name": name,
+            "status": org.status,
+            "created_at": _iso(created),
+            _MEMBER_VERSION: 1,
+        }
+        actions = [
+            self.directory.put_action(
+                {**self._slug_key(slug), "org_id": org.org_id, "created_at": _iso(created)},
+                condition=Attr(_PK).not_exists(),
+            ),
+            self.directory.put_action(org_item, condition=Attr(_PK).not_exists()),
+            self.members.put_action({**self._member_key(org.org_id, owner_user_id), **self._membership_item(owner)}),
+            self.directory.put_action(
+                {**self._mirror_key(owner_user_id, org.org_id), **self._membership_item(owner), "org_name": name}
+            ),
+        ]
+        try:
+            await asyncio.to_thread(self.directory.transact_write, actions)
+        except TransactionCanceled as exc:
+            if exc.conditional_check_failed:
+                raise SlugUnavailable(f"The slug {slug!r} is taken and can never be reused.") from exc
+            raise
+        return org
+
+    async def get_org(self, org_id: OrgId) -> Org | None:
+        """Read an org, deleted ones included.
+
+        Args:
+            org_id: The org.
+
+        Returns:
+            The org, or `None` when it never existed.
+        """
+        item = await self._org_item(org_id)
+        return self._org_from_item(item) if item is not None else None
+
+    async def org_by_slug(self, slug: str) -> Org | None:
+        """Resolve a slug to its org. A deleted org's slug still resolves, to the deleted org.
+
+        Args:
+            slug: The slug.
+
+        Returns:
+            The org, or `None` when the slug was never claimed.
+        """
+        claim = await asyncio.to_thread(self.directory.get, self._slug_key(slug))
+        if claim is None:
+            return None
+        return await self.get_org(OrgId(str(claim["org_id"])))
+
+    async def link_external(self, org_id: OrgId, kind: ExternalKind, external_id: str) -> None:
+        """Route an external id to the org. Linking the same id to the same org again is a no-op.
+
+        A `stripe_customer` link also records the customer on the org.
+
+        Args:
+            org_id: The org.
+            kind: The kind of external id.
+            external_id: The external id.
+
+        Raises:
+            OrgNotFound: When the org is absent or deleted.
+            ExternalIdConflict: When the id is already linked to another org.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        org_id = parse_org_id(org_id)
+        org_key = self._org_key(org_id)
+        actions = [
+            self.directory.condition_check(org_key, condition=Attr(_PK).exists() & Attr("status").ne(_DELETED)),
+            self.directory.put_action(
+                {**self._external_key(kind, external_id), "org_id": org_id, "kind": kind, "external_id": external_id},
+                condition=Attr(_PK).not_exists() | Attr("org_id").eq(org_id),
+            ),
+        ]
+        if kind == "stripe_customer":
+            actions[0] = self.directory.update_action(
+                org_key,
+                update_expression="SET #customer = :customer",
+                expression_names={"#customer": "stripe_customer_id"},
+                expression_values={":customer": external_id},
+                condition=Attr(_PK).exists() & Attr("status").ne(_DELETED),
+            )
+        try:
+            await asyncio.to_thread(self.directory.transact_write, actions)
+        except TransactionCanceled as exc:
+            codes = [str(reason.get("Code", "")) for reason in exc.reasons]
+            if codes and codes[0] == "ConditionalCheckFailed":
+                raise OrgNotFound(f"No live org {org_id}.") from exc
+            if len(codes) > 1 and codes[1] == "ConditionalCheckFailed":
+                raise ExternalIdConflict(f"That {kind} is already linked to another org.") from exc
+            raise
+
+    async def org_by_external(self, kind: ExternalKind, external_id: str) -> Org | None:
+        """Resolve an external id to its org.
+
+        Args:
+            kind: The kind of external id.
+            external_id: The external id.
+
+        Returns:
+            The org, or `None` when the id is unlinked.
+        """
+        link = await asyncio.to_thread(self.directory.get, self._external_key(kind, external_id))
+        if link is None:
+            return None
+        return await self.get_org(OrgId(str(link["org_id"])))
+
+    async def orgs_for_user(self, user_id: str) -> Sequence[Membership]:
+        """Every org membership the user holds, from the `USER#` mirror.
+
+        Args:
+            user_id: The user.
+
+        Returns:
+            The memberships, ordered by org id.
+        """
+        from boto3.dynamodb.conditions import Key
+
+        condition = Key(_PK).eq(f"USER#{user_id}") & Key(_SK).begins_with("ORG#")
+        items = await asyncio.to_thread(lambda: list(self.directory.iter_query(condition)))
+        return tuple(self._membership_from_item(item) for item in items)
+
+    async def get_membership(self, org_id: OrgId, user_id: str) -> Membership | None:
+        """The user's membership in the org, from the org-scoped item.
+
+        Args:
+            org_id: The org.
+            user_id: The user.
+
+        Returns:
+            The membership, or `None` when the user is not a member.
+        """
+        item = await asyncio.to_thread(self.members.get, self._member_key(parse_org_id(org_id), user_id))
+        return self._membership_from_item(item) if item is not None else None
+
+    async def list_members(self, org_id: OrgId) -> Sequence[Membership]:
+        """Every membership in the org, from the org-scoped items.
+
+        Args:
+            org_id: The org.
+
+        Returns:
+            The memberships, ordered by user id.
+        """
+        from boto3.dynamodb.conditions import Key
+
+        condition = Key(_PK).eq(partition_key(parse_org_id(org_id), MEMBER_ENTITY))
+        items = await asyncio.to_thread(lambda: list(self.members.iter_query(condition, consistent=True)))
+        return tuple(self._membership_from_item(item) for item in items)
+
+    async def set_status(self, org_id: OrgId, status: OrgStatus) -> Org:
+        """Move the org to `status`. `deleted` is terminal.
+
+        Args:
+            org_id: The org.
+            status: The new status.
+
+        Returns:
+            The updated org.
+
+        Raises:
+            OrgNotFound: When the org is absent or already deleted.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        try:
+            item = await asyncio.to_thread(
+                self.directory.set_attributes,
+                self._org_key(parse_org_id(org_id)),
+                {"status": status},
+                condition=Attr(_PK).exists() & Attr("status").ne(_DELETED),
+            )
+        except ConditionFailed as exc:
+            raise OrgNotFound(f"No live org {org_id}.") from exc
+        if item is None:
+            raise OrgNotFound(f"No live org {org_id}.")
+        return self._org_from_item(item)
+
+    def _version_action(self, org_id: OrgId, org_item: Mapping[str, Any]) -> dict[str, Any]:
+        """The transaction action bumping the org's membership version, conditioned on the one read."""
+        from boto3.dynamodb.conditions import Attr
+
+        seen = int(org_item.get(_MEMBER_VERSION, 0))
+        guard = Attr(_MEMBER_VERSION).eq(seen) if seen else Attr(_MEMBER_VERSION).not_exists()
+        return self.directory.update_action(
+            self._org_key(org_id),
+            update_expression="SET #version = :next",
+            expression_names={"#version": _MEMBER_VERSION},
+            expression_values={":next": seen + 1},
+            condition=guard & Attr("status").ne(_DELETED),
+        )
+
+    async def _commit_membership(self, actions: Sequence[Mapping[str, Any]]) -> None:
+        """Run a membership transaction, turning a lost version race into `MembershipConflict`."""
+        try:
+            await asyncio.to_thread(self.directory.transact_write, actions)
+        except TransactionCanceled as exc:
+            if exc.conditional_check_failed:
+                raise MembershipConflict("The org's membership changed concurrently; retry.") from exc
+            raise
+
+    async def set_role(self, org_id: OrgId, user_id: str, role: OrgRole) -> Membership:
+        """Add a member or change their role, in the scoped item and the mirror at once.
+
+        Args:
+            org_id: The org.
+            user_id: The user.
+            role: The new role.
+
+        Returns:
+            The membership as written.
+
+        Raises:
+            OrgNotFound: When the org is absent or deleted.
+            webbpulse.tenancy.core.LastOwnerError: When the change would leave no owner.
+            MembershipConflict: When another membership change landed first.
+        """
+        org_id = parse_org_id(org_id)
+        org_item = await self._live_org_item(org_id)
+        members = await self.list_members(org_id)
+        existing = next((member for member in members if member.user_id == user_id), None)
+        membership = Membership(
+            org_id=org_id,
+            user_id=user_id,
+            role=role,
+            created_at=existing.created_at if existing is not None else _now(),
+        )
+        assert_not_last_owner(members, membership)
+        attributes = self._membership_item(membership)
+        await self._commit_membership(
+            [
+                self._version_action(org_id, org_item),
+                self.members.put_action({**self._member_key(org_id, user_id), **attributes}),
+                self.directory.put_action(
+                    {**self._mirror_key(user_id, org_id), **attributes, "org_name": str(org_item.get("name", ""))}
+                ),
+            ]
+        )
+        return membership
+
+    async def remove_member(self, org_id: OrgId, user_id: str) -> None:
+        """Remove a member from the scoped item and the mirror at once. Removing a non-member is a no-op.
+
+        Args:
+            org_id: The org.
+            user_id: The user.
+
+        Raises:
+            OrgNotFound: When the org is absent or deleted.
+            webbpulse.tenancy.core.LastOwnerError: When the user is the last owner.
+            MembershipConflict: When another membership change landed first.
+        """
+        org_id = parse_org_id(org_id)
+        org_item = await self._live_org_item(org_id)
+        members = await self.list_members(org_id)
+        existing = next((member for member in members if member.user_id == user_id), None)
+        if existing is None:
+            return
+        assert_not_last_owner(members, existing, remove=True)
+        await self._commit_membership(
+            [
+                self._version_action(org_id, org_item),
+                self.members.delete_action(self._member_key(org_id, user_id)),
+                self.directory.delete_action(self._mirror_key(user_id, org_id)),
+            ]
+        )
+
+    async def get_billing(self, org_id: OrgId) -> Mapping[str, object] | None:
+        """The org's stored billing state.
+
+        Args:
+            org_id: The org.
+
+        Returns:
+            The billing state as written by `put_billing`, or `None` before any was written.
+
+        Raises:
+            OrgNotFound: When the org never existed.
+        """
+        item = await self._org_item(org_id)
+        if item is None:
+            raise OrgNotFound(f"No org {org_id}.")
+        billing = item.get(_BILLING)
+        return dict(billing) if isinstance(billing, Mapping) else None
+
+    async def put_billing(self, org_id: OrgId, state: Mapping[str, object], *, event_created: datetime) -> bool:
+        """Store billing state unless an event at least as new already wrote it.
+
+        The billing webhook re-fetches the subscription and writes its latest state, so an
+        older event delivered late must not regress it.
+
+        Args:
+            org_id: The org.
+            state: The billing state, as DynamoDB-serialisable attributes.
+            event_created: When the event that produced this state was created.
+
+        Returns:
+            True when written, False when a newer or equal event had already written.
+
+        Raises:
+            OrgNotFound: When the org is absent or deleted.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        org_id = parse_org_id(org_id)
+        created = _iso(event_created)
+        try:
+            await asyncio.to_thread(
+                self.directory.set_attributes,
+                self._org_key(org_id),
+                {_BILLING: dict(state), _BILLING_EVENT_CREATED: created},
+                condition=Attr(_PK).exists()
+                & Attr("status").ne(_DELETED)
+                & (Attr(_BILLING_EVENT_CREATED).not_exists() | Attr(_BILLING_EVENT_CREATED).lt(created)),
+                return_values="NONE",
+            )
+        except ConditionFailed:
+            await self._live_org_item(org_id)
+            return False
+        return True
+
+
+class DynamoWebhookEventStore:
+    """A `WebhookEventStore` over the directory table: `<PROVIDER>_EVENT#<event_id>` / `EVENT`.
+
+    A claim is a conditional put that expires after `ttl_seconds`, thirty days by default,
+    so the table forgets an event id once its provider can no longer redeliver it.
+    """
+
+    def __init__(self, directory: Repository, *, ttl_seconds: int = WEBHOOK_EVENT_TTL_SECONDS) -> None:
+        """Wrap the directory table.
+
+        Args:
+            directory: The repository over the directory table.
+            ttl_seconds: How long a claim is remembered.
+
+        Raises:
+            ValueError: When `ttl_seconds` is not positive.
+        """
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive.")
+        self.directory = directory
+        self.ttl_seconds = ttl_seconds
+
+    async def claim(self, provider: str, event_id: str) -> bool:
+        """Claim one webhook event.
+
+        Args:
+            provider: The provider, such as `stripe`.
+            event_id: The provider's event id.
+
+        Returns:
+            True when this caller claimed it, False when it was already claimed.
+
+        Raises:
+            ValueError: When `provider` or `event_id` is empty.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        if not provider or not event_id:
+            raise ValueError("A webhook claim needs a provider and an event id.")
+        item: OrgItem = {
+            _PK: f"{provider.upper()}_EVENT#{event_id}",
+            _SK: _EVENT_SK,
+            _TTL_ATTRIBUTE: ttl_in(self.ttl_seconds),
+            "claimed_at": _iso(_now()),
+        }
+        try:
+            await asyncio.to_thread(self.directory.put, item, condition=Attr(_PK).not_exists())
+        except ConditionFailed:
+            return False
+        return True
