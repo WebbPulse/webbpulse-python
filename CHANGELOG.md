@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.125.0
+
+### Added
+
+- `webbpulse.tenancy.core.SUSPENDED_ORG_PERMISSIONS` and `can_in_org(role, status, permission)`, matching `@webbpulse/tenancy` (PLAT-324).
+- `webbpulse.tenancy.fastapi.declared_org_permissions(route)` and `SUSPENDED_WRITE_PERMISSION` (PLAT-324).
+
+### Changed
+
+- `org_context_dependency` lets a write through to a suspended org when the route declares `billing:manage` through `require_org_permission` and the caller's role keeps every declared permission while suspended (owner and billing), so a suspended org can pay to lift its suspension. Every other write still gets 403 `org_suspended` (PLAT-324).
+
 ## 0.124.0
 
 ### Added
