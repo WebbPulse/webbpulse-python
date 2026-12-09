@@ -5,14 +5,15 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import boto3
 import pytest
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
-from webbpulse.tenancy.kms import SharedKmsKeyProvider, kms_encryption_context
+from webbpulse.tenancy.core import KmsClient
+from webbpulse.tenancy.kms import DataKeyKmsClient, SharedKmsKeyProvider, kms_encryption_context
 from webbpulse.tenancy.sealed import Envelope, EnvelopeOpenFailed, KeyProvider, open_, seal
 
 if TYPE_CHECKING:
@@ -225,3 +226,57 @@ def test_encryption_context_requires_an_org() -> None:
     assert kms_encryption_context(ORG, product="p", purpose="x") == {"org_id": ORG, "product": "p", "purpose": "x"}
     with pytest.raises(ValueError, match="org_id"):
         kms_encryption_context("", product="p", purpose="x")
+
+
+def test_core_kms_client_satisfies_the_provider_seam(kms: KMSClient, key_arn: str) -> None:
+    """A client typed as the tenancy core's `KmsClient` can back the shared-key provider."""
+
+    class CoreShaped:
+        """A client shaped exactly like the core protocol, forwarding to moto."""
+
+        def generate_data_key(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Forward GenerateDataKey."""
+            return kms.generate_data_key(**kwargs)
+
+        def decrypt(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Forward Decrypt."""
+            return kms.decrypt(**kwargs)
+
+        def create_key(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Refuse: the provider never creates keys."""
+            raise AssertionError("create_key")
+
+        def create_alias(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Refuse: the provider never creates aliases."""
+            raise AssertionError("create_alias")
+
+        def delete_alias(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Refuse: the provider never deletes aliases."""
+            raise AssertionError("delete_alias")
+
+        def describe_key(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Refuse: the provider never describes keys."""
+            raise AssertionError("describe_key")
+
+        def schedule_key_deletion(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Refuse: the provider never deletes keys."""
+            raise AssertionError("schedule_key_deletion")
+
+        def rotate_key_on_demand(self, **kwargs: Any) -> Mapping[str, Any]:
+            """Refuse: the provider never rotates keys."""
+            raise AssertionError("rotate_key_on_demand")
+
+    core_client: KmsClient = CoreShaped()
+    seam: DataKeyKmsClient = core_client
+    provider = SharedKmsKeyProvider(key_arn, product="watchlamp", purpose="headers", client=seam)
+    assert open_(provider, ORG, seal(provider, ORG, b"v", aad=AAD), aad=AAD) == b"v"
+
+
+def test_package_exports_the_envelope_api_beside_the_core() -> None:
+    """`webbpulse.tenancy` exports the envelope API and keeps the core's exports."""
+    import webbpulse.tenancy as tenancy
+    from webbpulse.tenancy import core
+
+    assert set(core.__all__) <= set(tenancy.__all__)
+    assert {"KeyProvider", "Envelope", "seal", "open_", "SharedKmsKeyProvider"} <= set(tenancy.__all__)
+    assert tenancy.SharedKmsKeyProvider is SharedKmsKeyProvider

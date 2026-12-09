@@ -5,7 +5,10 @@ configured with, with the encryption context `{"org_id", "product", "purpose"}`.
 creates no keys, manages no key lifecycle and turns on no rotation. IAM's
 `kms:EncryptionContext:org_id` condition fences each org at the KMS layer as well.
 
-boto3 is imported only when no client is passed and the first call needs one.
+It is the default for an org whose `Org.kms_key_arn` is empty: that org's values are
+wrapped by the product's shared key. Any `webbpulse.tenancy.core.KmsClient`, boto3's
+included, satisfies `DataKeyKmsClient`. boto3 is imported only when no client is passed
+and the first call needs one.
 """
 
 from __future__ import annotations
