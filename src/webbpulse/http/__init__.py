@@ -14,6 +14,9 @@ when `If-None-Match` already holds it, and `Cache-Control: private, no-cache`.
 
 `TrailingSlashMiddleware` serves a path whose trailing slash no route declares, and
 `DomainHeaderMiddleware` names the application that answered on every response.
+
+`GitHubSignatureMiddleware` puts `verify_hmac_signature` in front of one GitHub webhook
+path, capping and verifying the body before the route sees it and replaying it after.
 """
 
 from __future__ import annotations
@@ -58,6 +61,9 @@ __all__ = [
     "DOMAIN_HEADER",
     "DYNAMODB_ERROR_MESSAGES",
     "DYNAMODB_RETRY_AFTER_SECONDS",
+    "GITHUB_DELIVERY_HEADER",
+    "GITHUB_MAX_PAYLOAD_BYTES",
+    "GITHUB_SIGNATURE_HEADER",
     "LAMBDA_CONTEXT_HEADER",
     "MANGUM_EVENT_SCOPE_KEY",
     "MONOLITH_DOMAIN",
@@ -66,6 +72,7 @@ __all__ = [
     "RETRY_ATTEMPT_HEADER",
     "ROUTE_KEY_HEADER",
     "SIGNATURE_ALGORITHMS",
+    "WEBHOOK_REFUSED_ERROR_CODE",
     "CursorPage",
     "DomainHeaderMiddleware",
     "DynamoDBErrorHandlerOptions",
@@ -77,6 +84,7 @@ __all__ = [
     "ErrorSpec",
     "ExceptionGroupMiddleware",
     "ExceptionMap",
+    "GitHubSignatureMiddleware",
     "InvalidCursor",
     "RequestIdMiddleware",
     "RequestLoggingMiddleware",
@@ -2068,3 +2076,12 @@ def conditional_response(
         status_code=status_code,
         headers=_conditional_headers(tag, headers),
     )
+
+
+from webbpulse.http.webhook_signature import (  # noqa: E402
+    GITHUB_DELIVERY_HEADER,
+    GITHUB_MAX_PAYLOAD_BYTES,
+    GITHUB_SIGNATURE_HEADER,
+    WEBHOOK_REFUSED_ERROR_CODE,
+    GitHubSignatureMiddleware,
+)
