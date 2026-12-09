@@ -2923,6 +2923,11 @@ otel = [
 passkeys = [
     { name = "webauthn" },
 ]
+safe-http = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "starlette" },
+]
 saml = [
     { name = "httpx" },
     { name = "lxml" },
@@ -2960,7 +2965,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "pytest-xdist" },
     { name = "ruff" },
-    { name = "webbpulse", extra = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "saml", "security", "sso", "stripe", "testing", "tf"] },
+    { name = "webbpulse", extra = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "safe-http", "saml", "security", "sso", "stripe", "testing", "tf"] },
 ]
 
 [package.metadata]
@@ -2977,10 +2982,12 @@ requires-dist = [
     { name = "dnspython", marker = "extra == 'sso'", specifier = ">=2.6" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.115" },
     { name = "fastapi", marker = "extra == 'identity'", specifier = ">=0.115" },
+    { name = "fastapi", marker = "extra == 'safe-http'", specifier = ">=0.115" },
     { name = "httpx", marker = "extra == 'device-login'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'e2e'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'github'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'oauth'", specifier = ">=0.27" },
+    { name = "httpx", marker = "extra == 'safe-http'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'saml'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'sso'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'tf'", specifier = ">=0.27" },
@@ -3005,11 +3012,12 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'testing'", specifier = ">=8" },
     { name = "signxml", marker = "extra == 'saml'", specifier = ">=5.1,<6" },
     { name = "starlette", marker = "extra == 'fastapi'", specifier = ">=0.40" },
+    { name = "starlette", marker = "extra == 'safe-http'", specifier = ">=0.40" },
     { name = "stripe", marker = "extra == 'stripe'", specifier = "~=15.6" },
     { name = "uvicorn", marker = "extra == 'fastapi'", specifier = ">=0.32" },
     { name = "webauthn", marker = "extra == 'passkeys'", specifier = ">=2.7,<4" },
 ]
-provides-extras = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "saml", "security", "sso", "stripe", "testing", "tf"]
+provides-extras = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "safe-http", "saml", "security", "sso", "stripe", "testing", "tf"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -3019,7 +3027,7 @@ dev = [
     { name = "pytest-cov", specifier = ">=6" },
     { name = "pytest-xdist", specifier = ">=3" },
     { name = "ruff", specifier = ">=0.8" },
-    { name = "webbpulse", extras = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "saml", "security", "sso", "stripe", "testing", "tf"] },
+    { name = "webbpulse", extras = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "safe-http", "saml", "security", "sso", "stripe", "testing", "tf"] },
 ]
 
 [[package]]

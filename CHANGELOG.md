@@ -5,6 +5,37 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.121.0
+
+### Added
+
+- `webbpulse.http.safe_client`, one SSRF-safe outbound client for user-supplied URLs (PLAT-168).
+  `safe_client(...)` and `async_safe_client(...)` return `httpx` clients that accept only
+  `https` (plus `http` with `allow_http=True`), refuse credentials, zone ids and numeric hosts in
+  any form but a dotted quad (`2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`), resolve each
+  request's host once, refuse it unless every answer is a public unicast address, and connect
+  to that literal address with the original `Host` header and TLS server name, so DNS
+  rebinding cannot swap the address. Redirects are off by default; with `max_redirects` above
+  zero every hop is re-resolved, re-checked and re-pinned. `max_bytes` (default 1 MiB, read
+  with `Accept-Encoding: identity`) and `deadline_seconds` (default 10, one wall clock across
+  every hop and body chunk) cap each request, and environment proxies are ignored.
+  `is_public_address`, `resolve_public` (with `prefer_ipv4` for an IPv4-first fallback),
+  `vet_url` and `parse_destination` expose the same checks for save-time validation. Every
+  refusal is a `SafeHttpError` (an `httpx.RequestError`) whose `category` is one of
+  `invalid_url`, `non_public`, `dns_failure`, `timeout`, `too_large`, `connection_failed`,
+  `tls_error`, `redirect_refused` or `http_error`; `classify(error)` and
+  `category_for_response(response)` map anything else onto the same set. Install the
+  `safe-http` extra.
+
+### Changed
+
+- `webbpulse.http` is now a package; every existing import from it is unchanged.
+- `PinnedAddressTransport` moved to `webbpulse.http.safe_client`;
+  `webbpulse.identity.pinned_transport` re-exports it, so existing imports keep working.
+- `PublicUrlGuard` for SSO uses the shared `is_public_address`, which also refuses reserved and
+  unspecified addresses and judges NAT64 local-use, Teredo and IPv4-compatible forms by the
+  IPv4 addresses they carry, as well as by their own.
+
 ## 0.120.0
 
 ### Added

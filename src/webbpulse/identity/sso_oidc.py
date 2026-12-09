@@ -71,8 +71,6 @@ _RESERVED_CLAIMS: Final = frozenset({"nonce", "at_hash", "c_hash", "s_hash", "si
 
 type Resolver = Callable[[str], Iterable[str]]
 
-_NAT64_PREFIX: Final = ipaddress.IPv6Network("64:ff9b::/96")
-
 
 def seal_oidc_client_secret(cipher: TotpCipher, *, connection_id: str, client_secret: str) -> SealedSecret:
     """Seal a connection's client secret for storage, bound to that connection id."""
@@ -109,16 +107,18 @@ def _system_resolver(host: str) -> list[str]:
 
 
 def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Whether an address is globally routable, including any IPv4 address an IPv6 one embeds."""
-    if not address.is_global or address.is_multicast:
-        return False
-    if isinstance(address, ipaddress.IPv6Address):
-        embedded = address.ipv4_mapped or address.sixtofour
-        if embedded is None and address in _NAT64_PREFIX:
-            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-        if embedded is not None and (not embedded.is_global or embedded.is_multicast):
-            return False
-    return True
+    """Whether an address is public, by the rule every outbound request shares.
+
+    Args:
+        address: The resolved address.
+
+    Returns:
+        The verdict of `webbpulse.http.safe_client.is_public_address`, which also judges every
+        IPv4 address an IPv6 one carries.
+    """
+    from webbpulse.http.safe_client import is_public_address
+
+    return is_public_address(address)
 
 
 class PublicUrlGuard:
