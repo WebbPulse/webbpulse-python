@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, cast
 
@@ -1000,8 +1001,13 @@ def test_too_many_buffered_traces_evicts_the_oldest() -> None:
             pass
 
     assert processor.evicted_traces == 2
-    assert sorted(s.name for s in exporter.get_finished_spans()) == ["root-0", "root-1"]
+    assert exporter.get_finished_spans() == (), "eviction exported inline from on_end"
+    assert processor.queued_spans == 2
     assert len(processor._buffers) == 2
+
+    processor.force_flush()
+
+    assert sorted(s.name for s in exporter.get_finished_spans()) == ["root-0", "root-1", "root-2", "root-3"]
 
 
 def test_eviction_still_honours_the_error_rule() -> None:
@@ -1015,6 +1021,7 @@ def test_eviction_still_honours_the_error_rule() -> None:
     for i in range(2):
         with tracer.start_as_current_span(f"fine-{i}"):
             pass
+    processor.force_flush()
 
     assert [s.name for s in exporter.get_finished_spans()] == ["failing"]
     assert processor.sampled_out_traces >= 1
@@ -1022,7 +1029,7 @@ def test_eviction_still_honours_the_error_rule() -> None:
 
 def test_eviction_skips_traces_that_are_still_open() -> None:
     """Evicting an in-flight trace would reintroduce the partial-judgement bug."""
-    exporter, _processor, tracer = _tail_harness(1.0, max_buffered_traces=1)
+    exporter, processor, tracer = _tail_harness(1.0, max_buffered_traces=1)
 
     open_root = tracer.start_span("still-open")
     with trace_api.use_span(open_root, end_on_exit=False):
@@ -1031,6 +1038,7 @@ def test_eviction_skips_traces_that_are_still_open() -> None:
     for i in range(2):
         with tracer.start_as_current_span(f"complete-{i}"):
             pass
+    processor.force_flush()
 
     names = [s.name for s in exporter.get_finished_spans()]
     assert "open-child" not in names, "an in-flight trace was evicted and judged early"
@@ -1142,6 +1150,8 @@ def test_an_overflowed_keep_trace_also_clears_its_marker() -> None:
     root.end()
 
     assert processor._overflowed_keep == set()
+    assert exporter.get_finished_spans() == (), "an overflowed trace was exported from on_end"
+    processor.force_flush()
     assert [s.name for s in exporter.get_finished_spans()][-1] == "over-root"
 
 
@@ -1171,7 +1181,7 @@ def test_age_eviction_still_honours_the_error_rule() -> None:
     """Evicting by age judges the trace, so a stale error trace is exported, not binned."""
     from opentelemetry.trace import Status, StatusCode
 
-    exporter, _processor, tracer = _tail_harness(0.0, max_trace_age_seconds=0.05)
+    exporter, processor, tracer = _tail_harness(0.0, max_trace_age_seconds=0.05)
 
     root = tracer.start_span("stale-failing")
     with trace_api.use_span(root, end_on_exit=False):
@@ -1182,6 +1192,7 @@ def test_age_eviction_still_honours_the_error_rule() -> None:
     time.sleep(0.06)
     with tracer.start_as_current_span("trigger"):
         pass
+    processor.force_flush()
 
     assert [s.name for s in exporter.get_finished_spans()] == ["stale-child"]
     root.end()
@@ -1197,6 +1208,7 @@ def test_a_young_in_flight_trace_is_not_evicted_by_age() -> None:
         child.end()
     with tracer.start_as_current_span("other"):
         pass
+    processor.force_flush()
 
     assert "in-progress-child" not in [s.name for s in exporter.get_finished_spans()]
     assert processor.evicted_traces == 0
@@ -3706,3 +3718,139 @@ def test_parentless_aws_calls_can_still_be_recorded_on_request() -> None:
 
     assert len(traces) == 28
     assert all(len(names) == 1 for names in traces)
+
+
+class _HungExporter:
+    """An exporter that records each call and then hangs until the test releases it."""
+
+    def __init__(self) -> None:
+        """Record nothing yet and start unreleased."""
+        self.calls: list[int] = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def export(self, spans: Any) -> Any:
+        """Record the batch size, then hang until released.
+
+        Args:
+            spans: the batch handed over.
+
+        Returns:
+            `SpanExportResult.SUCCESS`.
+        """
+        from opentelemetry.sdk.trace.export import SpanExportResult
+
+        self.calls.append(len(spans))
+        self.entered.set()
+        self.release.wait(timeout=10)
+        return SpanExportResult.SUCCESS
+
+    def shutdown(self) -> None:
+        """Do nothing."""
+
+
+def _run_bounded(target: Callable[[], None], seconds: float) -> bool:
+    """Run `target` on a daemon thread and report whether it finished within `seconds`.
+
+    Args:
+        target: the work that must not block.
+        seconds: how long to wait for it.
+
+    Returns:
+        Whether the thread finished in time.
+    """
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(timeout=seconds)
+    return not worker.is_alive()
+
+
+def test_buffer_overflow_with_a_hung_exporter_never_calls_the_exporter_from_on_end() -> None:
+    """Overflowing `max_buffered_traces` queues the evicted traces instead of exporting them inline."""
+    exporter = _HungExporter()
+    processor, tracer = _chunk_harness(
+        cast("Any", exporter), max_export_batch_size=10, max_queue_size=100, max_buffered_traces=2
+    )
+
+    try:
+        assert _run_bounded(lambda: _buffer_single_span_traces(tracer, 5), 2.0), "on_end blocked on the exporter"
+        assert exporter.calls == []
+        assert processor.evicted_traces == 3
+        assert processor.queued_spans == 3
+    finally:
+        exporter.release.set()
+
+    assert processor.force_flush(5000) is True
+    assert sum(exporter.calls) == 5
+    assert processor.dropped_spans == 0
+
+
+def test_overflow_eviction_is_not_blocked_by_an_export_in_flight() -> None:
+    """While a flush is stuck inside the exporter, other threads still overflow the buffer freely."""
+    exporter = _HungExporter()
+    processor, tracer = _chunk_harness(
+        cast("Any", exporter), max_export_batch_size=10, max_queue_size=100, max_buffered_traces=2
+    )
+    _buffer_single_span_traces(tracer, 1)
+
+    flusher = threading.Thread(target=lambda: processor.force_flush(10000), daemon=True)
+    flusher.start()
+    try:
+        assert exporter.entered.wait(timeout=2), "the flush never reached the exporter"
+
+        assert _run_bounded(lambda: _buffer_single_span_traces(tracer, 6), 2.0), (
+            "on_end waited for the export in flight to finish"
+        )
+        assert processor.evicted_traces == 4
+        assert processor.queued_spans == 4
+        assert exporter.calls == [1]
+    finally:
+        exporter.release.set()
+        flusher.join(timeout=5)
+
+    assert processor.force_flush(5000) is True
+    assert sum(exporter.calls) == 7
+
+
+def test_concurrent_overflow_and_flushes_export_every_span_once_or_count_it_dropped() -> None:
+    """Under contention every kept span is exported exactly once or counted in `dropped_spans`."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    processor, tracer = _chunk_harness(
+        cast("Any", exporter), max_export_batch_size=8, max_queue_size=16, max_buffered_traces=4
+    )
+    writers = 8
+    traces_per_writer = 50
+    spans_per_trace = 2
+    stop = threading.Event()
+
+    def write() -> None:
+        """End a stream of two-span traces, overflowing the trace buffer as it goes."""
+        for index in range(traces_per_writer):
+            with tracer.start_as_current_span(f"root-{index}"), tracer.start_as_current_span("child"):
+                pass
+
+    def flush() -> None:
+        """Flush repeatedly until the writers finish."""
+        while not stop.is_set():
+            processor.force_flush(1000)
+
+    flushers = [threading.Thread(target=flush) for _ in range(3)]
+    threads = [threading.Thread(target=write) for _ in range(writers)]
+    for thread in [*flushers, *threads]:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    stop.set()
+    for thread in flushers:
+        thread.join()
+    assert processor.force_flush(5000) is True
+
+    exported = exporter.get_finished_spans()
+    contexts = [span.get_span_context() for span in exported]
+    span_ids = {context.span_id for context in contexts if context is not None}
+    assert len(span_ids) == len(exported), "a span was exported twice"
+    assert len(exported) + processor.dropped_spans == writers * traces_per_writer * spans_per_trace
+    assert processor.evicted_traces > 0, "the test never overflowed the trace buffer"
+    assert processor.queued_spans == 0
