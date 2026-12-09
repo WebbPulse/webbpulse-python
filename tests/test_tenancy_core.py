@@ -147,9 +147,18 @@ def test_partition_key_refuses_an_invalid_org_id() -> None:
         partition_key(OrgId("other"), "WORKSPACE")
 
 
-def test_org_model_validates_ids_and_defaults_key_reference_to_shared() -> None:
-    """An org refuses a bad id or slug, and carries no dedicated key unless one is set."""
-    assert make_org().kms_key_arn is None
+def test_org_model_validates_ids_and_defaults_to_a_pooled_key() -> None:
+    """An org refuses a bad id or slug, defaults to a pooled key and holds no key ARN."""
+    org = make_org()
+    assert (org.key_mode, org.kek_version) == ("pooled", None)
+    assert not any("kms" in name or "arn" in name for name in Org.model_fields)
+    assert make_org().model_copy(update={"kek_version": 2}).kek_version == 2
+    with pytest.raises(ValidationError):
+        Org.model_validate({**org.model_dump(), "kms_key_arn": "arn:aws:kms:us-east-1:1:key/x"})
+    with pytest.raises(ValidationError):
+        Org.model_validate({**org.model_dump(), "kek_version": 0})
+    with pytest.raises(ValidationError):
+        Org.model_validate({**org.model_dump(), "key_mode": "per-org"})
     with pytest.raises(ValidationError):
         Org.model_validate({"org_id": "bad", "slug": "acme", "name": "A", "status": "active", "created_at": NOW})
     with pytest.raises(ValidationError):

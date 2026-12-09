@@ -11,6 +11,7 @@ import pytest
 
 from webbpulse.dynamodb import InvalidStartKey, Repository, create_tables
 from webbpulse.tenancy.core import (
+    EXTERNAL_KINDS,
     ExternalIdConflict,
     LastOwnerError,
     Org,
@@ -23,6 +24,8 @@ from webbpulse.tenancy.core import (
 )
 from webbpulse.tenancy.store import (
     DIRECTORY_TABLE_NAME,
+    USAGE_REPORT_TTL_SECONDS,
+    WEBHOOK_EVENT_TTL_SECONDS,
     DynamoOrgDirectory,
     DynamoWebhookEventStore,
     IndexKeys,
@@ -59,7 +62,7 @@ class Stores:
 @pytest.fixture
 def stores(dynamodb_resource: Any) -> Stores:
     """Every tenancy table created from its spec inside the moto mock."""
-    data_spec = org_scoped_table_spec(DATA_TABLE, gsi_count=1)
+    data_spec = org_scoped_table_spec(DATA_TABLE, gsi_count=1, include={"gsi1": ("name",)})
     create_tables(
         dynamodb_resource.meta.client,
         [directory_table_spec(), org_scoped_table_spec(MEMBERS_TABLE), data_spec],
@@ -98,6 +101,33 @@ def test_specs_declare_pk_sk_indexes_and_the_directory_ttl() -> None:
     assert directory_table_spec().ttl_attribute == "expires_at"
     with pytest.raises(ValueError):
         org_scoped_table_spec("t", gsi_count=21)
+
+
+def test_index_projections_are_keys_only_or_include() -> None:
+    """Indexes project KEYS_ONLY unless attributes are named, and never ALL."""
+    spec = org_scoped_table_spec("t", gsi_count=2, include={"gsi2": ("name", "status")})
+    assert [(i.projection, i.non_key_attributes) for i in spec.gsis] == [
+        ("KEYS_ONLY", ()),
+        ("INCLUDE", ("name", "status")),
+    ]
+    with pytest.raises(ValueError):
+        org_scoped_table_spec("t", gsi_count=1, include={"gsi2": ("name",)})
+    with pytest.raises(ValueError):
+        org_scoped_table_spec("t", gsi_count=1, include={"gsi1": ()})
+
+
+def test_from_spec_refuses_an_all_projection() -> None:
+    """A table whose index copies every attribute cannot back an org-scoped repository."""
+    from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec
+
+    spec = TableSpec(
+        logical_name="x",
+        partition_key=KeyAttribute("pk"),
+        sort_key=KeyAttribute("sk"),
+        gsis=(IndexSpec(name="gsi1", hash_key=KeyAttribute("gsi1pk"), range_key=KeyAttribute("gsi1sk")),),
+    )
+    with pytest.raises(ValueError):
+        OrgScopedRepository.from_spec(Repository("x", prefix=""), spec)
 
 
 def test_from_spec_refuses_a_hash_only_table(dynamodb_resource: Any) -> None:
@@ -179,7 +209,13 @@ def test_create_org_writes_org_slug_membership_and_mirror(stores: Stores) -> Non
     """A new org is pending, findable by slug, and its owner is a member in both places."""
     org = make_org(stores, "alpha")
     assert org.status == "pending"
+    assert (org.key_mode, org.kek_version) == ("pooled", None)
     assert run(stores.directory.get_org(org.org_id)) == org
+    scoped = stores.members_repo.get({"pk": f"{org.org_id}#MEMBER", "sk": "owner-1"})
+    mirror = stores.directory_repo.get({"pk": "USER#owner-1", "sk": f"ORG#{org.org_id}"})
+    assert scoped is not None
+    assert mirror is not None
+    assert (scoped["role"], mirror["role"]) == ("owner", "owner")
     assert run(stores.directory.org_by_slug("alpha")) == org
     membership = run(stores.directory.get_membership(org.org_id, "owner-1"))
     assert membership is not None
@@ -209,6 +245,19 @@ def test_a_slug_is_never_reused_even_after_deletion(stores: Stores) -> None:
         make_org(stores, "alpha", owner="someone-else")
 
 
+def test_a_deleted_orgs_slug_stays_a_tombstone_that_cannot_be_claimed(stores: Stores) -> None:
+    """After deletion the slug still resolves to the deleted org, and no new org can claim it."""
+    org = make_org(stores, "alpha")
+    run(stores.directory.set_status(org.org_id, "deleted"))
+    tombstone = run(stores.directory.org_by_slug("alpha"))
+    assert tombstone is not None
+    assert (tombstone.org_id, tombstone.status) == (org.org_id, "deleted")
+    with pytest.raises(SlugUnavailable):
+        make_org(stores, "alpha", owner="owner-1")
+    assert stores.directory_repo.get({"pk": "SLUG#alpha", "sk": "SLUG"}) is not None
+    assert [m.org_id for m in run(stores.directory.orgs_for_user("owner-1"))] == [org.org_id]
+
+
 def test_set_status_moves_the_lifecycle_and_deleted_is_terminal(stores: Stores) -> None:
     """Statuses change until `deleted`, after which the org cannot change and is not found."""
     org = make_org(stores, "alpha")
@@ -236,6 +285,78 @@ def test_link_external_is_idempotent_exclusive_and_sets_the_stripe_customer(stor
     assert linked.stripe_customer_id == "cus_1"
     with pytest.raises(ExternalIdConflict):
         run(stores.directory.link_external(org_b.org_id, "stripe_customer", "cus_1"))
+
+
+def test_link_external_refuses_an_id_linked_to_another_org(stores: Stores) -> None:
+    """Every external kind maps one id to one org; the second org is refused and the link stays."""
+    org_a, org_b = make_org(stores, "alpha"), make_org(stores, "bravo")
+    for kind in EXTERNAL_KINDS:
+        run(stores.directory.link_external(org_a.org_id, kind, "ext-1"))
+        with pytest.raises(ExternalIdConflict):
+            run(stores.directory.link_external(org_b.org_id, kind, "ext-1"))
+        linked = run(stores.directory.org_by_external(kind, "ext-1"))
+        assert linked is not None
+        assert linked.org_id == org_a.org_id
+    unlinked = run(stores.directory.get_org(org_b.org_id))
+    assert unlinked is not None
+    assert unlinked.stripe_customer_id is None
+
+
+def test_set_kek_version_records_the_callers_kek_and_never_regresses(stores: Stores) -> None:
+    """The KEK version the caller provisions lands on the org; an older one is ignored."""
+    org = make_org(stores, "alpha")
+    assert run(stores.directory.set_kek_version(org.org_id, 1)).kek_version == 1
+    assert run(stores.directory.set_kek_version(org.org_id, 1)).kek_version == 1
+    assert run(stores.directory.set_kek_version(org.org_id, 3)).kek_version == 3
+    assert run(stores.directory.set_kek_version(org.org_id, 2)).kek_version == 3
+    stored = run(stores.directory.get_org(org.org_id))
+    assert stored is not None
+    assert (stored.key_mode, stored.kek_version) == ("pooled", 3)
+    with pytest.raises(ValueError):
+        run(stores.directory.set_kek_version(org.org_id, 0))
+    with pytest.raises(OrgNotFound):
+        run(stores.directory.set_kek_version(new_org_id(), 1))
+    run(stores.directory.set_status(org.org_id, "deleted"))
+    with pytest.raises(OrgNotFound):
+        run(stores.directory.set_kek_version(org.org_id, 4))
+
+
+def test_metered_list_holds_only_orgs_added_to_it(stores: Stores) -> None:
+    """Orgs are added to and removed from `METERED`; a missing or deleted org cannot be added."""
+    org_a, org_b = make_org(stores, "alpha"), make_org(stores, "bravo")
+    assert run(stores.directory.metered_org_ids()) == ()
+    run(stores.directory.set_metered(org_a.org_id, metered=True))
+    run(stores.directory.set_metered(org_b.org_id, metered=True))
+    assert set(run(stores.directory.metered_org_ids())) == {org_a.org_id, org_b.org_id}
+    run(stores.directory.set_metered(org_a.org_id, metered=False))
+    run(stores.directory.set_metered(org_a.org_id, metered=False))
+    assert run(stores.directory.metered_org_ids()) == (org_b.org_id,)
+    assert stores.directory_repo.get({"pk": "METERED", "sk": org_b.org_id}) is not None
+    with pytest.raises(OrgNotFound):
+        run(stores.directory.set_metered(new_org_id(), metered=True))
+    run(stores.directory.set_status(org_a.org_id, "deleted"))
+    with pytest.raises(OrgNotFound):
+        run(stores.directory.set_metered(org_a.org_id, metered=True))
+
+
+def test_usage_reports_round_trip_and_expire_after_400_days(stores: Stores) -> None:
+    """A usage-report window is stored under `USAGE_REPORT#<meter>` with a 400-day TTL."""
+    window = datetime(2026, 12, 9, 10, tzinfo=UTC)
+    assert run(stores.directory.get_usage_report("tf.run_minutes", window)) is None
+    run(stores.directory.put_usage_report("tf.run_minutes", window, {"orgs_sent": 2, "identifier": "x"}))
+    assert run(stores.directory.get_usage_report("tf.run_minutes", window)) == {"orgs_sent": 2, "identifier": "x"}
+    record = stores.directory_repo.get(
+        {"pk": "USAGE_REPORT#tf.run_minutes", "sk": window.isoformat(timespec="microseconds")}
+    )
+    assert record is not None
+    lifetime = int(record["expires_at"]) - int(datetime.now(UTC).timestamp())
+    assert abs(lifetime - USAGE_REPORT_TTL_SECONDS) < 60
+    with pytest.raises(ValueError):
+        run(stores.directory.put_usage_report("tf.run_minutes", window, {"expires_at": 1}))
+    with pytest.raises(ValueError):
+        run(stores.directory.put_usage_report("", window, {}))
+    with pytest.raises(ValueError):
+        run(stores.directory.put_usage_report("m", datetime(2026, 12, 9), {}))
 
 
 def test_link_external_refuses_a_missing_or_deleted_org(stores: Stores) -> None:
@@ -311,7 +432,9 @@ def test_webhook_claims_succeed_once_and_expire(stores: Stores) -> None:
     assert run(events.claim("github", "evt_1")) is True
     record = stores.directory_repo.get({"pk": "STRIPE_EVENT#evt_1", "sk": "EVENT"})
     assert record is not None
-    assert int(record["expires_at"]) > int(NOW.timestamp())
+    lifetime = int(record["expires_at"]) - int(datetime.now(UTC).timestamp())
+    assert abs(lifetime - WEBHOOK_EVENT_TTL_SECONDS) < 60
+    assert WEBHOOK_EVENT_TTL_SECONDS == 30 * 24 * 60 * 60
     with pytest.raises(ValueError):
         run(events.claim("", "evt"))
     with pytest.raises(ValueError):
