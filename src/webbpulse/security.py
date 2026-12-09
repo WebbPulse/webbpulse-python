@@ -12,7 +12,8 @@ import hmac
 import json
 import logging
 import os
-from collections.abc import Iterable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
@@ -23,6 +24,7 @@ __all__ = [
     "HASH_LENGTH",
     "ExpiredToken",
     "InvalidToken",
+    "LazySecrets",
     "TokenError",
     "app_secrets",
     "apply_app_secrets",
@@ -409,6 +411,85 @@ def app_secrets(
     if client is None:
         _SECRET_CACHE[arn] = values
     return dict(values)
+
+
+class LazySecrets(Mapping[str, str]):
+    """A read-only map of secrets that calls its loader on first access, then keeps the result.
+
+    Lets a service be built with secrets it will only need on some requests, so building it
+    performs no Secrets Manager read and a request that never touches them never pays for one.
+    The loader runs at most once per instance while it succeeds; a loader that raises is not
+    cached, so the next access retries. Pass the same instance to everything that needs the
+    values and they share one read.
+    """
+
+    def __init__(self, loader: Callable[[], Mapping[str, str]]) -> None:
+        """Hold the loader without calling it.
+
+        Args:
+            loader: Returns the secret values, for example
+                `lambda: app_secrets(arn)` or a function picking OAuth client secrets out of it.
+        """
+        self._loader = loader
+        self._values: dict[str, str] | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def loaded(self) -> bool:
+        """Whether the loader has run successfully yet."""
+        return self._values is not None
+
+    def _resolve(self) -> dict[str, str]:
+        """The loaded values, calling the loader under a lock the first time.
+
+        Returns:
+            A private copy of what the loader returned.
+        """
+        values = self._values
+        if values is not None:
+            return values
+        with self._lock:
+            if self._values is None:
+                self._values = dict(self._loader())
+            return self._values
+
+    def __getitem__(self, key: str) -> str:
+        """The value under `key`, loading the secrets first if needed.
+
+        Args:
+            key: The secret name.
+
+        Returns:
+            The secret value.
+
+        Raises:
+            KeyError: When the loaded secrets have no such key.
+        """
+        return self._resolve()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate the secret names, loading the secrets first if needed.
+
+        Returns:
+            An iterator over the loaded names.
+        """
+        return iter(self._resolve())
+
+    def __len__(self) -> int:
+        """The number of secrets, loading them first if needed.
+
+        Returns:
+            How many values the loader returned.
+        """
+        return len(self._resolve())
+
+    def __repr__(self) -> str:
+        """Describe the map without its values, so it never puts a secret in a log line.
+
+        Returns:
+            The class name and whether the loader has run.
+        """
+        return f"LazySecrets(loaded={self.loaded})"
 
 
 def load_app_secrets(
