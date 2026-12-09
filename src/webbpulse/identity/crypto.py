@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import base64
 import os
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 __all__ = [
     "AES_KEY_BYTES",
@@ -29,6 +30,7 @@ __all__ = [
     "EnvelopeCipher",
     "EnvelopeDecryptionFailed",
     "KmsDataKeyClient",
+    "LazyCipher",
     "SealedSecret",
     "SecretMasterKeyCipher",
     "TotpCipher",
@@ -334,6 +336,74 @@ class EnvelopeCipher:
             return AESGCM(data_key).decrypt(nonce, ciphertext, None)
         except Exception as exc:
             raise EnvelopeDecryptionFailed(f"the ciphertext did not authenticate: {exc}") from exc
+
+
+class LazyCipher:
+    """A `TotpCipher` built by its factory on the first seal or open, then kept.
+
+    Lets a service such as `SsoService` be constructed without its master key, so building
+    the application reads no app secret and a request that never seals or opens anything
+    never reads it. A factory that raises is not cached, so the next use retries.
+    """
+
+    def __init__(self, factory: Callable[[], TotpCipher]) -> None:
+        """Hold the factory without calling it.
+
+        Args:
+            factory: Builds the real cipher, typically by resolving the master key from the
+                app secret and returning a `SecretMasterKeyCipher`.
+        """
+        self._factory = factory
+        self._cipher: TotpCipher | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def built(self) -> bool:
+        """Whether the factory has run successfully yet."""
+        return self._cipher is not None
+
+    def _resolve(self) -> TotpCipher:
+        """The real cipher, calling the factory under a lock the first time.
+
+        Returns:
+            The cipher the factory built.
+        """
+        cipher = self._cipher
+        if cipher is not None:
+            return cipher
+        with self._lock:
+            if self._cipher is None:
+                self._cipher = self._factory()
+            return self._cipher
+
+    def seal(self, plaintext: bytes, *, user_id: str, purpose: str = TOTP_ENCRYPTION_PURPOSE) -> SealedSecret:
+        """Encrypt `plaintext` for this user with the real cipher.
+
+        Args:
+            plaintext: The bytes to seal.
+            user_id: The user the ciphertext is bound to.
+            purpose: The purpose the ciphertext is bound to.
+
+        Returns:
+            The sealed secret.
+        """
+        return self._resolve().seal(plaintext, user_id=user_id, purpose=purpose)
+
+    def open(self, sealed: SealedSecret, *, user_id: str, purpose: str = TOTP_ENCRYPTION_PURPOSE) -> bytes:
+        """Decrypt a sealed secret with the real cipher.
+
+        Args:
+            sealed: The sealed secret.
+            user_id: The user it must be bound to.
+            purpose: The purpose it must be bound to.
+
+        Returns:
+            The plaintext.
+
+        Raises:
+            EnvelopeDecryptionFailed: When the real cipher cannot open it.
+        """
+        return self._resolve().open(sealed, user_id=user_id, purpose=purpose)
 
 
 def _b64(raw: bytes) -> str:

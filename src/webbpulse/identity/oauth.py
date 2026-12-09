@@ -708,6 +708,19 @@ def _configured_client_id(settings: IdentitySettings, provider: str) -> str:
     return ""
 
 
+def _held_secrets(client_secrets: Mapping[str, str] | None) -> Mapping[str, str]:
+    """The client secrets to keep, copying a plain map and keeping a `LazySecrets` as it is.
+
+    Copying a `LazySecrets` would call its loader, which is exactly the build-time read it
+    exists to defer.
+    """
+    from webbpulse.security import LazySecrets
+
+    if isinstance(client_secrets, LazySecrets):
+        return client_secrets
+    return dict(client_secrets) if client_secrets is not None else {}
+
+
 def _has_client_secret(settings: IdentitySettings, client_secrets: Mapping[str, str], provider: str) -> bool:
     """Whether a client secret is configured, without raising or logging.
 
@@ -810,7 +823,7 @@ class ProviderTokens:
         """Hold the settings, link store, client secrets, HTTP client and KMS client to use."""
         self._settings = settings
         self._links = links
-        self._secrets = dict(client_secrets or {})
+        self._secrets = _held_secrets(client_secrets)
         self._http = http_client if http_client is not None else HttpxClient()
         self._kms = kms_client
 
@@ -957,7 +970,8 @@ class OAuthService:
     """Provider start, callback, link, list and unlink, with no FastAPI in sight.
 
     Built once per execution environment and holds no request state. `client_secrets` is
-    kept out of settings so a secret never reaches a `repr` or a log line.
+    kept out of settings so a secret never reaches a `repr` or a log line. Pass a
+    `webbpulse.security.LazySecrets` to defer reading them until a sign-in first needs one.
     """
 
     def __init__(
@@ -984,7 +998,7 @@ class OAuthService:
         self._links = links
         self._credentials = credentials
         self._passkeys = passkeys
-        self._secrets = dict(client_secrets or {})
+        self._secrets = _held_secrets(client_secrets)
         self._http = http_client if http_client is not None else HttpxClient()
         self._tokens = ProviderTokens(
             settings,

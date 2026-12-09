@@ -5,6 +5,20 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.120.0
+
+### Added
+
+- Identity app secrets can be read lazily, on first use (PLAT-151). `webbpulse.security.LazySecrets(loader)`
+  is a read-only mapping that calls its loader on first access and keeps the result for the
+  process; a loader that raises is retried on the next access. `OAuthService`, `ProviderTokens`
+  and so `build_identity_router(oauth_client_secrets=...)` keep a `LazySecrets` as it is rather
+  than copying it, so pass one instance and every service the router builds shares one read.
+  `webbpulse.identity.LazyCipher(factory)` is a `TotpCipher` built on the first `seal` or
+  `open`, so `SsoService(cipher=LazyCipher(...))` needs no master key at construction. Building
+  the app then makes no Secrets Manager call, and a request that never touches OAuth or SSO
+  never reads the secret. Plain mappings and ciphers behave as before.
+
 ## 0.119.0
 
 ### Added
