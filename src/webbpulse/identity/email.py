@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
@@ -39,9 +40,14 @@ __all__ = [
     "EmailSendFailed",
     "EmailSendResult",
     "EmailSender",
+    "EmailSenderSettings",
+    "RecipientGate",
+    "RecipientNotAllowed",
     "RecordingEmailSender",
     "SesV2Client",
     "SesV2EmailSender",
+    "build_email_sender",
+    "deliver",
     "email_brand",
     "render_branded",
     "render_email_change",
@@ -96,7 +102,9 @@ class EmailMessage:
     more than one recipient. `headers` are extra message headers, such as
     `List-Unsubscribe`, checked at construction: a name in `RESERVED_HEADER_NAMES`
     (compared case-insensitively), an empty name, a name with a colon, or a CR or LF in a
-    name or value raises `ValueError`.
+    name or value raises `ValueError`. `reply_to` names the addresses a reply goes to and
+    is empty for mail nobody should answer; it must be a tuple, and an empty entry or one
+    with a CR or LF raises `ValueError`.
     """
 
     to: str
@@ -105,11 +113,36 @@ class EmailMessage:
     html: str
     tags: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
+    reply_to: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        """Refuse headers that are reserved, malformed or could inject another header."""
+        """Refuse headers and reply addresses that are malformed or could inject a header.
+
+        Raises:
+            TypeError: When `reply_to` is not a tuple, such as a bare string.
+            ValueError: When a header or a reply address is malformed.
+        """
         for name, value in self.headers.items():
             _check_header(name, value)
+        if not isinstance(self.reply_to, tuple):
+            raise TypeError("EmailMessage.reply_to must be a tuple of addresses, not a single string.")
+        for address in self.reply_to:
+            _check_reply_to(address)
+
+
+def _check_reply_to(address: str) -> None:
+    """Raise `ValueError` when one reply address is empty or carries CR or LF.
+
+    Args:
+        address: One entry of `EmailMessage.reply_to`.
+
+    Raises:
+        ValueError: When the address is blank or contains a CR or LF.
+    """
+    if not address.strip():
+        raise ValueError("An email reply-to address must not be empty.")
+    if any(ch in address for ch in "\r\n"):
+        raise ValueError("An email reply-to address must not contain a CR or LF.")
 
 
 def _check_header(name: str, value: str) -> None:
@@ -137,6 +170,30 @@ class EmailSender(ABC):
 
         Raises `EmailSendFailed` when the provider refuses. The id is for the log line only.
         """
+
+
+class RecipientNotAllowed(EmailSendFailed):
+    """A send dropped by a `RecipientGate`, raised only by one built with `raise_on_block`.
+
+    A subclass of `EmailSendFailed`, so identity's flows treat it as any other send failure.
+    """
+
+
+class EmailSenderSettings(Protocol):
+    """The settings `SesV2EmailSender.from_settings` and `build_email_sender` read.
+
+    `IdentitySettings` satisfies it, and so does any object with these two attributes.
+    """
+
+    @property
+    def email_from(self) -> str:
+        """The verified SES identity mail is sent from; empty means this environment sends none."""
+        ...
+
+    @property
+    def ses_configuration_set(self) -> str | None:
+        """The SES configuration set every send names, or `None` for none."""
+        ...
 
 
 class SesV2Client(Protocol):
@@ -175,7 +232,7 @@ class SesV2EmailSender(EmailSender):
         self._configuration_set = configuration_set or None
 
     @classmethod
-    def from_settings(cls, settings: IdentitySettings, client: SesV2Client) -> SesV2EmailSender:
+    def from_settings(cls, settings: EmailSenderSettings, client: SesV2Client) -> SesV2EmailSender:
         """Build one from the settings fields that already name the address and config set."""
         return cls(
             client,
@@ -204,13 +261,15 @@ class SesV2EmailSender(EmailSender):
             request["Content"]["Simple"]["Headers"] = [
                 {"Name": name, "Value": value} for name, value in message.headers.items()
             ]
+        if message.reply_to:
+            request["ReplyToAddresses"] = list(message.reply_to)
         if message.tags:
             request["EmailTags"] = [{"Name": name, "Value": value} for name, value in sorted(message.tags.items())]
 
         try:
             response = self._client.send_email(**request)
         except Exception as exc:
-            raise EmailSendFailed(f"SES refused the message: {exc}") from exc
+            raise EmailSendFailed(f"SES refused the message ({_error_code(exc)}).") from exc
 
         message_id = str(response.get("MessageId", "")) if isinstance(response, dict) else ""
         _log.info(
@@ -345,6 +404,206 @@ class RecordingEmailSender(EmailSender):
         self.sent.clear()
 
 
+class RecipientGate(EmailSender):
+    """An `EmailSender` that drops recipients outside an allow-list before delegating.
+
+    For an SES sandbox, which refuses mail to any unverified address: rather than learn
+    that one refusal at a time, the verified addresses are named and anything else is
+    dropped before the call. `verified` is called on every send and compared
+    case-insensitively; an empty set means unrestricted, so leaving the sandbox is a
+    configuration change rather than a code change. A dropped send returns an empty
+    message id, as a capped one does, unless `raise_on_block` is set. The gate never
+    catches the wrapped sender's errors, so a real refusal such as `AccessDenied` for an
+    allow-listed address still raises.
+    """
+
+    def __init__(
+        self,
+        sender: EmailSender,
+        verified: Callable[[], AbstractSet[str]],
+        *,
+        raise_on_block: bool = False,
+    ) -> None:
+        """Wrap `sender` behind the allow-list `verified` returns.
+
+        Args:
+            sender: The sender an allowed message is passed to.
+            verified: Returns the addresses this environment may mail; empty allows all.
+            raise_on_block: Raise `RecipientNotAllowed` instead of returning an empty id.
+        """
+        self.sender = sender
+        self.verified = verified
+        self.raise_on_block = raise_on_block
+
+    def allows(self, address: str) -> bool:
+        """Whether this environment may mail `address`.
+
+        Args:
+            address: The recipient, compared trimmed and lowercased.
+
+        Returns:
+            True when the allow-list is empty or names the address; False for a blank one.
+        """
+        candidate = address.strip().lower()
+        if not candidate:
+            return False
+        allowed = self.verified()
+        if not allowed:
+            return True
+        return candidate in {entry.strip().lower() for entry in allowed}
+
+    def send(self, message: EmailMessage) -> str:
+        """Send an allowed message, or drop it without naming the recipient in the log.
+
+        Args:
+            message: The rendered message.
+
+        Returns:
+            The wrapped sender's message id, or an empty string when the recipient is dropped.
+
+        Raises:
+            RecipientNotAllowed: When the recipient is dropped and `raise_on_block` is set.
+            EmailSendFailed: When the wrapped sender refuses an allowed message.
+        """
+        if self.allows(message.to):
+            return self.sender.send(message)
+        _log.info(
+            "Email recipient is not allowed in this environment; send skipped.",
+            extra={"event": "email.recipient_blocked", "purpose": message.tags.get("purpose", "unknown")},
+        )
+        if self.raise_on_block:
+            raise RecipientNotAllowed("The recipient is not on this environment's allow-list.")
+        return ""
+
+
+def build_email_sender(
+    settings: EmailSenderSettings,
+    *,
+    client: SesV2Client | None = None,
+    cap: EmailSendCap | None = None,
+    verified_recipients: Callable[[], AbstractSet[str]] | None = None,
+    region_name: str | None = None,
+) -> EmailSender | None:
+    """Compose the product's sender: SES v2, then a send cap, then a recipient gate.
+
+    The gate is outermost, so a dropped recipient never counts against the cap. `None`
+    is a supported state for an environment with no `email_from`: local runs and test
+    suites send no mail, and the identity router then declares no email route.
+
+    Args:
+        settings: Names the from address and the optional SES configuration set.
+        client: An SES v2 client; built with boto3 on the call when omitted, never at import.
+        cap: Wraps the sender in a `CappedEmailSender` when given.
+        verified_recipients: Wraps the sender in a `RecipientGate` when given.
+        region_name: The region for a client built here; `None` lets boto3 resolve it.
+
+    Returns:
+        The composed sender, or `None` when `settings.email_from` is empty.
+    """
+    if not settings.email_from:
+        return None
+    if client is None:
+        import boto3
+
+        client = boto3.client("sesv2", region_name=region_name)
+    sender: EmailSender = SesV2EmailSender.from_settings(settings, client)
+    if cap is not None:
+        sender = CappedEmailSender(sender, cap)
+    if verified_recipients is not None:
+        sender = RecipientGate(sender, verified_recipients)
+    return sender
+
+
+def deliver(sender: EmailSender | None, message: EmailMessage, *, event: str) -> bool:
+    """Send one message, answering whether it went, and never raising.
+
+    For mail that is not the thing the caller is doing, such as a notification sent after
+    its row is written. No sender, a dropped or capped send, a provider refusal and any
+    other exception all answer `False`. Each is logged with `event`, the `purpose` tag and
+    a reason, plus the provider's error code for a refusal; never the recipient address,
+    the subject or the exception message, which SES can fill with the address.
+
+    Args:
+        sender: The sender to use, or `None` when this environment sends no mail.
+        message: The rendered message.
+        event: A short name for the send, used only in log lines.
+
+    Returns:
+        True when the provider accepted the message.
+    """
+    purpose = message.tags.get("purpose", "unknown")
+    if sender is None:
+        _log.debug("Email disabled; send skipped.", extra={"event": event, "purpose": purpose, "reason": "disabled"})
+        return False
+    try:
+        message_id = sender.send(message)
+    except EmailCapExceeded:
+        _not_delivered(event, purpose, "capped")
+        return False
+    except RecipientNotAllowed:
+        _not_delivered(event, purpose, "recipient_not_allowed")
+        return False
+    except EmailSendFailed as exc:
+        _not_delivered(event, purpose, "send_failed", _error_code(exc))
+        return False
+    except Exception as exc:
+        _not_delivered(event, purpose, "error", _error_code(exc), level=logging.WARNING)
+        return False
+    if not message_id:
+        _not_delivered(event, purpose, "skipped")
+        return False
+    return True
+
+
+def _not_delivered(
+    event: str,
+    purpose: str,
+    reason: str,
+    error_code: str | None = None,
+    *,
+    level: int = logging.INFO,
+) -> None:
+    """Log one undelivered send with no recipient, subject or exception text.
+
+    Args:
+        event: The caller's name for the send.
+        purpose: The message's `purpose` tag.
+        reason: Why it did not go.
+        error_code: The provider's error code or the exception type, when there is one.
+        level: The log level.
+    """
+    extra: dict[str, str] = {"event": event, "purpose": purpose, "reason": reason}
+    if error_code is not None:
+        extra["error_code"] = error_code
+    _log.log(level, "An email was not delivered.", extra=extra)
+
+
+def _error_code(exc: BaseException) -> str:
+    """The provider's error code behind a failure, never its message.
+
+    SES messages can quote the recipient address, so only the botocore `ClientError` code,
+    or the exception's type name, is ever surfaced. An `EmailSendFailed` is looked through
+    to the exception that caused it.
+
+    Args:
+        exc: The failure, or an `EmailSendFailed` wrapping it.
+
+    Returns:
+        The error code, or the type name of the innermost exception known.
+    """
+    cause: BaseException = exc
+    if isinstance(exc, EmailSendFailed) and exc.__cause__ is not None:
+        cause = exc.__cause__
+    response = getattr(cause, "response", None)
+    if isinstance(response, dict):
+        error = response.get("Error")
+        if isinstance(error, dict):
+            code = error.get("Code")
+            if isinstance(code, str) and code:
+                return code
+    return type(cause).__name__
+
+
 def email_brand(settings: IdentitySettings) -> EmailBrand:
     """The `EmailBrand` the identity emails render with, from the settings that already name it.
 
@@ -378,12 +637,13 @@ def render_branded(
     footer_links: Sequence[EmailLink] = (),
     tags: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
+    reply_to: Sequence[str] = (),
 ) -> EmailMessage:
     """Render blocks through `webbpulse.email_layout` into an `EmailMessage` ready for any sender.
 
     The product-side entry point for every non-identity email, so a product's invites and
     notifications share the identity emails' layout. `headers` pass through to
-    `EmailMessage.headers`.
+    `EmailMessage.headers` and `reply_to` to `EmailMessage.reply_to`.
     """
     rendered = render_email(
         brand,
@@ -400,6 +660,7 @@ def render_branded(
         html=rendered.html,
         tags=dict(tags or {}),
         headers=dict(headers or {}),
+        reply_to=tuple(reply_to),
     )
 
 
