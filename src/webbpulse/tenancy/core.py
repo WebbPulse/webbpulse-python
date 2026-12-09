@@ -6,8 +6,9 @@ session tag `org_id` fences a request inside its own org.
 
 This module imports only the standard library and pydantic, and nothing from `webbpulse`, so a
 product that may not depend on the shared package (Omnissiah) copies the file verbatim. Every
-seam it needs, storage, KMS, audit and webhook idempotency, is a `Protocol` here, and the
-adapters live in `webbpulse.tenancy.store` and `webbpulse.tenancy.fastapi`.
+seam it needs, storage, KMS, the KEK store, the org key provider, audit and webhook
+idempotency, is a `Protocol` here, and the adapters live in `webbpulse.tenancy.store`,
+`webbpulse.tenancy.crypto` and `webbpulse.tenancy.fastapi`.
 
 The interface is settled in the Standupless document "Shared multi-tenant interface (PLAT-241)".
 """
@@ -42,6 +43,8 @@ __all__ = [
     "Forbidden",
     "InvalidOrgId",
     "InvalidSlug",
+    "KekRef",
+    "KekStore",
     "KeyMode",
     "KmsClient",
     "LastOwnerError",
@@ -52,15 +55,19 @@ __all__ = [
     "OrgDirectory",
     "OrgId",
     "OrgItem",
+    "OrgKeyMissing",
+    "OrgKeyProvider",
     "OrgNotFound",
     "OrgPage",
     "OrgPermission",
     "OrgRole",
     "OrgScopedTable",
     "OrgStatus",
+    "ShredReceipt",
     "SlugUnavailable",
     "TenancyError",
     "WebhookEventStore",
+    "WrappedKek",
     "assert_not_last_owner",
     "can_in_org",
     "new_org_id",
@@ -209,6 +216,10 @@ class ExternalIdConflict(TenancyError):
 
 class MembershipConflict(TenancyError):
     """The org's membership changed concurrently; re-read it and retry."""
+
+
+class OrgKeyMissing(TenancyError):
+    """The org has no KEK: it was never provisioned, or it has been shredded."""
 
 
 def new_org_id(moment: datetime | None = None) -> OrgId:
@@ -608,38 +619,169 @@ class OrgDirectory(Protocol):
 
 
 class KmsClient(Protocol):
-    """The KMS operations the tenancy layer uses. boto3's KMS client satisfies it structurally."""
+    """The three KMS calls the pooled key provider makes on the product's one shared CMK.
 
-    def generate_data_key(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Generate a data key under a KMS key."""
+    Signatures are boto3's, PascalCase keywords included, and each keyword is one boto3 and
+    the `mypy_boto3_kms` stubs accept, so a plain or a stub-typed boto3 KMS client satisfies
+    the protocol with no adapter and a test can pass a three-method fake. Key creation,
+    aliases and key deletion are deliberately absent: no tenancy code path may call them.
+    """
+
+    def generate_data_key_without_plaintext(
+        self,
+        *,
+        KeyId: str,
+        KeySpec: Literal["AES_256"],
+        EncryptionContext: Mapping[str, str],
+    ) -> Mapping[str, object]:
+        """Generate a 256-bit key returned only as a `CiphertextBlob` under `KeyId`."""
         ...
 
-    def decrypt(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Decrypt a KMS ciphertext blob."""
+    def decrypt(
+        self,
+        *,
+        CiphertextBlob: bytes,
+        EncryptionContext: Mapping[str, str],
+        KeyId: str,
+    ) -> Mapping[str, object]:
+        """Decrypt a ciphertext blob, pinned to `KeyId` and the encryption context."""
         ...
 
-    def create_key(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Create a KMS key."""
+    def rotate_key_on_demand(self, *, KeyId: str) -> Mapping[str, object]:
+        """Rotate the shared CMK's key material now; never scheduled."""
         ...
 
-    def create_alias(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Create a KMS alias."""
+
+class KekRef(BaseModel):
+    """Which KEK version of an org a value is, or will be, sealed under.
+
+    Attributes:
+        org_id: The org the KEK belongs to.
+        mode: How the KEK is protected; `pooled` for every org today.
+        version: The KEK version, from 1.
+        kid: The SealedSecret v1 key id, `kek/<org_id>/<version>`.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    org_id: OrgId
+    mode: KeyMode
+    version: int
+    kid: str
+
+    @field_validator("org_id")
+    @classmethod
+    def _check_org_id(cls, value: str) -> str:
+        """Hold `org_id` to the canonical ULID form."""
+        return parse_org_id(value)
+
+    @field_validator("version")
+    @classmethod
+    def _check_version(cls, value: int) -> int:
+        """Hold `version` to a positive version number."""
+        if value < 1:
+            raise ValueError("A KEK version starts at 1.")
+        return value
+
+
+class WrappedKek(BaseModel):
+    """One key-store item: an org's KEK, wrapped by the product's shared CMK.
+
+    Attributes:
+        org_id: The org the KEK belongs to.
+        version: The KEK version, from 1.
+        wrapped: The KMS `CiphertextBlob` of the 32-byte KEK, made under the encryption
+            context `{org_id, product, purpose="kek"}`. Never the plaintext.
+        cmk_arn: The shared CMK that wrapped it.
+        created_at: When the version was written.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    org_id: OrgId
+    version: int
+    wrapped: bytes
+    cmk_arn: str
+    created_at: datetime
+
+    @field_validator("org_id")
+    @classmethod
+    def _check_org_id(cls, value: str) -> str:
+        """Hold `org_id` to the canonical ULID form."""
+        return parse_org_id(value)
+
+    @field_validator("version")
+    @classmethod
+    def _check_version(cls, value: int) -> int:
+        """Hold `version` to a positive version number."""
+        if value < 1:
+            raise ValueError("A KEK version starts at 1.")
+        return value
+
+
+class ShredReceipt(BaseModel):
+    """What a crypto-shred removed and when its data becomes unrecoverable.
+
+    Attributes:
+        org_id: The shredded org.
+        mode: The org's key mode.
+        versions_deleted: How many KEK versions were deleted.
+        shredded_at: When the KEK items were deleted.
+        unrecoverable_by: `shredded_at` plus the key store's point-in-time recovery window,
+            after which no copy of any KEK version exists.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    org_id: OrgId
+    mode: KeyMode
+    versions_deleted: int
+    shredded_at: datetime
+    unrecoverable_by: datetime
+
+
+class KekStore(Protocol):
+    """The key-store table: one `<org_id>#KEK` item per KEK version, written by the service role."""
+
+    async def get(self, org_id: OrgId, version: int | None = None) -> WrappedKek | None:
+        """One KEK version, the latest when `version` is `None`, or `None` when absent."""
         ...
 
-    def delete_alias(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Delete a KMS alias."""
+    async def put_new(self, kek: WrappedKek) -> bool:
+        """Write a KEK version unless it exists; False when it already does."""
         ...
 
-    def describe_key(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Describe a KMS key."""
+    async def delete_all(self, org_id: OrgId) -> int:
+        """Delete every KEK version of the org, the crypto-shred; returns how many."""
         ...
 
-    def schedule_key_deletion(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Schedule a KMS key for deletion."""
+
+class OrgKeyProvider(Protocol):
+    """Where an org's KEK comes from: the `KeyMode` seam. Only the pooled provider is built."""
+
+    @property
+    def mode(self) -> KeyMode:
+        """The key mode this provider serves."""
         ...
 
-    def rotate_key_on_demand(self, **kwargs: Any) -> Mapping[str, Any]:
-        """Rotate a KMS key's material now."""
+    async def ensure_org_key(self, org_id: OrgId) -> KekRef:
+        """Provision the org's first KEK, or return its latest one when it already exists."""
+        ...
+
+    async def current(self, org_id: OrgId) -> tuple[KekRef, bytes]:
+        """The org's latest KEK and its plaintext, for sealing; raises `OrgKeyMissing`."""
+        ...
+
+    async def resolve(self, org_id: OrgId, kid: str) -> bytes:
+        """The plaintext of any live KEK version of the org named by `kid`, for opening."""
+        ...
+
+    async def rotate(self, org_id: OrgId) -> KekRef:
+        """Write the next KEK version; older versions keep opening. On demand only."""
+        ...
+
+    async def shred(self, org_id: OrgId) -> ShredReceipt:
+        """Delete every KEK version of the org, making its sealed data unrecoverable."""
         ...
 
 

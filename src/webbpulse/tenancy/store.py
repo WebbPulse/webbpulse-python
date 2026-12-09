@@ -5,7 +5,8 @@ builds every partition key, table and index, with `partition_key()`, so no calle
 key outside its own org. `DynamoOrgDirectory` is the unscoped directory the service role
 reads and writes: orgs, slug claims, the user-to-org mirror, external id links, billing
 state, the metered-org list and usage-report progress. `DynamoWebhookEventStore` claims
-webhook event ids in the same directory table. Nothing here creates or manages a KMS key.
+webhook event ids in the same directory table. `DynamoKekStore` keeps each org's KMS-wrapped
+KEK versions in the key-store table. Nothing here creates or manages a KMS key.
 
 The `OrgScopedTable` and `OrgDirectory` Protocols live in `webbpulse.tenancy.core`, so a
 product that vendors the core implements them without this module, and are re-exported here.
@@ -32,6 +33,7 @@ from webbpulse.dynamodb import (
 from webbpulse.tenancy.core import (
     ExternalIdConflict,
     ExternalKind,
+    KekStore,
     Membership,
     MembershipConflict,
     Org,
@@ -45,6 +47,7 @@ from webbpulse.tenancy.core import (
     OrgScopedTable,
     OrgStatus,
     SlugUnavailable,
+    WrappedKek,
     assert_not_last_owner,
     new_org_id,
     org_key_prefix,
@@ -58,10 +61,13 @@ if TYPE_CHECKING:  # pragma: no cover
 
 __all__ = [
     "DIRECTORY_TABLE_NAME",
+    "KEK_ENTITY",
+    "KEK_STORE_TABLE_NAME",
     "MAX_QUERY_LIMIT",
     "MEMBER_ENTITY",
     "USAGE_REPORT_TTL_SECONDS",
     "WEBHOOK_EVENT_TTL_SECONDS",
+    "DynamoKekStore",
     "DynamoOrgDirectory",
     "DynamoWebhookEventStore",
     "IndexKeys",
@@ -70,6 +76,7 @@ __all__ = [
     "OrgScopedTable",
     "directory_table_spec",
     "index_keys",
+    "kek_store_table_spec",
     "org_scoped_table_spec",
 ]
 
@@ -88,6 +95,12 @@ USAGE_REPORT_TTL_SECONDS: Final = 400 * 24 * 60 * 60
 DIRECTORY_TABLE_NAME: Final = "org-directory"
 """The default logical name of the org directory table."""
 
+KEK_STORE_TABLE_NAME: Final = "kek-store"
+"""The default logical name of the key-store table."""
+
+KEK_ENTITY: Final = "KEK"
+"""The entity an org's KEK versions live under: `<org_id>#KEK`, sort key the padded version."""
+
 _TTL_ATTRIBUTE: Final = "expires_at"
 
 _PK: Final = "pk"
@@ -97,6 +110,7 @@ _SLUG_SK: Final = "SLUG"
 _EXTERNAL_SK: Final = "EXTERNAL"
 _EVENT_SK: Final = "EVENT"
 _METERED_PK: Final = "METERED"
+_MAX_KEK_VERSION: Final = 9999
 _KEK_VERSION: Final = "kek_version"
 _MEMBER_VERSION: Final = "member_version"
 _BILLING: Final = "billing"
@@ -1046,3 +1060,161 @@ class DynamoWebhookEventStore:
         except ConditionFailed:
             return False
         return True
+
+
+def kek_store_table_spec(logical_name: str = KEK_STORE_TABLE_NAME) -> TableSpec:
+    """Declare the key-store table: `pk` `<org_id>#KEK` and `sk` the zero-padded version.
+
+    The table itself is created by the PLAT-244 Terraform module, with a seven-day
+    point-in-time recovery window and no backups; this spec serves tests and local stacks.
+
+    Args:
+        logical_name: The table name without the environment prefix.
+
+    Returns:
+        The table spec.
+    """
+    return TableSpec(logical_name=logical_name, partition_key=KeyAttribute(_PK), sort_key=KeyAttribute(_SK))
+
+
+class DynamoKekStore(KekStore):
+    """A `KekStore` over the key-store table: `<org_id>#KEK` / `0001`, `0002`, and so on.
+
+    Each item holds only the KMS-wrapped KEK, the CMK that wrapped it and when it was
+    written. Reads are strongly consistent, so a KEK written a moment ago is found.
+    """
+
+    def __init__(self, repository: Repository) -> None:
+        """Wrap the key-store table.
+
+        Args:
+            repository: The repository over the key-store table.
+        """
+        self.repository = repository
+
+    async def get(self, org_id: OrgId, version: int | None = None) -> WrappedKek | None:
+        """Read one KEK version of the org, or its latest.
+
+        Args:
+            org_id: The org.
+            version: The version, or `None` for the latest.
+
+        Returns:
+            The wrapped KEK, or `None` when the org has no such version.
+
+        Raises:
+            InvalidOrgId: When `org_id` is not a canonical ULID.
+            ValueError: When `version` is out of range.
+        """
+        from boto3.dynamodb.conditions import Key
+
+        pk = self._pk(org_id)
+        if version is not None:
+            item = await asyncio.to_thread(self.repository.get, {_PK: pk, _SK: _kek_sk(version)}, consistent=True)
+        else:
+            page = await asyncio.to_thread(
+                self.repository.query, Key(_PK).eq(pk), limit=1, ascending=False, consistent=True
+            )
+            item = page.items[0] if page.items else None
+        return None if item is None else _kek_from_item(item)
+
+    async def put_new(self, kek: WrappedKek) -> bool:
+        """Write a KEK version unless it already exists.
+
+        Args:
+            kek: The wrapped KEK.
+
+        Returns:
+            True when written, False when the version already existed.
+
+        Raises:
+            ValueError: When the version is out of range.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        item: OrgItem = {
+            _PK: self._pk(kek.org_id),
+            _SK: _kek_sk(kek.version),
+            "wrapped": kek.wrapped,
+            "cmk_arn": kek.cmk_arn,
+            "created_at": _iso(kek.created_at),
+        }
+        try:
+            await asyncio.to_thread(self.repository.put, item, condition=Attr(_PK).not_exists())
+        except ConditionFailed:
+            return False
+        return True
+
+    async def delete_all(self, org_id: OrgId) -> int:
+        """Delete every KEK version of the org: the crypto-shred.
+
+        Args:
+            org_id: The org.
+
+        Returns:
+            How many versions were deleted.
+
+        Raises:
+            InvalidOrgId: When `org_id` is not a canonical ULID.
+        """
+        from boto3.dynamodb.conditions import Key
+
+        pk = self._pk(org_id)
+
+        def keys() -> list[Mapping[str, Any]]:
+            """Every KEK item key of the org."""
+            items = self.repository.iter_query(Key(_PK).eq(pk), consistent=True, projection=f"{_PK}, {_SK}")
+            return [{_PK: item[_PK], _SK: item[_SK]} for item in items]
+
+        found = await asyncio.to_thread(keys)
+        return await asyncio.to_thread(self.repository.delete_many, found)
+
+    @staticmethod
+    def _pk(org_id: OrgId) -> str:
+        """The partition key of an org's KEK items.
+
+        Args:
+            org_id: The org.
+
+        Returns:
+            `<org_id>#KEK`.
+        """
+        return partition_key(parse_org_id(org_id), KEK_ENTITY)
+
+
+def _kek_sk(version: int) -> str:
+    """The sort key of one KEK version.
+
+    Args:
+        version: The version.
+
+    Returns:
+        The version zero-padded to four digits.
+
+    Raises:
+        ValueError: When `version` is not between 1 and 9999.
+    """
+    if not 1 <= version <= _MAX_KEK_VERSION:
+        raise ValueError(f"A KEK version is between 1 and {_MAX_KEK_VERSION}, got {version}.")
+    return f"{version:04d}"
+
+
+def _kek_from_item(item: Mapping[str, Any]) -> WrappedKek:
+    """Read a stored KEK item.
+
+    Args:
+        item: The item.
+
+    Returns:
+        The wrapped KEK.
+    """
+    org_id, _ = str(item[_PK]).split("#", 1)
+    wrapped = item["wrapped"]
+    raw = wrapped if isinstance(wrapped, bytes) else bytes(wrapped.value)
+    return WrappedKek(
+        org_id=OrgId(org_id),
+        version=int(item[_SK]),
+        wrapped=raw,
+        cmk_arn=str(item["cmk_arn"]),
+        created_at=datetime.fromisoformat(str(item["created_at"])),
+    )

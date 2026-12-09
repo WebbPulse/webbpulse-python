@@ -13,8 +13,17 @@ local development, or under an org's unwrapped KEK, whose `kek/<org_id>/<version
 then stamps, for the PLAT-241 pooled design. `webbpulse.tenancy.kms` wraps them with the
 product's shared KMS key.
 
-This module imports only the standard library, pydantic and `cryptography`, because
-Omnissiah vendors it verbatim. Envelope v1 encoding, pinned by test vectors:
+`SealedSecret` is the SealedSecret v1 record of the PLAT-241 interface, stored as a
+DynamoDB map or as canonical JSON with standard base64 bytes: `v`, `alg`, `kid`
+(`kek/<org_id>/<version>` in pooled mode), `wk` (the data key wrapped under that KEK),
+`iv`, `ct` and `ctx`. `SealedObject` carries the same fields for a client-side sealed S3
+object: the body is the nonce, ciphertext and tag, and the rest travels as the user
+metadata `x-amz-meta-wp-sealed`. `seal_secret`, `open_secret`, `seal_object` and
+`open_object` produce and open them; a reader refuses an unknown `v`, a stored context that
+is not the caller's, and a `kid` naming another org's KEK.
+
+This module imports only the standard library and `cryptography`, because Omnissiah
+vendors it verbatim. Envelope v1 encoding, pinned by test vectors:
 
     v1.<key_id>.<wrapped_key>.<nonce>.<ciphertext>
 
@@ -33,33 +42,46 @@ import base64
 import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, Protocol
-
-if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Mapping
+from decimal import Decimal
+from typing import Final, Protocol
 
 __all__ = [
     "DATA_KEY_BYTES",
     "ENVELOPE_VERSION",
     "GCM_NONCE_BYTES",
     "GCM_TAG_BYTES",
+    "KEK_KEY_ID_PREFIX",
+    "KEK_PURPOSE",
     "LOCAL_KEY_ID",
     "ORG_ID_FIELD",
     "PRODUCT_FIELD",
     "PURPOSE_FIELD",
+    "SEALED_ALGORITHM",
+    "SEALED_OBJECT_METADATA_KEY",
+    "SEALED_SECRET_VERSION",
     "DataKey",
     "Envelope",
     "EnvelopeOpenFailed",
     "InvalidEnvelope",
     "KeyProvider",
     "LocalKeyProvider",
+    "SealedObject",
+    "SealedSecret",
     "canonical_json",
+    "check_key_id_org",
     "encryption_context",
     "envelope_aad",
     "envelope_context",
+    "kek_key_id",
     "open_",
+    "open_object",
+    "open_secret",
+    "parse_kek_key_id",
     "seal",
+    "seal_object",
+    "seal_secret",
 ]
 
 DATA_KEY_BYTES: Final = 32
@@ -86,9 +108,25 @@ PRODUCT_FIELD: Final = "product"
 PURPOSE_FIELD: Final = "purpose"
 """The encryption-context field naming what the sealed value is."""
 
+SEALED_SECRET_VERSION: Final = 1
+"""The only SealedSecret format version this module reads and writes."""
+
+SEALED_ALGORITHM: Final = "AES-256-GCM"
+"""The only SealedSecret algorithm."""
+
+SEALED_OBJECT_METADATA_KEY: Final = "wp-sealed"
+"""The S3 user-metadata key a sealed object's header travels under (`x-amz-meta-wp-sealed`)."""
+
+KEK_KEY_ID_PREFIX: Final = "kek/"
+"""The prefix of a pooled-mode key id, `kek/<org_id>/<version>`."""
+
+KEK_PURPOSE: Final = "kek"
+"""The encryption-context purpose under which the shared CMK wraps an org's KEK."""
+
 _VERSION_PREFIX: Final = f"v{ENVELOPE_VERSION}"
 _FIELD_COUNT: Final = 5
 _B64URL: Final = re.compile(r"[A-Za-z0-9_-]*")
+_KEK_KEY_ID: Final = re.compile(r"kek/([^/]+)/([1-9][0-9]*)")
 
 
 class EnvelopeOpenFailed(Exception):
@@ -473,6 +511,599 @@ def open_(provider: KeyProvider, org_id: str, envelope: Envelope, *, aad: Mappin
         return AESGCM(data_key).decrypt(envelope.nonce, envelope.ciphertext, associated)
     except InvalidTag as exc:
         raise EnvelopeOpenFailed("the ciphertext did not authenticate for this org and additional data") from exc
+
+
+def kek_key_id(org_id: str, version: int) -> str:
+    """Name one KEK version of an org: the SealedSecret v1 `kid` in pooled mode.
+
+    Args:
+        org_id: The org the KEK belongs to.
+        version: The KEK version, from 1.
+
+    Returns:
+        `kek/<org_id>/<version>`.
+
+    Raises:
+        ValueError: When `org_id` is empty or contains `/`, or `version` is below 1.
+    """
+    _require_org(org_id)
+    if "/" in org_id:
+        raise ValueError("A KEK key id's org_id must not contain '/'.")
+    if version < 1:
+        raise ValueError("A KEK version starts at 1.")
+    return f"{KEK_KEY_ID_PREFIX}{org_id}/{version}"
+
+
+def parse_kek_key_id(kid: str) -> tuple[str, int]:
+    """Split a pooled-mode `kid` into its org and KEK version.
+
+    Args:
+        kid: A key id of the form `kek/<org_id>/<version>`.
+
+    Returns:
+        The org id and the version.
+
+    Raises:
+        InvalidEnvelope: When `kid` is not a well-formed KEK key id.
+    """
+    match = _KEK_KEY_ID.fullmatch(kid)
+    if match is None:
+        raise InvalidEnvelope("key id is not a KEK key id")
+    return match.group(1), int(match.group(2))
+
+
+def check_key_id_org(org_id: str, kid: str) -> None:
+    """Refuse a `kid` that names another org's KEK.
+
+    A KMS key ARN, reserved for dedicated mode, carries no org and passes; the KMS
+    encryption context fences it instead.
+
+    Args:
+        org_id: The org the caller is acting for.
+        kid: The key id from a sealed value.
+
+    Raises:
+        EnvelopeOpenFailed: When `kid` is a KEK key id for another org, or a malformed
+            one.
+    """
+    if not kid.startswith(KEK_KEY_ID_PREFIX):
+        return
+    try:
+        kid_org, _ = parse_kek_key_id(kid)
+    except InvalidEnvelope as exc:
+        raise EnvelopeOpenFailed("sealed value names a malformed KEK key id") from exc
+    if kid_org != org_id:
+        raise EnvelopeOpenFailed("sealed value names another org's KEK")
+
+
+@dataclass(frozen=True, slots=True)
+class SealedSecret:
+    """One SealedSecret v1: a field or secret sealed for one org, stored as a map or JSON.
+
+    The data key is wrapped under the key `kid` names, the org's KEK in pooled mode, and
+    `ctx` is both the encryption context and, as canonical JSON, the GCM additional data of
+    the value and of the wrap. No field is secret on its own.
+
+    Attributes:
+        kid: `kek/<org_id>/<version>` in pooled mode; a KMS key ARN is reserved for
+            dedicated mode.
+        wk: The data key wrapped under `kid`: 12-byte nonce, ciphertext, 16-byte tag.
+        iv: The 12-byte GCM nonce of the value.
+        ct: The value's ciphertext followed by the 16-byte GCM tag.
+        ctx: The encryption context, `{org_id, product, purpose}` from `encryption_context`.
+        v: The format version, always 1.
+        alg: The algorithm, always `AES-256-GCM`.
+    """
+
+    kid: str
+    wk: bytes
+    iv: bytes
+    ct: bytes
+    ctx: Mapping[str, str]
+    v: int = SEALED_SECRET_VERSION
+    alg: str = SEALED_ALGORITHM
+
+    def __post_init__(self) -> None:
+        """Refuse a sealed secret no reader could open.
+
+        Raises:
+            InvalidEnvelope: When the version or algorithm is unknown, or a field is
+                empty or the wrong length.
+        """
+        _check_header(self.v, self.alg, self.kid, self.wk, self.ctx)
+        if len(self.iv) != GCM_NONCE_BYTES:
+            raise InvalidEnvelope(f"sealed secret iv is {len(self.iv)} bytes, expected {GCM_NONCE_BYTES}")
+        if len(self.ct) < GCM_TAG_BYTES:
+            raise InvalidEnvelope("sealed secret ct is shorter than a GCM tag")
+
+    @property
+    def org_id(self) -> str:
+        """The org the context binds the value to."""
+        return self.ctx[ORG_ID_FIELD]
+
+    def to_item(self) -> dict[str, object]:
+        """The DynamoDB map form, bytes as binary attributes.
+
+        Returns:
+            `{"v", "alg", "kid", "wk", "iv", "ct", "ctx"}`.
+        """
+        return {
+            "v": self.v,
+            "alg": self.alg,
+            "kid": self.kid,
+            "wk": self.wk,
+            "iv": self.iv,
+            "ct": self.ct,
+            "ctx": dict(self.ctx),
+        }
+
+    @classmethod
+    def from_item(cls, item: Mapping[str, object]) -> SealedSecret:
+        """Read the DynamoDB map form back, as boto3 or a JSON-free store returns it.
+
+        Args:
+            item: The stored map. Binary fields may be `bytes`, `bytearray` or boto3's
+                `Binary`; `v` may be an `int` or an integral `Decimal`.
+
+        Returns:
+            The sealed secret.
+
+        Raises:
+            InvalidEnvelope: When the map is not a well-formed SealedSecret v1.
+        """
+        return cls(
+            kid=_text(item, "kid"),
+            wk=_binary(item, "wk"),
+            iv=_binary(item, "iv"),
+            ct=_binary(item, "ct"),
+            ctx=_context_field(item),
+            v=_version(item),
+            alg=_text(item, "alg"),
+        )
+
+    def to_json(self) -> str:
+        """The JSON form: canonical JSON with every bytes field standard base64.
+
+        Returns:
+            The JSON text.
+        """
+        return _canonical_object(
+            {
+                "v": self.v,
+                "alg": self.alg,
+                "kid": self.kid,
+                "wk": _b64(self.wk),
+                "iv": _b64(self.iv),
+                "ct": _b64(self.ct),
+                "ctx": dict(self.ctx),
+            }
+        )
+
+    @classmethod
+    def from_json(cls, value: str) -> SealedSecret:
+        """Read the JSON form back.
+
+        Args:
+            value: Text written by `to_json`.
+
+        Returns:
+            The sealed secret.
+
+        Raises:
+            InvalidEnvelope: When the text is not a well-formed SealedSecret v1.
+        """
+        decoded = _json_object(value)
+        return cls(
+            kid=_text(decoded, "kid"),
+            wk=_unb64(_text(decoded, "wk")),
+            iv=_unb64(_text(decoded, "iv")),
+            ct=_unb64(_text(decoded, "ct")),
+            ctx=_context_field(decoded),
+            v=_version(decoded),
+            alg=_text(decoded, "alg"),
+        )
+
+    def to_envelope(self) -> Envelope:
+        """The same sealed value as an Envelope v1, which `open_` reads.
+
+        Returns:
+            The envelope.
+        """
+        return Envelope(key_id=self.kid, wrapped_key=self.wk, nonce=self.iv, ciphertext=self.ct)
+
+
+@dataclass(frozen=True, slots=True)
+class SealedObject:
+    """An S3 object sealed client-side for one org, before `PutObject`.
+
+    The body is the nonce, the ciphertext and the GCM tag of the object bytes. The other
+    SealedSecret v1 fields travel as the S3 user metadata `x-amz-meta-wp-sealed`.
+    Shreddable objects must be sealed this way: SSE-KMS under the shared key alone does
+    not meet the erasure commitment, because a shared key cannot be destroyed per org.
+
+    Attributes:
+        kid: As for `SealedSecret`.
+        wk: As for `SealedSecret`.
+        body: The object body to upload: 12-byte nonce, ciphertext, 16-byte tag.
+        ctx: As for `SealedSecret`.
+        v: The format version, always 1.
+        alg: The algorithm, always `AES-256-GCM`.
+    """
+
+    kid: str
+    wk: bytes
+    body: bytes
+    ctx: Mapping[str, str]
+    v: int = SEALED_SECRET_VERSION
+    alg: str = SEALED_ALGORITHM
+
+    def __post_init__(self) -> None:
+        """Refuse a sealed object no reader could open.
+
+        Raises:
+            InvalidEnvelope: When the version or algorithm is unknown, or a field is
+                empty or too short.
+        """
+        _check_header(self.v, self.alg, self.kid, self.wk, self.ctx)
+        if len(self.body) < GCM_NONCE_BYTES + GCM_TAG_BYTES:
+            raise InvalidEnvelope("sealed object body is shorter than a nonce and a GCM tag")
+
+    @property
+    def org_id(self) -> str:
+        """The org the context binds the object to."""
+        return self.ctx[ORG_ID_FIELD]
+
+    def metadata(self) -> dict[str, str]:
+        """The S3 user metadata to upload with `body`, as boto3's `Metadata` argument.
+
+        Returns:
+            `{"wp-sealed": <canonical JSON of v, alg, kid, wk (base64) and ctx>}`.
+
+        Raises:
+            InvalidEnvelope: When the header is not ASCII, which S3 metadata requires.
+        """
+        header = _canonical_object(
+            {"v": self.v, "alg": self.alg, "kid": self.kid, "wk": _b64(self.wk), "ctx": dict(self.ctx)}
+        )
+        if not header.isascii():
+            raise InvalidEnvelope("sealed object header must be ASCII to travel as S3 metadata")
+        return {SEALED_OBJECT_METADATA_KEY: header}
+
+    @classmethod
+    def from_metadata(cls, body: bytes, metadata: Mapping[str, str]) -> SealedObject:
+        """Rebuild a sealed object from a `GetObject` body and its user metadata.
+
+        Args:
+            body: The object body.
+            metadata: boto3's `Metadata` from `GetObject` or `HeadObject`.
+
+        Returns:
+            The sealed object.
+
+        Raises:
+            InvalidEnvelope: When the metadata is missing or not a well-formed header.
+        """
+        header = metadata.get(SEALED_OBJECT_METADATA_KEY)
+        if header is None:
+            raise InvalidEnvelope(f"object has no {SEALED_OBJECT_METADATA_KEY!r} metadata")
+        decoded = _json_object(header)
+        return cls(
+            kid=_text(decoded, "kid"),
+            wk=_unb64(_text(decoded, "wk")),
+            body=body,
+            ctx=_context_field(decoded),
+            v=_version(decoded),
+            alg=_text(decoded, "alg"),
+        )
+
+
+def seal_secret(provider: KeyProvider, org_id: str, plaintext: bytes, *, context: Mapping[str, str]) -> SealedSecret:
+    """Seal a field or secret for one org as a SealedSecret v1.
+
+    Args:
+        provider: Where the data key comes from: in pooled mode a `LocalKeyProvider` over
+            the org's KEK, stamped with its `kek/<org_id>/<version>` id.
+        org_id: The org the value belongs to.
+        plaintext: The bytes to seal.
+        context: The encryption context, `encryption_context(org_id, ...)`.
+
+    Returns:
+        The sealed secret.
+
+    Raises:
+        ValueError: When `org_id` is empty or `context` does not name it.
+    """
+    envelope = seal(provider, org_id, plaintext, aad=_aad_of(org_id, context))
+    return SealedSecret(
+        kid=envelope.key_id, wk=envelope.wrapped_key, iv=envelope.nonce, ct=envelope.ciphertext, ctx=dict(context)
+    )
+
+
+def open_secret(provider: KeyProvider, org_id: str, sealed: SealedSecret, *, context: Mapping[str, str]) -> bytes:
+    """Open a SealedSecret v1 for the org it was sealed for.
+
+    The context is the caller's, never the stored one: a value sealed for another org,
+    product or purpose, or naming another org's KEK, will not open.
+
+    Args:
+        provider: The provider that issued the data key.
+        org_id: The org the caller is acting for.
+        sealed: The sealed secret.
+        context: The encryption context the caller expects.
+
+    Returns:
+        The plaintext.
+
+    Raises:
+        ValueError: When `org_id` is empty or `context` does not name it.
+        EnvelopeOpenFailed: When the stored context or `kid` names another org, product
+            or purpose, or any part was tampered with.
+    """
+    aad = _aad_of(org_id, context)
+    _check_sealed(org_id, sealed.kid, sealed.ctx, context)
+    return open_(provider, org_id, sealed.to_envelope(), aad=aad)
+
+
+def seal_object(provider: KeyProvider, org_id: str, body: bytes, *, context: Mapping[str, str]) -> SealedObject:
+    """Seal an S3 object body for one org, client-side, before it is uploaded.
+
+    Args:
+        provider: As for `seal_secret`.
+        org_id: The org the object belongs to.
+        body: The object bytes.
+        context: The encryption context, `encryption_context(org_id, ...)`.
+
+    Returns:
+        The sealed object: upload its `body` with its `metadata()`.
+
+    Raises:
+        ValueError: When `org_id` is empty or `context` does not name it.
+    """
+    envelope = seal(provider, org_id, body, aad=_aad_of(org_id, context))
+    return SealedObject(
+        kid=envelope.key_id, wk=envelope.wrapped_key, body=envelope.nonce + envelope.ciphertext, ctx=dict(context)
+    )
+
+
+def open_object(provider: KeyProvider, org_id: str, sealed: SealedObject, *, context: Mapping[str, str]) -> bytes:
+    """Open a sealed S3 object for the org it was sealed for.
+
+    Args:
+        provider: The provider that issued the data key.
+        org_id: The org the caller is acting for.
+        sealed: The sealed object.
+        context: The encryption context the caller expects.
+
+    Returns:
+        The object bytes.
+
+    Raises:
+        ValueError: When `org_id` is empty or `context` does not name it.
+        EnvelopeOpenFailed: As for `open_secret`.
+    """
+    aad = _aad_of(org_id, context)
+    _check_sealed(org_id, sealed.kid, sealed.ctx, context)
+    envelope = Envelope(
+        key_id=sealed.kid,
+        wrapped_key=sealed.wk,
+        nonce=sealed.body[:GCM_NONCE_BYTES],
+        ciphertext=sealed.body[GCM_NONCE_BYTES:],
+    )
+    return open_(provider, org_id, envelope, aad=aad)
+
+
+def _aad_of(org_id: str, context: Mapping[str, str]) -> dict[str, str]:
+    """The additional data `seal` takes for a context: the context without its org.
+
+    Args:
+        org_id: The org the caller is acting for.
+        context: The encryption context.
+
+    Returns:
+        `context` without `org_id`.
+
+    Raises:
+        ValueError: When `org_id` is empty or `context` does not name it.
+    """
+    _require_org(org_id)
+    if context.get(ORG_ID_FIELD) != org_id:
+        raise ValueError(f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}.")
+    return {name: value for name, value in context.items() if name != ORG_ID_FIELD}
+
+
+def _check_sealed(org_id: str, kid: str, stored: Mapping[str, str], expected: Mapping[str, str]) -> None:
+    """Refuse a sealed value whose stored context or key id is not the caller's.
+
+    Args:
+        org_id: The org the caller is acting for.
+        kid: The stored key id.
+        stored: The stored encryption context.
+        expected: The caller's encryption context.
+
+    Raises:
+        EnvelopeOpenFailed: When the contexts differ or `kid` names another org.
+    """
+    if dict(stored) != dict(expected):
+        raise EnvelopeOpenFailed("sealed value's encryption context is not the caller's")
+    check_key_id_org(org_id, kid)
+
+
+def _check_header(v: int, alg: str, kid: str, wk: bytes, ctx: Mapping[str, str]) -> None:
+    """Refuse a SealedSecret v1 header no reader could use.
+
+    Args:
+        v: The format version.
+        alg: The algorithm.
+        kid: The key id.
+        wk: The wrapped data key.
+        ctx: The encryption context.
+
+    Raises:
+        InvalidEnvelope: When `v` or `alg` is unknown, `kid` or `wk` is empty, or `ctx`
+            names no org.
+    """
+    if isinstance(v, bool) or v != SEALED_SECRET_VERSION:
+        raise InvalidEnvelope(f"sealed secret version {v!r} is not supported")
+    if alg != SEALED_ALGORITHM:
+        raise InvalidEnvelope(f"sealed secret algorithm {alg!r} is not supported")
+    if not kid:
+        raise InvalidEnvelope("sealed secret kid is empty")
+    if not wk:
+        raise InvalidEnvelope("sealed secret wk is empty")
+    if not ctx.get(ORG_ID_FIELD):
+        raise InvalidEnvelope("sealed secret ctx names no org")
+
+
+def _canonical_object(value: Mapping[str, object]) -> str:
+    """Serialise a JSON object canonically: sorted keys, no whitespace.
+
+    Args:
+        value: The object.
+
+    Returns:
+        The JSON text.
+    """
+    return json.dumps(dict(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _json_object(value: str) -> dict[str, object]:
+    """Parse JSON text that must be an object.
+
+    Args:
+        value: The text.
+
+    Returns:
+        The object.
+
+    Raises:
+        InvalidEnvelope: When the text is not JSON or not an object.
+    """
+    try:
+        decoded: object = json.loads(value)
+    except ValueError as exc:
+        raise InvalidEnvelope("sealed value is not JSON") from exc
+    if not isinstance(decoded, dict):
+        raise InvalidEnvelope("sealed value is not a JSON object")
+    return {str(name): field_value for name, field_value in decoded.items()}
+
+
+def _text(item: Mapping[str, object], name: str) -> str:
+    """Read a string field.
+
+    Args:
+        item: The stored map.
+        name: The field.
+
+    Returns:
+        The string.
+
+    Raises:
+        InvalidEnvelope: When the field is absent or not a string.
+    """
+    value = item.get(name)
+    if not isinstance(value, str):
+        raise InvalidEnvelope(f"sealed value field {name!r} is not a string")
+    return value
+
+
+def _binary(item: Mapping[str, object], name: str) -> bytes:
+    """Read a binary field as boto3, a fake or a JSON-free store returns it.
+
+    Args:
+        item: The stored map.
+        name: The field.
+
+    Returns:
+        The bytes.
+
+    Raises:
+        InvalidEnvelope: When the field is absent or not binary.
+    """
+    value = item.get(name)
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value)
+    raw = getattr(value, "value", None)
+    if isinstance(raw, bytes | bytearray):
+        return bytes(raw)
+    raise InvalidEnvelope(f"sealed value field {name!r} is not binary")
+
+
+def _version(item: Mapping[str, object]) -> int:
+    """Read the `v` field, which DynamoDB returns as a `Decimal`.
+
+    Args:
+        item: The stored map.
+
+    Returns:
+        The version.
+
+    Raises:
+        InvalidEnvelope: When `v` is absent or not an integer.
+    """
+    value = item.get("v")
+    if isinstance(value, bool):
+        raise InvalidEnvelope("sealed value field 'v' is not an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, Decimal) and value == value.to_integral_value():
+        return int(value)
+    raise InvalidEnvelope("sealed value field 'v' is not an integer")
+
+
+def _context_field(item: Mapping[str, object]) -> dict[str, str]:
+    """Read the `ctx` field as a string map.
+
+    Args:
+        item: The stored map.
+
+    Returns:
+        The encryption context.
+
+    Raises:
+        InvalidEnvelope: When `ctx` is absent or not a map of strings.
+    """
+    value = item.get("ctx")
+    if not isinstance(value, Mapping):
+        raise InvalidEnvelope("sealed value field 'ctx' is not a map")
+    context: dict[str, str] = {}
+    for name, field_value in value.items():
+        if not isinstance(name, str) or not isinstance(field_value, str):
+            raise InvalidEnvelope("sealed value field 'ctx' must map strings to strings")
+        context[name] = field_value
+    return context
+
+
+def _b64(raw: bytes) -> str:
+    """Encode bytes as standard padded base64.
+
+    Args:
+        raw: The bytes.
+
+    Returns:
+        The ASCII text.
+    """
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _unb64(value: str) -> bytes:
+    """Decode strict standard padded base64.
+
+    Args:
+        value: The text.
+
+    Returns:
+        The bytes.
+
+    Raises:
+        InvalidEnvelope: When `value` is not canonical standard base64.
+    """
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except ValueError as exc:
+        raise InvalidEnvelope("sealed value field is not base64") from exc
+    if _b64(raw) != value:
+        raise InvalidEnvelope("sealed value field is not canonical base64")
+    return raw
 
 
 def _context_for(org_id: str, context: Mapping[str, str]) -> bytes:

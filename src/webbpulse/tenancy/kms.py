@@ -6,11 +6,11 @@ encryption context `{"org_id", "product", "purpose"}`. It creates no keys, manag
 key lifecycle and turns on no rotation. IAM's `kms:EncryptionContext:org_id` condition
 fences each org at the KMS layer as well.
 
-It wraps each value's data key with KMS directly. The PLAT-241 pooled design instead
-wraps it under the org's KEK through `LocalKeyProvider`, and needs the KEK store this
-module does not build. Any `webbpulse.tenancy.core.KmsClient`, boto3's
-included, satisfies `DataKeyKmsClient`. boto3 is imported only when no client is passed
-and the first call needs one.
+It wraps each value's data key with KMS directly, so it cannot be shredded per org. The
+pooled per-org KEK design is `webbpulse.tenancy.crypto.PooledKeyProvider`, which wraps
+each value's data key under the org's KEK instead. boto3's KMS client satisfies
+`DataKeyKmsClient`. boto3 is imported only when no client is passed and the first call
+needs one.
 """
 
 from __future__ import annotations
