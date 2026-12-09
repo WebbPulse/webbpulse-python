@@ -125,7 +125,7 @@ class TestMissingVariables:
 
     def test_the_error_points_at_the_documentation(self) -> None:
         """The message says where the variables come from, so the fix is one read away."""
-        with pytest.raises(MissingEnvironment, match=re.escape("docs/e2e.md")):
+        with pytest.raises(MissingEnvironment, match=re.escape("webbpulse-python e2e Standupless document")):
             E2EEnvironment.from_environ({})
 
 
@@ -133,7 +133,7 @@ class TestExports:
     """Tests for the names a product's conftest is documented to import."""
 
     def test_the_resource_prefix_constant_is_exported(self) -> None:
-        """`docs/e2e.md` has the cleanup hook import this to sweep by prefix."""
+        """The e2e Standupless document has the cleanup hook import this to sweep by prefix."""
         from webbpulse import e2e
 
         assert E2E_PREFIX == "e2e-"

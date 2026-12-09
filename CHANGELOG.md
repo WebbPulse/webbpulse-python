@@ -1040,7 +1040,7 @@ capped send is skipped, logged as `email.capped` and counted as `EmailCapped` in
 id. It raises `EmailCapExceeded` only with `raise_on_cap=True`. A DynamoDB failure fails
 open. Transactional identity mail (verification, reset, MFA) has its own counters, and its
 limits may not be lower than the standard ones. Every limit is off by default, so current
-adopters see no change. See [docs/email-caps.md](docs/email-caps.md).
+adopters see no change. See [Outbound email send caps](https://standupless.dev/w/webbpulse/documents/01M9CKDB3HGX9XR6QZ9CK7VE1R).
 
 ### `http`: conditional GET with weak ETags (minor)
 
@@ -1933,7 +1933,7 @@ every identity table and applies each TTL, for a local stack or a test suite. `w
 gains the `identity_tables` fixture and `assert_users_repository_contract(repository)`.
 
 Nothing here changes behaviour. The before-and-after for `package_glue.py`, `identity_hooks.py`
-and `users.py` is in [identity-data-model.md](docs/identity-data-model.md) section 4.5.
+and `users.py` is in [Identity standard: the data model](https://standupless.dev/w/webbpulse/documents/01M9CKDEZ96RA060SRBH3WVW9Z) section 4.5.
 ## 0.44.0
 
 Three gaps the Standupless M5 build found on 0.43.0: an HKDF the products were hand-rolling,

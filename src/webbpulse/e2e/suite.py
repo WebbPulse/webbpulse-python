@@ -313,7 +313,7 @@ def _product_openapi_document(config: pytest.Config) -> Mapping[str, Any]:
         "The product's e2e/conftest.py must define a module level `e2e_openapi_document()` "
         "returning its app's OpenAPI document, alongside the `openapi_document` fixture. "
         "Collection needs the document before any fixture runs, to parametrise the coverage "
-        "and reachability cases. See docs/e2e.md."
+        "and reachability cases. See the webbpulse-python e2e Standupless document."
     )
 
 
