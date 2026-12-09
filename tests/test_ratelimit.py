@@ -25,6 +25,13 @@ from webbpulse.ratelimit import (
     rate_limit_middleware,
 )
 
+_NOW = 1_000.0
+
+
+def _frozen_clock() -> float:
+    """A clock pinned mid-window, so every request in a test lands in one fixed window."""
+    return _NOW
+
 
 def _decision(**overrides: Any) -> RateLimitDecision:
     """Build an allowed decision, overriding any field by keyword."""
@@ -78,9 +85,9 @@ def test_rate_limit_decision_repr_is_readable() -> None:
 
 @pytest.fixture
 def limiter(rate_limit_table: Any) -> RateLimiter:
-    """A limiter bound to the moto-backed `rate-limits` table."""
+    """A limiter bound to the moto-backed `rate-limits` table, on a frozen clock."""
     assert rate_limit_table is not None
-    return RateLimiter(prefix="", region_name="us-west-2")
+    return RateLimiter(prefix="", region_name="us-west-2", clock=_frozen_clock)
 
 
 def test_check_allows_up_to_the_limit_and_denies_the_next(limiter: RateLimiter) -> None:
@@ -549,7 +556,12 @@ def login_limiter(rate_limit_table: Any) -> RateLimiter:
     """Portfolio's login lockout: a first-request window counting failures only."""
     assert rate_limit_table is not None
     return RateLimiter(
-        namespace="login", anchor="first_request", count_attribute="failures", prefix="", region_name="us-west-2"
+        namespace="login",
+        anchor="first_request",
+        count_attribute="failures",
+        prefix="",
+        region_name="us-west-2",
+        clock=_frozen_clock,
     )
 
 
@@ -680,6 +692,7 @@ def _middleware_app(
     app = FastAPI()
     kwargs.setdefault("prefix", "")
     kwargs.setdefault("region_name", "us-west-2")
+    kwargs.setdefault("clock", _frozen_clock)
     app.middleware("http")(rate_limit_middleware(list(limiter_classes), **kwargs))
 
     @app.get("/api/cars")
@@ -936,6 +949,43 @@ def test_middleware_uses_the_first_request_anchor_when_asked(rate_limit_table: A
 
     assert rejected.status_code == 429
     assert int(rejected.headers["Retry-After"]) > 60, "a first-request window runs its full length from now"
+
+
+def test_check_without_now_reads_the_injected_clock(rate_limit_table: Any) -> None:
+    """A call passing no `now` places the request by the limiter's clock, not the wall clock."""
+    assert rate_limit_table is not None
+    instants = iter([1_019.0, 1_021.0])
+    limiter = RateLimiter(namespace="clocked", prefix="", region_name="us-west-2", clock=lambda: next(instants))
+
+    late = limiter.check("198.51.100.76", limit=1, window_seconds=60)
+    rolled = limiter.check("198.51.100.76", limit=1, window_seconds=60)
+
+    assert late.reset_after == 1, "the window [960, 1020) closes one second after 1019"
+    assert rolled.allowed is True, "1021 opens the next window, so the counter starts again"
+    assert rolled.reset_after == 59
+
+
+def test_clear_without_now_reads_the_injected_clock(rate_limit_table: Any) -> None:
+    """`clear` names the row of the window the limiter's clock is in."""
+    assert rate_limit_table is not None
+    limiter = RateLimiter(namespace="clocked-clear", prefix="", region_name="us-west-2", clock=_frozen_clock)
+    limiter.check("198.51.100.77", limit=1, window_seconds=60)
+
+    limiter.clear("198.51.100.77", window_seconds=60)
+
+    assert limiter.check("198.51.100.77", limit=1, window_seconds=60).allowed is True
+
+
+def test_middleware_passes_the_clock_to_its_limiters(rate_limit_table: Any, test_client: Any) -> None:
+    """A `clock` given to the middleware decides which window each request is counted in."""
+    assert rate_limit_table is not None
+    instants = iter([1_019.0, 1_019.5, 1_021.0])
+    classes = [LimitClass(name="default", limit=1, window_seconds=60)]
+    client = test_client(_middleware_app(classes, clock=lambda: next(instants)), source_ip="198.51.100.78")
+
+    assert client.post("/api/auth/login").status_code == 200
+    assert client.post("/api/auth/login").status_code == 429
+    assert client.post("/api/auth/login").status_code == 200, "the third request falls in the next window"
 
 
 def test_middleware_needs_at_least_one_class() -> None:

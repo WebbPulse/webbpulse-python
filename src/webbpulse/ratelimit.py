@@ -297,6 +297,7 @@ class RateLimiter(Repository):
         count_attribute: str = "count",
         metrics_namespace: str = RATE_LIMIT_METRICS_NAMESPACE,
         metrics_enabled: bool | None = None,
+        clock: Callable[[], float] = time.time,
         **kwargs: Any,
     ) -> None:
         """Build a limiter whose `namespace` separates limits sharing the table.
@@ -305,8 +306,11 @@ class RateLimiter(Repository):
         `count_attribute` names the counter attribute, for a table already holding rows
         written under another name. `metrics_namespace` is where the fail-open metric goes,
         and `metrics_enabled=None` gates it on `metrics_enabled_from_env()` at emit time.
+        `clock` supplies the current epoch time when a call passes no `now`, so a test can
+        pin every request to one window.
         """
         super().__init__(**kwargs)
+        self.clock = clock
         self.namespace = namespace
         self.anchor: Anchor = anchor
         self.count_attribute = count_attribute
@@ -388,7 +392,7 @@ class RateLimiter(Repository):
         hold the counter at exactly the limit. Any boto3 failure fails open with
         `failed_open` set on the decision.
         """
-        current = time.time() if now is None else now
+        current = self.clock() if now is None else now
         if self.anchor == "first_request":
             return self._check_first_request(identity, limit=limit, window_seconds=window_seconds, now=current)
         return self._check_clock(identity, limit=limit, window_seconds=window_seconds, now=current)
@@ -500,7 +504,7 @@ class RateLimiter(Repository):
 
         if self.anchor == "clock":
             assert window_seconds is not None
-            current = time.time() if now is None else now
+            current = self.clock() if now is None else now
             window_start = int(math.floor(current / window_seconds) * window_seconds)
             key = {"pk": self._key(identity, window_start)}
         else:
@@ -698,9 +702,8 @@ class TieredRateLimiter(RateLimiter):
         `clock` supplies the current epoch time when a call passes no `now`.
         """
         kwargs.pop("anchor", None)
-        super().__init__(namespace=namespace, **kwargs)
+        super().__init__(namespace=namespace, clock=clock, **kwargs)
         self.tiers = tiers
-        self.clock = clock
         self.cache_size = cache_size
         self._cache: OrderedDict[tuple[str, str], _LeaseState] = OrderedDict()
         self._lock = threading.Lock()
