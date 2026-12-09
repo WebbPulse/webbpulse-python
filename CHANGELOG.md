@@ -5,6 +5,66 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.123.0
+
+### Added
+
+- `webbpulse.tenancy`: the shared org tenancy model (PLAT-242), installed with the new `tenancy` extra.
+  - `core`: `Org`, `Membership`, `OrgContext`, the role matrix with `require_permission` and `assert_not_last_owner`, ULID org ids, slug validation, `partition_key`, `KeyMode` and `KEY_MODES`, and the `OrgScopedTable` and `OrgDirectory` Protocols. It is vendorable, importing only the standard library and pydantic. `Org` carries `key_mode: KeyMode = "pooled"` and `kek_version: int | None`.
+  - `store`: the org-keyed `OrgScopedRepository`, `DynamoOrgDirectory` and `DynamoWebhookEventStore`, with `org_scoped_table_spec` and `directory_table_spec` built on `TableSpec`. `org_scoped_table_spec` declares `KEYS_ONLY` indexes by default, `include={"gsi1": (...)}` makes an index `INCLUDE`, and `OrgScopedRepository.from_spec` refuses any `ALL` projection. `DynamoOrgDirectory` adds `set_kek_version`, `set_metered`, `metered_org_ids`, `put_usage_report` and `get_usage_report`, with `USAGE_REPORT_TTL_SECONDS` (400 days).
+  - `fastapi`: `org_context_dependency`, `require_org_permission` and `scoped_session_dependency`.
+- `webbpulse.tenancy.sealed`, a vendorable org-bound envelope encryption core (PLAT-309): the `KeyProvider` protocol and `DataKey`; `Envelope` with `to_attribute`/`from_attribute` for a compact versioned v1 string that fits one DynamoDB attribute; `seal` and `open_` (AES-256-GCM, bound to an encryption context that always carries `org_id`); `encryption_context`, `tenant_key_alias`, `EnvelopeOpenFailed`, `InvalidEnvelope` and `LocalKeyProvider`. It imports only the standard library and `cryptography`.
+- `webbpulse.tenancy.kms.SharedKmsKeyProvider`, which wraps data keys with the product's shared KMS key, `alias/<product>-<env>/tenant` by default (PLAT-309). It calls only `GenerateDataKey` and `Decrypt` with the encryption context `{org_id, product, purpose}` and imports boto3 lazily.
+- `BaseServiceSettings` now owns the settings plumbing STUP, CAR, PORT and TF each copied (PLAT-174).
+  `environment_aliases` (default `DEFAULT_ENVIRONMENT_ALIASES`: `dev`/`development`/`local` to
+  `local`, `testing` to `test`, `stage` to `staging`, `prod` to `production`, matched case
+  insensitively) is applied to every source before `environment` validates; `unknown_environment`
+  (default `None`, which rejects) names where an unrecognised spelling lands instead.
+  `legacy_field_map` mirrors a subclass's own field names onto the base fields in one
+  `mode="before"` validator, so mirrored values go through the base fields' validation; a supplied
+  legacy field wins, and an unsupplied one feeds its default only when the base field was not
+  supplied either. `localhost_origins` are added to `cors_allow_origins` only when the environment
+  was explicitly a local spelling. `cors_allow_origins` accepts CSV or a JSON list from any source,
+  not only the environment. `aws_region` reads `AWS_REGION`, then `AWS_DEFAULT_REGION`, with blank
+  or `auto` as `None`. `is_deployed` is true in staging and production, next to `is_production`
+  (production only). `base_urls(host, *, frontend_prefix="", local_frontend=..., local_api=...)`
+  returns a `BaseUrls(frontend, api)` named tuple keyed by environment.
+  `resolve_secret(name)` reads the environment first, then the `APP_SECRETS_ARN` JSON through
+  `webbpulse.security.app_secrets`, returning `None` when neither has a non-empty value.
+  `require_secrets(*names)` raises one `MissingSecretsError` listing every missing name, and a
+  `ValueError` for a name outside `secret_names` when a class declares them.
+  `oauth_client_secrets(keys=DEFAULT_OAUTH_CLIENT_SECRET_KEYS)` replaces the products'
+  `build_oauth_client_secrets`.
+- Reply-to, a recipient gate, a sender builder and a never-raise `deliver` in `webbpulse.identity.email` (PLAT-188).
+  `EmailMessage.reply_to` is a tuple of addresses sent as SES `ReplyToAddresses` when non-empty,
+  refused at construction when it is a bare string, blank or carries CR or LF, and passed through
+  by `render_branded(reply_to=...)`. `RecipientGate(sender, verified)` drops any recipient outside
+  the allow-list `verified()` returns (case-insensitive, read per send, empty means unrestricted),
+  returning an empty id or raising `RecipientNotAllowed` with `raise_on_block`, and never masks the
+  wrapped sender's own refusals. `deliver(sender, message, *, event)` answers whether the provider
+  accepted the message, never raises, and logs the event, `purpose`, a reason and the SES error
+  code but never the address. `build_email_sender(settings, *, client, cap, verified_recipients,
+  region_name)` composes SES, `CappedEmailSender` and `RecipientGate`, gate outermost, and returns
+  `None` without an `email_from`. `EmailSenderSettings` is the settings protocol it and
+  `SesV2EmailSender.from_settings` read.
+- `DynamoUsersHooks.allow_unverified`: set it `True` on a subclass to let an account with an unconfirmed address sign in. The disabled refusal still applies. Defaults to `False`, which keeps the current verified-only policy. (PLAT-184)
+- `DynamoUsersRepository.sparse_attributes`: attributes a subclass names here are left off the stored item while they are `None` or empty, and `update` removes them instead of storing a null. Defaults to empty, which writes every field as before. (PLAT-184)
+- `webbpulse.email_unsubscribe`: `mint_unsubscribe_token`, `read_unsubscribe_token` and `UnsubscribeGrant` for signed one-click unsubscribe links bound to the `webbpulse:unsubscribe` audience, raising `UnsubscribeTokenExpired` or `UnsubscribeTokenInvalid`, which subclass `security.ExpiredToken` and `security.InvalidToken`. Also adds `list_unsubscribe_headers` for the RFC 8058 `List-Unsubscribe` and `List-Unsubscribe-Post` headers. (PLAT-208)
+- `RateLimiter` accepts a `clock` callable used when `check` or `clear` is given no `now`, and `rate_limit_middleware(..., clock=...)` passes it on to the limiters it builds (PLAT-303).
+
+### Changed
+
+- `BaseServiceSettings.environment` accepts the default alias spellings (`prod`, `dev`, `stage`,
+  any case) where it used to reject them.
+- `SesV2EmailSender` raises `EmailSendFailed` with the SES error code in its message instead of the
+  `ClientError` text, which quotes the recipient address (PLAT-188). The `ClientError` is still the
+  `__cause__`.
+- CI fails on any unpinned dependency, action or image (PLAT-283).
+
+### Breaking
+
+- `webbpulse.tenancy` changed shape on main before this first release (PLAT-242): `Org.kms_key_arn` is removed in favour of `key_mode` and `kek_version`; `org_scoped_table_spec` declares `KEYS_ONLY` indexes unless `include=` names attributes, and `OrgScopedRepository.from_spec` refuses `ALL`; the `OrgDirectory` Protocol adds `set_kek_version(org_id, version) -> Org`.
+
 ## 0.122.0
 
 ### Added
