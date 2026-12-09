@@ -40,7 +40,8 @@ The base install carries only `pydantic` and `pydantic-settings`. Everything els
 | `otel` | the OpenTelemetry SDK, the OTLP HTTP exporter, the FastAPI and botocore instrumentations | `webbpulse.otel` |
 | `aws-otel` | the AWS OpenTelemetry distro | the SigV4 signed X-Ray exporter |
 | `security` | `PyJWT`, `bcrypt` | `webbpulse.security` |
-| `identity` | `PyJWT[crypto]`, `fastapi` | `webbpulse.identity` |
+| `identity` | `PyJWT[crypto]`, `fastapi` | `webbpulse.tenancy` | The org model shared by every product: `Org`, `Membership`, `OrgContext`, the role matrix and `require_permission`, `partition_key` and the org-keyed `OrgScopedRepository`, `DynamoOrgDirectory` and `DynamoWebhookEventStore` with their `TableSpec` builders, and the FastAPI `org_context_dependency`, `require_org_permission` and `scoped_session_dependency`. `tenancy/core.py` imports only the standard library and pydantic so it can be vendored | PLAT-242 |
+| `webbpulse.identity` |
 | `oauth` | `httpx` | OAuth sign-in, on top of `identity` |
 | `safe-http` | `httpx`, `fastapi`, `starlette` | `webbpulse.http.safe_client`, the SSRF-safe client for user-supplied URLs |
 | `sso` | `httpx`, `dnspython`, `PyJWT[crypto]` | Per-tenant OIDC single sign-on and DNS domain verification, on top of `identity` |
@@ -48,6 +49,7 @@ The base install carries only `pydantic` and `pydantic-settings`. Everything els
 | `device-login` | `httpx`, `keyring` | `webbpulse.device_login`, a CLI signing in through the identity device grant |
 | `github` | `httpx`, `PyJWT[crypto]` | `webbpulse.integrations.github` |
 | `stripe` | `stripe` | `webbpulse.integrations.stripe` |
+| `tenancy` | `boto3`, `botocore`, `fastapi`, `starlette`, `PyJWT[crypto]` | `webbpulse.tenancy.store` and `webbpulse.tenancy.fastapi`; `webbpulse.tenancy.core` needs only the base install |
 | `passkeys` | `webauthn` | `webbpulse.identity.passkeys`, only when `passkeys_enabled` |
 | `testing` | `moto`, `pytest`, `httpx2` | `webbpulse.testing` |
 

@@ -1,0 +1,299 @@
+"""FastAPI dependencies that resolve the request's org, guard its permissions and scope AWS access.
+
+`org_context_dependency` turns the `{org_id}` path parameter and the caller's verified claims
+into an `OrgContext`, answering 404 for an org the caller cannot see so that existence never
+leaks. `require_org_permission` guards a route on the shared role matrix, and
+`scoped_session_dependency` returns a boto3 session whose role carries the session tag `org_id`,
+so IAM fences the request to the org's keys, prefix and KMS context as well.
+
+The existing `tenant_id` names (`webbpulse.identity.scopes.require_tenant`, the API-key claim and
+the `webbpulse.audit` hash key) are unchanged and carry the `org_id` value; an API key bound to
+another org is refused here with the same 404.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Final, Protocol
+
+from fastapi import Depends, HTTPException, Request
+
+from webbpulse.identity.claims import AuthorizerClaims
+from webbpulse.identity.scopes import UNAUTHENTICATED_ERROR_CODE, claims_or_api_key, tenant_matches
+from webbpulse.messages import STATUS_MESSAGES, forbidden, not_found
+from webbpulse.tenancy.core import (
+    InvalidOrgId,
+    OrgContext,
+    OrgDirectory,
+    OrgPermission,
+    parse_org_id,
+)
+
+if TYPE_CHECKING:  # pragma: no cover
+    import boto3
+
+__all__ = [
+    "FORBIDDEN_ERROR_CODE",
+    "NOT_FOUND_ERROR_CODE",
+    "ORG_CONTEXT_STATE",
+    "ORG_SUSPENDED_ERROR_CODE",
+    "SAFE_METHODS",
+    "AssumeRoleClient",
+    "org_context_dependency",
+    "require_org_permission",
+    "scoped_session_dependency",
+]
+
+SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+"""Methods a suspended org still answers. Every other method is a write."""
+
+ORG_SUSPENDED_ERROR_CODE: Final = "org_suspended"
+"""The `error_code` of a write refused because the org is suspended."""
+
+FORBIDDEN_ERROR_CODE: Final = "FORBIDDEN"
+"""The `error_code` of a request refused because the caller's role lacks a permission."""
+
+NOT_FOUND_ERROR_CODE: Final = "NOT_FOUND"
+"""The `error_code` of an org the caller cannot see, whether or not it exists."""
+
+ORG_CONTEXT_STATE: Final = "webbpulse_org_context"
+"""The `request.state` attribute `org_context_dependency` stores the resolved context under."""
+
+_HIDDEN_STATUSES: Final = frozenset({"deleting", "deleted"})
+
+_ORG_ID_TAG: Final = "org_id"
+
+
+class AssumeRoleClient(Protocol):
+    """The STS call `scoped_session_dependency` makes. boto3's STS client satisfies it."""
+
+    def assume_role(self, **kwargs: Any) -> Mapping[str, Any]:
+        """Assume a role and return its temporary credentials."""
+        ...
+
+
+def _not_found() -> HTTPException:
+    """The 404 every invisible org gets."""
+    return HTTPException(
+        status_code=404,
+        detail={"message": not_found("org"), "error_code": NOT_FOUND_ERROR_CODE},
+    )
+
+
+def _unauthenticated() -> HTTPException:
+    """The 401 for claims carrying no subject."""
+    return HTTPException(
+        status_code=401,
+        detail={"message": STATUS_MESSAGES[401], "error_code": UNAUTHENTICATED_ERROR_CODE},
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def org_context_dependency(
+    directory: OrgDirectory,
+    *,
+    path_param: str = "org_id",
+    claims_dependency: Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]] | None = None,
+) -> Callable[..., Awaitable[OrgContext]]:
+    """Build the dependency resolving the request's `OrgContext`.
+
+    Refusals, in order:
+
+    - Claims without a `sub`: 401.
+    - A malformed org id, an API key bound to another org, an unknown org, an org that is
+      `deleting` or `deleted`, or a caller who is not a member: 404, all with one body, so a
+      caller cannot learn which orgs exist.
+    - A write (any method outside `SAFE_METHODS`) to a `suspended` org: 403 `org_suspended`.
+
+    The resolved context is also stored on `request.state` under `ORG_CONTEXT_STATE`.
+
+    Args:
+        directory: The org directory.
+        path_param: The path parameter naming the org.
+        claims_dependency: The dependency producing the verified claims, defaulting to
+            `claims_or_api_key()` with no key store.
+
+    Returns:
+        An `async def` dependency suitable for `Depends`.
+    """
+    resolver: Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]] = (
+        claims_dependency if claims_dependency is not None else claims_or_api_key()
+    )
+
+    async def dependency(request: Request, claims: AuthorizerClaims = Depends(resolver)) -> OrgContext:
+        """Resolve the org and the caller's membership, or refuse."""
+        user_id = str(claims.get("sub", "") or "")
+        if not user_id:
+            raise _unauthenticated()
+        try:
+            org_id = parse_org_id(str(request.path_params.get(path_param, "")))
+        except InvalidOrgId as exc:
+            raise _not_found() from exc
+        if not tenant_matches(claims, org_id):
+            raise _not_found()
+        org = await directory.get_org(org_id)
+        if org is None or org.status in _HIDDEN_STATUSES:
+            raise _not_found()
+        membership = await directory.get_membership(org_id, user_id)
+        if membership is None:
+            raise _not_found()
+        if org.status == "suspended" and request.method.upper() not in SAFE_METHODS:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": forbidden("change", "a suspended org"), "error_code": ORG_SUSPENDED_ERROR_CODE},
+            )
+        ctx = OrgContext(org=org, user_id=user_id, role=membership.role)
+        setattr(request.state, ORG_CONTEXT_STATE, ctx)
+        return ctx
+
+    dependency.__name__ = "org_context"
+    return dependency
+
+
+def _context_source(
+    context_dependency: Callable[..., Awaitable[OrgContext]] | None,
+) -> Callable[..., Awaitable[OrgContext]]:
+    """A dependency yielding the request's `OrgContext`, from `context_dependency` or `request.state`."""
+    if context_dependency is not None:
+        resolved = context_dependency
+
+        async def from_dependency(ctx: OrgContext = Depends(resolved)) -> OrgContext:
+            """Return the context the given dependency resolved."""
+            return ctx
+
+        return from_dependency
+
+    async def from_state(request: Request) -> OrgContext:
+        """Return the context an earlier `org_context_dependency` stored on the request."""
+        ctx = getattr(request.state, ORG_CONTEXT_STATE, None)
+        if not isinstance(ctx, OrgContext):
+            raise RuntimeError(
+                "No OrgContext on this request: declare org_context_dependency before this "
+                "dependency, or pass it as context_dependency."
+            )
+        return ctx
+
+    return from_state
+
+
+def require_org_permission(
+    *permissions: OrgPermission,
+    context_dependency: Callable[..., Awaitable[OrgContext]] | None = None,
+) -> Callable[..., Awaitable[OrgContext]]:
+    """Build a dependency refusing a caller whose role lacks any of `permissions`, with a 403.
+
+    Args:
+        permissions: Every permission the route needs.
+        context_dependency: The dependency `org_context_dependency` built. Without it the
+            context is read from `request.state`, so `org_context_dependency` must run first,
+            as a router dependency or an earlier parameter; if it has not, the request fails
+            closed with a 500.
+
+    Returns:
+        An `async def` dependency returning the `OrgContext` it checked.
+    """
+    source = _context_source(context_dependency)
+
+    async def dependency(ctx: OrgContext = Depends(source)) -> OrgContext:
+        """Return the context when its role grants every permission, or raise a 403."""
+        if not all(ctx.can(permission) for permission in permissions):
+            raise HTTPException(
+                status_code=403,
+                detail={"message": forbidden(), "error_code": FORBIDDEN_ERROR_CODE},
+            )
+        return ctx
+
+    dependency.__name__ = "require_org_permission"
+    return dependency
+
+
+def scoped_session_dependency(
+    role_arn: str,
+    *,
+    context_dependency: Callable[..., Awaitable[OrgContext]] | None = None,
+    sts_client: AssumeRoleClient | None = None,
+    region_name: str | None = None,
+    duration_seconds: int = 3600,
+    refresh_margin_seconds: int = 300,
+    max_cached_orgs: int = 256,
+) -> Callable[..., Awaitable[boto3.Session]]:
+    """Build a dependency returning a boto3 session for the tenant-access role, tagged `org_id`.
+
+    The role's policy conditions on `${aws:PrincipalTag/org_id}`, so the session can reach only
+    the org's leading keys, S3 prefix and KMS encryption context. Credentials are cached per org
+    for the life of a warm Lambda and refreshed `refresh_margin_seconds` before they expire; the
+    cache holds at most `max_cached_orgs` orgs, least recently used first out.
+
+    Args:
+        role_arn: The tenant-access role to assume.
+        context_dependency: The dependency `org_context_dependency` built, or `None` to read the
+            context from `request.state`.
+        sts_client: The STS client, created on first use when `None`.
+        region_name: The region for the STS client and the returned sessions.
+        duration_seconds: How long each set of credentials lasts.
+        refresh_margin_seconds: How long before expiry cached credentials are replaced.
+        max_cached_orgs: The most orgs whose credentials are cached at once.
+
+    Returns:
+        An `async def` dependency returning a `boto3.Session`.
+
+    Raises:
+        ValueError: When `refresh_margin_seconds` is not less than `duration_seconds`, or
+            `max_cached_orgs` is not positive.
+    """
+    if not 0 <= refresh_margin_seconds < duration_seconds:
+        raise ValueError("refresh_margin_seconds must be non-negative and less than duration_seconds.")
+    if max_cached_orgs < 1:
+        raise ValueError("max_cached_orgs must be positive.")
+    source = _context_source(context_dependency)
+    cache: OrderedDict[str, tuple[Mapping[str, Any], datetime]] = OrderedDict()
+    margin = timedelta(seconds=refresh_margin_seconds)
+    clients: list[AssumeRoleClient] = [sts_client] if sts_client is not None else []
+
+    def client() -> AssumeRoleClient:
+        """The STS client, created once."""
+        if not clients:
+            import boto3
+
+            clients.append(boto3.client("sts", region_name=region_name))
+        return clients[0]
+
+    def assume(org_id: str) -> tuple[Mapping[str, Any], datetime]:
+        """Assume the role for one org and return its credentials and their expiry."""
+        response = client().assume_role(
+            RoleArn=role_arn,
+            RoleSessionName=f"org-{org_id}",
+            DurationSeconds=duration_seconds,
+            Tags=[{"Key": _ORG_ID_TAG, "Value": org_id}],
+        )
+        credentials: Mapping[str, Any] = response["Credentials"]
+        expiration = credentials["Expiration"]
+        if not isinstance(expiration, datetime):
+            expiration = datetime.fromisoformat(str(expiration))
+        return credentials, expiration
+
+    async def dependency(ctx: OrgContext = Depends(source)) -> boto3.Session:
+        """Return a session scoped to the request's org, assuming the role only when needed."""
+        import boto3
+
+        org_id = ctx.org_id
+        cached = cache.get(org_id)
+        if cached is None or cached[1] - margin <= datetime.now(UTC):
+            cached = await asyncio.to_thread(assume, org_id)
+            cache[org_id] = cached
+            while len(cache) > max_cached_orgs:
+                cache.popitem(last=False)
+        cache.move_to_end(org_id)
+        credentials = cached[0]
+        return boto3.Session(
+            aws_access_key_id=str(credentials["AccessKeyId"]),
+            aws_secret_access_key=str(credentials["SecretAccessKey"]),
+            aws_session_token=str(credentials["SessionToken"]),
+            region_name=region_name,
+        )
+
+    dependency.__name__ = "scoped_session"
+    return dependency
