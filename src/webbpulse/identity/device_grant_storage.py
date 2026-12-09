@@ -22,7 +22,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, TableAttribute, TableIndex, TableSpec, is_expired
+from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec
+from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, is_expired
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -746,18 +747,18 @@ def _failure_key(user_id: str, *, now: int, window: int) -> str:
 DEVICE_GRANT_TABLES: Final[tuple[TableSpec, ...]] = (
     TableSpec(
         logical_name=DEVICE_CODES_TABLE,
-        attributes=(TableAttribute("device_code_hash", "S"), TableAttribute("user_code_hash", "S")),
-        hash_key="device_code_hash",
-        global_secondary_indexes=(
-            TableIndex(name=DEVICE_CODE_USER_CODE_INDEX, hash_key="user_code_hash", projection_type="KEYS_ONLY"),
+        partition_key=KeyAttribute("device_code_hash"),
+        gsis=(
+            IndexSpec(
+                name=DEVICE_CODE_USER_CODE_INDEX, hash_key=KeyAttribute("user_code_hash"), projection="KEYS_ONLY"
+            ),
         ),
         ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
     ),
     TableSpec(
         logical_name=DEVICE_GRANTS_TABLE,
-        attributes=(TableAttribute("grant_id", "S"), TableAttribute("user_id", "S")),
-        hash_key="grant_id",
-        global_secondary_indexes=(TableIndex(name=DEVICE_GRANT_USER_INDEX, hash_key="user_id"),),
+        partition_key=KeyAttribute("grant_id"),
+        gsis=(IndexSpec(name=DEVICE_GRANT_USER_INDEX, hash_key=KeyAttribute("user_id")),),
         ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
     ),
 )

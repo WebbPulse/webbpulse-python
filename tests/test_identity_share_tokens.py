@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from webbpulse.dynamodb import KeyAttribute
 from webbpulse.identity.api_keys import (
     ACTOR_CLAIM,
     API_KEY_TABLE,
@@ -180,10 +181,14 @@ def test_an_unbound_credential_matches_every_tenant() -> None:
 
 def test_the_api_key_table_declares_the_tenant_index() -> None:
     """The GSI the platform identity module must provision, named and keyed exactly."""
-    index = {gsi.name: gsi for gsi in API_KEY_TABLE.global_secondary_indexes}[API_KEY_TENANT_INDEX]
+    index = {gsi.name: gsi for gsi in API_KEY_TABLE.gsis}[API_KEY_TENANT_INDEX]
 
-    assert (index.hash_key, index.range_key, index.projection_type) == ("tenant_id", "created_at", "ALL")
-    assert ("tenant_id", "S") in {(attribute.name, attribute.type) for attribute in API_KEY_TABLE.attributes}
+    assert (index.hash_key, index.range_key, index.projection) == (
+        KeyAttribute("tenant_id"),
+        KeyAttribute("created_at"),
+        "ALL",
+    )
+    assert {"AttributeName": "tenant_id", "AttributeType": "S"} in API_KEY_TABLE.attribute_definitions()
 
 
 def test_a_minted_share_token_carries_the_prefix_and_fresh_entropy() -> None:
@@ -313,10 +318,10 @@ def test_a_key_and_a_jwt_carry_no_capability(keys: FakeApiKeyStore) -> None:
 
 def test_the_share_token_table_declares_its_index_and_ttl() -> None:
     """The second GSI the platform identity module must provision, and the TTL attribute."""
-    index = {gsi.name: gsi for gsi in SHARE_TOKEN_TABLE.global_secondary_indexes}[SHARE_TOKEN_TENANT_INDEX]
+    index = {gsi.name: gsi for gsi in SHARE_TOKEN_TABLE.gsis}[SHARE_TOKEN_TENANT_INDEX]
 
-    assert SHARE_TOKEN_TABLE.hash_key == "token_hash"
-    assert (index.hash_key, index.range_key) == ("tenant_id", "created_at")
+    assert SHARE_TOKEN_TABLE.partition_key == KeyAttribute("token_hash")
+    assert (index.hash_key, index.range_key) == (KeyAttribute("tenant_id"), KeyAttribute("created_at"))
     assert SHARE_TOKEN_TABLE.ttl_attribute == "expires_at"
 
 
@@ -594,8 +599,8 @@ def test_the_share_token_table_carries_the_contracted_target_index() -> None:
     """The index name and keys are a contract with the platform identity module."""
     assert SHARE_TOKEN_TARGET_INDEX == "tenant_id-target_key-index"
 
-    index = next(one for one in SHARE_TOKEN_TABLE.global_secondary_indexes if one.name == SHARE_TOKEN_TARGET_INDEX)
+    index = next(one for one in SHARE_TOKEN_TABLE.gsis if one.name == SHARE_TOKEN_TARGET_INDEX)
 
-    assert index.hash_key == "tenant_id"
-    assert index.range_key == "target_key"
-    assert any(attribute.name == "target_key" for attribute in SHARE_TOKEN_TABLE.attributes)
+    assert index.hash_key == KeyAttribute("tenant_id")
+    assert index.range_key == KeyAttribute("target_key")
+    assert any(attribute["AttributeName"] == "target_key" for attribute in SHARE_TOKEN_TABLE.attribute_definitions())

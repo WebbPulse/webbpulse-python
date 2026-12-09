@@ -13,8 +13,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
-from webbpulse.dynamodb import now_iso
-from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, TableAttribute, TableIndex, TableSpec, is_expired
+from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec, now_iso
+from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, is_expired
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -545,22 +545,17 @@ def _consent_from_item(item: Mapping[str, Any]) -> ConsentRecord:
 
 OAUTH_SERVER_TABLES: Final[tuple[TableSpec, ...]] = (
     TableSpec(
-        logical_name=OAUTH_CLIENTS_TABLE,
-        attributes=(TableAttribute("client_id", "S"),),
-        hash_key="client_id",
-        ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
+        logical_name=OAUTH_CLIENTS_TABLE, partition_key=KeyAttribute("client_id"), ttl_attribute=IDENTITY_TTL_ATTRIBUTE
     ),
     TableSpec(
         logical_name=AUTHORIZATION_CODES_TABLE,
-        attributes=(TableAttribute("code_hash", "S"),),
-        hash_key="code_hash",
+        partition_key=KeyAttribute("code_hash"),
         ttl_attribute=IDENTITY_TTL_ATTRIBUTE,
     ),
     TableSpec(
         logical_name=OAUTH_CONSENTS_TABLE,
-        attributes=(TableAttribute("consent_id", "S"), TableAttribute("user_id", "S")),
-        hash_key="consent_id",
-        global_secondary_indexes=(TableIndex(name=CONSENT_USER_INDEX, hash_key="user_id"),),
+        partition_key=KeyAttribute("consent_id"),
+        gsis=(IndexSpec(name=CONSENT_USER_INDEX, hash_key=KeyAttribute("user_id")),),
     ),
 )
 """The three tables the authorization server adds, in `TableSpec` form.
