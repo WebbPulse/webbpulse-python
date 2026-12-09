@@ -270,6 +270,35 @@ def test_a_key_with_the_scope_reaches_the_route() -> None:
     assert response.json() == {"sub": "u1", "scopes": ["issues:write"]}
 
 
+def _gateway_headers(claims: dict[str, Any]) -> dict[str, str]:
+    """The request-context header a JWT authorizer produces for exactly `claims`."""
+    import json
+
+    return {"x-amzn-request-context": json.dumps({"authorizer": {"jwt": {"claims": claims}}})}
+
+
+def test_gateway_claims_with_a_live_exp_reach_the_route() -> None:
+    """Unexpired authorizer claims carrying the scope satisfy the guard."""
+    claims = {"sub": "u1", "scope": "issues:write", "exp": 4_102_444_800}
+
+    response = _app(store=FakeApiKeyStore()).get("/issues", headers=_gateway_headers(claims))
+
+    assert response.status_code == 200
+    assert response.json()["sub"] == "u1"
+
+
+@pytest.mark.parametrize("exp", [1_600_000_000, None, "later"])
+def test_gateway_claims_without_a_live_exp_are_refused(exp: Any) -> None:
+    """A cached authorizer result past its token's `exp`, or with none, answers 401."""
+    claims: dict[str, Any] = {"sub": "u1", "scope": "issues:write"}
+    if exp is not None:
+        claims["exp"] = exp
+
+    response = _app(store=FakeApiKeyStore()).get("/issues", headers=_gateway_headers(claims))
+
+    assert response.status_code == 401
+
+
 def test_a_key_without_the_scope_is_refused_with_the_envelope() -> None:
     """A 403 carrying the package's message and the narrower `INSUFFICIENT_SCOPE` code."""
     store = FakeApiKeyStore()

@@ -480,7 +480,9 @@ class TestCallerIsAdmin:
 
         headers: dict[str, str] = {}
         if claims is not None:
-            headers[REQUEST_CONTEXT_HEADER] = json.dumps({"authorizer": {"jwt": {"claims": claims}}})
+            headers[REQUEST_CONTEXT_HEADER] = json.dumps(
+                {"authorizer": {"jwt": {"claims": {"exp": 4102444800, **claims}}}}
+            )
 
         class FakeRequest:
             """The smallest request shape `identity_claims` reads."""
@@ -508,6 +510,12 @@ class TestCallerIsAdmin:
         from webbpulse.identity.ephemeral_routes import caller_is_admin
 
         assert caller_is_admin(self.request_with(None)) is False
+
+    def test_an_expired_admin_token_is_refused(self) -> None:
+        """A cached authorizer result that outlived the admin's token grants nothing."""
+        from webbpulse.identity.ephemeral_routes import caller_is_admin
+
+        assert caller_is_admin(self.request_with({"sub": "s", "roles": ["admin"], "exp": 1_600_000_000})) is False
 
     def test_a_bare_admin_string_passes(self) -> None:
         """Some gateways flatten a single-element array claim to a string."""
@@ -565,7 +573,7 @@ class TestEphemeralRoutesOverHttp:
 
         if claims is None:
             return {}
-        return {REQUEST_CONTEXT_HEADER: json.dumps({"authorizer": {"jwt": {"claims": claims}}})}
+        return {REQUEST_CONTEXT_HEADER: json.dumps({"authorizer": {"jwt": {"claims": {"exp": 4102444800, **claims}}}})}
 
     ADMIN: Mapping[str, Any] = {"sub": "admin-0001", "roles": ["admin", "user"]}
 

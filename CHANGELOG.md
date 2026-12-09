@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.117.0
+
+### Security
+
+- `identity_claims` now refuses authorizer-context claims whose `exp` is at or before now,
+  and fails closed when `exp` is missing or not numeric (PLAT-140). A cached Lambda
+  authorizer result can outlive its token, so every reader built on it, `identity_subject`,
+  `subject_dependency`, `require_scopes`, the ephemeral and device grant routes and the
+  `principal_identity` rate limit key, now treats such claims as absent. The refusal logs
+  `identity.claims_expired`. The new `claims_unexpired(claims, *, now=None)` is the check.
+
 ## 0.116.0
 
 ### Added
