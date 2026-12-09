@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
+    SECOND_FACTOR_METHODS,
     STEP_UP_REQUIRED_ERROR_CODE,
     STEP_UP_REQUIRED_MESSAGE,
     require_recent_auth,
@@ -35,6 +36,8 @@ def header_claims(request: Request) -> AuthorizerClaims:
     claims: dict[str, Any] = {"sub": "user-1", "scope": request.headers.get("x-scope", "")}
     if "x-auth-time" in request.headers:
         claims["auth_time"] = request.headers["x-auth-time"]
+    if "x-amr" in request.headers:
+        claims["amr"] = request.headers["x-amr"]
     return AuthorizerClaims(claims)
 
 
@@ -115,6 +118,38 @@ def test_an_api_key_passes_the_gate() -> None:
     store = FakeApiKeyStore()
     minted = mint(user_id="user-1", tenant_id="t1", scopes=["issues:write"], store=store)
     guard = require_recent_auth(MAX_AGE, claims_dependency=claims_or_api_key(store=store), clock=lambda: NOW)
+
+    response = app_with(guard).post("/danger", headers={"Authorization": f"Bearer {minted.plaintext}"})
+
+    assert response.status_code == 200
+
+
+def test_the_default_gate_ignores_amr() -> None:
+    """Without `methods`, a fresh password-only login passes, as it always has."""
+    response = app_with(gate()).post("/danger", headers={"x-auth-time": str(NOW), "x-amr": "[pwd]"})
+
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(("amr", "status"), [("[pwd,otp,mfa]", 200), ("[swk]", 200), ("[pwd,mfa]", 401), (None, 401)])
+def test_a_gate_with_methods_demands_one_of_them(amr: str | None, status: int) -> None:
+    """With `SECOND_FACTOR_METHODS`, a fresh login without a second factor is asked to step up."""
+    headers = {"x-auth-time": str(NOW)} | ({"x-amr": amr} if amr is not None else {})
+    response = app_with(gate(methods=SECOND_FACTOR_METHODS)).post("/danger", headers=headers)
+
+    assert response.status_code == status
+    if status == 401:
+        assert response.json()["error_code"] == STEP_UP_REQUIRED_ERROR_CODE
+        assert response.headers["www-authenticate"] == CHALLENGE
+
+
+def test_a_gate_with_methods_still_passes_an_api_key() -> None:
+    """A key has no `amr` to inspect and keeps passing, whatever `methods` says."""
+    store = FakeApiKeyStore()
+    minted = mint(user_id="user-1", tenant_id="t1", scopes=["issues:write"], store=store)
+    guard = require_recent_auth(
+        MAX_AGE, claims_dependency=claims_or_api_key(store=store), clock=lambda: NOW, methods=SECOND_FACTOR_METHODS
+    )
 
     response = app_with(guard).post("/danger", headers={"Authorization": f"Bearer {minted.plaintext}"})
 

@@ -1206,18 +1206,16 @@ def _mount_flows(
         max_age = int(settings.email_change_max_age.total_seconds())
         if max_age <= 0:
             return None
-        import time
-
         from webbpulse.http import error_body
+        from webbpulse.identity import recent_auth
         from webbpulse.identity.scopes import (
             STEP_UP_REQUIRED_ERROR_CODE,
             STEP_UP_REQUIRED_MESSAGE,
-            _auth_time,
             step_up_challenge,
         )
 
-        auth_time = _auth_time(_claims_from_request(request, tokens))
-        if auth_time is not None and time.time() - auth_time <= max_age:
+        claims = _claims_from_request(request, tokens)
+        if recent_auth.is_recently_authenticated((), recent_auth.auth_time_of(claims), max_age=max_age, methods=None):
             return None
         return JSONResponse(
             error_body(

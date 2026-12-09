@@ -30,6 +30,7 @@ from webbpulse.identity.api_keys import (
     verify,
 )
 from webbpulse.identity.claims import AuthorizerClaims, ClaimsUnavailable, identity_claims
+from webbpulse.identity.recent_auth import amr_of, auth_time_of, is_recently_authenticated
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
@@ -394,29 +395,20 @@ def step_up_challenge(max_age: int) -> str:
     )
 
 
-def _auth_time(claims: Mapping[str, Any]) -> int | None:
-    """The `auth_time` claim as epoch seconds, or `None` when absent or unreadable."""
-    value = claims.get("auth_time")
-    if isinstance(value, bool) or value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def require_recent_auth(
     max_age_seconds: int,
     *,
     claims_dependency: Any | None = None,
     clock: Callable[[], float] = time.time,
+    methods: frozenset[str] | None = None,
 ) -> Any:
     """Build a dependency refusing a person whose login is older than `max_age_seconds`.
 
-    Reads `auth_time` from the verified claims. A token without one, or with one more than
-    `max_age_seconds` old, is a 401 with `error_code` `STEP_UP_REQUIRED`, a `max_age` field
-    and the RFC 9470 `WWW-Authenticate` challenge, so a client can step up and retry. An API
-    key has no login to age and passes.
+    Applies `is_recently_authenticated` to the verified claims' `amr` and `auth_time`. A token
+    that fails it, with no `auth_time`, one more than `max_age_seconds` old, or, when `methods`
+    is given, no `amr` value among them, is a 401 with `error_code` `STEP_UP_REQUIRED`, a
+    `max_age` field and the RFC 9470 `WWW-Authenticate` challenge, so a client can step up and
+    retry. An API key has no login to age and passes.
 
     Args:
         max_age_seconds: The oldest login accepted, in seconds. Must be positive.
@@ -424,9 +416,15 @@ def require_recent_auth(
             dependency, so the gate composes with the scope check. Defaults to
             `claims_or_api_key()` with no store.
         clock: Returns the current epoch seconds, for tests.
+        methods: The `amr` values of which one must be present, such as
+            `SECOND_FACTOR_METHODS` to demand a second factor or passkey. `None`, the default,
+            checks freshness alone.
 
     Returns:
         An `async def` dependency suitable for `Depends`, returning the claims it checked.
+
+    Raises:
+        ValueError: When `max_age_seconds` is not a positive integer.
     """
     from fastapi import Depends, HTTPException
 
@@ -439,8 +437,9 @@ def require_recent_auth(
         """Return the claims when the login is recent enough, or raise a 401 asking for step-up."""
         if is_api_key_actor(claims):
             return claims
-        auth_time = _auth_time(claims)
-        if auth_time is not None and clock() - auth_time <= max_age:
+        if is_recently_authenticated(
+            amr_of(claims), auth_time_of(claims), max_age=max_age, methods=methods, now=clock()
+        ):
             return claims
         _log.info("Refusing a caller whose login is older than %s seconds.", max_age)
         raise HTTPException(

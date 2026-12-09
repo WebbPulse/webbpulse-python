@@ -664,9 +664,9 @@ def test_an_email_change_needs_a_bearer_and_a_recent_sign_in(
     assert client.post(url(EMAIL_CHANGE_PATH), json={"email": NEW_EMAIL}).status_code == 401
 
     access = sign_in(client)
-    import webbpulse.identity.scopes as scopes
+    import webbpulse.identity.recent_auth as recent_auth
 
-    monkeypatch.setattr(scopes, "_auth_time", lambda claims: 1)
+    monkeypatch.setattr(recent_auth, "auth_time_of", lambda claims: 1)
     response = client.post(url(EMAIL_CHANGE_PATH), json={"email": NEW_EMAIL}, headers=bearer(access))
     assert response.status_code == 401
     assert response.json()["error_code"] == "STEP_UP_REQUIRED"

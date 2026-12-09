@@ -394,6 +394,12 @@ from webbpulse.identity.passwords import (
     equalise_password_timing,
     normalise_password,
 )
+from webbpulse.identity.recent_auth import (
+    SECOND_FACTOR_METHODS,
+    amr_of,
+    auth_time_of,
+    is_recently_authenticated,
+)
 from webbpulse.identity.router import (
     ALLOWED_FETCH_SITES,
     DESKTOP_HANDOFF_EXCHANGE_PATH,
@@ -798,6 +804,7 @@ __all__ = [
     "SCHEME_KMS_ENVELOPE",
     "SCHEME_PURPOSE_HKDF",
     "SCHEME_SECRET_HKDF",
+    "SECOND_FACTOR_METHODS",
     "SESSIONS_PATH",
     "SESSIONS_REVOKE_OTHERS_PATH",
     "STEP_UP_PASSKEY_OPTIONS_PATH",
@@ -1012,7 +1019,9 @@ __all__ = [
     "UserPurger",
     "WebAuthnChallengeRecord",
     "WebAuthnChallengeStore",
+    "amr_of",
     "arrived_through_api_gateway",
+    "auth_time_of",
     "authorizer_claims",
     "bearer_credential",
     "build_authorization_server_metadata",
@@ -1068,6 +1077,7 @@ __all__ = [
     "is_browser_session",
     "is_e2e_user",
     "is_expired",
+    "is_recently_authenticated",
     "kid_for_der",
     "lockout_state",
     "mfa_key",

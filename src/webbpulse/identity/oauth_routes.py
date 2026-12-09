@@ -194,19 +194,19 @@ def register_oauth_routes(
         """
         if link_max_age <= 0:
             return None
-        import time
-
         from webbpulse.http import error_body
+        from webbpulse.identity import recent_auth
         from webbpulse.identity.router import _claims_from_request
         from webbpulse.identity.scopes import (
             STEP_UP_REQUIRED_ERROR_CODE,
             STEP_UP_REQUIRED_MESSAGE,
-            _auth_time,
             step_up_challenge,
         )
 
-        auth_time = _auth_time(_claims_from_request(request, tokens))
-        if auth_time is not None and time.time() - auth_time <= link_max_age:
+        claims = _claims_from_request(request, tokens)
+        if recent_auth.is_recently_authenticated(
+            (), recent_auth.auth_time_of(claims), max_age=link_max_age, methods=None
+        ):
             return None
         return JSONResponse(
             error_body(
