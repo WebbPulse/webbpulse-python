@@ -6,10 +6,12 @@ and refuses a ciphertext moved to another org, opened with other additional data
 tampered with. The `Envelope` it produces encodes to one compact string, so it fits in a
 single DynamoDB string attribute.
 
-A `KeyProvider` decides how data keys are wrapped: `LocalKeyProvider` wraps them under a
-fixed in-memory key for tests and local development, `webbpulse.tenancy.kms` wraps them
-with a shared KMS key, and a per-org key-encryption-key provider can wrap them under an
-org's own key without any change here.
+A `KeyProvider` decides how data keys are wrapped, and is handed the envelope's whole
+encryption context to bind the wrap to. `LocalKeyProvider` wraps them with AES-256-GCM
+under one 32-byte key, the context as AAD: under a fixed in-memory key for tests and
+local development, or under an org's unwrapped KEK, whose `kek/<org_id>/<version>` id it
+then stamps, for the PLAT-241 pooled design. `webbpulse.tenancy.kms` wraps them with the
+product's shared KMS key.
 
 This module imports only the standard library, pydantic and `cryptography`, because
 Omnissiah vendors it verbatim. Envelope v1 encoding, pinned by test vectors:
@@ -18,8 +20,11 @@ Omnissiah vendors it verbatim. Envelope v1 encoding, pinned by test vectors:
 
 Each field after the version is unpadded URL-safe base64: `key_id` of its UTF-8 bytes,
 `nonce` of the 12-byte GCM nonce, `ciphertext` of the ciphertext followed by the 16-byte
-GCM tag. The GCM additional data is the canonical JSON (sorted keys, no whitespace,
-UTF-8) of the caller's additional data with `org_id` added.
+GCM tag. The encryption context is the caller's additional data with `org_id` added; the
+PLAT-241 context is `{"org_id", "product", "purpose"}`, built by `encryption_context`.
+Its canonical JSON (sorted keys, no whitespace, UTF-8) is the GCM additional data of the
+value and of a local wrap. The fields map onto SealedSecret v1: `key_id` is `kid`,
+`wrapped_key` is `wk`, `nonce` is `iv`, `ciphertext` is `ct`, and the context is `ctx`.
 """
 
 from __future__ import annotations
@@ -41,6 +46,8 @@ __all__ = [
     "GCM_TAG_BYTES",
     "LOCAL_KEY_ID",
     "ORG_ID_FIELD",
+    "PRODUCT_FIELD",
+    "PURPOSE_FIELD",
     "DataKey",
     "Envelope",
     "EnvelopeOpenFailed",
@@ -48,7 +55,9 @@ __all__ = [
     "KeyProvider",
     "LocalKeyProvider",
     "canonical_json",
+    "encryption_context",
     "envelope_aad",
+    "envelope_context",
     "open_",
     "seal",
 ]
@@ -70,6 +79,12 @@ LOCAL_KEY_ID: Final = "local"
 
 ORG_ID_FIELD: Final = "org_id"
 """The additional-data field every envelope is bound to, always set from the org."""
+
+PRODUCT_FIELD: Final = "product"
+"""The encryption-context field naming the product that owns the key."""
+
+PURPOSE_FIELD: Final = "purpose"
+"""The encryption-context field naming what the sealed value is."""
 
 _VERSION_PREFIX: Final = f"v{ENVELOPE_VERSION}"
 _FIELD_COUNT: Final = 5
@@ -115,35 +130,39 @@ class DataKey:
 class KeyProvider(Protocol):
     """Issues data keys bound to one org and unwraps them again for that org only.
 
-    A provider binds `org_id` into the wrapping itself (a KMS encryption context, or the
-    AAD of a local wrap), so a wrapped key copied to another org's row will not unwrap.
+    A provider binds the encryption context into the wrapping itself (a KMS encryption
+    context, or the AAD of a local wrap), so a wrapped key copied to another org's row,
+    or to another purpose, will not unwrap.
     """
 
-    def generate_data_key(self, org_id: str) -> DataKey:
+    def generate_data_key(self, org_id: str, context: Mapping[str, str]) -> DataKey:
         """Return a fresh 32-byte data key for `org_id`, with its wrapped copy.
 
         Args:
             org_id: The org the key is bound to.
+            context: The envelope's encryption context, whose `org_id` is `org_id`.
 
         Returns:
             The plaintext key, the wrapped key and the id of the wrapping key.
         """
         ...
 
-    def unwrap(self, org_id: str, wrapped: bytes, key_id: str) -> bytes:
+    def unwrap(self, org_id: str, wrapped: bytes, key_id: str, context: Mapping[str, str]) -> bytes:
         """Return the plaintext data key from a wrapped copy issued for `org_id`.
 
         Args:
             org_id: The org the caller is acting for.
             wrapped: The wrapped key from the envelope.
             key_id: The wrapping key id from the envelope.
+            context: The encryption context the caller expects, whose `org_id` is `org_id`.
 
         Returns:
             The 32-byte plaintext data key.
 
         Raises:
-            EnvelopeOpenFailed: When the wrapped key was issued for another org, under
-                another key, or was tampered with. Transient failures propagate as is.
+            EnvelopeOpenFailed: When the wrapped key was issued for another org or
+                context, under another key, or was tampered with. Transient failures
+                propagate as is.
         """
         ...
 
@@ -228,10 +247,13 @@ class Envelope:
 
 
 class LocalKeyProvider:
-    """Wraps data keys with AES-256-GCM under one fixed in-memory key.
+    """Wraps data keys with AES-256-GCM under one 32-byte key, the context as AAD.
 
-    For tests and local development only: the key lives in process memory, so anything
-    it sealed is lost with it.
+    The wrapped key is the 12-byte nonce, then the ciphertext, then the 16-byte tag: the
+    SealedSecret v1 `wk` format. Built around a fixed in-memory key it serves tests and
+    local development, and anything it sealed is lost with the key. Built around an
+    org's unwrapped KEK and its `kek/<org_id>/<version>` id it is the pooled design's
+    per-value wrap.
     """
 
     def __init__(self, key: bytes, *, key_id: str = LOCAL_KEY_ID) -> None:
@@ -268,55 +290,57 @@ class LocalKeyProvider:
         """The id stamped on every data key this provider issues."""
         return self._key_id
 
-    def generate_data_key(self, org_id: str) -> DataKey:
-        """Return a fresh data key wrapped under the local key and bound to `org_id`.
+    def generate_data_key(self, org_id: str, context: Mapping[str, str]) -> DataKey:
+        """Return a fresh data key wrapped under the local key and bound to `context`.
 
         Args:
             org_id: The org the key is bound to.
+            context: The envelope's encryption context, whose `org_id` is `org_id`.
 
         Returns:
             The data key, wrapped as the nonce followed by the GCM ciphertext.
 
         Raises:
-            ValueError: When `org_id` is empty.
+            ValueError: When `org_id` is empty or `context` names another org.
         """
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-        _require_org(org_id)
+        associated = _context_for(org_id, context)
         plaintext = os.urandom(DATA_KEY_BYTES)
         nonce = os.urandom(GCM_NONCE_BYTES)
-        wrapped = nonce + AESGCM(self._key).encrypt(nonce, plaintext, _org_context(org_id))
+        wrapped = nonce + AESGCM(self._key).encrypt(nonce, plaintext, associated)
         return DataKey(plaintext=plaintext, wrapped=wrapped, key_id=self._key_id)
 
-    def unwrap(self, org_id: str, wrapped: bytes, key_id: str) -> bytes:
-        """Return the data key from a wrapped copy this provider issued for `org_id`.
+    def unwrap(self, org_id: str, wrapped: bytes, key_id: str, context: Mapping[str, str]) -> bytes:
+        """Return the data key from a wrapped copy this provider issued for `context`.
 
         Args:
             org_id: The org the caller is acting for.
             wrapped: The wrapped key from the envelope.
             key_id: The wrapping key id from the envelope.
+            context: The encryption context the caller expects, whose `org_id` is `org_id`.
 
         Returns:
             The plaintext data key.
 
         Raises:
-            ValueError: When `org_id` is empty.
+            ValueError: When `org_id` is empty or `context` names another org.
             EnvelopeOpenFailed: When the key id is not this provider's, or the wrapped
-                key was issued for another org or was tampered with.
+                key was issued for another org or context or was tampered with.
         """
         from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-        _require_org(org_id)
+        associated = _context_for(org_id, context)
         if key_id != self._key_id:
             raise EnvelopeOpenFailed(f"data key was wrapped by {key_id!r}, not {self._key_id!r}")
         nonce, body = wrapped[:GCM_NONCE_BYTES], wrapped[GCM_NONCE_BYTES:]
         if len(nonce) != GCM_NONCE_BYTES or len(body) < GCM_TAG_BYTES:
             raise EnvelopeOpenFailed("wrapped data key is too short")
         try:
-            return AESGCM(self._key).decrypt(nonce, body, _org_context(org_id))
+            return AESGCM(self._key).decrypt(nonce, body, associated)
         except InvalidTag as exc:
-            raise EnvelopeOpenFailed("wrapped data key did not authenticate for this org") from exc
+            raise EnvelopeOpenFailed("wrapped data key did not authenticate for this org and context") from exc
 
 
 def canonical_json(value: Mapping[str, str]) -> bytes:
@@ -331,15 +355,36 @@ def canonical_json(value: Mapping[str, str]) -> bytes:
     return json.dumps(dict(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-def envelope_aad(org_id: str, aad: Mapping[str, str]) -> bytes:
-    """Build the GCM additional data binding a ciphertext to one org and the caller's fields.
+def encryption_context(org_id: str, *, product: str, purpose: str) -> dict[str, str]:
+    """Build the PLAT-241 encryption context for one org, product and purpose.
+
+    Args:
+        org_id: The org the value belongs to.
+        product: The product that owns the key, such as `watchlamp`.
+        purpose: What the sealed value is, such as `monitor_headers`.
+
+    Returns:
+        `{"org_id": ..., "product": ..., "purpose": ...}`.
+
+    Raises:
+        ValueError: When any argument is empty.
+    """
+    _require_org(org_id)
+    if not product or not purpose:
+        raise ValueError("An encryption context needs a non-empty product and purpose.")
+    return {ORG_ID_FIELD: org_id, PRODUCT_FIELD: product, PURPOSE_FIELD: purpose}
+
+
+def envelope_context(org_id: str, aad: Mapping[str, str]) -> dict[str, str]:
+    """Build an envelope's encryption context: the caller's additional data plus the org.
 
     Args:
         org_id: The org the ciphertext belongs to.
-        aad: The caller's additional data, such as the row and field it is stored in.
+        aad: The caller's additional data: `product` and `purpose`, plus any row
+            bindings such as the table and field the value is stored in.
 
     Returns:
-        The canonical JSON of `aad` with `org_id` added.
+        `aad` with `org_id` added.
 
     Raises:
         ValueError: When `org_id` is empty or `aad` already names `org_id`.
@@ -347,7 +392,23 @@ def envelope_aad(org_id: str, aad: Mapping[str, str]) -> bytes:
     _require_org(org_id)
     if ORG_ID_FIELD in aad:
         raise ValueError(f"Additional data must not set {ORG_ID_FIELD!r}; seal binds the org itself.")
-    return canonical_json({**aad, ORG_ID_FIELD: org_id})
+    return {**aad, ORG_ID_FIELD: org_id}
+
+
+def envelope_aad(org_id: str, aad: Mapping[str, str]) -> bytes:
+    """Build the GCM additional data binding a ciphertext to one org and the caller's fields.
+
+    Args:
+        org_id: The org the ciphertext belongs to.
+        aad: The caller's additional data, as for `envelope_context`.
+
+    Returns:
+        The canonical JSON of the envelope's encryption context.
+
+    Raises:
+        ValueError: When `org_id` is empty or `aad` already names `org_id`.
+    """
+    return canonical_json(envelope_context(org_id, aad))
 
 
 def seal(provider: KeyProvider, org_id: str, plaintext: bytes, *, aad: Mapping[str, str]) -> Envelope:
@@ -360,8 +421,9 @@ def seal(provider: KeyProvider, org_id: str, plaintext: bytes, *, aad: Mapping[s
         provider: Where the data key comes from.
         org_id: The org the value belongs to, always bound into the additional data.
         plaintext: The bytes to encrypt.
-        aad: Additional data the value is bound to, such as its table, row and field.
-            `open_` must be given the same map.
+        aad: Additional data the value is bound to: `product` and `purpose`, which a
+            KMS provider requires, plus any row bindings. `open_` must be given the same
+            map.
 
     Returns:
         The envelope.
@@ -372,8 +434,9 @@ def seal(provider: KeyProvider, org_id: str, plaintext: bytes, *, aad: Mapping[s
     """
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    associated = envelope_aad(org_id, aad)
-    data_key = provider.generate_data_key(org_id)
+    context = envelope_context(org_id, aad)
+    associated = canonical_json(context)
+    data_key = provider.generate_data_key(org_id, context)
     if len(data_key.plaintext) != DATA_KEY_BYTES:
         raise ValueError(f"KeyProvider returned a {len(data_key.plaintext)}-byte data key, expected {DATA_KEY_BYTES}.")
     nonce = os.urandom(GCM_NONCE_BYTES)
@@ -401,8 +464,9 @@ def open_(provider: KeyProvider, org_id: str, envelope: Envelope, *, aad: Mappin
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    associated = envelope_aad(org_id, aad)
-    data_key = provider.unwrap(org_id, envelope.wrapped_key, envelope.key_id)
+    context = envelope_context(org_id, aad)
+    associated = canonical_json(context)
+    data_key = provider.unwrap(org_id, envelope.wrapped_key, envelope.key_id, context)
     if len(data_key) != DATA_KEY_BYTES:
         raise EnvelopeOpenFailed(f"unwrapped data key is {len(data_key)} bytes, expected {DATA_KEY_BYTES}")
     try:
@@ -411,16 +475,23 @@ def open_(provider: KeyProvider, org_id: str, envelope: Envelope, *, aad: Mappin
         raise EnvelopeOpenFailed("the ciphertext did not authenticate for this org and additional data") from exc
 
 
-def _org_context(org_id: str) -> bytes:
+def _context_for(org_id: str, context: Mapping[str, str]) -> bytes:
     """The additional data a local wrap binds a data key to.
 
     Args:
         org_id: The org the key is bound to.
+        context: The envelope's encryption context.
 
     Returns:
-        The canonical JSON of `{"org_id": org_id}`.
+        The canonical JSON of `context`.
+
+    Raises:
+        ValueError: When `org_id` is empty or `context` does not name it.
     """
-    return canonical_json({ORG_ID_FIELD: org_id})
+    _require_org(org_id)
+    if context.get(ORG_ID_FIELD) != org_id:
+        raise ValueError(f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}.")
+    return canonical_json(context)
 
 
 def _require_org(org_id: str) -> None:

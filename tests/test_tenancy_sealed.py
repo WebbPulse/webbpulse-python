@@ -11,7 +11,7 @@ import ast
 import importlib.util
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,22 +26,26 @@ from webbpulse.tenancy.sealed import (
     InvalidEnvelope,
     KeyProvider,
     LocalKeyProvider,
+    canonical_json,
+    encryption_context,
     envelope_aad,
+    envelope_context,
     open_,
     seal,
 )
 
 ORG = "01M9CSTD79807C31CYYGK897N9"
 OTHER_ORG = "01M9CXXND7YSGM5B902176N6F0"
-AAD = {"table": "monitors", "field": "headers"}
+AAD = {"product": "watchlamp", "purpose": "monitor_headers", "table": "monitors"}
+CONTEXT = {**AAD, "org_id": ORG}
 
 VECTOR_KEY = bytes(range(32))
 """The fixed wrapping key the sealed vector was made with."""
 
 VECTOR_PLAINTEXT = b"x-api-key: s3cret"
 VECTOR_SEALED = (
-    "v1.bG9jYWw.KMemAN7Y4dpcgZ9XJK8yHcFFOU9G1xaBoF8lkI5n4Dx2Sz0Yu7I5RLhUKip_UbyhrneNzB6F3-WEPo05"
-    ".4bsxaC-GYhS8HPpE.Zq6LPgDo0o6n3GC0ezcEirJ7r-9JrFb4cRzQ7Vu6fwSG"
+    "v1.bG9jYWw.6Onq6-zt7u_w8fLzbMOitqCCZ6Xem8XxUrjblxM7WapVbq6yyHzUUt_D4eu-CjN5B2m1I1cTEMmZtQhn"
+    ".9PX29_j5-vv8_f7_.E9KQ-FhJhsE4L8mp_iUwak2PH-UQQDXbNUofVhPevItB"
 )
 """`VECTOR_PLAINTEXT` sealed for `ORG` with `AAD` under a `LocalKeyProvider(VECTOR_KEY)`."""
 
@@ -113,11 +117,11 @@ def test_org_binding_holds_even_when_the_wrap_is_org_blind() -> None:
             """Hold one data key."""
             self.key = bytes(DATA_KEY_BYTES)
 
-        def generate_data_key(self, org_id: str) -> DataKey:
+        def generate_data_key(self, org_id: str, context: Mapping[str, str]) -> DataKey:
             """Return the one data key."""
             return DataKey(plaintext=self.key, wrapped=b"w", key_id="blind")
 
-        def unwrap(self, org_id: str, wrapped: bytes, key_id: str) -> bytes:
+        def unwrap(self, org_id: str, wrapped: bytes, key_id: str, context: Mapping[str, str]) -> bytes:
             """Return the one data key."""
             return self.key
 
@@ -191,11 +195,11 @@ def test_a_wrong_length_data_key_is_refused() -> None:
     class Short:
         """A provider issuing a 16-byte key."""
 
-        def generate_data_key(self, org_id: str) -> DataKey:
+        def generate_data_key(self, org_id: str, context: Mapping[str, str]) -> DataKey:
             """Return a short data key."""
             return DataKey(plaintext=bytes(16), wrapped=b"w", key_id="short")
 
-        def unwrap(self, org_id: str, wrapped: bytes, key_id: str) -> bytes:
+        def unwrap(self, org_id: str, wrapped: bytes, key_id: str, context: Mapping[str, str]) -> bytes:
             """Return a short data key."""
             return bytes(16)
 
@@ -225,7 +229,59 @@ def test_local_provider_stamps_its_key_id() -> None:
     """Data keys carry the provider's key id."""
     provider = LocalKeyProvider.random(key_id="dev")
     assert provider.key_id == "dev"
-    assert provider.generate_data_key(ORG).key_id == "dev"
+    assert provider.generate_data_key(ORG, CONTEXT).key_id == "dev"
+
+
+def test_local_wrap_binds_the_whole_context() -> None:
+    """A wrapped key issued for one purpose does not unwrap for another, nor for a context naming another org."""
+    provider = LocalKeyProvider.random()
+    data_key = provider.generate_data_key(ORG, CONTEXT)
+    assert provider.unwrap(ORG, data_key.wrapped, data_key.key_id, CONTEXT) == data_key.plaintext
+    with pytest.raises(EnvelopeOpenFailed):
+        provider.unwrap(ORG, data_key.wrapped, data_key.key_id, {**CONTEXT, "purpose": "linear_token"})
+    with pytest.raises(ValueError, match="org_id"):
+        provider.generate_data_key(OTHER_ORG, CONTEXT)
+    with pytest.raises(ValueError, match="org_id"):
+        provider.unwrap(OTHER_ORG, data_key.wrapped, data_key.key_id, CONTEXT)
+
+
+def test_local_wrap_is_the_sealed_secret_v1_wk_format() -> None:
+    """The wrapped key is nonce, GCM ciphertext and tag under the wrapping key, with the canonical context as AAD."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    data_key = LocalKeyProvider(VECTOR_KEY).generate_data_key(ORG, CONTEXT)
+    assert len(data_key.wrapped) == 12 + DATA_KEY_BYTES + 16
+    nonce, body = data_key.wrapped[:12], data_key.wrapped[12:]
+    assert AESGCM(VECTOR_KEY).decrypt(nonce, body, canonical_json(CONTEXT)) == data_key.plaintext
+
+
+def test_a_kek_backed_local_provider_fits_the_pooled_design() -> None:
+    """Built around an org's unwrapped KEK, the local provider stamps the KEK id and only that KEK opens."""
+    kid = f"kek/{ORG}/1"
+    kek = LocalKeyProvider(bytes(range(32, 64)), key_id=kid)
+    envelope = seal(kek, ORG, b"token", aad=AAD)
+    assert envelope.key_id == kid
+    assert open_(LocalKeyProvider(bytes(range(32, 64)), key_id=kid), ORG, envelope, aad=AAD) == b"token"
+    with pytest.raises(EnvelopeOpenFailed):
+        open_(LocalKeyProvider(bytes(range(32, 64)), key_id=f"kek/{ORG}/2"), ORG, envelope, aad=AAD)
+
+
+def test_encryption_context_is_the_plat_241_shape() -> None:
+    """The context is exactly org, product and purpose, all required."""
+    assert encryption_context(ORG, product="watchlamp", purpose="monitor_headers") == {
+        "org_id": ORG,
+        "product": "watchlamp",
+        "purpose": "monitor_headers",
+    }
+    for org_id, product, purpose in (("", "p", "x"), (ORG, "", "x"), (ORG, "p", "")):
+        with pytest.raises(ValueError, match="non-empty"):
+            encryption_context(org_id, product=product, purpose=purpose)
+
+
+def test_envelope_context_adds_the_org() -> None:
+    """The envelope's context is the additional data with the org added, and the AAD is its canonical JSON."""
+    assert envelope_context(ORG, AAD) == CONTEXT
+    assert envelope_aad(ORG, AAD) == canonical_json(CONTEXT)
 
 
 def test_vector_opens() -> None:

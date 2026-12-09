@@ -1,12 +1,14 @@
 """A `KeyProvider` that wraps data keys with one shared KMS key per product and environment.
 
 `SharedKmsKeyProvider` calls only `GenerateDataKey` and `Decrypt`, on the one key it is
-configured with, with the encryption context `{"org_id", "product", "purpose"}`. It
-creates no keys, manages no key lifecycle and turns on no rotation. IAM's
-`kms:EncryptionContext:org_id` condition fences each org at the KMS layer as well.
+configured with, by default the PLAT-244 alias `alias/<product>-<env>/tenant`, with the
+encryption context `{"org_id", "product", "purpose"}`. It creates no keys, manages no
+key lifecycle and turns on no rotation. IAM's `kms:EncryptionContext:org_id` condition
+fences each org at the KMS layer as well.
 
-It is the default for an org whose `Org.kms_key_arn` is empty: that org's values are
-wrapped by the product's shared key. Any `webbpulse.tenancy.core.KmsClient`, boto3's
+It wraps each value's data key with KMS directly. The PLAT-241 pooled design instead
+wraps it under the org's KEK through `LocalKeyProvider`, and needs the KEK store this
+module does not build. Any `webbpulse.tenancy.core.KmsClient`, boto3's
 included, satisfies `DataKeyKmsClient`. boto3 is imported only when no client is passed
 and the first call needs one.
 """
@@ -15,7 +17,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, Protocol
 
-from webbpulse.tenancy.sealed import DATA_KEY_BYTES, ORG_ID_FIELD, DataKey, EnvelopeOpenFailed
+from webbpulse.tenancy.sealed import (
+    DATA_KEY_BYTES,
+    ORG_ID_FIELD,
+    PRODUCT_FIELD,
+    PURPOSE_FIELD,
+    DataKey,
+    EnvelopeOpenFailed,
+    encryption_context,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Mapping
@@ -24,7 +34,7 @@ __all__ = [
     "OPEN_FAILURE_CODES",
     "DataKeyKmsClient",
     "SharedKmsKeyProvider",
-    "kms_encryption_context",
+    "tenant_key_alias",
 ]
 
 OPEN_FAILURE_CODES: Final = frozenset({"InvalidCiphertextException", "IncorrectKeyException", "AccessDeniedException"})
@@ -59,62 +69,59 @@ class DataKeyKmsClient(Protocol):
         ...
 
 
-def kms_encryption_context(org_id: str, *, product: str, purpose: str) -> dict[str, str]:
-    """Build the KMS encryption context for one org, product and purpose.
+def tenant_key_alias(product: str, env: str) -> str:
+    """Name the shared tenant key PLAT-244 creates for one product and environment.
 
     Args:
-        org_id: The org the data key is bound to.
-        product: The product that owns the key, such as `watchlamp`.
-        purpose: What the sealed values are, such as `monitor_headers`.
+        product: The product, such as `watchlamp`.
+        env: The environment, such as `staging` or `production`.
 
     Returns:
-        `{"org_id": ..., "product": ..., "purpose": ...}`.
+        `alias/<product>-<env>/tenant`.
 
     Raises:
-        ValueError: When `org_id` is empty.
+        ValueError: When `product` or `env` is empty.
     """
-    if not org_id:
-        raise ValueError("An envelope must be bound to a non-empty org_id.")
-    return {ORG_ID_FIELD: org_id, "product": product, "purpose": purpose}
+    if not product or not env:
+        raise ValueError("The tenant key alias needs a non-empty product and env.")
+    return f"alias/{product}-{env}/tenant"
 
 
 class SharedKmsKeyProvider:
     """Issues and unwraps data keys with one shared KMS key, bound to org, product and purpose.
 
-    One provider per product and purpose: a value sealed for one purpose will not unwrap
-    through a provider built for another.
+    The KMS encryption context is `{"org_id", "product", "purpose"}` taken from the
+    envelope's context, so the additional data given to `seal` must carry this provider's
+    `product` and a `purpose`. Other additional-data fields bind the GCM tag only.
     """
 
     def __init__(
         self,
-        key_id: str,
         *,
         product: str,
-        purpose: str,
+        env: str,
+        key_id: str | None = None,
         client: DataKeyKmsClient | None = None,
         region_name: str | None = None,
     ) -> None:
-        """Bind the provider to one KMS key, product and purpose.
+        """Bind the provider to one product's shared KMS key.
 
         Args:
-            key_id: The shared KMS key's ARN, id or alias.
             product: The product the key belongs to, bound into every encryption context.
-            purpose: What this provider seals, bound into every encryption context.
+            env: The environment, which names the default key alias.
+            key_id: The shared KMS key's ARN, id or alias. Defaults to
+                `alias/<product>-<env>/tenant`.
             client: A KMS client. When omitted, a boto3 client is built on first use.
             region_name: The region for the boto3 client built when `client` is omitted.
 
         Raises:
-            ValueError: When `key_id`, `product` or `purpose` is empty.
+            ValueError: When `product` or `env` is empty, or `key_id` is given empty.
         """
-        if not key_id:
-            raise ValueError("SharedKmsKeyProvider needs the KMS key id for this product and environment.")
-        if not product:
-            raise ValueError("SharedKmsKeyProvider needs a non-empty product.")
-        if not purpose:
-            raise ValueError("SharedKmsKeyProvider needs a non-empty purpose.")
-        self._key_id = key_id
+        default_key = tenant_key_alias(product, env)
+        if key_id is not None and not key_id:
+            raise ValueError("SharedKmsKeyProvider needs a non-empty KMS key id when one is given.")
+        self._key_id = key_id if key_id is not None else default_key
         self._product = product
-        self._purpose = purpose
         self._client = client
         self._region_name = region_name
 
@@ -123,23 +130,25 @@ class SharedKmsKeyProvider:
         """The KMS key data keys are generated under."""
         return self._key_id
 
-    def generate_data_key(self, org_id: str) -> DataKey:
-        """Return a fresh data key from `GenerateDataKey`, bound to this org.
+    def generate_data_key(self, org_id: str, context: Mapping[str, str]) -> DataKey:
+        """Return a fresh data key from `GenerateDataKey`, bound to this org and purpose.
 
         Args:
             org_id: The org the key is bound to.
+            context: The envelope's encryption context.
 
         Returns:
             The data key. Its `key_id` is the ARN KMS reports, so `unwrap` pins `Decrypt`
             to the exact key that wrapped it.
 
         Raises:
-            ValueError: When `org_id` is empty or KMS returns a malformed response.
+            ValueError: When `org_id` is empty, `context` lacks this org, this product or
+                a purpose, or KMS returns a malformed response.
         """
         response = self._kms().generate_data_key(
             KeyId=self._key_id,
             NumberOfBytes=DATA_KEY_BYTES,
-            EncryptionContext=self._context(org_id),
+            EncryptionContext=self._context(org_id, context),
         )
         plaintext = response.get("Plaintext")
         wrapped = response.get("CiphertextBlob")
@@ -148,27 +157,29 @@ class SharedKmsKeyProvider:
             raise ValueError("KMS GenerateDataKey returned a response without Plaintext, CiphertextBlob and KeyId.")
         return DataKey(plaintext=plaintext, wrapped=wrapped, key_id=key_arn)
 
-    def unwrap(self, org_id: str, wrapped: bytes, key_id: str) -> bytes:
+    def unwrap(self, org_id: str, wrapped: bytes, key_id: str, context: Mapping[str, str]) -> bytes:
         """Return the data key from `Decrypt`, pinned to the wrapping key and this org.
 
         Args:
             org_id: The org the caller is acting for.
             wrapped: The wrapped key from the envelope.
             key_id: The KMS key ARN from the envelope.
+            context: The encryption context the caller expects.
 
         Returns:
             The plaintext data key.
 
         Raises:
-            ValueError: When `org_id` is empty or KMS returns a malformed response.
+            ValueError: When `org_id` is empty, `context` lacks this org, this product or
+                a purpose, or KMS returns a malformed response.
             EnvelopeOpenFailed: When KMS refuses the key, the org, the product or the
                 purpose. Throttling and other transient KMS errors propagate as is.
         """
         from botocore.exceptions import ClientError
 
-        context = self._context(org_id)
+        kms_context = self._context(org_id, context)
         try:
-            response = self._kms().decrypt(CiphertextBlob=wrapped, EncryptionContext=context, KeyId=key_id)
+            response = self._kms().decrypt(CiphertextBlob=wrapped, EncryptionContext=kms_context, KeyId=key_id)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in OPEN_FAILURE_CODES:
@@ -179,16 +190,24 @@ class SharedKmsKeyProvider:
             raise ValueError("KMS Decrypt returned a response without Plaintext.")
         return plaintext
 
-    def _context(self, org_id: str) -> dict[str, str]:
-        """The encryption context for one org under this provider's product and purpose.
+    def _context(self, org_id: str, context: Mapping[str, str]) -> dict[str, str]:
+        """The KMS encryption context for one envelope under this provider's product.
 
         Args:
             org_id: The org the key is bound to.
+            context: The envelope's encryption context.
 
         Returns:
-            The encryption context.
+            `{"org_id", "product", "purpose"}` from `context`.
+
+        Raises:
+            ValueError: When `context` does not carry `org_id`, this product and a purpose.
         """
-        return kms_encryption_context(org_id, product=self._product, purpose=self._purpose)
+        if context.get(ORG_ID_FIELD) != org_id:
+            raise ValueError(f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}.")
+        if context.get(PRODUCT_FIELD) != self._product:
+            raise ValueError(f"The encryption context must carry {PRODUCT_FIELD}={self._product!r}.")
+        return encryption_context(org_id, product=self._product, purpose=context.get(PURPOSE_FIELD, ""))
 
     def _kms(self) -> DataKeyKmsClient:
         """The KMS client, building a boto3 one on first use when none was passed.

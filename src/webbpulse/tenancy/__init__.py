@@ -11,7 +11,7 @@ extra); import them directly so the core stays free of either.
 
 from webbpulse.tenancy.core import *  # noqa: F403
 from webbpulse.tenancy.core import __all__ as _core_all
-from webbpulse.tenancy.kms import SharedKmsKeyProvider
+from webbpulse.tenancy.kms import SharedKmsKeyProvider, tenant_key_alias
 from webbpulse.tenancy.sealed import (
     DataKey,
     Envelope,
@@ -19,6 +19,7 @@ from webbpulse.tenancy.sealed import (
     InvalidEnvelope,
     KeyProvider,
     LocalKeyProvider,
+    encryption_context,
     open_,
     seal,
 )
@@ -32,6 +33,8 @@ __all__ = [
     "KeyProvider",
     "LocalKeyProvider",
     "SharedKmsKeyProvider",
+    "encryption_context",
     "open_",
     "seal",
+    "tenant_key_alias",
 ]
