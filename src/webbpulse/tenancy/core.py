@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 __all__ = [
     "ENTITY_PATTERN",
     "EXTERNAL_KINDS",
+    "KEY_MODES",
     "ORG_ID_LENGTH",
     "ORG_PERMISSIONS",
     "ORG_ROLES",
@@ -40,6 +41,7 @@ __all__ = [
     "Forbidden",
     "InvalidOrgId",
     "InvalidSlug",
+    "KeyMode",
     "KmsClient",
     "LastOwnerError",
     "Membership",
@@ -86,6 +88,8 @@ OrgPermission = Literal[
     "data:write",
 ]
 
+KeyMode = Literal["pooled", "dedicated"]
+
 ExternalKind = Literal[
     "stripe_customer",
     "github_installation",
@@ -105,6 +109,9 @@ ORG_STATUSES: Final[tuple[OrgStatus, ...]] = get_args(OrgStatus)
 
 ORG_PERMISSIONS: Final[tuple[OrgPermission, ...]] = get_args(OrgPermission)
 """Every shared permission. Products narrow within these; they never widen a role."""
+
+KEY_MODES: Final[tuple[KeyMode, ...]] = get_args(KeyMode)
+"""Every key mode. `pooled`, a per-org KEK under the product's shared CMK, is the default and the only one built."""
 
 EXTERNAL_KINDS: Final[tuple[ExternalKind, ...]] = get_args(ExternalKind)
 """Every kind of external identifier an org can be linked to for webhook routing."""
@@ -320,9 +327,10 @@ class Org(BaseModel):
         name: The mutable display name.
         status: Where the org is in its lifecycle.
         created_at: When the org was created.
-        kms_key_arn: A reference to a key dedicated to this org, when the product uses one.
-            `None` means the org's data is encrypted under the product's shared key, so a
-            shared-key mode needs nothing here.
+        key_mode: How the org's data keys are protected. `pooled`, the default, wraps them
+            under a per-org KEK that the product's one shared CMK wraps in turn.
+        kek_version: The org's current KEK version, recorded once the caller's keyring has
+            provisioned it. `None` only before provisioning.
         stripe_customer_id: The Stripe customer, set when one is linked.
     """
 
@@ -333,7 +341,8 @@ class Org(BaseModel):
     name: str
     status: OrgStatus
     created_at: datetime
-    kms_key_arn: str | None = None
+    key_mode: KeyMode = "pooled"
+    kek_version: int | None = None
     stripe_customer_id: str | None = None
 
     @field_validator("org_id")
@@ -347,6 +356,14 @@ class Org(BaseModel):
     def _check_slug(cls, value: str) -> str:
         """Hold `slug` to `SLUG_PATTERN`."""
         return validate_slug(value)
+
+    @field_validator("kek_version")
+    @classmethod
+    def _check_kek_version(cls, value: int | None) -> int | None:
+        """Hold `kek_version` to a positive version number."""
+        if value is not None and value < 1:
+            raise ValueError("A KEK version starts at 1.")
+        return value
 
 
 class Membership(BaseModel):
@@ -498,7 +515,11 @@ class OrgDirectory(Protocol):
     """The unscoped org directory, reachable by the service role only."""
 
     async def create_org(self, *, slug: str, name: str, owner_user_id: str) -> Org:
-        """Create a `pending` org owned by `owner_user_id`; raises `SlugUnavailable`."""
+        """Create a `pending` pooled org owned by `owner_user_id`; raises `SlugUnavailable`.
+
+        No key is created here: the caller provisions the org's KEK and records its version
+        with `set_kek_version`.
+        """
         ...
 
     async def get_org(self, org_id: OrgId) -> Org | None:
@@ -531,6 +552,10 @@ class OrgDirectory(Protocol):
 
     async def set_status(self, org_id: OrgId, status: OrgStatus) -> Org:
         """Move the org to `status`; raises `OrgNotFound` for an absent or deleted org."""
+        ...
+
+    async def set_kek_version(self, org_id: OrgId, version: int) -> Org:
+        """Record the org's current KEK version; an older or equal version is a no-op."""
         ...
 
     async def set_role(self, org_id: OrgId, user_id: str, role: OrgRole) -> Membership:

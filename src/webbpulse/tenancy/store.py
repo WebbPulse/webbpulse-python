@@ -3,8 +3,9 @@
 `OrgScopedRepository` wraps a `webbpulse.dynamodb.Repository` over an org-scoped table and
 builds every partition key, table and index, with `partition_key()`, so no caller can name a
 key outside its own org. `DynamoOrgDirectory` is the unscoped directory the service role
-reads and writes: orgs, slug claims, the user-to-org mirror, external id links and billing
-state. `DynamoWebhookEventStore` claims webhook event ids in the same directory table.
+reads and writes: orgs, slug claims, the user-to-org mirror, external id links, billing
+state, the metered-org list and usage-report progress. `DynamoWebhookEventStore` claims
+webhook event ids in the same directory table. Nothing here creates or manages a KMS key.
 
 The `OrgScopedTable` and `OrgDirectory` Protocols live in `webbpulse.tenancy.core`, so a
 product that vendors the core implements them without this module, and are re-exported here.
@@ -59,6 +60,7 @@ __all__ = [
     "DIRECTORY_TABLE_NAME",
     "MAX_QUERY_LIMIT",
     "MEMBER_ENTITY",
+    "USAGE_REPORT_TTL_SECONDS",
     "WEBHOOK_EVENT_TTL_SECONDS",
     "DynamoOrgDirectory",
     "DynamoWebhookEventStore",
@@ -80,6 +82,9 @@ MAX_QUERY_LIMIT: Final = 1000
 WEBHOOK_EVENT_TTL_SECONDS: Final = 30 * 24 * 60 * 60
 """How long a claimed webhook event id is remembered: thirty days."""
 
+USAGE_REPORT_TTL_SECONDS: Final = 400 * 24 * 60 * 60
+"""How long a usage-report progress item is kept: four hundred days."""
+
 DIRECTORY_TABLE_NAME: Final = "org-directory"
 """The default logical name of the org directory table."""
 
@@ -91,6 +96,8 @@ _ORG_SK: Final = "ORG"
 _SLUG_SK: Final = "SLUG"
 _EXTERNAL_SK: Final = "EXTERNAL"
 _EVENT_SK: Final = "EVENT"
+_METERED_PK: Final = "METERED"
+_KEK_VERSION: Final = "kek_version"
 _MEMBER_VERSION: Final = "member_version"
 _BILLING: Final = "billing"
 _BILLING_EVENT_CREATED: Final = "billing_event_created"
@@ -113,28 +120,48 @@ class IndexKeys:
     sort: str | None = None
 
 
-def org_scoped_table_spec(logical_name: str, *, gsi_count: int = 0) -> TableSpec:
+def org_scoped_table_spec(
+    logical_name: str,
+    *,
+    gsi_count: int = 0,
+    include: Mapping[str, Sequence[str]] | None = None,
+) -> TableSpec:
     """Declare an org-scoped table: `pk` and `sk`, plus `gsi1` to `gsiN` keyed `gsiNpk`/`gsiNsk`.
+
+    Every index projects `KEYS_ONLY` unless `include` names attributes for it, which makes
+    it an `INCLUDE` projection. No index projects `ALL`, because each index adds a write unit
+    per item write and an `ALL` copy multiplies the storage it holds.
 
     Args:
         logical_name: The table name without the environment prefix.
         gsi_count: How many global secondary indexes to declare, from 0 to 20.
+        include: Index names, such as `gsi1`, mapped to the non-key attributes they copy.
 
     Returns:
         The table spec.
 
     Raises:
-        ValueError: When `gsi_count` is out of range.
+        ValueError: When `gsi_count` is out of range, or `include` names an undeclared
+            index or no attributes.
     """
     if not 0 <= gsi_count <= 20:
         raise ValueError(f"gsi_count must be between 0 and 20, got {gsi_count}.")
+    names = [f"gsi{number}" for number in range(1, gsi_count + 1)]
+    included = {name: tuple(attributes) for name, attributes in (include or {}).items()}
+    unknown = set(included) - set(names)
+    if unknown:
+        raise ValueError(f"include names undeclared indexes: {sorted(unknown)}.")
+    if any(not attributes for attributes in included.values()):
+        raise ValueError("An INCLUDE projection must name at least one attribute.")
     gsis = tuple(
         IndexSpec(
-            name=f"gsi{number}",
-            hash_key=KeyAttribute(f"gsi{number}pk"),
-            range_key=KeyAttribute(f"gsi{number}sk"),
+            name=name,
+            hash_key=KeyAttribute(f"{name}pk"),
+            range_key=KeyAttribute(f"{name}sk"),
+            projection="INCLUDE" if name in included else "KEYS_ONLY",
+            non_key_attributes=included.get(name, ()),
         )
-        for number in range(1, gsi_count + 1)
+        for name in names
     )
     return TableSpec(
         logical_name=logical_name,
@@ -145,7 +172,10 @@ def org_scoped_table_spec(logical_name: str, *, gsi_count: int = 0) -> TableSpec
 
 
 def directory_table_spec(logical_name: str = DIRECTORY_TABLE_NAME) -> TableSpec:
-    """Declare the org directory table: `pk` and `sk`, with webhook claims expiring on `expires_at`.
+    """Declare the org directory table: `pk` and `sk`, with a TTL on `expires_at`.
+
+    `STRIPE_EVENT#` webhook claims expire after thirty days and `USAGE_REPORT#` progress
+    after four hundred; every other directory item has no TTL.
 
     Args:
         logical_name: The table name without the environment prefix.
@@ -234,10 +264,13 @@ class OrgScopedRepository(OrgScopedTable):
             The org-scoped repository.
 
         Raises:
-            ValueError: When the spec has no sort key.
+            ValueError: When the spec has no sort key, or an index projects `ALL`.
         """
         if spec.sort_key is None:
             raise ValueError(f"{spec.logical_name}: an org-scoped table needs a sort key.")
+        copied = sorted(index.name for index in spec.gsis if index.projection == "ALL")
+        if copied:
+            raise ValueError(f"{spec.logical_name}: indexes must project KEYS_ONLY or INCLUDE, not ALL: {copied}.")
         return cls(
             repository,
             indexes=index_keys(spec),
@@ -392,7 +425,17 @@ class DynamoOrgDirectory(OrgDirectory):
     - `ORG#<org_id>` / `ORG`: the org, its membership version and its billing state.
     - `SLUG#<slug>` / `SLUG`: the slug claim. Never deleted, so a slug is never reused.
     - `USER#<user_id>` / `ORG#<org_id>`: the membership mirror behind `orgs_for_user`.
-    - `EXTERNAL#<kind>#<external_id>` / `EXTERNAL`: an external id routed to its org.
+    - `EXTERNAL#<kind>#<external_id>` / `EXTERNAL`: an external id routed to its org. One org
+      per id: linking an id another org holds is refused.
+    - `STRIPE_EVENT#<event_id>` / `EVENT`: webhook idempotency, written by
+      `DynamoWebhookEventStore`, expiring after thirty days.
+    - `METERED` / `<org_id>`: the orgs with a metered subscription item, which the usage
+      reporter walks.
+    - `USAGE_REPORT#<meter>` / `<window_start>`: the reporter's progress for one window,
+      expiring after four hundred days.
+
+    `create_org` creates no key. The caller provisions the org's KEK (PLAT-243's
+    `TenantKeyring.ensure_org_key`) and records its version with `set_kek_version`.
 
     Memberships are also written to the org-scoped `<org_id>#MEMBER` / `<user_id>` item in
     `members`, in the same transaction as the mirror. Every membership change bumps a version
@@ -471,7 +514,11 @@ class DynamoOrgDirectory(OrgDirectory):
         return item
 
     async def create_org(self, *, slug: str, name: str, owner_user_id: str) -> Org:
-        """Create a `pending` org, claim its slug and make `owner_user_id` its owner.
+        """Create a `pending` pooled org, claim its slug and make `owner_user_id` its owner.
+
+        The org, the slug claim, the scoped membership and the `USER#` mirror are written in
+        one transaction. No key is created; `kek_version` stays `None` until the caller
+        records it with `set_kek_version`.
 
         Args:
             slug: The org's immutable slug.
@@ -503,6 +550,7 @@ class DynamoOrgDirectory(OrgDirectory):
             "name": name,
             "status": org.status,
             "created_at": _iso(created),
+            "key_mode": org.key_mode,
             _MEMBER_VERSION: 1,
         }
         actions = [
@@ -679,6 +727,40 @@ class DynamoOrgDirectory(OrgDirectory):
             raise OrgNotFound(f"No live org {org_id}.")
         return self._org_from_item(item)
 
+    async def set_kek_version(self, org_id: OrgId, version: int) -> Org:
+        """Record the org's current KEK version. Recording an older or equal version is a no-op.
+
+        Args:
+            org_id: The org.
+            version: The KEK version the caller's keyring provisioned or rotated to.
+
+        Returns:
+            The org as stored after the call.
+
+        Raises:
+            ValueError: When `version` is below 1.
+            OrgNotFound: When the org is absent or deleted.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        if version < 1:
+            raise ValueError("A KEK version starts at 1.")
+        org_id = parse_org_id(org_id)
+        try:
+            item = await asyncio.to_thread(
+                self.directory.set_attributes,
+                self._org_key(org_id),
+                {_KEK_VERSION: version},
+                condition=Attr(_PK).exists()
+                & Attr("status").ne(_DELETED)
+                & (Attr(_KEK_VERSION).not_exists() | Attr(_KEK_VERSION).lt(version)),
+            )
+        except ConditionFailed:
+            return self._org_from_item(await self._live_org_item(org_id))
+        if item is None:
+            raise OrgNotFound(f"No live org {org_id}.")
+        return self._org_from_item(item)
+
     def _version_action(self, org_id: OrgId, org_item: Mapping[str, Any]) -> dict[str, Any]:
         """The transaction action bumping the org's membership version, conditioned on the one read."""
         from boto3.dynamodb.conditions import Attr
@@ -821,6 +903,97 @@ class DynamoOrgDirectory(OrgDirectory):
             await self._live_org_item(org_id)
             return False
         return True
+
+    @staticmethod
+    def _metered_key(org_id: OrgId) -> dict[str, str]:
+        """The directory key of an org's metered-list item."""
+        return {_PK: _METERED_PK, _SK: org_id}
+
+    @staticmethod
+    def _usage_report_key(meter: str, window_start: datetime) -> dict[str, str]:
+        """The directory key of one usage-report window."""
+        if not meter:
+            raise ValueError("A meter must be non-empty.")
+        return {_PK: f"USAGE_REPORT#{meter}", _SK: _iso(window_start)}
+
+    async def set_metered(self, org_id: OrgId, *, metered: bool) -> None:
+        """Add the org to, or remove it from, the `METERED` list the usage reporter walks.
+
+        Adding requires a live org. Removing an org that is not listed is not an error.
+
+        Args:
+            org_id: The org.
+            metered: Whether the org has a metered subscription item.
+
+        Raises:
+            OrgNotFound: When adding an org that is absent or deleted.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        org_id = parse_org_id(org_id)
+        if not metered:
+            await asyncio.to_thread(self.directory.delete, self._metered_key(org_id))
+            return
+        actions = [
+            self.directory.condition_check(
+                self._org_key(org_id), condition=Attr(_PK).exists() & Attr("status").ne(_DELETED)
+            ),
+            self.directory.put_action({**self._metered_key(org_id), "org_id": org_id}),
+        ]
+        try:
+            await asyncio.to_thread(self.directory.transact_write, actions)
+        except TransactionCanceled as exc:
+            if exc.conditional_check_failed:
+                raise OrgNotFound(f"No live org {org_id}.") from exc
+            raise
+
+    async def metered_org_ids(self) -> tuple[OrgId, ...]:
+        """Every org on the `METERED` list.
+
+        Returns:
+            The org ids, in order.
+        """
+        from boto3.dynamodb.conditions import Key
+
+        items = await asyncio.to_thread(lambda: list(self.directory.iter_query(Key(_PK).eq(_METERED_PK))))
+        return tuple(parse_org_id(item[_SK]) for item in items)
+
+    async def put_usage_report(self, meter: str, window_start: datetime, report: Mapping[str, object]) -> None:
+        """Record the reporter's progress for one meter window, kept for four hundred days.
+
+        Args:
+            meter: The meter, such as `tf.run_minutes`.
+            window_start: The aware start of the reported window.
+            report: The progress and Stripe identifiers sent, as DynamoDB-serialisable attributes.
+
+        Raises:
+            ValueError: When `meter` is empty, `window_start` is naive, or `report` sets a
+                reserved attribute.
+        """
+        key = self._usage_report_key(meter, window_start)
+        reserved = {_PK, _SK, _TTL_ATTRIBUTE} & set(report)
+        if reserved:
+            raise ValueError(f"A usage report may not set {sorted(reserved)}.")
+        item: OrgItem = {**report, **key, _TTL_ATTRIBUTE: ttl_in(USAGE_REPORT_TTL_SECONDS)}
+        await asyncio.to_thread(self.directory.put, item)
+
+    async def get_usage_report(self, meter: str, window_start: datetime) -> Mapping[str, object] | None:
+        """The reporter's progress for one meter window.
+
+        Args:
+            meter: The meter.
+            window_start: The aware start of the window.
+
+        Returns:
+            The report as written, without its key and TTL, or `None` when none was recorded.
+
+        Raises:
+            ValueError: When `meter` is empty or `window_start` is naive.
+        """
+        item = await asyncio.to_thread(self.directory.get, self._usage_report_key(meter, window_start))
+        if item is None:
+            return None
+        return {name: value for name, value in item.items() if name not in {_PK, _SK, _TTL_ATTRIBUTE}}
 
 
 class DynamoWebhookEventStore:
