@@ -1,21 +1,29 @@
-"""Encryption for the one identity secret that cannot be hashed.
+"""Encryption at rest for secrets that cannot be hashed.
 
 A TOTP seed is a symmetric shared secret, so it cannot be hashed. Two ciphers seal it,
 both with AES-256-GCM and both binding the ciphertext to one user: `EnvelopeCipher` wraps
 a per-secret KMS data key, and `SecretMasterKeyCipher` derives a per-secret key with
 HKDF-SHA256 from a master key held in the environment's app secret.
+
+A product secret, such as an integration token, a webhook URL or an API key, is sealed
+with `PurposeEnvelope`: one envelope per named purpose, its key derived from a master key
+source, each ciphertext bound to a caller-supplied context. `SecretEnvelope` is the
+interface every envelope meets, whatever its key source.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
+from pydantic import SecretStr
+
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 __all__ = [
     "AES_KEY_BYTES",
@@ -24,14 +32,25 @@ __all__ = [
     "HKDF_SALT_BYTES",
     "MASTER_KEY_BYTES",
     "MASTER_KEY_SECRET_ENTRY",
+    "PURPOSE_ENVELOPE_INFO",
+    "PURPOSE_INFO_PREFIX",
     "SCHEME_KMS_ENVELOPE",
+    "SCHEME_PURPOSE_HKDF",
     "SCHEME_SECRET_HKDF",
     "TOTP_ENCRYPTION_PURPOSE",
     "EnvelopeCipher",
     "EnvelopeDecryptionFailed",
+    "KeyDerivation",
     "KmsDataKeyClient",
     "LazyCipher",
+    "LegacyExpandedKey",
+    "LegacyRawKey",
+    "MasterKeySource",
+    "MasterKeyUnavailable",
+    "PurposeEnvelope",
+    "PurposeKey",
     "SealedSecret",
+    "SecretEnvelope",
     "SecretMasterKeyCipher",
     "TotpCipher",
     "encryption_context",
@@ -53,6 +72,12 @@ HKDF_INFO: Final = b"webbpulse-totp-seed-v1"
 SCHEME_KMS_ENVELOPE: Final = "kms-envelope"
 
 SCHEME_SECRET_HKDF: Final = "secret-hkdf-v1"
+
+SCHEME_PURPOSE_HKDF: Final = "purpose-hkdf-v1"
+
+PURPOSE_INFO_PREFIX: Final = "webbpulse/"
+
+PURPOSE_ENVELOPE_INFO: Final = b"webbpulse-purpose-envelope-v1"
 
 
 class EnvelopeDecryptionFailed(Exception):
@@ -148,6 +173,60 @@ class SealedSecret:
             return None
         return cls(ciphertext=ciphertext, nonce=nonce, wrapped_key=wrapped, scheme=scheme)
 
+    def to_fields(self, prefix: str) -> dict[str, str]:
+        """The four stored attributes of one sealed value, each named behind `prefix`.
+
+        Args:
+            prefix: The attribute stem, such as `token` for `token_ciphertext`.
+
+        Returns:
+            `<prefix>_ciphertext`, `<prefix>_nonce`, `<prefix>_salt` and `<prefix>_scheme`.
+
+        Raises:
+            ValueError: When `prefix` is empty.
+        """
+        _require_prefix(prefix)
+        return {
+            f"{prefix}_ciphertext": self.ciphertext,
+            f"{prefix}_nonce": self.nonce,
+            f"{prefix}_salt": self.wrapped_key,
+            f"{prefix}_scheme": self.scheme,
+        }
+
+    @classmethod
+    def from_fields(cls, item: Mapping[str, object], prefix: str) -> SealedSecret | None:
+        """Read back what `to_fields` wrote, or `None` when any of the four is missing.
+
+        Args:
+            item: The stored row.
+            prefix: The attribute stem the row was written with.
+
+        Returns:
+            The sealed secret, or `None` for a row with no complete sealed value.
+
+        Raises:
+            ValueError: When `prefix` is empty.
+        """
+        _require_prefix(prefix)
+        values = [str(item.get(f"{prefix}_{name}", "") or "") for name in ("ciphertext", "nonce", "salt", "scheme")]
+        ciphertext, nonce, salt, scheme = values
+        if not all(values):
+            return None
+        return cls(ciphertext=ciphertext, nonce=nonce, wrapped_key=salt, scheme=scheme)
+
+
+def _require_prefix(prefix: str) -> None:
+    """Refuse an empty attribute stem.
+
+    Args:
+        prefix: The attribute stem to check.
+
+    Raises:
+        ValueError: When `prefix` is empty.
+    """
+    if not prefix:
+        raise ValueError("A sealed value's attribute prefix must not be empty.")
+
 
 class TotpCipher(Protocol):
     """What `MfaService` needs of whichever cipher seals TOTP seeds.
@@ -171,6 +250,11 @@ class SecretMasterKeyCipher:
     The master key comes from the environment's app secret and never leaves the process.
     Every seal derives a fresh per-secret key from a random salt, so two seeds never share
     a key even though they share a master, and no KMS call is on the path.
+
+    Deprecated for product secrets: build a `PurposeEnvelope` instead of constructing this
+    cipher around a hand-derived key. `PurposeEnvelope.legacy` with `LegacyExpandedKey` or
+    `LegacyRawKey` opens and writes exactly what this cipher does, so a product moves over
+    with no stored value rewritten. It stays the cipher identity seals TOTP seeds with.
     """
 
     def __init__(self, master_key: bytes) -> None:
@@ -191,12 +275,7 @@ class SecretMasterKeyCipher:
         `cryptography` HKDF this used to call produced for the same master, salt and info,
         so no stored seed needs rewrapping.
         """
-        from webbpulse.security import expand_key, extract_key
-
-        info = b"\x00".join(
-            [HKDF_INFO, *(f"{k}={context[k]}".encode() for k in sorted(context))],
-        )
-        return expand_key(extract_key(self._master_key, salt), info, AES_KEY_BYTES)
+        return _per_secret_key(self._master_key, salt, _context_info(HKDF_INFO, context))
 
     def seal(
         self,
@@ -206,18 +285,8 @@ class SecretMasterKeyCipher:
         purpose: str = TOTP_ENCRYPTION_PURPOSE,
     ) -> SealedSecret:
         """Encrypt `plaintext` under a key derived for this user from a fresh salt."""
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        context = encryption_context(user_id, purpose=purpose)
-        salt = os.urandom(HKDF_SALT_BYTES)
-        nonce = os.urandom(GCM_NONCE_BYTES)
-        ciphertext = AESGCM(self._derive(salt, context)).encrypt(nonce, plaintext, None)
-        return SealedSecret(
-            ciphertext=_b64(ciphertext),
-            nonce=_b64(nonce),
-            wrapped_key=_b64(salt),
-            scheme=SCHEME_SECRET_HKDF,
-        )
+        info = _context_info(HKDF_INFO, encryption_context(user_id, purpose=purpose))
+        return _seal_hkdf(self._master_key, info, plaintext, SCHEME_SECRET_HKDF)
 
     def open(self, sealed: SealedSecret, *, user_id: str, purpose: str = TOTP_ENCRYPTION_PURPOSE) -> bytes:
         """Decrypt a sealed secret, or raise `EnvelopeDecryptionFailed`.
@@ -226,28 +295,12 @@ class SecretMasterKeyCipher:
         bound into the derivation, so a ciphertext moved to another row derives a different
         key and fails to authenticate.
         """
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
         if sealed.scheme != SCHEME_SECRET_HKDF:
             raise EnvelopeDecryptionFailed(
                 f"stored secret uses scheme {sealed.scheme!r}, which this cipher cannot open"
             )
-
-        context = encryption_context(user_id, purpose=purpose)
-        try:
-            salt = _unb64(sealed.wrapped_key)
-            nonce = _unb64(sealed.nonce)
-            ciphertext = _unb64(sealed.ciphertext)
-        except Exception as exc:
-            raise EnvelopeDecryptionFailed(f"stored secret is not valid base64: {exc}") from exc
-
-        if len(salt) != HKDF_SALT_BYTES:
-            raise EnvelopeDecryptionFailed(f"stored salt is {len(salt)} bytes, expected {HKDF_SALT_BYTES}")
-
-        try:
-            return AESGCM(self._derive(salt, context)).decrypt(nonce, ciphertext, None)
-        except Exception as exc:
-            raise EnvelopeDecryptionFailed(f"the ciphertext did not authenticate: {exc}") from exc
+        info = _context_info(HKDF_INFO, encryption_context(user_id, purpose=purpose))
+        return _open_hkdf(self._master_key, info, sealed)
 
 
 class EnvelopeCipher:
@@ -404,6 +457,457 @@ class LazyCipher:
             EnvelopeDecryptionFailed: When the real cipher cannot open it.
         """
         return self._resolve().open(sealed, user_id=user_id, purpose=purpose)
+
+
+class MasterKeyUnavailable(Exception):
+    """No usable master key for an envelope.
+
+    Raised on seal and on open, never as a fallback to plaintext, because a secret stored
+    in the clear is indistinguishable from one that was never secret. The message names
+    no key material.
+    """
+
+
+class MasterKeySource(Protocol):
+    """Where an envelope reads its master key, on every seal and open.
+
+    A settings accessor fits as is, so the key is read when it is used and never while the
+    application is built. `None` or an empty value means the environment has no key.
+    """
+
+    def __call__(self) -> SecretStr | None:
+        """Return the master key, or `None` when none is configured."""
+        ...
+
+
+class KeyDerivation(Protocol):
+    """How one envelope scheme turns a master key into its keys.
+
+    A scheme derives a root key from the master once per call, then a per-secret key from
+    the root, a fresh salt and `secret_info(context)`. `scheme` is stored with every value
+    it seals, so a reader picks the derivation that wrote it.
+    """
+
+    @property
+    def scheme(self) -> str:
+        """The scheme name stored in `SealedSecret.scheme`."""
+        ...
+
+    def root_key(self, master: SecretStr) -> bytes:
+        """Derive the 32 byte root key from the master key.
+
+        Raises:
+            MasterKeyUnavailable: When the master key is unusable for this scheme.
+        """
+        ...
+
+    def secret_info(self, context: str) -> bytes:
+        """The HKDF info binding one secret to its context."""
+        ...
+
+
+class SecretEnvelope(Protocol):
+    """Seals and opens one kind of secret, bound to a caller-supplied context.
+
+    Independent of where the key comes from: a master-key envelope and a KMS-backed one
+    both meet it, and a caller holds this type rather than either.
+    """
+
+    def seal(self, plaintext: bytes, *, context: str) -> SealedSecret:
+        """Encrypt `plaintext`, bound to `context`.
+
+        Raises:
+            MasterKeyUnavailable: When no usable key is configured.
+        """
+        ...
+
+    def open(self, sealed: SealedSecret, *, context: str) -> bytes:
+        """Decrypt a sealed secret bound to `context`.
+
+        Raises:
+            MasterKeyUnavailable: When no usable key is configured.
+            EnvelopeDecryptionFailed: When the value does not open under `context`.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PurposeKey:
+    """The current scheme: a root key derived with HKDF-SHA256 for one named purpose.
+
+    The root key is `derive_key(master, info)`, so the master's full bytes go through
+    HKDF-Extract rather than a bare hash, and two purposes never share a root key. Each
+    secret is then bound to the purpose and its context.
+
+    Attributes:
+        info: The full HKDF info, such as `webbpulse/slack-bot-token`.
+    """
+
+    info: str
+
+    @property
+    def scheme(self) -> str:
+        """`SCHEME_PURPOSE_HKDF`."""
+        return SCHEME_PURPOSE_HKDF
+
+    def root_key(self, master: SecretStr) -> bytes:
+        """Derive the purpose's root key from the master key's UTF-8 bytes.
+
+        Args:
+            master: The master key.
+
+        Returns:
+            The 32 byte root key.
+        """
+        from webbpulse.security import derive_key
+
+        return derive_key(master.get_secret_value().encode("utf-8"), self.info, AES_KEY_BYTES)
+
+    def secret_info(self, context: str) -> bytes:
+        """The per-secret info, binding the purpose and the context.
+
+        Args:
+            context: What the secret is bound to.
+
+        Returns:
+            The HKDF info bytes.
+        """
+        return _context_info(PURPOSE_ENVELOPE_INFO, {"context": context, "purpose": self.info})
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyExpandedKey:
+    """Reads and writes values sealed by a product's own `SecretMasterKeyCipher` builder.
+
+    Reproduces `SecretMasterKeyCipher(expand_key(sha256(master).digest(), key_info, 32))`
+    sealing with `user_id=context, purpose=seal_purpose`, byte for byte, so every value a
+    builder of that shape stored still opens.
+
+    Attributes:
+        key_info: The builder's HKDF-Expand info, such as `b"standupless.slack-bot-token.v1"`.
+        seal_purpose: The `purpose` the builder passed to `seal` and `open`.
+    """
+
+    key_info: bytes
+    seal_purpose: str
+
+    @property
+    def scheme(self) -> str:
+        """`SCHEME_SECRET_HKDF`, the scheme `SecretMasterKeyCipher` stores."""
+        return SCHEME_SECRET_HKDF
+
+    def root_key(self, master: SecretStr) -> bytes:
+        """Expand the SHA-256 of the master key under `key_info`.
+
+        Args:
+            master: The master key.
+
+        Returns:
+            The 32 byte root key the builder handed to `SecretMasterKeyCipher`.
+        """
+        from webbpulse.security import expand_key
+
+        digest = hashlib.sha256(master.get_secret_value().encode()).digest()
+        return expand_key(digest, self.key_info, AES_KEY_BYTES)
+
+    def secret_info(self, context: str) -> bytes:
+        """The info `SecretMasterKeyCipher` binds with `user_id=context`.
+
+        Args:
+            context: What the secret is bound to.
+
+        Returns:
+            The HKDF info bytes.
+        """
+        return _context_info(HKDF_INFO, encryption_context(context, purpose=self.seal_purpose))
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyRawKey:
+    """Reads and writes values sealed by `SecretMasterKeyCipher` around a base64 master key.
+
+    Reproduces `SecretMasterKeyCipher(b64decode(master))` sealing with
+    `user_id=context, purpose=seal_purpose`, byte for byte.
+
+    Attributes:
+        seal_purpose: The `purpose` the caller passed to `seal` and `open`.
+    """
+
+    seal_purpose: str
+
+    @property
+    def scheme(self) -> str:
+        """`SCHEME_SECRET_HKDF`, the scheme `SecretMasterKeyCipher` stores."""
+        return SCHEME_SECRET_HKDF
+
+    def root_key(self, master: SecretStr) -> bytes:
+        """Decode the base64 master key, which is the root key itself.
+
+        Args:
+            master: The base64 master key.
+
+        Returns:
+            The decoded 32 byte key.
+
+        Raises:
+            MasterKeyUnavailable: When it is not base64 or not `MASTER_KEY_BYTES` long.
+        """
+        try:
+            raw = base64.b64decode(master.get_secret_value().encode("ascii"), validate=True)
+        except ValueError as exc:
+            raise MasterKeyUnavailable("The master key is not valid base64.") from exc
+        if len(raw) != MASTER_KEY_BYTES:
+            raise MasterKeyUnavailable(f"The master key decodes to {len(raw)} bytes, expected {MASTER_KEY_BYTES}.")
+        return raw
+
+    def secret_info(self, context: str) -> bytes:
+        """The info `SecretMasterKeyCipher` binds with `user_id=context`.
+
+        Args:
+            context: What the secret is bound to.
+
+        Returns:
+            The HKDF info bytes.
+        """
+        return _context_info(HKDF_INFO, encryption_context(context, purpose=self.seal_purpose))
+
+
+class PurposeEnvelope:
+    """Seals and opens one purpose's secrets under a key derived from a master key.
+
+    Writes with one `KeyDerivation` and opens any value whose stored scheme matches it or
+    one of the readable ones, so a product can move to a new derivation with every stored
+    value still opening and none rewritten. The master key is read from its source on
+    every call, never at construction.
+    """
+
+    def __init__(
+        self,
+        master: SecretStr | MasterKeySource,
+        *,
+        write: KeyDerivation,
+        read: Sequence[KeyDerivation] = (),
+    ) -> None:
+        """Bind the envelope to a master key and the schemes it writes and reads.
+
+        Args:
+            master: The master key, or a source read on every seal and open.
+            write: The derivation new values are sealed with; also readable.
+            read: Further derivations accepted on open, one per stored scheme.
+
+        Raises:
+            ValueError: When two derivations share a scheme name.
+        """
+        derivations = [write, *read]
+        schemes = [derivation.scheme for derivation in derivations]
+        if len(set(schemes)) != len(schemes):
+            raise ValueError(f"Each readable derivation needs its own scheme, got {schemes}.")
+        self._master = master
+        self._write = write
+        self._readable = {derivation.scheme: derivation for derivation in derivations}
+
+    @classmethod
+    def for_purpose(
+        cls,
+        master: SecretStr | MasterKeySource,
+        info: str,
+        *,
+        prefix: str = PURPOSE_INFO_PREFIX,
+        legacy: KeyDerivation | None = None,
+    ) -> PurposeEnvelope:
+        """An envelope writing the current scheme for one purpose.
+
+        Once a value is sealed this way, code that only knows `legacy` cannot open it, so
+        switch writes over only where a rollback past this release is not expected.
+
+        Args:
+            master: The master key, or a source read on every seal and open.
+            info: The purpose name, such as `slack-bot-token`.
+            prefix: Prepended to `info` to form the HKDF info.
+            legacy: A derivation whose stored values must still open.
+
+        Returns:
+            The envelope.
+
+        Raises:
+            ValueError: When `info` is empty.
+        """
+        if not info:
+            raise ValueError("A purpose envelope needs a non-empty purpose.")
+        return cls(master, write=PurposeKey(f"{prefix}{info}"), read=(legacy,) if legacy is not None else ())
+
+    @classmethod
+    def legacy(cls, master: SecretStr | MasterKeySource, derivation: KeyDerivation) -> PurposeEnvelope:
+        """An envelope that reads and writes one existing scheme, changing no stored byte.
+
+        Args:
+            master: The master key, or a source read on every seal and open.
+            derivation: The existing scheme, usually `LegacyExpandedKey` or `LegacyRawKey`.
+
+        Returns:
+            The envelope.
+        """
+        return cls(master, write=derivation)
+
+    def _master_key(self) -> SecretStr:
+        """The master key from its source.
+
+        Returns:
+            The configured master key.
+
+        Raises:
+            MasterKeyUnavailable: When the source has none.
+        """
+        master = self._master if isinstance(self._master, SecretStr) else self._master()
+        if master is None or not master.get_secret_value():
+            raise MasterKeyUnavailable("No master key is configured for this secret envelope.")
+        return master
+
+    def seal(self, plaintext: bytes, *, context: str) -> SealedSecret:
+        """Encrypt `plaintext` with the write scheme, bound to `context`.
+
+        Args:
+            plaintext: The bytes to seal.
+            context: What the value belongs to, such as a workspace and a connection id.
+
+        Returns:
+            The sealed secret, its scheme recorded.
+
+        Raises:
+            ValueError: When `context` is empty.
+            MasterKeyUnavailable: When no usable master key is configured.
+        """
+        _require_context(context)
+        root = self._write.root_key(self._master_key())
+        return _seal_hkdf(root, self._write.secret_info(context), plaintext, self._write.scheme)
+
+    def open(self, sealed: SealedSecret, *, context: str) -> bytes:
+        """Decrypt a sealed secret with the derivation its scheme names.
+
+        The context comes from the caller, never the row, so a value copied to another row
+        fails to open.
+
+        Args:
+            sealed: The sealed secret.
+            context: What the value must belong to.
+
+        Returns:
+            The plaintext.
+
+        Raises:
+            ValueError: When `context` is empty.
+            MasterKeyUnavailable: When no usable master key is configured.
+            EnvelopeDecryptionFailed: When the scheme is not readable here or the value
+                does not open under `context`.
+        """
+        _require_context(context)
+        master = self._master_key()
+        derivation = self._readable.get(sealed.scheme)
+        if derivation is None:
+            raise EnvelopeDecryptionFailed(
+                f"stored secret uses scheme {sealed.scheme!r}, which this envelope cannot open"
+            )
+        return _open_hkdf(derivation.root_key(master), derivation.secret_info(context), sealed)
+
+
+def _require_context(context: str) -> None:
+    """Refuse an empty context, which would bind a value to nothing.
+
+    Args:
+        context: The context to check.
+
+    Raises:
+        ValueError: When `context` is empty.
+    """
+    if not context:
+        raise ValueError("A sealed secret must be bound to a non-empty context.")
+
+
+def _context_info(base: bytes, context: Mapping[str, str]) -> bytes:
+    """The HKDF info for one sealed secret: a base label, then each context field in key order.
+
+    Args:
+        base: The scheme's fixed info label.
+        context: The fields the ciphertext is bound to.
+
+    Returns:
+        The NUL-joined info bytes.
+    """
+    return b"\x00".join([base, *(f"{k}={context[k]}".encode() for k in sorted(context))])
+
+
+def _per_secret_key(root_key: bytes, salt: bytes, info: bytes) -> bytes:
+    """Derive one secret's AES-256 key from a root key, its salt and its info.
+
+    Args:
+        root_key: The key every secret of one scheme is derived from.
+        salt: The secret's own random salt.
+        info: The context-bound HKDF info.
+
+    Returns:
+        The 32 byte AES key.
+    """
+    from webbpulse.security import expand_key, extract_key
+
+    return expand_key(extract_key(root_key, salt), info, AES_KEY_BYTES)
+
+
+def _seal_hkdf(root_key: bytes, info: bytes, plaintext: bytes, scheme: str) -> SealedSecret:
+    """Seal `plaintext` with AES-256-GCM under a per-secret key from a fresh salt.
+
+    Args:
+        root_key: The key the per-secret key is derived from.
+        info: The context-bound HKDF info.
+        plaintext: The bytes to seal.
+        scheme: The scheme name stored with the result.
+
+    Returns:
+        The sealed secret, its salt in `wrapped_key`.
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    salt = os.urandom(HKDF_SALT_BYTES)
+    nonce = os.urandom(GCM_NONCE_BYTES)
+    ciphertext = AESGCM(_per_secret_key(root_key, salt, info)).encrypt(nonce, plaintext, None)
+    return SealedSecret(
+        ciphertext=_b64(ciphertext),
+        nonce=_b64(nonce),
+        wrapped_key=_b64(salt),
+        scheme=scheme,
+    )
+
+
+def _open_hkdf(root_key: bytes, info: bytes, sealed: SealedSecret) -> bytes:
+    """Open a secret sealed by `_seal_hkdf` under the same root key and info.
+
+    Args:
+        root_key: The key the per-secret key is derived from.
+        info: The context-bound HKDF info, rebuilt by the caller.
+        sealed: The sealed secret.
+
+    Returns:
+        The plaintext.
+
+    Raises:
+        EnvelopeDecryptionFailed: When a field is not base64, the salt is the wrong
+            length, or the ciphertext does not authenticate.
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    try:
+        salt = _unb64(sealed.wrapped_key)
+        nonce = _unb64(sealed.nonce)
+        ciphertext = _unb64(sealed.ciphertext)
+    except Exception as exc:
+        raise EnvelopeDecryptionFailed(f"stored secret is not valid base64: {exc}") from exc
+
+    if len(salt) != HKDF_SALT_BYTES:
+        raise EnvelopeDecryptionFailed(f"stored salt is {len(salt)} bytes, expected {HKDF_SALT_BYTES}")
+
+    try:
+        return AESGCM(_per_secret_key(root_key, salt, info)).decrypt(nonce, ciphertext, None)
+    except Exception as exc:
+        raise EnvelopeDecryptionFailed(f"the ciphertext did not authenticate: {exc}") from exc
 
 
 def _b64(raw: bytes) -> str:
