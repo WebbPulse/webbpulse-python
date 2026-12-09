@@ -5,6 +5,20 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.118.0
+
+### Added
+
+- The identity user purge is now a plain callable (PLAT-135).
+  `webbpulse.identity.UserPurge(flows)` has `purge_record(record)` and `handle(event)`, so a
+  zip worker can dispatch the users stream by `eventSourceARN` beside its other consumers
+  without FastAPI. `handle` answers the `ReportBatchItemFailures` envelope. It takes anything
+  with `purge_user` (the `UserPurger` protocol) and an optional `key_attribute`.
+  `register_user_purge_events` is now a thin wrapper over it.
+- `webbpulse.events.handle_records(event, handler, *, event_names=None, log_event=...)` is the
+  per-record loop with the batch failure envelope, callable without FastAPI. The
+  `register_stream_consumer` route delegates to it.
+
 ## 0.117.0
 
 ### Security

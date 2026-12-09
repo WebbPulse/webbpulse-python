@@ -7,7 +7,9 @@ writes the same one: resolve the path, refuse anything that arrived through API 
 run each record, and answer the `ReportBatchItemFailures` envelope so the event source
 mapping retries only the records that raised.
 
-`register_stream_consumer` is the primitive and mounts that route on a router.
+`handle_records` is the per-record loop itself as a plain callable, for a worker that is
+handed the event directly rather than through the adapter. `register_stream_consumer` mounts
+it as that route on a router.
 `stream_consumer_app` is the entrypoint-shaped wrapper that also brings the root routes and
 the error handlers. `webbpulse.identity.events` is built on the primitive.
 
@@ -52,6 +54,7 @@ __all__ = [
     "enqueue",
     "event_records",
     "events_path",
+    "handle_records",
     "record_id",
     "record_sequence",
     "register_stream_consumer",
@@ -420,6 +423,63 @@ def batch_item_failures(ids: Sequence[str]) -> dict[str, list[dict[str, str]]]:
     return {BATCH_FAILURES_KEY: [{FAILURE_ITEM_KEY: item_id} for item_id in ids]}
 
 
+def handle_records(
+    event: Any,
+    handler: RecordHandler,
+    *,
+    event_names: Collection[str] | None = None,
+    log_event: str = "stream.batch",
+) -> dict[str, list[dict[str, str]]]:
+    """Run `handler` once per record of one batch and answer the batch failure envelope.
+
+    The loop behind every consumer route, callable without FastAPI: a zip worker that
+    dispatches on `eventSourceARN` passes the raw Lambda event here and returns the result as
+    its own. A record whose handler raises is logged and named in `batchItemFailures`, so the
+    event source mapping retries it alone; the rest of the batch still runs.
+
+    Args:
+        event: The Lambda event. Anything without a `Records` list is an empty batch.
+        handler: Called once per record that passes the `event_names` filter.
+        event_names: When given, only records whose `eventName` is one of these are handled.
+        log_event: The structured `event` name of the batch summary log line.
+
+    Returns:
+        The `ReportBatchItemFailures` envelope naming the records that raised.
+    """
+    wanted = frozenset(event_names) if event_names is not None else None
+    records = event_records(event)
+    failures: list[str] = []
+    handled = 0
+
+    for record in records:
+        if wanted is not None and record.get("eventName") not in wanted:
+            continue
+        try:
+            handler(record)
+        except Exception:
+            _log.exception(
+                "Handling a stream record failed; the event source mapping will retry it.",
+                extra={
+                    "event": f"{log_event}.record_failed",
+                    "record_id": record_id(record),
+                },
+            )
+            failures.append(record_id(record))
+        else:
+            handled += 1
+
+    _log.info(
+        "Handled a stream batch.",
+        extra={
+            "event": log_event,
+            "records": len(records),
+            "handled": handled,
+            "failed": len(failures),
+        },
+    )
+    return batch_item_failures(failures)
+
+
 def register_stream_consumer(
     router: APIRouter,
     handler: RecordHandler | BatchHandler,
@@ -462,37 +522,7 @@ def register_stream_consumer(
             return JSONResponse(dict(batch_handler(event if isinstance(event, Mapping) else {})))
 
         record_handler: RecordHandler = handler  # type: ignore[assignment]
-        records = event_records(event)
-        failures: list[str] = []
-        handled = 0
-
-        for record in records:
-            if wanted is not None and record.get("eventName") not in wanted:
-                continue
-            try:
-                record_handler(record)
-            except Exception:
-                _log.exception(
-                    "Handling a stream record failed; the event source mapping will retry it.",
-                    extra={
-                        "event": f"{log_event}.record_failed",
-                        "record_id": record_id(record),
-                    },
-                )
-                failures.append(record_id(record))
-            else:
-                handled += 1
-
-        _log.info(
-            "Handled a stream batch.",
-            extra={
-                "event": log_event,
-                "records": len(records),
-                "handled": handled,
-                "failed": len(failures),
-            },
-        )
-        return JSONResponse(batch_item_failures(failures))
+        return JSONResponse(handle_records(event, record_handler, event_names=wanted, log_event=log_event))
 
 
 def stream_consumer_app(
