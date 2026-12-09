@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -58,11 +59,13 @@ def _reset_provider() -> Any:
     """The tracer provider is a process global, so each test starts from a clean one."""
     otel._CONFIGURED = False
     otel._PROCESSOR = None
+    otel._DROP_PARENTLESS_AWS_CALLS.clear()
     _reset_shutdown_state()
     _clear_global_tracer_provider()
     yield
     otel._CONFIGURED = False
     otel._PROCESSOR = None
+    otel._DROP_PARENTLESS_AWS_CALLS.clear()
     _reset_shutdown_state()
     _clear_global_tracer_provider()
 
@@ -646,12 +649,14 @@ def test_configure_tracing_installs_an_always_on_sampler(monkeypatch: MonkeyPatc
 
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
+    from opentelemetry.sdk.trace.sampling import Decision, ParentBased
 
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
     assert isinstance(provider.sampler, ParentBased)
-    assert provider.sampler._root is ALWAYS_ON
+    for trace_id in (1, 1 << 63, (1 << 128) - 1):
+        result = provider.sampler.should_sample(None, trace_id, "request")
+        assert result.decision is Decision.RECORD_AND_SAMPLE
 
     assert otel._PROCESSOR is not None
     assert otel._PROCESSOR.sample_ratio == 0.0
@@ -787,7 +792,7 @@ def _app_with_flush_middleware(*, flush_per_request: bool | None = True) -> Any:
 
 
 def test_the_middleware_flushes_before_returning_the_response(monkeypatch: MonkeyPatch) -> None:
-    """The flush runs while the request is still in flight, with the per-request timeout."""
+    """The flush runs while the request is still in flight, with the per-request budget."""
     from fastapi.testclient import TestClient
 
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
@@ -799,7 +804,7 @@ def test_the_middleware_flushes_before_returning_the_response(monkeypatch: Monke
         response = client.get("/thing")
 
     assert response.status_code == 200
-    assert calls == [1000]
+    assert calls == [otel._DEFAULT_FLUSH_BUDGET_MILLIS]
     shutdown_tracing()
 
 
@@ -854,7 +859,7 @@ def test_the_flush_middleware_is_on_under_lambda(monkeypatch: MonkeyPatch) -> No
     with TestClient(app) as client:
         assert client.get("/thing").status_code == 200
 
-    assert calls == [1000]
+    assert calls == [otel._DEFAULT_FLUSH_BUDGET_MILLIS]
     shutdown_tracing()
 
 
@@ -3175,7 +3180,7 @@ def test_instrumented_apps_flush_metrics_per_request_under_lambda(monkeypatch: M
         assert client.get("/thing").status_code == 200
         assert client.get("/thing").status_code == 200
 
-    assert calls == [1000, 1000]
+    assert calls == [otel._DEFAULT_FLUSH_BUDGET_MILLIS] * 2
     shutdown_tracing()
 
 
@@ -3199,7 +3204,7 @@ def test_a_metrics_flush_failure_does_not_change_the_response(monkeypatch: Monke
 
     assert response.status_code == 200
     assert response.json() == {"ok": "yes"}
-    assert span_calls == [1000]
+    assert span_calls == [otel._DEFAULT_FLUSH_BUDGET_MILLIS]
     shutdown_tracing()
 
 
@@ -3281,3 +3286,423 @@ def test_the_middleware_passes_through_when_disabled(monkeypatch: MonkeyPatch) -
 
     assert sent == ["http.response.start", "http.response.body"]
     assert calls == []
+
+
+class _FakeClock:
+    """A monotonic clock that only moves when a test advances it."""
+
+    def __init__(self) -> None:
+        """Start at zero."""
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        """Read the current time, in seconds.
+
+        Returns:
+            The current fake time.
+        """
+        return self.now
+
+
+class _ChunkRecordingExporter:
+    """An exporter that records each call's span count and charges it fake time."""
+
+    def __init__(self, clock: _FakeClock | None = None, seconds_per_call: float = 0.0) -> None:
+        """Record nothing yet.
+
+        Args:
+            clock: the fake clock each call advances, if any.
+            seconds_per_call: how far each call advances it.
+        """
+        self.calls: list[int] = []
+        self._clock = clock
+        self._seconds_per_call = seconds_per_call
+
+    def export(self, spans: Any) -> Any:
+        """Record the batch size and spend the call's fake time.
+
+        Args:
+            spans: the batch handed over.
+
+        Returns:
+            `SpanExportResult.SUCCESS`.
+        """
+        from opentelemetry.sdk.trace.export import SpanExportResult
+
+        self.calls.append(len(spans))
+        if self._clock is not None:
+            self._clock.now += self._seconds_per_call
+        return SpanExportResult.SUCCESS
+
+    def shutdown(self) -> None:
+        """Do nothing."""
+
+
+def _buffer_single_span_traces(tracer: Any, count: int) -> None:
+    """End `count` parentless spans, each its own trace, as a cold start's seed would.
+
+    Args:
+        tracer: the tracer feeding the processor under test.
+        count: how many single-span traces to buffer.
+    """
+    for index in range(count):
+        with tracer.start_as_current_span(f"seed-{index}"):
+            pass
+
+
+def _chunk_harness(exporter: _ChunkRecordingExporter, **kwargs: Any) -> tuple[TailSamplingSpanProcessor, Any]:
+    """A processor over `exporter` and a tracer feeding it, with an always-on head sampler.
+
+    Args:
+        exporter: the recording exporter.
+        **kwargs: forwarded to `TailSamplingSpanProcessor`.
+
+    Returns:
+        The processor and the tracer.
+    """
+    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
+
+    processor = TailSamplingSpanProcessor(cast("Any", exporter), sample_ratio=1.0, **kwargs)
+    provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
+    provider.add_span_processor(cast("SpanProcessor", processor))
+    return processor, provider.get_tracer("test")
+
+
+@pytest.mark.parametrize("chunk", [1000, 256, 100])
+def test_a_thousand_buffered_traces_flush_in_at_most_ceil_n_over_chunk_calls(chunk: int) -> None:
+    """The cold start backlog goes out in chunks, never one exporter call per trace."""
+    exporter = _ChunkRecordingExporter()
+    processor, tracer = _chunk_harness(
+        exporter, max_export_batch_size=chunk, max_queue_size=2048, max_buffered_traces=2048
+    )
+    _buffer_single_span_traces(tracer, 1000)
+
+    assert processor.force_flush() is True
+
+    assert len(exporter.calls) <= math.ceil(1000 / chunk)
+    assert sum(exporter.calls) == 1000
+    assert max(exporter.calls) <= chunk
+    assert processor.exported_traces == 1000
+    assert processor.queued_spans == 0
+
+
+@pytest.mark.parametrize("depth", [300, 1000, 2000])
+def test_one_flush_is_bounded_by_its_deadline_whatever_the_queue_depth(depth: int) -> None:
+    """No chunk starts past the deadline, so a deep queue costs the same flush time as a shallow one."""
+    clock = _FakeClock()
+    exporter = _ChunkRecordingExporter(clock, seconds_per_call=0.03)
+    processor, tracer = _chunk_harness(
+        exporter, max_export_batch_size=100, max_queue_size=4096, max_buffered_traces=4096, clock=clock
+    )
+    _buffer_single_span_traces(tracer, depth)
+
+    assert processor.force_flush(50) is False
+
+    assert exporter.calls == [100, 100]
+    assert clock.now == pytest.approx(0.06)
+    assert processor.queued_spans == depth - 200
+
+
+def test_what_one_flush_leaves_queued_goes_out_on_the_next() -> None:
+    """Spans past the deadline stay queued, and later flushes finish the backlog."""
+    clock = _FakeClock()
+    exporter = _ChunkRecordingExporter(clock, seconds_per_call=0.03)
+    processor, tracer = _chunk_harness(
+        exporter, max_export_batch_size=100, max_queue_size=4096, max_buffered_traces=4096, clock=clock
+    )
+    _buffer_single_span_traces(tracer, 450)
+
+    results = [processor.force_flush(50)]
+    while processor.queued_spans:
+        results.append(processor.force_flush(50))
+
+    assert results == [False, False, True]
+    assert exporter.calls == [100, 100, 100, 100, 50]
+    assert processor.dropped_spans == 0
+
+
+def test_a_full_export_queue_drops_and_counts_further_spans(caplog: pytest.LogCaptureFixture) -> None:
+    """The queue is bounded: once it is full, kept spans are dropped and counted, not buffered."""
+    clock = _FakeClock()
+    exporter = _ChunkRecordingExporter(clock, seconds_per_call=1.0)
+    processor, tracer = _chunk_harness(
+        exporter, max_export_batch_size=100, max_queue_size=300, max_buffered_traces=1024, clock=clock
+    )
+    _buffer_single_span_traces(tracer, 500)
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.otel"):
+        processor.force_flush(1)
+
+    assert processor.dropped_spans == 200
+    assert exporter.calls == [100]
+    assert processor.queued_spans == 200
+    drops = [r for r in caplog.records if "export queue was full" in r.getMessage()]
+    assert len(drops) == 1
+    assert getattr(drops[0], "dropped_span_count", None) == 200
+
+
+def test_shutdown_reports_spans_its_deadline_left_unsent(caplog: pytest.LogCaptureFixture) -> None:
+    """A shutdown that runs out of time says how many spans it lost and leaves nothing queued."""
+    clock = _FakeClock()
+    exporter = _ChunkRecordingExporter(clock, seconds_per_call=1.0)
+    processor, tracer = _chunk_harness(
+        exporter, max_export_batch_size=100, max_queue_size=1000, max_buffered_traces=1024, clock=clock
+    )
+    _buffer_single_span_traces(tracer, 250)
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.otel"):
+        processor.shutdown(300)
+
+    assert exporter.calls == [100]
+    assert processor.queued_spans == 0
+    lost = [r for r in caplog.records if "no time left" in r.getMessage()]
+    assert [getattr(r, "span_count", None) for r in lost] == [150]
+
+
+def test_the_export_batch_size_and_queue_size_are_validated() -> None:
+    """A zero batch, or a queue smaller than one batch, is refused at construction."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    with pytest.raises(ValueError, match="max_export_batch_size"):
+        TailSamplingSpanProcessor(InMemorySpanExporter(), max_export_batch_size=0)
+    with pytest.raises(ValueError, match="max_queue_size"):
+        TailSamplingSpanProcessor(InMemorySpanExporter(), max_export_batch_size=100, max_queue_size=99)
+
+
+def test_a_cold_start_backlog_does_not_hold_the_response_past_the_budget() -> None:
+    """With a thousand traces queued and an exporter that hangs, the body still goes out on budget."""
+    import asyncio
+
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    release = threading.Event()
+    calls: list[int] = []
+
+    class HangingExporter:
+        """An exporter that blocks until the test releases it."""
+
+        def export(self, spans: Any) -> Any:
+            """Record the call, then hang until released.
+
+            Args:
+                spans: the batch handed over.
+
+            Returns:
+                `SpanExportResult.SUCCESS`.
+            """
+            calls.append(len(spans))
+            release.wait(timeout=10)
+            return SpanExportResult.SUCCESS
+
+        def shutdown(self) -> None:
+            """Do nothing."""
+
+    processor, tracer = _chunk_harness(
+        cast("Any", HangingExporter()), max_export_batch_size=256, max_queue_size=2048, max_buffered_traces=2048
+    )
+    _buffer_single_span_traces(tracer, 1000)
+    otel._PROCESSOR = processor
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        """Send a complete single-message response."""
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    sent: list[str] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        """Record each outgoing message type."""
+        sent.append(message["type"])
+
+    middleware = otel.TelemetryFlushMiddleware(app, 20, enabled=True)
+
+    async def serve() -> float:
+        """Serve one request and time it to the final body, not to the loop's teardown.
+
+        Returns:
+            Seconds from the request starting to the final body being sent.
+        """
+        started = time.monotonic()
+        await middleware({"type": "http"}, _noop_receive, send)
+        return time.monotonic() - started
+
+    try:
+        loop = asyncio.new_event_loop()
+        try:
+            elapsed = loop.run_until_complete(asyncio.wait_for(serve(), timeout=5))
+        finally:
+            loop.close()
+
+        assert sent == ["http.response.start", "http.response.body"]
+        assert not release.is_set(), "the response waited for the hung export"
+        assert elapsed < 1.0, f"the response was held {elapsed:.3f}s against a 20 ms budget"
+        assert calls == [256]
+    finally:
+        release.set()
+
+    assert processor.force_flush(5000) is True, "the next flush must pick up what this one left queued"
+    assert sum(calls) == 1000
+
+
+def test_the_root_sampler_drops_a_parentless_aws_call_only_once_requests_own_the_traces() -> None:
+    """A parentless AWS SDK span is dropped while the flag is on; one under a request never is."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.sampling import ParentBased
+
+    provider = TracerProvider(sampler=ParentBased(root=otel._parentless_aws_call_sampler()))
+    tracer = provider.get_tracer("test")
+    aws = {"rpc.system": "aws-api", "rpc.service": "DynamoDB", "rpc.method": "PutItem"}
+
+    with tracer.start_as_current_span("DynamoDB.PutItem", attributes=aws) as span:
+        assert span.is_recording(), "dropping must stay off until instrument_fastapi turns it on"
+
+    otel._DROP_PARENTLESS_AWS_CALLS.set()
+    with tracer.start_as_current_span("DynamoDB.PutItem", attributes=aws) as span:
+        assert not span.is_recording()
+    with tracer.start_as_current_span("GET /thing") as request:
+        assert request.is_recording()
+        with tracer.start_as_current_span("DynamoDB.PutItem", attributes=aws) as span:
+            assert span.is_recording()
+
+
+def _dynamodb_app(*, record_parentless_aws_calls: bool = False) -> Any:
+    """An instrumented app whose lifespan seeds DynamoDB and whose one route reads it.
+
+    Args:
+        record_parentless_aws_calls: passed through to `instrument_fastapi`.
+
+    Returns:
+        The FastAPI application.
+    """
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    import boto3
+    from fastapi import FastAPI
+
+    from webbpulse.otel import instrument_fastapi
+
+    def client() -> Any:
+        """A DynamoDB client against moto.
+
+        Returns:
+            The client.
+        """
+        return boto3.client("dynamodb", region_name="us-west-2")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Create and seed a table, the way a product's startup seed does."""
+        dynamodb = client()
+        dynamodb.create_table(
+            TableName="cars",
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        dynamodb.describe_table(TableName="cars")
+        for index in range(25):
+            dynamodb.put_item(TableName="cars", Item={"pk": {"S": f"car-{index}"}})
+        await asyncio.to_thread(dynamodb.describe_table, TableName="cars")
+        yield
+
+    import asyncio
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.get("/thing")
+    def thing() -> dict[str, int]:
+        """Read the seeded table inside a request."""
+        return {"count": client().scan(TableName="cars")["Count"]}
+
+    instrument_fastapi(
+        app,
+        flush_per_request=False,
+        flush_on_shutdown=False,
+        record_parentless_aws_calls=record_parentless_aws_calls,
+    )
+    return app
+
+
+@pytest.fixture
+def _instrumented_botocore(monkeypatch: MonkeyPatch) -> Any:
+    """Moto credentials and a botocore instrumentation bound to this test's provider.
+
+    The instrumentor is a process-wide singleton that binds its tracer when it instruments, so
+    it is taken off first and `configure_tracing` puts it back against the new provider.
+    """
+    from moto import mock_aws
+    from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
+
+    monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    for name, value in (
+        ("AWS_ACCESS_KEY_ID", "testing"),
+        ("AWS_SECRET_ACCESS_KEY", "testing"),
+        ("AWS_DEFAULT_REGION", "us-west-2"),
+    ):
+        monkeypatch.setenv(name, value)
+    instrumentor = BotocoreInstrumentor()  # type: ignore[no-untyped-call]
+    if instrumentor.is_instrumented_by_opentelemetry:
+        instrumentor.uninstrument()
+    configure_tracing("cars", endpoint="http://localhost:4318/v1/traces")
+    with mock_aws():
+        yield
+    if instrumentor.is_instrumented_by_opentelemetry:
+        instrumentor.uninstrument()
+    processor = otel._PROCESSOR
+    if processor is not None:
+        with processor._lock:
+            processor._buffers.clear()
+            processor._pending.clear()
+    shutdown_tracing(1)
+
+
+def _buffered_span_names(processor: TailSamplingSpanProcessor) -> list[list[str]]:
+    """The span names of every buffered trace.
+
+    Args:
+        processor: the processor to read.
+
+    Returns:
+        One sorted name list per buffered trace.
+    """
+    with processor._lock:
+        return [sorted(span.name for span in spans) for spans in processor._buffers.values()]
+
+
+@pytest.mark.usefixtures("_instrumented_botocore")
+def test_lifespan_aws_calls_produce_no_buffered_traces() -> None:
+    """The seed's calls, on the loop and in a worker thread, leave nothing behind to flush."""
+    from fastapi.testclient import TestClient
+
+    app = _dynamodb_app()
+    processor = otel._PROCESSOR
+    assert processor is not None
+
+    with TestClient(app) as client:
+        assert _buffered_span_names(processor) == []
+        assert processor.queued_spans == 0
+
+        assert client.get("/thing").json() == {"count": 25}
+
+    traces = _buffered_span_names(processor)
+    assert len(traces) == 1, "the request's own trace must still be recorded"
+    assert "DynamoDB.Scan" in traces[0]
+
+
+@pytest.mark.usefixtures("_instrumented_botocore")
+def test_parentless_aws_calls_can_still_be_recorded_on_request() -> None:
+    """`record_parentless_aws_calls=True` keeps the old behaviour: one root trace per call."""
+    from fastapi.testclient import TestClient
+
+    app = _dynamodb_app(record_parentless_aws_calls=True)
+    processor = otel._PROCESSOR
+    assert processor is not None
+
+    with TestClient(app):
+        traces = _buffered_span_names(processor)
+
+    assert len(traces) == 28
+    assert all(len(names) == 1 for names in traces)

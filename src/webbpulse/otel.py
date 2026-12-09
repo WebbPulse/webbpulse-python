@@ -24,6 +24,22 @@ as `SimpleSpanProcessor`'s, one blocking export per request rather than per span
 does not always keep an export ahead of the freeze, which the section on expired signatures
 covers.
 
+## Why the flush is chunked and budgeted
+
+A cold start can leave far more than one request's worth of spans behind. Kept spans go into
+a bounded queue that `force_flush` drains one exporter call per `max_export_batch_size`
+spans, never one call per trace, and starts no call past its deadline. The per-request
+flush budget is tens of milliseconds, and `TelemetryFlushMiddleware` releases the response
+when it runs out even if a call is still in flight; what was not reached stays queued for the
+next invocation. Once the queue is full, further kept spans are dropped and counted, so
+memory stays bounded across a run of short invocations.
+
+Most of that backlog should never exist. Once `instrument_fastapi` has made every request a
+server span, an AWS SDK call with no parent was made outside any request, typically a seed
+or settings load in the lifespan, and each one would be its own single-span root trace. The
+root sampler drops those. A process that never calls `instrument_fastapi`, such as an
+uninstrumented event consumer, keeps them, because there they are the only trace it has.
+
 Two paths remain where a buffered trace would otherwise outlive the process. A trace whose
 spans are still open when the response returns stays buffered by design, and a background
 task outliving the request is the normal way that happens. And an export that fails inside
@@ -85,16 +101,21 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
     from fastapi import FastAPI
     from opentelemetry.context import Context
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
     from opentelemetry.sdk.trace.export import SpanExporter
+    from opentelemetry.sdk.trace.sampling import Sampler, SamplingResult
+    from opentelemetry.trace import Link, SpanKind
+    from opentelemetry.trace.span import TraceState
+    from opentelemetry.util.types import Attributes
 
 __all__ = [
     "OTEL_DISABLED_ENV",
@@ -141,6 +162,16 @@ _DEFAULT_FLUSH_TIMEOUT_MILLIS: Final = 1000
 _DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MILLIS: Final = 300
 
 _MAX_SHUTDOWN_FLUSH_TIMEOUT_MILLIS: Final = 1500
+
+_DEFAULT_MAX_EXPORT_BATCH_SIZE: Final = 256
+
+_DEFAULT_MAX_EXPORT_QUEUE_SIZE: Final = 2048
+
+_DEFAULT_FLUSH_BUDGET_MILLIS: Final = 50
+
+_AWS_API_RPC_SYSTEM: Final = "aws-api"
+
+_DROP_PARENTLESS_AWS_CALLS = threading.Event()
 
 OverflowPolicy = Literal["export", "drop"]
 
@@ -454,6 +485,16 @@ class TailSamplingSpanProcessor:
             and streams the rest of it straight through; `"drop"` discards it.
         max_buffered_traces: ceiling on the *number* of traces buffered at once, which is the
             other half of the memory bound. See `_evict_oldest`.
+        max_trace_age_seconds: how long a trace may sit buffered before it is judged early.
+        max_export_batch_size: most spans handed to the exporter in one call. `force_flush`
+            exports kept traces in chunks of this size, never one call per trace.
+        max_queue_size: most kept spans waiting for export. A span kept while the queue is
+            full is dropped and counted in `dropped_spans`.
+        clock: monotonic clock, in seconds, that `force_flush` measures its deadline against.
+            `None` reads `time.monotonic`; tests inject a fake one.
+
+    Raises:
+        ValueError: when a limit is out of range.
     """
 
     def __init__(
@@ -466,6 +507,9 @@ class TailSamplingSpanProcessor:
         on_overflow: OverflowPolicy = "export",
         max_buffered_traces: int = _DEFAULT_MAX_BUFFERED_TRACES,
         max_trace_age_seconds: float = _DEFAULT_MAX_TRACE_AGE_SECONDS,
+        max_export_batch_size: int = _DEFAULT_MAX_EXPORT_BATCH_SIZE,
+        max_queue_size: int = _DEFAULT_MAX_EXPORT_QUEUE_SIZE,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         """Validate the sampling and buffering limits and set up the per-trace buffers."""
         if not 0.0 <= sample_ratio <= 1.0:
@@ -478,6 +522,13 @@ class TailSamplingSpanProcessor:
             raise ValueError(f"max_buffered_traces must be at least 1, got {max_buffered_traces!r}")
         if max_trace_age_seconds <= 0:
             raise ValueError(f"max_trace_age_seconds must be positive, got {max_trace_age_seconds!r}")
+        if max_export_batch_size < 1:
+            raise ValueError(f"max_export_batch_size must be at least 1, got {max_export_batch_size!r}")
+        if max_queue_size < max_export_batch_size:
+            raise ValueError(
+                f"max_queue_size must be at least max_export_batch_size ({max_export_batch_size}), "
+                f"got {max_queue_size!r}"
+            )
 
         self._exporter = exporter
         self._sample_ratio = sample_ratio
@@ -487,6 +538,9 @@ class TailSamplingSpanProcessor:
         self._on_overflow: OverflowPolicy = on_overflow
         self._max_buffered_traces = max_buffered_traces
         self._max_trace_age_seconds = max_trace_age_seconds
+        self._max_export_batch_size = max_export_batch_size
+        self._max_queue_size = max_queue_size
+        self._clock = clock
 
         self._lock = threading.Lock()
         self._export_lock = threading.Lock()
@@ -495,6 +549,8 @@ class TailSamplingSpanProcessor:
         self._started_at: dict[int, float] = {}
         self._overflowed_keep: set[int] = set()
         self._overflowed_drop: set[int] = set()
+        self._pending: deque[ReadableSpan] = deque()
+        self._reported_dropped_spans = 0
         self._shutdown = False
         self._tearing_down = False
 
@@ -502,11 +558,22 @@ class TailSamplingSpanProcessor:
         self.sampled_out_traces = 0
         self.exported_traces = 0
         self.evicted_traces = 0
+        self.dropped_spans = 0
 
     @property
     def sample_ratio(self) -> float:
         """The probability a non-error trace is kept."""
         return self._sample_ratio
+
+    @property
+    def queued_spans(self) -> int:
+        """How many kept spans are waiting for a flush to export them."""
+        with self._lock:
+            return len(self._pending)
+
+    def _now(self) -> float:
+        """The current reading of the injected clock, or of `time.monotonic` without one."""
+        return self._clock() if self._clock is not None else time.monotonic()
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
         """Count the span as in flight, so a flush knows the trace is not complete yet.
@@ -665,9 +732,16 @@ class TailSamplingSpanProcessor:
         """
         if not spans:
             return
+        with self._export_lock:
+            self._send(spans)
+
+    def _send(self, spans: list[ReadableSpan]) -> None:
+        """Make one exporter call for `spans`, logging rather than raising a failure.
+
+        The caller holds `_export_lock`.
+        """
         try:
-            with self._export_lock:
-                self._exporter.export(spans)
+            self._exporter.export(spans)
         except ValueError as error:
             if _is_non_positive_timeout_error(error):
                 _log.warning(
@@ -710,12 +784,25 @@ class TailSamplingSpanProcessor:
         return _trace_id_is_sampled(trace_id, self._bound)
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
-        """Resolve every completed buffered trace and export the ones that are kept.
+        """Resolve every completed buffered trace and export the kept spans in bounded chunks.
 
         This is where the tail decision happens, so a Lambda invocation must reach it before
         the process is frozen. A trace with spans still open is left buffered.
+
+        Kept spans join a bounded export queue, which is drained one exporter call per
+        `max_export_batch_size` spans. No chunk starts once `timeout_millis` has passed, and
+        whatever is left stays queued for the next flush, so a cold start that buffered a
+        thousand traces costs a few calls spread over a few invocations rather than a thousand
+        serial calls on the first one.
+
+        Args:
+            timeout_millis: the flush deadline. No export starts after it; one already in
+                flight finishes under the exporter's own timeout.
+
+        Returns:
+            Whether the queue was fully drained and the exporter's own flush succeeded.
         """
-        to_export: list[list[ReadableSpan]] = []
+        deadline = self._now() + timeout_millis / 1000
         with self._lock:
             complete = [trace_id for trace_id in self._buffers if not self._open_spans.get(trace_id)]
             for trace_id in complete:
@@ -725,19 +812,80 @@ class TailSamplingSpanProcessor:
                 self._overflowed_drop.discard(trace_id)
                 if self._should_keep(trace_id, spans):
                     self.exported_traces += 1
-                    to_export.append(spans)
+                    self._enqueue_locked(spans)
                 else:
                     self.sampled_out_traces += 1
 
-        for spans in to_export:
-            self._export(spans)
+        drained = self._drain(deadline)
+        self._report_dropped_spans()
 
         flush = getattr(self._exporter, "force_flush", None)
-        if callable(flush):
-            with self._export_lock:
-                result = flush(timeout_millis)
-            return bool(result) if result is not None else True
-        return True
+        if not callable(flush):
+            return drained
+        if not self._export_lock.acquire(timeout=max(deadline - self._now(), 0.0)):
+            return False
+        try:
+            result = flush(timeout_millis)
+        finally:
+            self._export_lock.release()
+        return drained and (bool(result) if result is not None else True)
+
+    def _enqueue_locked(self, spans: list[ReadableSpan]) -> None:
+        """Queue kept spans for export, dropping and counting what the queue has no room for."""
+        room = self._max_queue_size - len(self._pending)
+        if room >= len(spans):
+            self._pending.extend(spans)
+            return
+        if room > 0:
+            self._pending.extend(spans[:room])
+        self.dropped_spans += len(spans) - max(room, 0)
+
+    def _drain(self, deadline: float) -> bool:
+        """Export queued spans one chunk per exporter call until the queue empties or time is up.
+
+        The chunk is taken under `_lock` and exported under `_export_lock`, never both at once,
+        because `_evict_one_locked` takes them in the other order. A chunk whose export lock
+        cannot be had before the deadline goes back to the front of the queue.
+
+        Args:
+            deadline: the `_now` reading after which no further chunk is started.
+
+        Returns:
+            Whether the queue is empty.
+        """
+        while True:
+            remaining = deadline - self._now()
+            with self._lock:
+                if not self._pending:
+                    return True
+                if remaining <= 0:
+                    return False
+                size = min(self._max_export_batch_size, len(self._pending))
+                chunk = [self._pending.popleft() for _ in range(size)]
+            if not self._export_lock.acquire(timeout=remaining):
+                with self._lock:
+                    self._pending.extendleft(reversed(chunk))
+                return False
+            try:
+                self._send(chunk)
+            finally:
+                self._export_lock.release()
+
+    def _report_dropped_spans(self) -> None:
+        """Log once per flush how many kept spans the full export queue has dropped since the last report."""
+        with self._lock:
+            dropped = self.dropped_spans - self._reported_dropped_spans
+            self._reported_dropped_spans = self.dropped_spans
+            queued = len(self._pending)
+        if dropped:
+            _log.warning(
+                "Dropped kept spans because the export queue was full.",
+                extra={
+                    "dropped_span_count": dropped,
+                    "queued_span_count": queued,
+                    "max_queue_size": self._max_queue_size,
+                },
+            )
 
     def shutdown(self, timeout_millis: int | None = None) -> None:
         """Resolve everything still buffered, in flight or not, then shut the exporter down.
@@ -773,6 +921,14 @@ class TailSamplingSpanProcessor:
             _log.warning(
                 "Flushing buffered spans during shutdown failed; the last traces are lost.",
                 extra={"exporter_error": str(error)},
+            )
+        with self._lock:
+            unsent = len(self._pending)
+            self._pending.clear()
+        if unsent:
+            _log.warning(
+                "Dropping queued spans the shutdown flush had no time left to export.",
+                extra={"span_count": unsent},
             )
         self._shutdown = True
         try:
@@ -1223,6 +1379,8 @@ def configure_tracing(
     max_trace_age_seconds: float = _DEFAULT_MAX_TRACE_AGE_SECONDS,
     export_timeout_millis: int = _DEFAULT_FLUSH_TIMEOUT_MILLIS,
     force: bool = False,
+    max_export_batch_size: int = _DEFAULT_MAX_EXPORT_BATCH_SIZE,
+    max_queue_size: int = _DEFAULT_MAX_EXPORT_QUEUE_SIZE,
 ) -> bool:
     """Set up the tracer provider and the tail sampling span exporter. Returns whether it did.
 
@@ -1243,10 +1401,16 @@ def configure_tracing(
         max_buffered_traces: ceiling on how many traces are buffered at once.
         max_trace_age_seconds: how long a trace may sit buffered before it is judged early,
             which is what reclaims a trace whose spans never end.
-        export_timeout_millis: deadline on one export, retries included. This is the real
-            bound on how long an in-request flush can hold a response, because the exporter
-            enforces it and the flush is synchronous.
+        export_timeout_millis: deadline on one exporter call, retries included. It bounds a
+            chunk already in flight; the per-request flush budget bounds how long the response
+            waits for it.
         force: reconfigure even if a provider was already installed by an earlier call.
+        max_export_batch_size: most spans sent in one exporter call.
+        max_queue_size: most kept spans waiting for export; past it they are dropped and
+            counted.
+
+    Returns:
+        Whether a provider was installed by this call.
     """
     global _CONFIGURED, _PROCESSOR
     if _CONFIGURED and not force:
@@ -1259,7 +1423,7 @@ def configure_tracing(
         from opentelemetry import trace
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider
-        from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
+        from opentelemetry.sdk.trace.sampling import ParentBased
     except ImportError:
         _log.debug("OpenTelemetry SDK not installed; install webbpulse[otel] to enable tracing.")
         return False
@@ -1280,7 +1444,7 @@ def configure_tracing(
     ratio = resolve_sample_ratio(sample_ratio)
 
     provider = TracerProvider(
-        sampler=ParentBased(root=ALWAYS_ON),
+        sampler=ParentBased(root=_parentless_aws_call_sampler()),
         resource=Resource.create(attributes),
         shutdown_on_exit=False,
     )
@@ -1292,6 +1456,8 @@ def configure_tracing(
         on_overflow=on_overflow,
         max_buffered_traces=max_buffered_traces,
         max_trace_age_seconds=max_trace_age_seconds,
+        max_export_batch_size=max_export_batch_size,
+        max_queue_size=max_queue_size,
     )
     global _EXPORT_TIMEOUT_MILLIS
     _EXPORT_TIMEOUT_MILLIS = export_timeout_millis
@@ -1314,6 +1480,70 @@ def configure_tracing(
         },
     )
     return True
+
+
+def _parentless_aws_call_sampler() -> Sampler:
+    """The root sampler: keep every root span except an AWS SDK call once requests own the traces.
+
+    Built here rather than at import so the module still imports without the `otel` extra.
+    `ParentBased` only consults it for a span with no parent, so an AWS call made inside a
+    request, under its server span, never reaches it.
+    """
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, Decision, Sampler, SamplingResult
+
+    class ParentlessAwsCallSampler(Sampler):
+        """Drops a parentless AWS SDK span while `_DROP_PARENTLESS_AWS_CALLS` is set.
+
+        In a process serving an app `instrument_fastapi` instrumented, every request is a server
+        span, so an AWS call with no parent was made outside any request: in the lifespan, at
+        import, or on a health check the server span middleware excludes. Each one would
+        otherwise become its own single-span root trace, and a cold start that seeds or checks
+        tables makes hundreds of them.
+        """
+
+        def should_sample(
+            self,
+            parent_context: Context | None,
+            trace_id: int,
+            name: str,
+            kind: SpanKind | None = None,
+            attributes: Attributes = None,
+            links: Sequence[Link] | None = None,
+            trace_state: TraceState | None = None,
+        ) -> SamplingResult:
+            """Drop the span when it is a parentless AWS SDK call and dropping is on.
+
+            Args:
+                parent_context: the context the span is started in.
+                trace_id: the new trace's id.
+                name: the span name.
+                kind: the span kind.
+                attributes: the attributes the span starts with, where botocore puts
+                    `rpc.system`.
+                links: the span's links.
+                trace_state: the parent's trace state.
+
+            Returns:
+                `DROP` for a parentless AWS call while dropping is on, otherwise `ALWAYS_ON`'s
+                decision.
+            """
+            if (
+                _DROP_PARENTLESS_AWS_CALLS.is_set()
+                and attributes is not None
+                and attributes.get("rpc.system") == _AWS_API_RPC_SYSTEM
+            ):
+                return SamplingResult(Decision.DROP)
+            return ALWAYS_ON.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
+
+        def get_description(self) -> str:
+            """Name the sampler in the provider's description.
+
+            Returns:
+                The sampler's name.
+            """
+            return "ParentlessAwsCallSampler"
+
+    return ParentlessAwsCallSampler()
 
 
 def _register_shutdown_atexit() -> None:
@@ -1377,10 +1607,16 @@ class TelemetryFlushMiddleware:
     `flush_tracing` and then `flush_metrics` run once the inner app returns, each guarded so a
     telemetry failure never reaches the response.
 
-    The final `http.response.body` message is held back until that flush has run. Under the
-    Lambda Web Adapter that message ends the invocation, and Lambda freezes the sandbox as soon
-    as it does, so a flush still in flight at that point is frozen mid-export and later sent
-    with an expired SigV4 signature. Earlier chunks of a streaming response pass through.
+    The final `http.response.body` message is held back until that flush has run, or until its
+    budget runs out, whichever is first. Under the Lambda Web Adapter that message ends the
+    invocation, and Lambda freezes the sandbox as soon as it does, so a flush still in flight
+    at that point is frozen mid-export and later sent with an expired SigV4 signature. Earlier
+    chunks of a streaming response pass through.
+
+    The budget is a hard bound on the hold, tens of milliseconds by default. The flush starts
+    no exporter call past it, and the response does not wait past it even for a call already
+    in flight, which finishes in the background. Kept spans the flush did not reach stay
+    queued for the next invocation's flush.
 
     It has to sit outside the OpenTelemetry server span middleware so the server span has
     ended by the time it flushes. `instrument_fastapi` and `install_telemetry_flush` put it
@@ -1393,13 +1629,13 @@ class TelemetryFlushMiddleware:
 
         Args:
             app: The ASGI app to wrap.
-            timeout_millis: Ceiling on each flush. `None` uses the export deadline
-                `configure_tracing` gave the exporter.
+            timeout_millis: The flush budget: the most the final body waits for the flush.
+                `None` uses 50 ms.
             enabled: Force the flush on or off. `None` turns it on only on Lambda, since a
                 long-lived server exports on its own schedule and should not pay per request.
         """
         self.app = app
-        self._timeout_millis = _EXPORT_TIMEOUT_MILLIS if timeout_millis is None else timeout_millis
+        self._timeout_millis = _DEFAULT_FLUSH_BUDGET_MILLIS if timeout_millis is None else timeout_millis
         self.enabled = _running_on_lambda() if enabled is None else enabled
 
     def _flush(self) -> None:
@@ -1420,10 +1656,22 @@ class TelemetryFlushMiddleware:
             )
 
     async def _flush_async(self) -> None:
-        """Run the flush in a worker thread, since it exports synchronously over HTTP."""
+        """Run the flush in a worker thread, waiting for it no longer than the budget.
+
+        The flush exports synchronously over HTTP, so it runs off the event loop. A flush still
+        running when the budget is spent is left to finish in its thread rather than cancelled,
+        since a worker thread cannot be interrupted mid-call.
+        """
         import asyncio
 
-        await asyncio.get_running_loop().run_in_executor(None, self._flush)
+        flush = asyncio.get_running_loop().run_in_executor(None, self._flush)
+        try:
+            await asyncio.wait_for(asyncio.shield(flush), self._timeout_millis / 1000)
+        except TimeoutError:
+            _log.debug(
+                "The telemetry flush outran its budget; releasing the response and leaving the rest queued.",
+                extra={"flush_budget_millis": self._timeout_millis},
+            )
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         """Serve the request, flush its telemetry, then send the final body message.
@@ -1472,12 +1720,12 @@ def install_telemetry_flush(
 
     Args:
         app: The FastAPI application.
-        timeout_millis: Ceiling on each flush. `None` uses the exporter's deadline.
+        timeout_millis: The per-request flush budget. `None` uses 50 ms.
         enabled: Force the flush on or off. `None` turns it on only on Lambda.
     """
     if not (_running_on_lambda() if enabled is None else enabled):
         return
-    _wrap_with_flush(app, _EXPORT_TIMEOUT_MILLIS if timeout_millis is None else timeout_millis)
+    _wrap_with_flush(app, _DEFAULT_FLUSH_BUDGET_MILLIS if timeout_millis is None else timeout_millis)
 
 
 def instrument_fastapi(
@@ -1488,6 +1736,7 @@ def instrument_fastapi(
     flush_timeout_millis: int | None = None,
     flush_on_shutdown: bool = True,
     shutdown_flush_timeout_millis: int | None = None,
+    record_parentless_aws_calls: bool = False,
 ) -> None:
     """Instrument one FastAPI app so each request becomes a server span.
 
@@ -1501,9 +1750,9 @@ def instrument_fastapi(
         app: the FastAPI application to instrument.
         excluded_urls: comma separated path patterns to leave untraced.
         flush_per_request: force the flush middleware on or off. `None` means auto-detect.
-        flush_timeout_millis: ceiling on that flush, in milliseconds. `None` uses the export
-            deadline `configure_tracing` already gave the exporter, which is the value that
-            actually binds; passing a larger number here does not extend it.
+        flush_timeout_millis: the per-request flush budget, in milliseconds: the most a
+            response waits for its flush. `None` uses 50 ms. Spans the flush does not reach
+            in time stay queued for the next request.
         flush_on_shutdown: wrap the lifespan so container shutdown flushes and shuts the
             provider down. On by default and on every platform, since a container being
             replaced loses buffered spans the same way a Lambda sandbox does. The same wrapper
@@ -1512,6 +1761,10 @@ def instrument_fastapi(
         shutdown_flush_timeout_millis: ceiling on the shutdown flush. `None` reads
             `resolve_shutdown_flush_timeout`, which defaults to 300 ms so the flush finishes
             inside the grace period Lambda gives the runtime before `SIGKILL`.
+        record_parentless_aws_calls: keep AWS SDK calls made outside any request, such as a
+            lifespan seed or an import-time settings load, as their own root traces. Off by
+            default: once requests are server spans, those calls are cold-start noise, and a
+            seed of hundreds of them used to stall the first request's flush.
     """
     if not is_tracing_enabled():
         return
@@ -1519,6 +1772,11 @@ def instrument_fastapi(
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
     except ImportError:
         return
+
+    if record_parentless_aws_calls:
+        _DROP_PARENTLESS_AWS_CALLS.clear()
+    else:
+        _DROP_PARENTLESS_AWS_CALLS.set()
 
     if getattr(app, "middleware_stack", None) is not None:
         _log.warning(
@@ -1534,7 +1792,7 @@ def instrument_fastapi(
 
     should_flush = _running_on_lambda() if flush_per_request is None else flush_per_request
     if should_flush:
-        timeout = _EXPORT_TIMEOUT_MILLIS if flush_timeout_millis is None else flush_timeout_millis
+        timeout = _DEFAULT_FLUSH_BUDGET_MILLIS if flush_timeout_millis is None else flush_timeout_millis
         _wrap_with_flush(app, timeout)
 
     if flush_on_shutdown:
