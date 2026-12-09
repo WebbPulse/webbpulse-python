@@ -231,8 +231,10 @@ def create_identity_tables(
 ) -> list[str]:
     """Create every identity table under `prefix` and return the names created.
 
-    Walks `webbpulse.identity.storage.TABLES`, applying each spec's TTL through
-    `update_time_to_live` afterwards, because TTL is not part of `CreateTable`. The `users`
+    Walks `webbpulse.identity.storage.TABLES`, then enables each spec's TTL through
+    `webbpulse.dynamodb.ensure_time_to_live`, because TTL is not part of `CreateTable`. A table
+    skipped because it already exists has its TTL converged too, so a local volume whose tables
+    were created without TTL is repaired by the next run. The `users`
     table is included by default, since a product on `DynamoUsersRepository` needs it and
     only the products that name it themselves opt out.
 
@@ -244,13 +246,15 @@ def create_identity_tables(
             `update_time_to_live` are client calls.
         prefix: The estate's table prefix, or `""` for the bare logical names moto wants.
         skip_existing: Skip a table `list_tables` already reports, rather than letting
-            `CreateTable` raise `ResourceInUseException`.
+            `CreateTable` raise `ResourceInUseException`. A skipped table still has its
+            declared TTL enabled.
         include_users: Whether to create the shared `users` table alongside the package's
             own. `False` for a product whose stack or own script names that table.
 
     Returns:
         The physical names created, in creation order, omitting any that were skipped.
     """
+    from webbpulse.dynamodb import ensure_time_to_live
     from webbpulse.identity.storage import TABLES
     from webbpulse.identity.users import USERS_TABLE_SPEC
 
@@ -266,9 +270,8 @@ def create_identity_tables(
             continue
         client.create_table(**spec.create_table_request(prefix))
         created.append(name)
-        ttl_request = spec.time_to_live_request(prefix)
-        if ttl_request is not None:
-            client.update_time_to_live(**ttl_request)
+    for spec in specs:
+        ensure_time_to_live(client, spec, prefix)
     return created
 
 
