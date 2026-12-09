@@ -8,18 +8,19 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from fastapi import Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
 from webbpulse.dynamodb import Repository, create_tables
 from webbpulse.http import register_error_handlers
 from webbpulse.identity.api_keys import TENANT_CLAIM
 from webbpulse.identity.claims import AuthorizerClaims
-from webbpulse.tenancy.core import Org, OrgContext, OrgStatus, new_org_id
+from webbpulse.tenancy.core import Org, OrgContext, OrgRole, OrgStatus, new_org_id
 from webbpulse.tenancy.fastapi import (
     FORBIDDEN_ERROR_CODE,
     NOT_FOUND_ERROR_CODE,
     ORG_SUSPENDED_ERROR_CODE,
+    declared_org_permissions,
     org_context_dependency,
     require_org_permission,
     scoped_session_dependency,
@@ -61,11 +62,21 @@ def directory(dynamodb_resource: Any) -> DynamoOrgDirectory:
     return DynamoOrgDirectory(Repository(DIRECTORY_TABLE_NAME, prefix=""), Repository(MEMBERS_TABLE, prefix=""))
 
 
+USER_ROLES: dict[str, OrgRole] = {
+    "owner": "owner",
+    "admin": "admin",
+    "biller": "billing",
+    "member": "member",
+    "viewer": "viewer",
+}
+
+
 def make_org(directory: DynamoOrgDirectory, slug: str = "alpha", status: OrgStatus = "active") -> Org:
-    """An org owned by `owner`, with `viewer` and `biller` as members, in `status`."""
+    """An org owned by `owner`, with a member named after every other role in `USER_ROLES`, in `status`."""
     org = asyncio.run(directory.create_org(slug=slug, name=slug.title(), owner_user_id="owner"))
-    asyncio.run(directory.set_role(org.org_id, "viewer", "viewer"))
-    asyncio.run(directory.set_role(org.org_id, "biller", "billing"))
+    for user_id, role in USER_ROLES.items():
+        if role != "owner":
+            asyncio.run(directory.set_role(org.org_id, user_id, role))
     return asyncio.run(directory.set_status(org.org_id, status))
 
 
@@ -90,6 +101,36 @@ def client_for(directory: DynamoOrgDirectory) -> TestClient:
     @app.post("/orgs/{org_id}/billing", dependencies=[Depends(org_context)])
     def manage_billing(ctx: OrgContext = Depends(require_org_permission("billing:manage"))) -> dict[str, str]:
         """A billing write whose permission check reads the context from request state."""
+        return {"role": ctx.role}
+
+    @app.post("/orgs/{org_id}/billing/checkout")
+    def checkout(
+        ctx: OrgContext = Depends(require_org_permission("billing:manage", context_dependency=org_context)),
+    ) -> dict[str, str]:
+        """A billing checkout session, the route a suspended org pays through."""
+        return {"role": ctx.role}
+
+    portal = APIRouter(dependencies=[Depends(org_context), Depends(require_org_permission("billing:manage"))])
+
+    @portal.post("/orgs/{org_id}/billing/portal")
+    def portal_session(request: Request) -> dict[str, str]:
+        """A billing portal session declaring its permission on the router."""
+        return {"route": request.url.path}
+
+    app.include_router(portal)
+
+    @app.post("/orgs/{org_id}/billing/mixed")
+    def mixed(
+        ctx: OrgContext = Depends(
+            require_org_permission("billing:manage", "data:write", context_dependency=org_context)
+        ),
+    ) -> dict[str, str]:
+        """A write needing `billing:manage` and a permission a suspended org drops."""
+        return {"role": ctx.role}
+
+    @app.post("/orgs/{org_id}/undeclared")
+    def undeclared(ctx: OrgContext = Depends(org_context)) -> dict[str, str]:
+        """A write that declares no permission at all."""
         return {"role": ctx.role}
 
     @app.get("/unguarded/{org_id}")
@@ -160,6 +201,83 @@ def test_a_suspended_org_reads_but_refuses_writes(directory: DynamoOrgDirectory)
     response = client.post(f"/orgs/{org.org_id}/data", headers={"x-sub": "owner"})
     assert response.status_code == 403
     assert response.json()["error_code"] == ORG_SUSPENDED_ERROR_CODE
+
+
+BILLING_ROUTES = ["billing", "billing/checkout", "billing/portal"]
+
+
+@pytest.mark.parametrize("route", BILLING_ROUTES)
+@pytest.mark.parametrize("user_id", ["owner", "biller"])
+def test_a_suspended_org_can_still_pay(directory: DynamoOrgDirectory, user_id: str, route: str) -> None:
+    """Owner and billing roles reach `billing:manage` routes in a suspended org."""
+    org = make_org(directory, status="suspended")
+    response = client_for(directory).post(f"/orgs/{org.org_id}/{route}", headers={"x-sub": user_id})
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize("route", ["data", "billing/mixed", "undeclared"])
+@pytest.mark.parametrize("user_id", list(USER_ROLES))
+def test_a_suspended_org_refuses_every_other_write(directory: DynamoOrgDirectory, user_id: str, route: str) -> None:
+    """Writes not declaring `billing:manage`, or also needing a dropped permission, stay refused for every role."""
+    org = make_org(directory, status="suspended")
+    response = client_for(directory).post(f"/orgs/{org.org_id}/{route}", headers={"x-sub": user_id})
+    assert response.status_code == 403
+    assert response.json()["error_code"] == ORG_SUSPENDED_ERROR_CODE
+
+
+@pytest.mark.parametrize("route", BILLING_ROUTES)
+@pytest.mark.parametrize("user_id", ["admin", "member", "viewer"])
+def test_a_suspended_org_refuses_billing_writes_without_billing_manage(
+    directory: DynamoOrgDirectory, user_id: str, route: str
+) -> None:
+    """A role without `billing:manage` gets `org_suspended` on a billing route."""
+    org = make_org(directory, status="suspended")
+    response = client_for(directory).post(f"/orgs/{org.org_id}/{route}", headers={"x-sub": user_id})
+    assert response.status_code == 403
+    assert response.json()["error_code"] == ORG_SUSPENDED_ERROR_CODE
+
+
+def test_declared_org_permissions_reads_every_level_of_the_route(directory: DynamoOrgDirectory) -> None:
+    """Parameter, router and nested declarations are all found; an undeclared route has none."""
+    org = make_org(directory)
+
+    async def owner_context() -> OrgContext:
+        """A fixed owner context, so the permission checks pass."""
+        return OrgContext(org=org, user_id="owner", role="owner")
+
+    def declared(request: Request) -> list[str]:
+        """The permissions the matched route declares, sorted."""
+        return sorted(declared_org_permissions(request.scope["route"]))
+
+    def nested(ctx: OrgContext = Depends(require_org_permission("org:read", context_dependency=owner_context))) -> str:
+        """A helper dependency that declares a permission of its own."""
+        return ctx.role
+
+    app = FastAPI()
+    router = APIRouter(
+        dependencies=[Depends(require_org_permission("billing:manage", context_dependency=owner_context))]
+    )
+
+    @router.post("/routed")
+    def routed(
+        request: Request,
+        ctx: OrgContext = Depends(require_org_permission("billing:read", context_dependency=owner_context)),
+        role: str = Depends(nested),
+    ) -> list[str]:
+        """Echo the declaration of a route under a declaring router."""
+        return declared(request)
+
+    app.include_router(router)
+
+    @app.post("/plain")
+    def plain(request: Request) -> list[str]:
+        """Echo the declaration of a route that declares nothing."""
+        return declared(request)
+
+    client = TestClient(app)
+    assert client.post("/routed").json() == ["billing:manage", "billing:read", "org:read"]
+    assert client.post("/plain").json() == []
+    assert declared_org_permissions(None) == frozenset()
 
 
 def test_a_permission_check_without_an_org_context_fails_closed(directory: DynamoOrgDirectory) -> None:

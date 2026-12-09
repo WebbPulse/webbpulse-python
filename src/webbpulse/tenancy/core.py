@@ -35,6 +35,7 @@ __all__ = [
     "ORG_STATUSES",
     "ROLE_PERMISSIONS",
     "SLUG_PATTERN",
+    "SUSPENDED_ORG_PERMISSIONS",
     "AuditSink",
     "ExternalIdConflict",
     "ExternalKind",
@@ -61,6 +62,7 @@ __all__ = [
     "TenancyError",
     "WebhookEventStore",
     "assert_not_last_owner",
+    "can_in_org",
     "new_org_id",
     "org_key_prefix",
     "org_s3_prefix",
@@ -149,6 +151,15 @@ ROLE_PERMISSIONS: Final[Mapping[OrgRole, frozenset[OrgPermission]]] = MappingPro
     }
 )
 """The shared role matrix. It is the floor products build on, not the ceiling."""
+
+SUSPENDED_ORG_PERMISSIONS: Final[frozenset[OrgPermission]] = frozenset(
+    {"org:read", "members:read", "billing:read", "billing:manage", "data:read"}
+)
+"""The permissions a member keeps while their org is suspended.
+
+The reads, plus `billing:manage` so an owner or billing member can pay to lift the suspension.
+It matches `SUSPENDED_ORG_PERMISSIONS` in `@webbpulse/tenancy`.
+"""
 
 
 class TenancyError(Exception):
@@ -437,6 +448,27 @@ def require_permission(ctx: OrgContext, permission: OrgPermission) -> None:
     """
     if not ctx.can(permission):
         raise Forbidden(permission)
+
+
+def can_in_org(role: OrgRole, status: OrgStatus, permission: OrgPermission) -> bool:
+    """Whether a member may use `permission` in an org right now.
+
+    The role must grant it, a suspended org narrows it to `SUSPENDED_ORG_PERMISSIONS`, and an
+    org being deleted allows nothing. It matches `canInOrg` in `@webbpulse/tenancy`.
+
+    Args:
+        role: The member's role in the org.
+        status: The org's status.
+        permission: The permission to check.
+
+    Returns:
+        True when the API would accept a call that needs `permission`.
+    """
+    if permission not in ROLE_PERMISSIONS[role]:
+        return False
+    if status == "suspended":
+        return permission in SUSPENDED_ORG_PERMISSIONS
+    return status in {"pending", "active"}
 
 
 def assert_not_last_owner(members: Sequence[Membership], change: Membership, *, remove: bool = False) -> None:
