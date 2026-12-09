@@ -57,32 +57,32 @@ its dev dependencies.
 
 | Module | What it provides | Reference |
 | --- | --- | --- |
-| `webbpulse.config` | `BaseServiceSettings`, the pydantic-settings base; `load_json_secret` for one Secrets Manager JSON secret | [configuration.md](docs/configuration.md) |
-| `webbpulse.logging` | `configure_logging`, `get_logger`, `JsonFormatter`: one JSON object per line with `level` and an RFC 3339 `timestamp`; an `extra` key that collides with a `LogRecord` attribute is emitted as `extra_<key>` | [logging-and-metrics.md](docs/logging-and-metrics.md) |
-| `webbpulse.log_context` | `set_request_id`, `set_user_id`, `task_context`, `bind_context`, `LogContextFilter`: request and correlation context on ContextVars | [logging-and-metrics.md](docs/logging-and-metrics.md) |
-| `webbpulse.metrics` | `emit`, `timed`, `MetricsEmitter`, `metrics_enabled_from_env`: CloudWatch Embedded Metric Format on stdout | [logging-and-metrics.md](docs/logging-and-metrics.md) |
-| `webbpulse.otel` | `configure_tracing`, `instrument_fastapi`, `TailSamplingSpanProcessor`: tracing with errors always sampled | [tracing.md](docs/tracing.md), [tracing-sampling.md](docs/tracing-sampling.md) |
-| `webbpulse.http` | `create_app`, `mount_all`, `health_router`, `RequestIdMiddleware`, `user_id_dependency`, the shared error envelope, `verify_hmac_signature`, `CursorPage` with `cursor_page`, `encode_cursor` and `decode_cursor`, and `conditional_response`, `not_modified_response` and `weak_etag` for ETag and 304 polling | [http.md](docs/http.md), [error-handlers.md](docs/error-handlers.md) |
-| `webbpulse.composition` | `Domain`, `DomainRegistry`, `build_domain_app`, `domain_entrypoint`, `configure_tracing`, `check_secrets`, `local_authorizer`, `scope_for`: the domain registry and the one builder both composition roots go through | [composition.md](docs/composition.md) |
-| `webbpulse.events` | `stream_consumer_app`, `register_stream_consumer`, `events_path`: the one route a DynamoDB Streams or SQS consumer serves behind the Web Adapter; `EventEnvelope`, `enqueue`, `deserialize_image` and `source_table` on the producing side | [events.md](docs/events.md) |
-| `webbpulse.events.webhooks` | `WebhookDispatcher`, `WebhookSender`, `RetryPolicy`, `signature_headers`: signed outbound webhooks with jittered retries and a dead-letter hook | [webhooks.md](docs/webhooks.md) |
-| `webbpulse.messages` | `STATUS_MESSAGES`, `refusal`, `forbidden`, `unauthenticated`, `rate_limited`: the user-facing sentence each refusal renders; `extract_mentions` for `@handle` mentions in Markdown | [error-handlers.md](docs/error-handlers.md) |
-| `webbpulse.dynamodb` | `Repository` with `set_attributes`, `remove_attributes` and `get_many`, `Page`, `encode_start_key` and `decode_start_key`, `iter_all_pages` and `read_all_pages`, `table_name`, `ttl_at`, `ttl_in`, `encode_numbers`, `new_ulid`, `IdempotencyStore`, and the `DynamoError` family, whose `ConditionFailed` every conditional write raises | [data-access.md](docs/data-access.md) |
-| `webbpulse.storage` | `presigned_put`, `PresignedUpload`: a presigned S3 PUT bounded by a signed content type and content length; `presigned_get`, `PresignedDownload`: a presigned S3 GET with optional signed response headers; `UPLOAD_CONTENT_TYPES`, `is_allowed_upload` and `disposition_for` for what an upload may declare and how it is served back | [data-access.md](docs/data-access.md) |
-| `webbpulse.ratelimit` | `rate_limit`, `rate_limit_middleware`, `LimitClass`, `classify`, `identity_from_principal`, a fixed window limiter on one DynamoDB table, failing open | [data-access.md](docs/data-access.md) |
-| `webbpulse.email_layout` | `EmailBrand`, `render_email` and the blocks (`Heading`, `Paragraph`, `Button`, `Quote`, `Code`, `BulletList`): one branded, table-based, dark-mode safe email shell with a plain-text alternative, stdlib only | [email-layout.md](docs/email-layout.md) |
-| `webbpulse.email_cap` | `EmailSendCap`, `EmailCapPolicy`, `EmailCapLimits`: outbound email caps per recipient, per tenant and per app day on the rate limits table, off by default, failing open | [email-caps.md](docs/email-caps.md) |
-| `webbpulse.audit` | `AuditRecorder`, `AuditCatalogue`, `DynamoAuditLogStore`, `InMemoryAuditLogStore`, `audit_csv`: an append-only tenant audit log with secret scrubbing, tenant-scoped cursors and a formula-safe CSV export | [audit.md](docs/audit.md) |
-| `webbpulse.security` | `hash_password`, `verify_password`, `needs_rehash`, `create_token`, `decode_token`, `bearer_claims` | [security.md](docs/security.md) |
-| `webbpulse.identity` | App-managed identity: password, session, email link, TOTP, OAuth and passkey flows, plus a KMS-backed `TokenService` and a JWKS | [identity.md](docs/identity.md), [the standard](docs/identity-standard.md) |
-| `webbpulse.identity.sso` | `SsoService`, `SsoConnection`, `SsoHooks`, `OidcSsoClient`, `PublicUrlGuard` and the DNS TXT domain verification helpers: per-tenant OIDC and SAML single sign-on issuing sessions whose `amr` carries `sso` | [identity-sso.md](docs/identity-sso.md) |
-| `webbpulse.identity.scim` | `build_scim_router`, `ScimService`, `ScimHooks`, `mint_scim_token`: SCIM 2.0 user and group provisioning for Okta and Entra ID, with per-tenant bearer tokens | [identity-scim.md](docs/identity-scim.md) |
-| `webbpulse.identity.oauth_server` | An OAuth 2.1 authorization server for hosting a remote MCP server: discovery, PKCE code grant, dynamic registration, consent | [oauth-server.md](docs/oauth-server.md) |
+| `webbpulse.config` | `BaseServiceSettings`, the pydantic-settings base; `load_json_secret` for one Secrets Manager JSON secret | [Configuration and settings](https://standupless.dev/w/webbpulse/documents/01M9CKD91PN91HHZQEEK1MYDJB) |
+| `webbpulse.logging` | `configure_logging`, `get_logger`, `JsonFormatter`: one JSON object per line with `level` and an RFC 3339 `timestamp`; an `extra` key that collides with a `LogRecord` attribute is emitted as `extra_<key>` | [Logging, context, and metrics](https://standupless.dev/w/webbpulse/documents/01M9CKDMR2MXBTJZ2BAQBKDJAH) |
+| `webbpulse.log_context` | `set_request_id`, `set_user_id`, `task_context`, `bind_context`, `LogContextFilter`: request and correlation context on ContextVars | [Logging, context, and metrics](https://standupless.dev/w/webbpulse/documents/01M9CKDMR2MXBTJZ2BAQBKDJAH) |
+| `webbpulse.metrics` | `emit`, `timed`, `MetricsEmitter`, `metrics_enabled_from_env`: CloudWatch Embedded Metric Format on stdout | [Logging, context, and metrics](https://standupless.dev/w/webbpulse/documents/01M9CKDMR2MXBTJZ2BAQBKDJAH) |
+| `webbpulse.otel` | `configure_tracing`, `instrument_fastapi`, `TailSamplingSpanProcessor`: tracing with errors always sampled | [Tracing](https://standupless.dev/w/webbpulse/documents/01M9CKDRWJNZ1VG2Y3NF65E5V1), [Tracing: sampling and the Lambda flush](https://standupless.dev/w/webbpulse/documents/01M9CKDR96KMC66403HTPHNA77) |
+| `webbpulse.http` | `create_app`, `mount_all`, `health_router`, `RequestIdMiddleware`, `user_id_dependency`, the shared error envelope, `verify_hmac_signature`, `CursorPage` with `cursor_page`, `encode_cursor` and `decode_cursor`, and `conditional_response`, `not_modified_response` and `weak_etag` for ETag and 304 polling | [HTTP: the app factory and the error envelope](https://standupless.dev/w/webbpulse/documents/01M9CKDDM2KWQ5ZKAQCT1W7PRC), [Error handlers for DynamoDB and custom exceptions](https://standupless.dev/w/webbpulse/documents/01M9CKDCBDE53920SB2MZ04S6Y) |
+| `webbpulse.composition` | `Domain`, `DomainRegistry`, `build_domain_app`, `domain_entrypoint`, `configure_tracing`, `check_secrets`, `local_authorizer`, `scope_for`: the domain registry and the one builder both composition roots go through | [Composition](https://standupless.dev/w/webbpulse/documents/01M9CKD8CNDN45X6QE1RD57GHS) |
+| `webbpulse.events` | `stream_consumer_app`, `register_stream_consumer`, `events_path`: the one route a DynamoDB Streams or SQS consumer serves behind the Web Adapter; `EventEnvelope`, `enqueue`, `deserialize_image` and `source_table` on the producing side | [Stream and queue consumers](https://standupless.dev/w/webbpulse/documents/01M9CKDCZAHJ9DRM2ECJPD4ZZW) |
+| `webbpulse.events.webhooks` | `WebhookDispatcher`, `WebhookSender`, `RetryPolicy`, `signature_headers`: signed outbound webhooks with jittered retries and a dead-letter hook | [Outbound webhooks](https://standupless.dev/w/webbpulse/documents/01M9CKDSE2JZPNVQBN4Z9RR4K4) |
+| `webbpulse.messages` | `STATUS_MESSAGES`, `refusal`, `forbidden`, `unauthenticated`, `rate_limited`: the user-facing sentence each refusal renders; `extract_mentions` for `@handle` mentions in Markdown | [Error handlers for DynamoDB and custom exceptions](https://standupless.dev/w/webbpulse/documents/01M9CKDCBDE53920SB2MZ04S6Y) |
+| `webbpulse.dynamodb` | `Repository` with `set_attributes`, `remove_attributes` and `get_many`, `Page`, `encode_start_key` and `decode_start_key`, `iter_all_pages` and `read_all_pages`, `table_name`, `ttl_at`, `ttl_in`, `encode_numbers`, `new_ulid`, `IdempotencyStore`, and the `DynamoError` family, whose `ConditionFailed` every conditional write raises | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
+| `webbpulse.storage` | `presigned_put`, `PresignedUpload`: a presigned S3 PUT bounded by a signed content type and content length; `presigned_get`, `PresignedDownload`: a presigned S3 GET with optional signed response headers; `UPLOAD_CONTENT_TYPES`, `is_allowed_upload` and `disposition_for` for what an upload may declare and how it is served back | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
+| `webbpulse.ratelimit` | `rate_limit`, `rate_limit_middleware`, `LimitClass`, `classify`, `identity_from_principal`, a fixed window limiter on one DynamoDB table, failing open | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
+| `webbpulse.email_layout` | `EmailBrand`, `render_email` and the blocks (`Heading`, `Paragraph`, `Button`, `Quote`, `Code`, `BulletList`): one branded, table-based, dark-mode safe email shell with a plain-text alternative, stdlib only | [Branded email shell](https://standupless.dev/w/webbpulse/documents/01M9CKDBQAPW1AJVWM0ZA4T7RC) |
+| `webbpulse.email_cap` | `EmailSendCap`, `EmailCapPolicy`, `EmailCapLimits`: outbound email caps per recipient, per tenant and per app day on the rate limits table, off by default, failing open | [Outbound email send caps](https://standupless.dev/w/webbpulse/documents/01M9CKDB3HGX9XR6QZ9CK7VE1R) |
+| `webbpulse.audit` | `AuditRecorder`, `AuditCatalogue`, `DynamoAuditLogStore`, `InMemoryAuditLogStore`, `audit_csv`: an append-only tenant audit log with secret scrubbing, tenant-scoped cursors and a formula-safe CSV export | [Tenant audit log](https://standupless.dev/w/webbpulse/documents/01M9CKD7MVQAGW8YDXB9MNE86T) |
+| `webbpulse.security` | `hash_password`, `verify_password`, `needs_rehash`, `create_token`, `decode_token`, `bearer_claims` | [Passwords and JWTs](https://standupless.dev/w/webbpulse/documents/01M9CKDQ4Y95DYWXW3B5WQZ50Z) |
+| `webbpulse.identity` | App-managed identity: password, session, email link, TOTP, OAuth and passkey flows, plus a KMS-backed `TokenService` and a JWKS | [`webbpulse.identity`](https://standupless.dev/w/webbpulse/documents/01M9CKDM1KMTVRNY0YPB1WYM0V), [The WebbPulse unified identity standard](https://standupless.dev/w/webbpulse/documents/01M9CKDKCAACG99CP0Q6H3HX6P) |
+| `webbpulse.identity.sso` | `SsoService`, `SsoConnection`, `SsoHooks`, `OidcSsoClient`, `PublicUrlGuard` and the DNS TXT domain verification helpers: per-tenant OIDC and SAML single sign-on issuing sessions whose `amr` carries `sso` | [Single sign-on](https://standupless.dev/w/webbpulse/documents/01M9CKDJRJTMST83049BH2S1FW) |
+| `webbpulse.identity.scim` | `build_scim_router`, `ScimService`, `ScimHooks`, `mint_scim_token`: SCIM 2.0 user and group provisioning for Okta and Entra ID, with per-tenant bearer tokens | [SCIM provisioning](https://standupless.dev/w/webbpulse/documents/01M9CKDJ6T44ZMJRFAV22S5N7Y) |
+| `webbpulse.identity.oauth_server` | An OAuth 2.1 authorization server for hosting a remote MCP server: discovery, PKCE code grant, dynamic registration, consent | [Identity: the OAuth 2.1 authorization server](https://standupless.dev/w/webbpulse/documents/01M9CKDNA69CXKX9YJ10SDVT0D) |
 | `webbpulse.integrations.github` | `GitHubAppClient`: the App JWT, cached installation tokens, check runs, commit statuses, issue comments and installation reads; `load_github_app_settings` for the standard `GITHUB_*` keys; `convert_manifest_code` for the App manifest flow | [GitHub App client](#github-app-client) |
-| `webbpulse.integrations.stripe` | `load_stripe_settings` for the standard `STRIPE_*` keys; `stripe_client` for a `stripe.StripeClient`; `verify_webhook_event` and `claim_webhook_event` for a verified, exactly-once webhook receiver; `StripeGateway` for checkout, portal, one customer per owner, seats and cancel on delete | [Stripe](#stripe), [stripe.md](docs/stripe.md) |
-| `webbpulse.lambda_entry` | `run_uvicorn`, `is_lambda`, `resolve_port`: the AWS Lambda Web Adapter entrypoint, with no Mangum and no handler | [packaging.md](docs/packaging.md) |
-| `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does | [packaging.md](docs/packaging.md) |
-| `webbpulse.e2e` | A pytest plugin and generic post-deploy suite: route cut, coverage, reachability, identity, frontend and hygiene against a real stage | [e2e.md](docs/e2e.md) |
+| `webbpulse.integrations.stripe` | `load_stripe_settings` for the standard `STRIPE_*` keys; `stripe_client` for a `stripe.StripeClient`; `verify_webhook_event` and `claim_webhook_event` for a verified, exactly-once webhook receiver; `StripeGateway` for checkout, portal, one customer per owner, seats and cancel on delete | [Stripe](#stripe), [Stripe billing gateway](https://standupless.dev/w/webbpulse/documents/01M9CKDQQ7FCRR5C38BN927Q7Z) |
+| `webbpulse.lambda_entry` | `run_uvicorn`, `is_lambda`, `resolve_port`: the AWS Lambda Web Adapter entrypoint, with no Mangum and no handler | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
+| `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
+| `webbpulse.e2e` | A pytest plugin and generic post-deploy suite: route cut, coverage, reachability, identity, frontend and hygiene against a real stage | [End to end tests: the `webbpulse.e2e` plugin](https://standupless.dev/w/webbpulse/documents/01M9CKDADKB8D2BRGPVF0V9ZZS) |
 | `webbpulse.ops.config` | The `webbpulse-config` console script: operators set keys in the `<prefix>/app` secret and the `/<prefix>/config` parameter | [Operator config CLI](#operator-config-cli) |
 | `webbpulse.ops.admin` | The `webbpulse-admin` console script: operators grant, revoke and list admins in a product's identity `users` table | [Operator admin CLI](#operator-admin-cli) |
 | `webbpulse.tf` | The `wp-tf` console script: device-flow login, speculative plans and run operations on the WebbPulse Terraform control plane, for what stock `terraform` cannot do | [Terraform CLI](#terraform-cli-wp-tf) |
@@ -179,7 +179,7 @@ all have the same shape and none leaks a stack trace:
 ```
 
 The container image, the Web Adapter environment variables and the Dockerfile are in
-[packaging.md](docs/packaging.md).
+[Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P).
 
 ## Operator config CLI
 
@@ -499,7 +499,7 @@ signs a body the way Stripe does, and `FakeIdempotencyStore` stands in for the t
 
 `StripeGateway` wraps the billing calls on top: Checkout and portal sessions, one customer
 per owner however many checkouts race, seat changes, cancel on account delete, and a
-`verify_webhook` that answers a parsed `StripeEvent`. See [stripe.md](docs/stripe.md).
+`verify_webhook` that answers a parsed `StripeEvent`. See [Stripe billing gateway](https://standupless.dev/w/webbpulse/documents/01M9CKDQQ7FCRR5C38BN927Q7Z).
 
 ## Step-up gate
 
@@ -646,32 +646,31 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
 
 | Document | Covers |
 | --- | --- |
-| [docs/identity-standard.md](docs/identity-standard.md) | The locked auth standard: goals, architecture, token design and security controls |
-| [docs/identity-flows.md](docs/identity-flows.md) | Standard section 2.6: the nine request flows, step by step |
-| [docs/identity-data-model.md](docs/identity-data-model.md) | Standard section 4: the tables, keys, indexes and every TTL |
-| [docs/identity-configuration.md](docs/identity-configuration.md) | Standard section 6: `IdentitySettings`, mounting, and 6.3 `IdentityHooks` |
-| [docs/identity-frontend.md](docs/identity-frontend.md) | Standard section 7: the frontend contract and the error codes |
-| [docs/identity.md](docs/identity.md) | The identity package: routes, services, stores and wiring |
-| [docs/identity-oauth.md](docs/identity-oauth.md) | OAuth sign-in and account linking |
-| [docs/identity-sso.md](docs/identity-sso.md) | Per-tenant OIDC and SAML single sign-on and DNS domain verification |
-| [docs/identity-scim.md](docs/identity-scim.md) | SCIM 2.0 provisioning: hooks, tokens, routes and IdP quirks |
-| [docs/oauth-server.md](docs/oauth-server.md) | The OAuth 2.1 authorization server for a remote MCP server |
-| [docs/identity-passkeys.md](docs/identity-passkeys.md) | WebAuthn registration, passwordless sign-in and credential management |
-| [docs/http.md](docs/http.md) | `create_app`, the error envelope shapes, and conditional GET |
-| [docs/email-layout.md](docs/email-layout.md) | The branded email shell and `render_branded` |
-| [docs/email-caps.md](docs/email-caps.md) | Outbound email send caps and `CappedEmailSender` |
-| [docs/audit.md](docs/audit.md) | The tenant audit log: table, recorder, redaction, queries, cursors and CSV export |
-| [docs/error-handlers.md](docs/error-handlers.md) | DynamoDB and custom exception handlers |
-| [docs/events.md](docs/events.md) | The stream and queue consumer route, and publishing an event |
-| [docs/webhooks.md](docs/webhooks.md) | Signed outbound webhooks: the scheme, the retries and the fake |
-| [docs/data-access.md](docs/data-access.md) | The repository base, counters, ULIDs, idempotency claims, presigned uploads and the rate limiter |
-| [docs/logging-and-metrics.md](docs/logging-and-metrics.md) | JSON logging, log context and EMF metrics |
-| [docs/tracing.md](docs/tracing.md) | Tracing setup |
-| [docs/tracing-sampling.md](docs/tracing-sampling.md) | The tail sampler and the Lambda flush |
-| [docs/security.md](docs/security.md) | Password hashing and JWTs |
-| [docs/configuration.md](docs/configuration.md) | Settings and secrets |
-| [docs/packaging.md](docs/packaging.md) | The Web Adapter entrypoint, the Dockerfile and the test fixtures |
-| [docs/e2e.md](docs/e2e.md) | The post-deploy end to end plugin: env vars, fixtures and product wiring |
-| [docs/releases.md](docs/releases.md) | CI, publishing and cutting a release |
-| [docs/migration-notes.md](docs/migration-notes.md) | What each consuming app replaced on adoption |
+| [The WebbPulse unified identity standard](https://standupless.dev/w/webbpulse/documents/01M9CKDKCAACG99CP0Q6H3HX6P) | The locked auth standard: goals, architecture, token design and security controls |
+| [Identity standard: request flows](https://standupless.dev/w/webbpulse/documents/01M9CKDFK2828777YE7S31BPCA) | Standard section 2.6: the nine request flows, step by step |
+| [Identity standard: the data model](https://standupless.dev/w/webbpulse/documents/01M9CKDEZ96RA060SRBH3WVW9Z) | Standard section 4: the tables, keys, indexes and every TTL |
+| [Identity standard: the configuration surface](https://standupless.dev/w/webbpulse/documents/01M9CKDE9A1501R5VFJVYWS052) | Standard section 6: `IdentitySettings`, mounting, and 6.3 `IdentityHooks` |
+| [Identity standard: the frontend contract](https://standupless.dev/w/webbpulse/documents/01M9CKDG8AY22E4YX1DEV2T39H) | Standard section 7: the frontend contract and the error codes |
+| [`webbpulse.identity`](https://standupless.dev/w/webbpulse/documents/01M9CKDM1KMTVRNY0YPB1WYM0V) | The identity package: routes, services, stores and wiring |
+| [Identity: OAuth sign-in and account linking](https://standupless.dev/w/webbpulse/documents/01M9CKDGXP26CGDC7FB91C0ZES) | OAuth sign-in and account linking |
+| [Single sign-on](https://standupless.dev/w/webbpulse/documents/01M9CKDJRJTMST83049BH2S1FW) | Per-tenant OIDC and SAML single sign-on and DNS domain verification |
+| [SCIM provisioning](https://standupless.dev/w/webbpulse/documents/01M9CKDJ6T44ZMJRFAV22S5N7Y) | SCIM 2.0 provisioning: hooks, tokens, routes and IdP quirks |
+| [Identity: the OAuth 2.1 authorization server](https://standupless.dev/w/webbpulse/documents/01M9CKDNA69CXKX9YJ10SDVT0D) | The OAuth 2.1 authorization server for a remote MCP server |
+| [Identity: passkeys](https://standupless.dev/w/webbpulse/documents/01M9CKDHKJDQB8022AF12CNW0P) | WebAuthn registration, passwordless sign-in and credential management |
+| [HTTP: the app factory and the error envelope](https://standupless.dev/w/webbpulse/documents/01M9CKDDM2KWQ5ZKAQCT1W7PRC) | `create_app`, the error envelope shapes, and conditional GET |
+| [Branded email shell](https://standupless.dev/w/webbpulse/documents/01M9CKDBQAPW1AJVWM0ZA4T7RC) | The branded email shell and `render_branded` |
+| [Outbound email send caps](https://standupless.dev/w/webbpulse/documents/01M9CKDB3HGX9XR6QZ9CK7VE1R) | Outbound email send caps and `CappedEmailSender` |
+| [Tenant audit log](https://standupless.dev/w/webbpulse/documents/01M9CKD7MVQAGW8YDXB9MNE86T) | The tenant audit log: table, recorder, redaction, queries, cursors and CSV export |
+| [Error handlers for DynamoDB and custom exceptions](https://standupless.dev/w/webbpulse/documents/01M9CKDCBDE53920SB2MZ04S6Y) | DynamoDB and custom exception handlers |
+| [Stream and queue consumers](https://standupless.dev/w/webbpulse/documents/01M9CKDCZAHJ9DRM2ECJPD4ZZW) | The stream and queue consumer route, and publishing an event |
+| [Outbound webhooks](https://standupless.dev/w/webbpulse/documents/01M9CKDSE2JZPNVQBN4Z9RR4K4) | Signed outbound webhooks: the scheme, the retries and the fake |
+| [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) | The repository base, counters, ULIDs, idempotency claims, presigned uploads and the rate limiter |
+| [Logging, context, and metrics](https://standupless.dev/w/webbpulse/documents/01M9CKDMR2MXBTJZ2BAQBKDJAH) | JSON logging, log context and EMF metrics |
+| [Tracing](https://standupless.dev/w/webbpulse/documents/01M9CKDRWJNZ1VG2Y3NF65E5V1) | Tracing setup |
+| [Tracing: sampling and the Lambda flush](https://standupless.dev/w/webbpulse/documents/01M9CKDR96KMC66403HTPHNA77) | The tail sampler and the Lambda flush |
+| [Passwords and JWTs](https://standupless.dev/w/webbpulse/documents/01M9CKDQ4Y95DYWXW3B5WQZ50Z) | Password hashing and JWTs |
+| [Configuration and settings](https://standupless.dev/w/webbpulse/documents/01M9CKD91PN91HHZQEEK1MYDJB) | Settings and secrets |
+| [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) | The Web Adapter entrypoint, the Dockerfile and the test fixtures |
+| [End to end tests: the `webbpulse.e2e` plugin](https://standupless.dev/w/webbpulse/documents/01M9CKDADKB8D2BRGPVF0V9ZZS) | The post-deploy end to end plugin: env vars, fixtures and product wiring |
+| [CI and releases](https://standupless.dev/w/webbpulse/documents/01M9CKDPH5EVKSQAGV33C5Y9JT) | CI, publishing and cutting a release |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |

@@ -125,7 +125,8 @@ LOCAL_ACCESS_LOG_REASON = "the access log is gateway only, runs post deploy"
 
 NO_ENVIRONMENT_REASON = (
     "E2E_ENVIRONMENT is unset, so the suite has no deployed stage to run against. "
-    "The reusable e2e.yml workflow sets the E2E_* variables; locally, see docs/e2e.md."
+    "The reusable e2e.yml workflow sets the E2E_* variables; locally, see the "
+    "webbpulse-python e2e Standupless document."
 )
 
 _USER_REQUIRED = ("E2E_USER_EMAIL", "E2E_USER_PASSWORD")
@@ -292,7 +293,7 @@ class E2EEnvironment:
             raise MissingEnvironment(
                 "The webbpulse.e2e plugin needs these environment variables and they are "
                 f"unset or empty: {', '.join(sorted(set(missing)))}. The reusable e2e.yml "
-                "workflow sets them from its inputs; locally, see docs/e2e.md."
+                "workflow sets them from its inputs; locally, see the webbpulse-python e2e Standupless document."
             )
 
         gate_values = {name: source.get(name, "").strip() for name in _WEB_GATE}
@@ -982,7 +983,7 @@ def openapi_document() -> Mapping[str, Any]:
     pytest.fail(
         "The webbpulse.e2e plugin needs an `openapi_document` fixture from the product's "
         "e2e/conftest.py, built from its own app factory so the document describes exactly "
-        "the deployed commit. See docs/e2e.md."
+        "the deployed commit. See the webbpulse-python e2e Standupless document."
     )
 
 

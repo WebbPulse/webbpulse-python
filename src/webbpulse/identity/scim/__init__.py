@@ -3,7 +3,7 @@
 A product implements `ScimHooks` to store directory users and groups, builds a
 `ScimService` over them and the `api_keys` store its tokens live in, and mounts
 `build_scim_router(service)`. `mint_scim_token` issues a tenant's bearer token. FastAPI is
-only imported when the router is built. See docs/identity-scim.md.
+only imported when the router is built. See the webbpulse-python SCIM provisioning Standupless document.
 """
 
 from __future__ import annotations
