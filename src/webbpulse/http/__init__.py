@@ -17,6 +17,9 @@ when `If-None-Match` already holds it, and `Cache-Control: private, no-cache`.
 
 `GitHubSignatureMiddleware` puts `verify_hmac_signature` in front of one GitHub webhook
 path, capping and verifying the body before the route sees it and replaying it after.
+
+`send_with_retry` with a `RetryPolicy` retries an outbound call on rate limits, server errors
+and dropped connections, honouring `Retry-After` (`parse_retry_after`) up to a capped wait.
 """
 
 from __future__ import annotations
@@ -46,6 +49,13 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 from starlette.routing import Match
 
+from webbpulse.http.retry import (
+    DEFAULT_RETRY_STATUSES,
+    RETRY_AFTER_HEADER,
+    RetryPolicy,
+    parse_retry_after,
+    send_with_retry,
+)
 from webbpulse.log_context import current_context, request_id_var, set_request_id, set_user_id
 from webbpulse.messages import DEFAULT_MESSAGE, STATUS_MESSAGES
 
@@ -58,6 +68,7 @@ __all__ = [
     "CONDITIONAL_CACHE_CONTROL",
     "DEFAULT_CORS_ALLOW_HEADERS",
     "DEFAULT_ERROR_STATUSES",
+    "DEFAULT_RETRY_STATUSES",
     "DOMAIN_HEADER",
     "DYNAMODB_ERROR_MESSAGES",
     "DYNAMODB_RETRY_AFTER_SECONDS",
@@ -69,6 +80,7 @@ __all__ = [
     "MONOLITH_DOMAIN",
     "REQUEST_CONTEXT_HEADER",
     "REQUEST_ID_HEADER",
+    "RETRY_AFTER_HEADER",
     "RETRY_ATTEMPT_HEADER",
     "ROUTE_KEY_HEADER",
     "SIGNATURE_ALGORITHMS",
@@ -88,6 +100,7 @@ __all__ = [
     "InvalidCursor",
     "RequestIdMiddleware",
     "RequestLoggingMiddleware",
+    "RetryPolicy",
     "SignatureMismatch",
     "TrailingSlashMiddleware",
     "ValidationErrorDetail",
@@ -108,11 +121,13 @@ __all__ = [
     "install_dynamodb_handlers",
     "mount_all",
     "not_modified_response",
+    "parse_retry_after",
     "register_error_handlers",
     "request_context",
     "request_id",
     "resolve_error_envelope",
     "route_key",
+    "send_with_retry",
     "user_id_dependency",
     "verify_hmac_signature",
     "weak_etag",
