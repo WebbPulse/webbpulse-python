@@ -18,7 +18,7 @@ span, so nothing is ever queued across a freeze. This module takes the same sync
 approach but keeps the tail decision, which `SimpleSpanProcessor` cannot make because it has
 already exported a span before the trace's outcome is known. `TailSamplingSpanProcessor`
 buffers a trace in memory only until the trace is complete, and
-`_FlushTracingASGIMiddleware` then exports it synchronously, inside the invocation, before
+`TelemetryFlushMiddleware` then exports it synchronously, inside the invocation, before
 the final response body is sent, since sending it ends the invocation. The cost is the same
 as `SimpleSpanProcessor`'s, one blocking export per request rather than per span. The hold
 does not always keep an export ahead of the freeze, which the section on expired signatures
@@ -101,8 +101,11 @@ __all__ = [
     "SAMPLE_RATIO_ENV",
     "SHUTDOWN_FLUSH_TIMEOUT_ENV",
     "TailSamplingSpanProcessor",
+    "TelemetryFlushMiddleware",
     "configure_tracing",
+    "flush_metrics",
     "flush_tracing",
+    "install_telemetry_flush",
     "instrument_fastapi",
     "is_tracing_enabled",
     "note_shutdown_signal",
@@ -1366,30 +1369,53 @@ def _running_on_lambda() -> bool:
     return bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
 
 
-class _FlushTracingASGIMiddleware:
-    """A pure ASGI wrapper that flushes buffered spans before the response is complete.
+class TelemetryFlushMiddleware:
+    """A pure ASGI wrapper that flushes spans and metrics before the response is complete.
 
-    Wraps the instrumented app from the outside, so the flush runs after the server span has
-    ended and the trace is complete. Returning from the inner app is the first such moment.
+    Under the Lambda Web Adapter uvicorn is long-lived and the sandbox can freeze between
+    invocations, so telemetry is flushed at the end of each request rather than on `SIGTERM`.
+    `flush_tracing` and then `flush_metrics` run once the inner app returns, each guarded so a
+    telemetry failure never reaches the response.
 
     The final `http.response.body` message is held back until that flush has run. Under the
     Lambda Web Adapter that message ends the invocation, and Lambda freezes the sandbox as soon
     as it does, so a flush still in flight at that point is frozen mid-export and later sent
     with an expired SigV4 signature. Earlier chunks of a streaming response pass through.
+
+    It has to sit outside the OpenTelemetry server span middleware so the server span has
+    ended by the time it flushes. `instrument_fastapi` and `install_telemetry_flush` put it
+    there; `app.add_middleware` would land inside the span, which leaves each request's trace
+    buffered until the next flush.
     """
 
-    def __init__(self, app: Any, timeout_millis: int) -> None:
-        """Wrap the instrumented ASGI app with a bounded end-of-request flush."""
+    def __init__(self, app: Any, timeout_millis: int | None = None, *, enabled: bool | None = None) -> None:
+        """Wrap an ASGI app with a bounded end-of-request flush.
+
+        Args:
+            app: The ASGI app to wrap.
+            timeout_millis: Ceiling on each flush. `None` uses the export deadline
+                `configure_tracing` gave the exporter.
+            enabled: Force the flush on or off. `None` turns it on only on Lambda, since a
+                long-lived server exports on its own schedule and should not pay per request.
+        """
         self.app = app
-        self._timeout_millis = timeout_millis
+        self._timeout_millis = _EXPORT_TIMEOUT_MILLIS if timeout_millis is None else timeout_millis
+        self.enabled = _running_on_lambda() if enabled is None else enabled
 
     def _flush(self) -> None:
-        """Flush buffered spans, never letting a telemetry failure reach the response."""
+        """Flush buffered spans and metrics, never letting a telemetry failure reach the response."""
         try:
             flush_tracing(self._timeout_millis)
         except Exception:
             _log.warning(
                 "Flushing spans at the end of the request failed; this request's trace may be lost.",
+                exc_info=True,
+            )
+        try:
+            flush_metrics(self._timeout_millis)
+        except Exception:
+            _log.warning(
+                "Flushing metrics at the end of the request failed; this request's metrics may be lost.",
                 exc_info=True,
             )
 
@@ -1400,8 +1426,14 @@ class _FlushTracingASGIMiddleware:
         await asyncio.get_running_loop().run_in_executor(None, self._flush)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        """Serve the request, flush its completed trace, then send the final body message."""
-        if scope.get("type") != "http":
+        """Serve the request, flush its telemetry, then send the final body message.
+
+        Args:
+            scope: The ASGI connection scope.
+            receive: The ASGI receive channel.
+            send: The ASGI send channel.
+        """
+        if not self.enabled or scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
@@ -1426,6 +1458,28 @@ class _FlushTracingASGIMiddleware:
             await send(message)
 
 
+def install_telemetry_flush(
+    app: FastAPI,
+    *,
+    timeout_millis: int | None = None,
+    enabled: bool | None = None,
+) -> None:
+    """Flush spans and metrics after every response, outside every other middleware.
+
+    `instrument_fastapi` already does this on Lambda when tracing is enabled. Call this for
+    an app that is not instrumented that way, such as one exporting only metrics. Safe to call
+    more than once, and alongside `instrument_fastapi`; only the first call wraps the app.
+
+    Args:
+        app: The FastAPI application.
+        timeout_millis: Ceiling on each flush. `None` uses the exporter's deadline.
+        enabled: Force the flush on or off. `None` turns it on only on Lambda.
+    """
+    if not (_running_on_lambda() if enabled is None else enabled):
+        return
+    _wrap_with_flush(app, _EXPORT_TIMEOUT_MILLIS if timeout_millis is None else timeout_millis)
+
+
 def instrument_fastapi(
     app: FastAPI,
     *,
@@ -1438,7 +1492,8 @@ def instrument_fastapi(
     """Instrument one FastAPI app so each request becomes a server span.
 
     A no-op when the `otel` extra is absent or tracing is disabled. On Lambda it also wraps
-    the app in an ASGI middleware that flushes buffered spans once the response is complete,
+    the app in `TelemetryFlushMiddleware`, which flushes buffered spans and metrics once the
+    response is complete,
     and it wraps the app's lifespan so the ASGI shutdown event flushes whatever the
     per-request flush left buffered and then shuts the provider down.
 
@@ -1500,11 +1555,11 @@ def _wrap_with_flush(app: FastAPI, timeout_millis: int) -> None:
 
     def build_middleware_stack() -> Any:
         """Build the app's stack and wrap it in the flush middleware."""
-        return _FlushTracingASGIMiddleware(built(), timeout_millis)
+        return TelemetryFlushMiddleware(built(), timeout_millis, enabled=True)
 
     app.build_middleware_stack = build_middleware_stack  # type: ignore[method-assign]
     if getattr(app, "middleware_stack", None) is not None:
-        app.middleware_stack = _FlushTracingASGIMiddleware(app.middleware_stack, timeout_millis)
+        app.middleware_stack = TelemetryFlushMiddleware(app.middleware_stack, timeout_millis, enabled=True)
 
 
 def _wrap_lifespan_with_shutdown_flush(app: FastAPI, timeout_millis: int) -> None:
@@ -1583,6 +1638,30 @@ def flush_tracing(timeout_millis: int = 30000) -> bool:
         provider_flush(timeout_millis)
         return True
     return False
+
+
+def flush_metrics(timeout_millis: int = 30000) -> bool:
+    """Export the metrics recorded so far through the global meter provider.
+
+    The OpenTelemetry API's default provider has no `force_flush`, so this is a no-op until a
+    product installs an SDK `MeterProvider`. On Lambda it has to run before the execution
+    environment is frozen, which `TelemetryFlushMiddleware` does once per request.
+
+    Args:
+        timeout_millis: Ceiling on the flush.
+
+    Returns:
+        Whether a meter provider with `force_flush` was found and flushed.
+    """
+    try:
+        from opentelemetry import metrics
+    except ImportError:
+        return False
+    provider_flush = getattr(metrics.get_meter_provider(), "force_flush", None)
+    if not callable(provider_flush):
+        return False
+    provider_flush(timeout_millis)
+    return True
 
 
 def shutdown_tracing(timeout_millis: int | None = None) -> None:

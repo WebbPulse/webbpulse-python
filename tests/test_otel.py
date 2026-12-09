@@ -22,8 +22,11 @@ from webbpulse.otel import (
     SAMPLE_RATIO_ENV,
     SHUTDOWN_FLUSH_TIMEOUT_ENV,
     TailSamplingSpanProcessor,
+    TelemetryFlushMiddleware,
     configure_tracing,
+    flush_metrics,
     flush_tracing,
+    install_telemetry_flush,
     is_tracing_enabled,
     resolve_sample_ratio,
     resolve_shutdown_flush_timeout,
@@ -1243,7 +1246,7 @@ def _drive_flush_middleware(
         suffix = f":{more}" if message["type"] == "http.response.body" else ""
         events.append(f"{message['type']}{suffix}")
 
-    middleware = otel._FlushTracingASGIMiddleware(app, 750)
+    middleware = otel.TelemetryFlushMiddleware(app, 750, enabled=True)
     error: BaseException | None = None
     try:
         asyncio.run(middleware({"type": scope_type}, _noop_receive, send))
@@ -1394,7 +1397,7 @@ def test_a_slow_export_does_not_stall_the_whole_event_loop() -> None:
     provider.add_span_processor(cast("SpanProcessor", processor))
     tracer = provider.get_tracer("test")
     otel._PROCESSOR = processor
-    middleware = otel._FlushTracingASGIMiddleware(_noop_asgi_app, 1000)
+    middleware = otel.TelemetryFlushMiddleware(_noop_asgi_app, 1000, enabled=True)
 
     with tracer.start_as_current_span("request"):
         pass
@@ -1456,7 +1459,7 @@ def test_the_flush_wrapper_is_installed_only_once() -> None:
     stack = app.build_middleware_stack()
     layers = 0
     node: Any = stack
-    while isinstance(node, otel._FlushTracingASGIMiddleware):
+    while isinstance(node, otel.TelemetryFlushMiddleware):
         layers += 1
         node = node.app
     assert layers == 1, f"the flush wrapper nested {layers} deep"
@@ -3091,3 +3094,190 @@ def test_the_resend_stays_inside_the_shutdown_flush_budget(
 
     assert session.request("POST", "https://example.invalid", timeout=timeout).status_code == 200
     assert inner.timeouts == [timeout, resent_with]
+
+
+class _RecordingMeterProvider:
+    """A meter provider that records each `force_flush` timeout."""
+
+    def __init__(self) -> None:
+        """Start with no flushes."""
+        self.flushes: list[float] = []
+
+    def force_flush(self, timeout_millis: float = 10000) -> bool:
+        """Record the timeout and report success."""
+        self.flushes.append(timeout_millis)
+        return True
+
+
+def test_flush_metrics_flushes_the_global_meter_provider(monkeypatch: MonkeyPatch) -> None:
+    """An SDK meter provider's `force_flush` runs with the given timeout."""
+    from opentelemetry import metrics
+
+    provider = _RecordingMeterProvider()
+    monkeypatch.setattr(metrics, "get_meter_provider", lambda: provider)
+
+    assert flush_metrics(250) is True
+    assert provider.flushes == [250]
+
+
+def test_flush_metrics_is_a_no_op_without_an_sdk_provider(monkeypatch: MonkeyPatch) -> None:
+    """The API's default provider has no `force_flush`, so nothing is flushed."""
+    from opentelemetry import metrics
+
+    monkeypatch.setattr(metrics, "get_meter_provider", lambda: object())
+
+    assert flush_metrics() is False
+
+
+def test_flush_metrics_drives_a_real_sdk_meter_provider(monkeypatch: MonkeyPatch) -> None:
+    """A real SDK `MeterProvider` is flushed through its readers."""
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    provider.get_meter("test").create_counter("requests").add(1)
+    monkeypatch.setattr(metrics, "get_meter_provider", lambda: provider)
+
+    try:
+        assert flush_metrics(500) is True
+    finally:
+        provider.shutdown()
+
+
+def _metrics_app() -> Any:
+    """A plain FastAPI app with no tracing instrumentation."""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/thing")
+    def thing() -> dict[str, str]:
+        """Return a trivial payload."""
+        return {"ok": "yes"}
+
+    return app
+
+
+def test_instrumented_apps_flush_metrics_per_request_under_lambda(monkeypatch: MonkeyPatch) -> None:
+    """`instrument_fastapi` on Lambda flushes the meter provider once per request too."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "webbpulse-staging-posts")
+    monkeypatch.setattr(otel, "flush_tracing", lambda timeout_millis=30000: True)
+    calls: list[int] = []
+    monkeypatch.setattr(otel, "flush_metrics", _recording_flush(calls))
+
+    app = _app_with_flush_middleware(flush_per_request=None)
+    with TestClient(app) as client:
+        assert client.get("/thing").status_code == 200
+        assert client.get("/thing").status_code == 200
+
+    assert calls == [1000, 1000]
+    shutdown_tracing()
+
+
+def test_a_metrics_flush_failure_does_not_change_the_response(monkeypatch: MonkeyPatch) -> None:
+    """A meter provider that raises is logged, and the span flush and the 200 still happen."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
+    span_calls: list[int] = []
+    monkeypatch.setattr(otel, "flush_tracing", _recording_flush(span_calls))
+
+    def boom(timeout_millis: int = 30000) -> bool:
+        """Raise instead of flushing."""
+        raise RuntimeError("collector is down")
+
+    monkeypatch.setattr(otel, "flush_metrics", boom)
+
+    app = _app_with_flush_middleware()
+    with TestClient(app) as client:
+        response = client.get("/thing")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": "yes"}
+    assert span_calls == [1000]
+    shutdown_tracing()
+
+
+def test_install_telemetry_flush_flushes_an_uninstrumented_app_under_lambda(monkeypatch: MonkeyPatch) -> None:
+    """An app that exports only metrics still gets the per-request flush on Lambda."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "webbpulse-staging-posts")
+    calls: list[int] = []
+    monkeypatch.setattr(otel, "flush_metrics", _recording_flush(calls))
+    monkeypatch.setattr(otel, "flush_tracing", lambda timeout_millis=30000: False)
+
+    app = _metrics_app()
+    install_telemetry_flush(app, timeout_millis=400)
+    with TestClient(app) as client:
+        assert client.get("/thing").json() == {"ok": "yes"}
+
+    assert calls == [400]
+
+
+def test_install_telemetry_flush_is_off_outside_lambda(monkeypatch: MonkeyPatch) -> None:
+    """A long-lived server is left alone unless the flush is forced on."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    calls: list[int] = []
+    monkeypatch.setattr(otel, "flush_metrics", _recording_flush(calls))
+
+    app = _metrics_app()
+    install_telemetry_flush(app)
+    with TestClient(app) as client:
+        assert client.get("/thing").status_code == 200
+    assert calls == []
+
+    forced = _metrics_app()
+    install_telemetry_flush(forced, enabled=True, timeout_millis=300)
+    with TestClient(forced) as client:
+        assert client.get("/thing").status_code == 200
+    assert calls == [300]
+
+
+def test_install_telemetry_flush_beside_instrument_fastapi_wraps_once(monkeypatch: MonkeyPatch) -> None:
+    """Calling both never nests a second flush layer."""
+    monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
+    app = _app_with_flush_middleware(flush_per_request=True)
+    install_telemetry_flush(app, enabled=True)
+
+    node: Any = app.build_middleware_stack()
+    layers = 0
+    while isinstance(node, TelemetryFlushMiddleware):
+        layers += 1
+        node = node.app
+    assert layers == 1
+    shutdown_tracing()
+
+
+def test_the_middleware_passes_through_when_disabled(monkeypatch: MonkeyPatch) -> None:
+    """Off Lambda with no override, the middleware neither flushes nor holds the body."""
+    import asyncio
+
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    calls: list[int] = []
+    monkeypatch.setattr(otel, "flush_metrics", _recording_flush(calls))
+    monkeypatch.setattr(otel, "flush_tracing", _recording_flush(calls))
+    sent: list[str] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        """Send one complete response."""
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def send(message: dict[str, Any]) -> None:
+        """Record each message type."""
+        sent.append(message["type"])
+
+    middleware = TelemetryFlushMiddleware(app)
+    assert middleware.enabled is False
+    asyncio.run(middleware({"type": "http"}, _noop_receive, send))
+
+    assert sent == ["http.response.start", "http.response.body"]
+    assert calls == []
