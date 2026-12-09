@@ -31,6 +31,12 @@ jobs:
     name: Lint workflows
     uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
 
+  dependency-pins:
+    name: Dependency pins
+    uses: WebbPulse/.github/.github/workflows/dependency-pins.yml@v3
+    permissions:
+      contents: read
+
   sso-changes:
     name: Detect SSO changes
     runs-on: ubuntu-latest
@@ -78,7 +84,7 @@ jobs:
           docker run -d --name keycloak -p 8080:8080 \
             -e KC_BOOTSTRAP_ADMIN_USERNAME=admin \
             -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
-            quay.io/keycloak/keycloak:26.0.7 start-dev
+            quay.io/keycloak/keycloak:26.0.7@sha256:4388e2379b7e870a447adbe7b80bd61f5fbf04e925832b19669fda4957f05a81 start-dev
 
       - name: Set up uv
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
@@ -110,7 +116,7 @@ jobs:
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
-    needs: [ci, workflow-lint, sso-changes, sso-keycloak]
+    needs: [ci, workflow-lint, dependency-pins, sso-changes, sso-keycloak]
     if: always()
     timeout-minutes: 5
     steps:
