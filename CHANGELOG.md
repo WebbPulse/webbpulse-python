@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.119.0
+
+### Added
+
+- Per-request telemetry flush for Lambda now covers metrics as well as spans (PLAT-138).
+  `TelemetryFlushMiddleware` (the end-of-request flush `instrument_fastapi` installs on
+  Lambda) calls `flush_tracing` and then the new `flush_metrics`, which runs `force_flush`
+  on the global meter provider when it is an SDK one. Under the Lambda Web Adapter uvicorn
+  outlives each invocation and the sandbox can freeze between them, so this replaces the
+  app-side `force_flush` middleware products carried. `install_telemetry_flush(app)` wraps
+  an app that is not instrumented by `instrument_fastapi`; both default on only when
+  `AWS_LAMBDA_FUNCTION_NAME` is set and take `enabled=` to force it.
+
 ## 0.118.0
 
 ### Added
