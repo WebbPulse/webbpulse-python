@@ -20,6 +20,7 @@ from webbpulse.events import (
     batch_item_failures,
     event_records,
     events_path,
+    handle_records,
     record_id,
     register_stream_consumer,
     stream_consumer_app,
@@ -332,3 +333,42 @@ def test_a_bare_request_id_is_not_a_gateway_call() -> None:
     assert not arrived_through_api_gateway(_Request({"x-amzn-request-context": "{}"}))
     assert arrived_through_api_gateway(_Request({"x-amzn-request-context": GATEWAY_CONTEXT}))
     assert arrived_through_api_gateway(_Request({"x-amzn-request-context": "not json"}))
+
+
+def test_handle_records_runs_without_fastapi_and_reports_only_the_raising_record() -> None:
+    """The plain loop a zip worker calls with the raw Lambda event."""
+    seen: list[str] = []
+
+    def handle(record: Mapping[str, Any]) -> None:
+        """Fail one record, as a throttled write would."""
+        if record_id(record) == "evt-bad":
+            raise RuntimeError("throttled")
+        seen.append(record_id(record))
+
+    result = handle_records(
+        _stream_event(_remove("evt-1", "u1"), _remove("evt-bad", "u2"), _remove("evt-3", "u3")), handle
+    )
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "evt-bad"}]}
+    assert seen == ["evt-1", "evt-3"]
+
+
+def test_handle_records_filters_on_event_names() -> None:
+    """Only records whose `eventName` is wanted reach the handler."""
+    seen: list[str] = []
+    insert = _remove("evt-insert", "u1") | {"eventName": "INSERT"}
+
+    result = handle_records(
+        _stream_event(insert, _remove("evt-remove", "u2")),
+        lambda record: seen.append(record_id(record)),
+        event_names={"REMOVE"},
+    )
+
+    assert result == {"batchItemFailures": []}
+    assert seen == ["evt-remove"]
+
+
+@pytest.mark.parametrize("event", [{}, [], None, "x", {"Records": "nope"}])
+def test_handle_records_treats_a_shapeless_event_as_an_empty_batch(event: Any) -> None:
+    """Anything without a `Records` list has nothing to retry."""
+    assert handle_records(event, lambda record: None) == {"batchItemFailures": []}

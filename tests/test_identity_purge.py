@@ -49,6 +49,7 @@ from webbpulse.identity.events import (
     EVENTS_PATH_ENV,
     LWA_PASS_THROUGH_PATH_ENV,
     USERS_KEY_ATTRIBUTE_ENV,
+    UserPurge,
 )
 from webbpulse.identity.flows import IdentityFlows
 
@@ -1133,3 +1134,92 @@ def test_other_providers_make_no_call_at_purge(
 
     assert http.posts == []
     assert result.provider_tokens_revoked == 0
+
+
+def test_user_purge_handle_purges_remove_records_without_a_route(flows: IdentityFlows, stores: IdentityStores) -> None:
+    """`handle(event)` is the plain callable a zip worker dispatches the users stream to."""
+    seed_every_table(stores)
+    seed_every_table(stores, user_id=OTHER_USER_ID)
+    insert = remove_record(OTHER_USER_ID, event_id="evt-insert") | {"eventName": "INSERT"}
+
+    result = UserPurge(flows).handle({"Records": [remove_record(USER_ID), insert]})
+
+    assert result == {"batchItemFailures": []}
+    assert stores.require_credentials().get(USER_ID, "password") is None
+    assert stores.require_credentials().get(OTHER_USER_ID, "password") is not None
+
+
+def test_user_purge_handle_reports_only_the_failing_record(flows: IdentityFlows, stores: IdentityStores) -> None:
+    """A purge that raises is named in `batchItemFailures` and the rest of the batch still purges."""
+    seed_every_table(stores)
+    seed_every_table(stores, user_id=OTHER_USER_ID)
+    real_delete = stores.require_passkeys().delete_all_for_user
+
+    def selective(user_id: str) -> int:
+        """Fail only for the first user."""
+        if user_id == USER_ID:
+            raise RuntimeError("ProvisionedThroughputExceededException")
+        return real_delete(user_id)
+
+    stores.require_passkeys().delete_all_for_user = selective  # type: ignore[method-assign]
+
+    result = UserPurge(flows).handle(
+        {"Records": [remove_record(USER_ID, event_id="evt-bad"), remove_record(OTHER_USER_ID, event_id="evt-good")]}
+    )
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "evt-bad"}]}
+    assert stores.require_credentials().get(OTHER_USER_ID, "password") is None
+
+
+def test_user_purge_purge_record_raises_so_the_caller_can_retry(flows: IdentityFlows, stores: IdentityStores) -> None:
+    """`purge_record` propagates a failure for a worker that builds its own envelope."""
+    seed_every_table(stores)
+
+    def broken(user_id: str) -> int:
+        """Always fail."""
+        raise RuntimeError("boom")
+
+    stores.require_passkeys().delete_all_for_user = broken  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        UserPurge(flows).purge_record(remove_record(USER_ID))
+
+
+def test_user_purge_skips_a_record_with_no_user_id(flows: IdentityFlows, stores: IdentityStores) -> None:
+    """A key under another attribute is skipped, never raised, since a retry cannot fix it."""
+    seed_every_table(stores)
+
+    UserPurge(flows).purge_record(remove_record(USER_ID, key_attribute="pk"))
+
+    assert stores.require_credentials().get(USER_ID, "password") is not None
+
+
+def test_user_purge_takes_an_explicit_key_attribute(
+    flows: IdentityFlows, stores: IdentityStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit `key_attribute` wins over the environment."""
+    monkeypatch.setenv(USERS_KEY_ATTRIBUTE_ENV, "id")
+    seed_every_table(stores)
+
+    purge = UserPurge(flows, key_attribute="pk")
+    purge.purge_record(remove_record(USER_ID, key_attribute="pk"))
+
+    assert purge.key_attribute == "pk"
+    assert stores.require_credentials().get(USER_ID, "password") is None
+
+
+def test_user_purge_accepts_any_purger() -> None:
+    """Anything with `purge_user` will do, so a worker need not build a full `IdentityFlows`."""
+    purged: list[str] = []
+
+    class Recorder:
+        """Records the users it was asked to purge."""
+
+        def purge_user(self, user_id: str, /) -> None:
+            """Remember the user."""
+            purged.append(user_id)
+
+    result = UserPurge(Recorder()).handle({"Records": [remove_record(USER_ID)]})
+
+    assert result == {"batchItemFailures": []}
+    assert purged == [USER_ID]
