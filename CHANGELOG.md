@@ -5,6 +5,47 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.122.0
+
+### Added
+
+- `webbpulse.http.GitHubSignatureMiddleware`, the ASGI signature gate for one GitHub webhook path (PLAT-204).
+  `GitHubSignatureMiddleware(app, *, path, secret, max_body_bytes=GITHUB_MAX_PAYLOAD_BYTES)` caps the
+  body before reading it (413 on a declared `Content-Length` over the cap, and again as a streamed
+  body crosses it), refuses with 503 while `secret()` returns no secret, verifies
+  `X-Hub-Signature-256` with `verify_hmac_signature` (401 on any mismatch), and replays the verified
+  body to the app unchanged. Refusals carry the standard error envelope with `error_code`
+  `GITHUB_WEBHOOK_REFUSED`. Other paths and non-HTTP scopes pass through. `GITHUB_MAX_PAYLOAD_BYTES`
+  (25 MiB, GitHub's ceiling), `GITHUB_SIGNATURE_HEADER`, `GITHUB_DELIVERY_HEADER` and
+  `WEBHOOK_REFUSED_ERROR_CODE` are exported alongside it.
+- `webbpulse.identity.crypto.PurposeEnvelope`, one envelope that seals and opens a product secret under a key derived for a named purpose (PLAT-206). `PurposeEnvelope.for_purpose(master, info, *, prefix="webbpulse/", legacy=None)` derives the key with HKDF-SHA256 from the master with info `<prefix><info>`, and `seal(plaintext, *, context)` / `open(sealed, *, context)` bind each value to a caller-supplied context. The master is a `SecretStr` or a `MasterKeySource` read on every call. A missing or unusable master raises `MasterKeyUnavailable`, and a failed open raises `EnvelopeDecryptionFailed`.
+- `LegacyExpandedKey` and `LegacyRawKey` reproduce the existing product cipher builders byte for byte, so values already stored open unchanged (PLAT-206). `PurposeEnvelope.legacy(master, derivation)` keeps writing the old scheme, and `for_purpose(..., legacy=derivation)` reads the old scheme and writes the new `purpose-hkdf-v1` (`SCHEME_PURPOSE_HKDF`).
+- `SecretEnvelope`, the key-source-agnostic seal/open protocol, and `KeyDerivation`, the protocol a scheme implements (PLAT-206).
+- `SealedSecret.to_fields(prefix)` and `SealedSecret.from_fields(item, prefix)` write and read the `<prefix>_ciphertext`, `_nonce`, `_salt` and `_scheme` attributes (PLAT-206).
+- `webbpulse.dynamodb.TableSpec`, `IndexSpec`, `KeyAttribute` and `ProvisionedCapacity`: one declaration of a table's keys, indexes, projection, TTL, stream and billing for every environment (PLAT-180). A spec validates at construction what `CreateTable` would reject: an attribute declared with two types, duplicate index names, an `INCLUDE` projection without attributes, or capacity that does not match the billing mode. `create_table_request(prefix)` and `time_to_live_request(prefix)` build typed `CreateTable` and `UpdateTimeToLive` requests. `table_name`, `key_schema`, `attribute_definitions`, `global_secondary_indexes`, `index(name)` and `key_attribute_names` expose the parts. The `KeyType`, `ProjectionType`, `StreamViewType` and `BillingMode` literals and `DEFAULT_BILLING_MODE` are exported with them.
+- `webbpulse.dynamodb.create_tables(client, specs, prefix, *, wait=True, allow_aws=False)` creates the missing tables, waits for them, and enables TTL wherever it is not already on the declared attribute, so a re-run is safe (PLAT-180). It raises the new `RealAwsRefused` (a `PermissionError`) when the client targets an AWS endpoint, unless `allow_aws=True`. Tests under moto pass `True`. `is_aws_endpoint(url)` exposes the check.
+- `webbpulse.dynamodb.TableResolver(prefix, *, region_name, endpoint_url)` provides `.name()`, `.table()`, `.client`, `.resource` and `.check_ready(*tables)` on the package's cached resource, which `Repository` shares (PLAT-180). It replaces the per-product client modules.
+- `webbpulse.http.send_with_retry`, one rate-limit-aware retry loop for outbound HTTP calls (PLAT-207).
+  It calls a zero-argument `send` and retries the statuses in a frozen `RetryPolicy`'s
+  `retry_statuses` (default 429, 500, 502, 503, 504) and `httpx.TransportError`, waiting what a
+  `wait_from` hook reads from the body, else `Retry-After`, else exponential backoff from
+  `base_delay`, with every wait capped at `max_delay`. `max_attempts` bounds the attempts and an
+  optional `deadline` the whole call, waits included. When the budget runs out the last response
+  is returned or the last transport error raised; any other error, `safe_client` refusals
+  included, propagates at once. `retry_when` replaces the status check for refusals such as
+  GitHub's rate-limited 403. `parse_retry_after(response, *, now)` reads both the delta-seconds
+  and the HTTP-date form, and `DEFAULT_RETRY_STATUSES` and `RETRY_AFTER_HEADER` are exported.
+  `httpx` is imported lazily, so `webbpulse.http` still imports without it.
+
+### Changed
+
+- `SecretMasterKeyCipher` seals and opens through the same internal HKDF core as `PurposeEnvelope`, and its output is unchanged (PLAT-206).
+- `webbpulse.identity.storage.TableSpec`, `TableIndex` and `TableAttribute` are now aliases of `webbpulse.dynamodb.TableSpec`, `IndexSpec` and `KeyAttribute` (PLAT-180). Constructing one uses the general fields: `partition_key`/`sort_key` as `KeyAttribute`, `gsis`, and `IndexSpec(hash_key=KeyAttribute(...), projection=...)`. `create_table_request` now returns `CreateTableInputTypeDef`. Every identity request is unchanged, except that the order of the `api-keys` `AttributeDefinitions` follows key order.
+
+### Deprecated
+
+- Building `SecretMasterKeyCipher` directly to seal a product secret is deprecated in favor of `PurposeEnvelope` (PLAT-206). The class stays the identity TOTP cipher and emits no warning.
+
 ## 0.121.0
 
 ### Added
