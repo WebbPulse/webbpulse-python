@@ -1815,17 +1815,12 @@ def _presented_claims(request: Request, tokens: TokenService) -> dict[str, Any] 
     and device audiences, so a device token is recognised as one rather than read as no
     token at all. `None` when nothing verifiable was presented.
     """
-    import json
+    from webbpulse.identity.claims import ClaimsUnavailable, read_authorizer_claims
 
-    context_header = request.headers.get("x-amzn-request-context", "")
-    if context_header:
-        try:
-            parsed = json.loads(context_header)
-            claims = parsed["authorizer"]["jwt"]["claims"]
-        except (KeyError, TypeError, ValueError):
-            claims = None
-        if isinstance(claims, dict):
-            return dict(claims)
+    try:
+        return read_authorizer_claims(request).raw
+    except ClaimsUnavailable:
+        pass
 
     authorization = request.headers.get("authorization", "")
     scheme, _, token = authorization.partition(" ")

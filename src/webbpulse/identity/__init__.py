@@ -49,6 +49,7 @@ from webbpulse.identity.claims import (
     MissingRequestContext,
     NoClaimsSection,
     UnparseableRequestContext,
+    UntrustedRequestContext,
     authorizer_claims,
     claims_unexpired,
     coerce_claims,
@@ -61,6 +62,7 @@ from webbpulse.identity.claims import (
     require_verified_email,
     stamp_email_verified,
     subject_dependency,
+    trusted_request_context,
 )
 from webbpulse.identity.consent_page import (
     ConsentPalette,
@@ -1014,6 +1016,7 @@ __all__ = [
     "TotpFactorRecord",
     "TotpFactorStore",
     "UnparseableRequestContext",
+    "UntrustedRequestContext",
     "User",
     "UserPurge",
     "UserPurger",
@@ -1116,6 +1119,7 @@ __all__ = [
     "signing_client",
     "stamp_email_verified",
     "subject_dependency",
+    "trusted_request_context",
     "users_key_attribute",
     "users_repository",
     "validate_redirect_uri",
