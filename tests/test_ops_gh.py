@@ -8,19 +8,25 @@ from __future__ import annotations
 
 import io
 import json
+import sys
+import types
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import ClassVar
 
 import boto3
 import httpx
+import keyring.core as keyring_core
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from keyring.backend import KeyringBackend
 from moto import mock_aws
 from pytest import MonkeyPatch
 
+import webbpulse.ops.gh_token as gh_token
 from webbpulse.ops.gh import PROFILE_VARIABLE, main
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
@@ -316,6 +322,7 @@ class Wrapper:
         *argv: str,
         environ: Mapping[str, str] | None = None,
         keyring_backend: FakeKeyring | None = None,
+        default_keyring: bool = False,
     ) -> Result:
         """Run `webbpulse-gh` once.
 
@@ -323,6 +330,7 @@ class Wrapper:
             *argv: The arguments for `gh`.
             environ: The parent environment, empty when omitted.
             keyring_backend: A keyring to use in place of the fixture's.
+            default_keyring: Pass no keyring, so the wrapper picks its own as in production.
 
         Returns:
             The exit code and stderr.
@@ -333,7 +341,7 @@ class Wrapper:
             environ=dict(environ or {}),
             stderr=err,
             http=httpx.Client(transport=httpx.MockTransport(self.github.handler)),
-            keyring_backend=keyring_backend if keyring_backend is not None else self.keyring,
+            keyring_backend=None if default_keyring else keyring_backend or self.keyring,
             clock=self.clock,
             execute=self.execute,
             which=self.which,
@@ -611,3 +619,150 @@ def test_an_exec_failure_is_reported(run: Wrapper) -> None:
 
     assert result == EXIT_FAILURE
     assert "could not start gh: Permission denied" in err.getvalue()
+
+
+class RecordingBackend(KeyringBackend):
+    """A viable `keyring` backend that records every write, standing in for a real one."""
+
+    priority = 1
+    entries: dict[tuple[str, str], str]
+
+    def __init__(self) -> None:
+        """Start with no entries."""
+        self.entries = {}
+        type(self).instances.append(self)
+
+    instances: ClassVar[list[RecordingBackend]] = []
+
+    def get_password(self, service: str, username: str) -> str | None:
+        """Return the recorded entry.
+
+        Args:
+            service: The keyring service.
+            username: The keyring username.
+
+        Returns:
+            The entry, or None.
+        """
+        return self.entries.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        """Record the entry.
+
+        Args:
+            service: The keyring service.
+            username: The keyring username.
+            password: The value.
+        """
+        self.entries[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        """Drop the entry.
+
+        Args:
+            service: The keyring service.
+            username: The keyring username.
+        """
+        self.entries.pop((service, username), None)
+
+
+class SecureBackend(RecordingBackend):
+    """The stand-in for the operating system keychain the cache is pinned to."""
+
+    instances: ClassVar[list[RecordingBackend]] = []
+
+
+class ForeignBackend(RecordingBackend):
+    """A non-keychain backend a `keyringrc.cfg` could name, such as a CodeArtifact credential helper."""
+
+    instances: ClassVar[list[RecordingBackend]] = []
+
+
+@pytest.fixture
+def pinned_keychain(monkeypatch: MonkeyPatch) -> type[SecureBackend]:
+    """Pin the wrapper's keychain to `SecureBackend` and register `ForeignBackend` as importable.
+
+    Args:
+        monkeypatch: The pytest monkeypatch fixture.
+
+    Returns:
+        The pinned backend class, whose `instances` record what the wrapper opened.
+    """
+    for name, backend in (("secure_keychain_for_tests", SecureBackend), ("foreign_keyring_for_tests", ForeignBackend)):
+        module = types.ModuleType(name)
+        setattr(module, backend.__name__, backend)
+        monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.setattr(backend, "instances", [])
+    monkeypatch.setattr(gh_token, "SECURE_KEYRINGS", {sys.platform: ("secure_keychain_for_tests", "SecureBackend")})
+    monkeypatch.setattr(keyring_core, "_keyring_backend", None)
+    return SecureBackend
+
+
+def test_an_unimportable_configured_keyring_still_mints_and_caches_in_the_keychain(
+    run: Wrapper, execute: Exec, pinned_keychain: type[SecureBackend], monkeypatch: MonkeyPatch
+) -> None:
+    """A keyring config naming a module that is not installed neither crashes nor bypasses the keychain."""
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyrings.codeartifact.CodeArtifactBackend")
+    _store_secret()
+
+    result = run("pr", "list", default_keyring=True)
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    [(_, _, env)] = execute.calls
+    assert env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+    [keychain] = pinned_keychain.instances
+    assert json.loads(keychain.entries[(KEYRING_SERVICE, "WebbPulse")])["token"] == f"{TOKEN_PREFIX}1"
+
+
+def test_an_importable_foreign_configured_keyring_is_never_written(
+    run: Wrapper, execute: Exec, pinned_keychain: type[SecureBackend], monkeypatch: MonkeyPatch
+) -> None:
+    """A keyring config naming another importable backend never receives the token."""
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "foreign_keyring_for_tests.ForeignBackend")
+    _store_secret()
+
+    result = run("pr", "list", default_keyring=True)
+
+    assert result.code == EXIT_OK
+    assert isinstance(keyring_core.get_keyring(), ForeignBackend)
+    assert all(backend.entries == {} for backend in ForeignBackend.instances)
+    [keychain] = pinned_keychain.instances
+    assert (KEYRING_SERVICE, "WebbPulse") in keychain.entries
+    assert len(execute.calls) == 1
+
+
+def test_an_unavailable_keychain_skips_the_cache_and_still_execs(
+    run: Wrapper, execute: Exec, github: GitHub, pinned_keychain: type[SecureBackend], monkeypatch: MonkeyPatch
+) -> None:
+    """With no keychain backend importable, every call mints and nothing is cached anywhere."""
+    monkeypatch.setattr(gh_token, "SECURE_KEYRINGS", {sys.platform: ("absent_keychain_for_tests", "Keyring")})
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "foreign_keyring_for_tests.ForeignBackend")
+    _store_secret()
+
+    first = run("pr", "list", default_keyring=True)
+    second = run("pr", "list", default_keyring=True)
+
+    assert (first.code, second.code) == (EXIT_OK, EXIT_OK)
+    assert github.minted == 2
+    assert pinned_keychain.instances == []
+    assert all(backend.entries == {} for backend in ForeignBackend.instances)
+
+
+def test_an_unimportable_configured_keyring_still_fails_closed_on_a_mint_failure(
+    run: Wrapper, execute: Exec, pinned_keychain: type[SecureBackend], monkeypatch: MonkeyPatch
+) -> None:
+    """A broken keyring config does not turn a failed mint into a `gh` run."""
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyrings.codeartifact.CodeArtifactBackend")
+
+    result = run("pr", "list", default_keyring=True)
+
+    assert result.code == EXIT_FAILURE
+    assert f"{DEFAULT_SECRET_ID} is missing" in result.stderr
+    assert execute.calls == []
+    [keychain] = pinned_keychain.instances
+    assert keychain.entries == {}
+
+
+def test_a_platform_without_a_pinned_keychain_has_no_cache() -> None:
+    """An unknown platform gets no keyring rather than the configured default."""
+    assert gh_token.safe_keyring("plan9") is None

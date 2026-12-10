@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.138.1
+
+### Fixed
+
+- The `webbpulse-gh` and `webbpulse-gh-token` token cache is pinned to the operating system keychain (`keyring.backends.macOS.Keyring`, `Windows.WinVaultKeyring`, or `SecretService.Keyring`) instead of following the `keyring` package's configured default. A `keyringrc.cfg` or `PYTHON_KEYRING_BACKEND` naming another backend, such as the uv CodeArtifact helper `keyrings.codeartifact.CodeArtifactBackend`, can no longer crash the tools or receive the token. When the keychain backend is unavailable the cache is skipped and each call mints a fresh token; a failed mint still exits without starting `gh`. `safe_keyring` now takes the platform and `SECURE_KEYRINGS` names the pinned backends (PLAT-465).
+- Device login refuses a configured keyring backend that cannot be loaded with `DeviceLoginError` instead of crashing, and refuses `keyrings.codeartifact.CodeArtifactBackend`, which cannot hold tokens (PLAT-465).
+
 ## 0.138.0
 
 ### Added
