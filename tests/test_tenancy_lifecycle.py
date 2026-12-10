@@ -13,7 +13,7 @@ import boto3
 import pytest
 from boto3.dynamodb.conditions import Key
 
-from webbpulse.dynamodb import Repository, create_tables
+from webbpulse.dynamodb import TRANSACTION_RETRY_ATTEMPTS, Repository, TransactionCanceled, create_tables
 from webbpulse.tenancy.core import OrgId, OrgNotFound, OrgShredded, WrappedKek
 from webbpulse.tenancy.crypto import PooledKeyProvider, TenantKeyring
 from webbpulse.tenancy.lifecycle import ORG_DELETED_ACTION, delete_org, provision_org_key
@@ -279,3 +279,43 @@ def test_a_delete_left_deleting_can_be_resumed(world: World) -> None:
         delete_org(org.org_id, directory=world.directory, keyring=world.keyring, purge=purge, audit=RecordingAudit())
     )
     assert receipt.versions_deleted == 1
+
+
+def _conflict_next(repository: Repository, monkeypatch: pytest.MonkeyPatch, conflicts: int) -> list[int]:
+    """Cancel `repository`'s next `conflicts` transactions with `TransactionConflict`, then write for real.
+
+    Returns the list the stub appends to on every send, so a test can count them.
+    """
+    real = repository.transact_write
+    sends: list[int] = []
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+
+    def flaky(actions: Any, **kwargs: Any) -> None:
+        """Lose to a concurrent writer while conflicts remain."""
+        sends.append(1)
+        if len(sends) <= conflicts:
+            raise TransactionCanceled([{"Code": "TransactionConflict"}, {"Code": "None"}])
+        real(actions, **kwargs)
+
+    monkeypatch.setattr(repository, "transact_write", flaky)
+    return sends
+
+
+def test_the_kek_store_retries_a_conflicted_write(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A version write cancelled by a concurrent shred check is retried and lands."""
+    sends = _conflict_next(world.kek_repo, monkeypatch, conflicts=1)
+
+    assert run(world.store.put_new(kek(1, b"one")))
+    assert run(world.store.get(ORG, 1)) == kek(1, b"one")
+    assert len(sends) == 2
+
+
+def test_the_kek_store_bounds_its_retries(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Contention that outlasts the retries is raised as retryable, after a bounded number of sends."""
+    sends = _conflict_next(world.kek_repo, monkeypatch, conflicts=100)
+
+    with pytest.raises(TransactionCanceled) as caught:
+        run(world.store.put_new(kek(1)))
+
+    assert caught.value.retryable
+    assert len(sends) == TRANSACTION_RETRY_ATTEMPTS

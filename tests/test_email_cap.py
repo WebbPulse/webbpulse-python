@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from webbpulse import email_cap
+from webbpulse.dynamodb import TRANSACTION_RETRY_ATTEMPTS, TransactionCanceled
 from webbpulse.email_cap import (
     DAY_SECONDS,
     EMAIL_CAP_FAILED_OPEN_METRIC,
@@ -222,6 +223,55 @@ def test_a_dynamodb_failure_fails_open(
     assert decision.failed_open is True
     assert any(getattr(r, "email_cap_failed_open", False) for r in caplog.records)
     assert [call["metrics"] for call in calls] == [{EMAIL_CAP_FAILED_OPEN_METRIC: 1}]
+
+
+def _conflicting(cap: EmailSendCap, monkeypatch: pytest.MonkeyPatch, conflicts: int) -> list[int]:
+    """Cancel the cap's next `conflicts` transactions with `TransactionConflict`, then write for real.
+
+    Returns the list the stub appends to on every send, so a test can count them.
+    """
+    real = cap.transact_write
+    sends: list[int] = []
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+
+    def flaky(actions: Any, **kwargs: Any) -> None:
+        """Lose to a concurrent writer while conflicts remain."""
+        sends.append(1)
+        if len(sends) <= conflicts:
+            raise TransactionCanceled([{"Code": "None"}, {"Code": "TransactionConflict"}])
+        real(actions, **kwargs)
+
+    monkeypatch.setattr(cap, "transact_write", flaky)
+    return sends
+
+
+def test_a_conflicted_transaction_is_retried_and_counted(
+    rate_limit_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contention on the counters is retried, so the send is counted rather than failing open."""
+    cap = _cap(EmailCapPolicy(standard=EmailCapLimits(per_recipient=1, daily=5)))
+    sends = _conflicting(cap, monkeypatch, conflicts=1)
+
+    decision = cap.check("alice@example.com", now=NOW)
+
+    assert decision.allowed is True
+    assert decision.failed_open is False
+    assert len(sends) == 2
+    assert len(rate_limit_table.scan()["Items"]) == 2
+
+
+def test_persistent_contention_is_retried_a_bounded_number_of_times(
+    rate_limit_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contention that outlasts the retries fails open like any other DynamoDB failure."""
+    assert rate_limit_table is not None
+    cap = _cap(EmailCapPolicy(standard=EmailCapLimits(per_recipient=1, daily=5)))
+    sends = _conflicting(cap, monkeypatch, conflicts=100)
+
+    decision = cap.check("alice@example.com", now=NOW)
+
+    assert decision.failed_open is True
+    assert len(sends) == TRANSACTION_RETRY_ATTEMPTS
 
 
 def test_a_missing_table_fails_open(dynamodb_resource: Any) -> None:

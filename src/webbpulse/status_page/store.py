@@ -50,9 +50,6 @@ RESOLVED_INCIDENT_INDEX_PK: Final = "INCIDENT"
 TRANSITION_INDEX_PK: Final = "TRANSITION"
 MAX_RESOLVED_INCIDENTS: Final = 50
 """The most resolved incidents one listing reads, newest first; open incidents are never capped."""
-LOST_CLAIM_CODES: Final = frozenset({"ConditionalCheckFailed", "TransactionConflict"})
-"""Cancellation reasons that mean another run's write got to the pointer first."""
-TRANSACTION_CONFLICT: Final = "TransactionConflict"
 TRANSACTION_CONFLICT_EXCEPTION: Final = "TransactionConflictException"
 
 
@@ -365,7 +362,7 @@ class StatusPageStore(Repository):
 
         Raises:
             TransactionCanceled: When DynamoDB cancelled the write for a reason other than a
-                failed condition.
+                failed condition or a conflicting transaction.
         """
         stamp = iso(at)
         pointer_condition = Attr("version").eq(expected_version) if expected_version else Attr("pk").not_exists()
@@ -409,7 +406,7 @@ class StatusPageStore(Repository):
         try:
             self.transact_write(actions)
         except TransactionCanceled as exc:
-            if any(reason.get("Code") in LOST_CLAIM_CODES for reason in exc.reasons):
+            if exc.conditional_check_failed or exc.transaction_conflict:
                 return False
             raise
         return True
@@ -460,8 +457,7 @@ class StatusPageStore(Repository):
             try:
                 write()
             except TransactionCanceled as exc:
-                conflicted = any(reason.get("Code") == TRANSACTION_CONFLICT for reason in exc.reasons)
-                if exc.conditional_check_failed or not conflicted:
+                if exc.conditional_check_failed or not exc.transaction_conflict:
                     raise
                 if attempt == 1:
                     raise IncidentWriteConflict from exc

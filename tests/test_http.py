@@ -848,11 +848,24 @@ def test_a_cancelled_transaction_without_a_failed_condition_is_a_five_hundred() 
     """Treating the whole class as a 409 would hide a real fault, so the reasons decide."""
     error = _client_error(
         "TransactionCanceledException",
-        CancellationReasons=[{"Code": "TransactionConflict"}],
+        CancellationReasons=[{"Code": "None"}, {"Code": "ValidationError"}],
     )
     response = _dynamodb_app(error).get("/write")
 
     assert response.status_code == 500
+
+
+@pytest.mark.parametrize("code", ["TransactionConflict", "ThrottlingError"])
+def test_a_transaction_cancelled_only_by_contention_is_a_retryable_503(code: str) -> None:
+    """Contention or throttling clears on a retry, so it answers like throttling, never a 500."""
+    error = _client_error(
+        "TransactionCanceledException",
+        CancellationReasons=[{"Code": "None"}, {"Code": code}],
+    )
+    response = _dynamodb_app(error).get("/write")
+
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == str(DYNAMODB_RETRY_AFTER_SECONDS)
 
 
 def test_a_cancelled_transaction_with_no_reasons_is_a_five_hundred() -> None:

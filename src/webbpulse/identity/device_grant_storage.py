@@ -390,10 +390,13 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
         self._index = user_code_index
 
     def put(self, record: DeviceCodeRecord) -> bool:
-        """Write the request and its user code reservation in one conditional transaction."""
+        """Write the request and its user code reservation in one conditional transaction.
+
+        A transaction cancelled only by contention is retried with bounded backoff.
+        """
         from boto3.dynamodb.conditions import Attr
 
-        from webbpulse.dynamodb import TransactionCanceled
+        from webbpulse.dynamodb import TransactionCanceled, retry_transaction
 
         now = int(time.time())
         vacant = Attr("device_code_hash").not_exists() | Attr(IDENTITY_TTL_ATTRIBUTE).lt(now)
@@ -401,13 +404,12 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
             "device_code_hash": f"{_RESERVATION_PREFIX}{record.user_code_hash}",
             IDENTITY_TTL_ATTRIBUTE: record.expires_at,
         }
+        actions = [
+            self._repo.put_action(reservation, condition=vacant),
+            self._repo.put_action(_code_item(record), condition=Attr("device_code_hash").not_exists()),
+        ]
         try:
-            self._repo.transact_write(
-                [
-                    self._repo.put_action(reservation, condition=vacant),
-                    self._repo.put_action(_code_item(record), condition=Attr("device_code_hash").not_exists()),
-                ]
-            )
+            retry_transaction(lambda: self._repo.transact_write(actions))
         except TransactionCanceled as exc:
             if not exc.conditional_check_failed:
                 raise
