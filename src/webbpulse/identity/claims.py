@@ -11,7 +11,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
@@ -184,6 +184,35 @@ def _request_context_header() -> str:
     return REQUEST_CONTEXT_HEADER
 
 
+class HeaderCarrier(Protocol):
+    """The least of a request the context reader needs: its headers.
+
+    A Starlette request satisfies it, and so does a test double holding only `headers`. A
+    `scope` attribute is read when present and treated as absent otherwise.
+    """
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """The request headers, looked up case-insensitively on a real request."""
+        ...
+
+
+def _scope_event(request: HeaderCarrier) -> Mapping[str, Any] | None:
+    """The raw Lambda event Mangum stored in the request's ASGI scope, if there is one.
+
+    Args:
+        request: The incoming request, with or without an ASGI `scope`.
+
+    Returns:
+        The event mapping, or `None` when the request has no scope or no event in it.
+    """
+    scope = getattr(request, "scope", None)
+    if not isinstance(scope, Mapping):
+        return None
+    event = scope.get(_mangum_event_scope_key())
+    return event if isinstance(event, Mapping) else None
+
+
 def _mangum_event_scope_key() -> str:
     """The ASGI scope key Mangum stores the raw event under, imported late like the header."""
     from webbpulse.http import MANGUM_EVENT_SCOPE_KEY
@@ -207,7 +236,7 @@ def _is_function_url_context(context: Mapping[str, Any]) -> bool:
     return FUNCTION_URL_HOST_MARKER in host and host.endswith(FUNCTION_URL_HOST_SUFFIXES)
 
 
-def _header_request_context(request: Request) -> Mapping[str, Any]:
+def _header_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
     """Parse the request context the Lambda Web Adapter wrote into its header.
 
     The adapter overwrites any client copy of the header with the invoke event's own
@@ -246,7 +275,7 @@ def _header_request_context(request: Request) -> Mapping[str, Any]:
     return context
 
 
-def trusted_request_context(request: Request) -> Mapping[str, Any]:
+def trusted_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
     """The API Gateway request context for this request, from a source a client cannot set.
 
     When Mangum put the raw invoke event in the ASGI scope, its `requestContext` is used and
@@ -256,7 +285,7 @@ def trusted_request_context(request: Request) -> Mapping[str, Any]:
     front of a Function URL.
 
     Args:
-        request: The incoming request.
+        request: The incoming request. One without an ASGI `scope` is read from its header.
 
     Returns:
         The request context to read authorizer output from.
@@ -266,8 +295,8 @@ def trusted_request_context(request: Request) -> Mapping[str, Any]:
         UnparseableRequestContext: The header is not a JSON object.
         UntrustedRequestContext: The context describes a Lambda Function URL.
     """
-    event = request.scope.get(_mangum_event_scope_key())
-    if isinstance(event, Mapping):
+    event = _scope_event(request)
+    if event is not None:
         context = event.get("requestContext")
         if not isinstance(context, Mapping):
             raise MissingRequestContext("The Lambda event in the ASGI scope carries no `requestContext` object.")

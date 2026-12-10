@@ -213,3 +213,33 @@ def test_the_identity_router_ignores_forged_claims_and_falls_back_to_the_bearer(
     claims = _presented_claims(request, tokens)
     assert claims is not None
     assert claims["sub"] == "genuine-user"
+
+
+class ScopelessRequest:
+    """A duck-typed request holding only headers, as consumer test doubles do."""
+
+    def __init__(self, headers: dict[str, str]) -> None:
+        """Hold the headers the claims reader looks up.
+
+        Args:
+            headers: The request headers, keyed in lower case.
+        """
+        self._headers = headers
+
+    @property
+    def headers(self) -> dict[str, str]:
+        """The request headers."""
+        return self._headers
+
+
+def test_a_scopeless_request_reads_claims_from_the_header() -> None:
+    """A request with no ASGI scope falls back to the header and still yields genuine claims."""
+    context = trusted_request_context(ScopelessRequest({HEADER: json.dumps(API_GATEWAY_CONTEXT)}))
+    assert context["authorizer"]["jwt"]["claims"]["sub"] == "genuine-user"
+
+
+def test_a_scopeless_request_with_a_function_url_context_is_refused() -> None:
+    """A request with no ASGI scope is still refused when its context names a Function URL host."""
+    forged = {**FUNCTION_URL_CONTEXT, "authorizer": {"jwt": {"claims": FORGED_CLAIMS}}}
+    with pytest.raises(UntrustedRequestContext):
+        trusted_request_context(ScopelessRequest({HEADER: json.dumps(forged)}))
