@@ -166,12 +166,12 @@ def mint_organization_token(
         return client.installation_access_token(installation)
 
 
-def render_token(token: InstallationToken, *, shell: bool) -> str:
+def render_token(token: InstallationToken, *, exports: bool) -> str:
     """Render a token for stdout, bare or as `export` lines for `eval`.
 
     Args:
         token: The installation token.
-        shell: Write `export GH_TOKEN=...` and, when known, `export GH_TOKEN_EXPIRES_AT=...`.
+        exports: Write `export GH_TOKEN=...` and, when known, `export GH_TOKEN_EXPIRES_AT=...`.
 
     Returns:
         The text to write, ending in a newline.
@@ -181,7 +181,7 @@ def render_token(token: InstallationToken, *, shell: bool) -> str:
     """
     if not _TOKEN_PATTERN.fullmatch(token.token):
         raise TokenMintError("GitHub answered a token with unexpected characters")
-    if not shell:
+    if not exports:
         return f"{token.token}\n"
     lines = [f"export GH_TOKEN={token.token}"]
     if token.expires_at is not None:
@@ -331,7 +331,7 @@ def main(
             token = mint_organization_token(settings, args.organization, http=http, clock=clock)
             if store is not None:
                 store.save(token)
-        out.write(render_token(token, shell=args.shell))
+        out.write(render_token(token, exports=args.shell))
     except (TokenMintError, GitHubError, ValueError) as exc:
         print(f"{PROG}: {exc}", file=err)
         return EXIT_FAILURE

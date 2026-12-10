@@ -475,7 +475,7 @@ def test_an_app_not_installed_on_the_org_fails(run: Runner, github: GitHub) -> N
 def test_render_token_refuses_characters_unsafe_for_a_shell() -> None:
     """A token that could break out of an export line is never rendered."""
     with pytest.raises(TokenMintError):
-        render_token(InstallationToken(token="ghs_x; rm -rf /", expires_at=NOW), shell=True)
+        render_token(InstallationToken(token="ghs_x; rm -rf /", expires_at=NOW), exports=True)
 
 
 def test_installation_token_repr_hides_the_token() -> None:
