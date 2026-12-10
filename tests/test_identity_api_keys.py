@@ -561,3 +561,53 @@ def test_the_dynamo_key_store_counts_past_one_page(dynamodb_resource: Any) -> No
 
     assert store.count_for_tenant("t1") == 30
     assert store.count_for_tenant("t2") == 0
+
+
+def test_the_dynamo_key_store_round_trips_hex32_owner_and_supersede(dynamodb_resource: Any) -> None:
+    """A hex key bound to an owner verifies, resolves, and supersedes exactly once, moto backed."""
+    from webbpulse.dynamodb import Repository
+    from webbpulse.identity.api_keys import DynamoApiKeyStore, KeyFormat, resolve
+
+    dynamodb_resource.meta.client.create_table(**API_KEY_TABLE.create_table_request("wp-local"))
+    store = DynamoApiKeyStore(Repository(API_KEY_TABLE.logical_name, prefix="wp-local"))
+    hex_only = frozenset({KeyFormat.HEX32})
+    minted = mint(
+        user_id="u1", tenant_id="t1", scopes=["ingest"], store=store, key_format=KeyFormat.HEX32, owner_id="p1"
+    )
+    resolved = resolve(minted.plaintext, store, formats=hex_only)
+    assert resolved is not None
+    assert (resolved.tenant_id, resolved.owner_id, resolved.key_id) == ("t1", "p1", minted.record.key_id)
+    stored = store.get(minted.record.key_hash)
+    assert stored is not None
+    assert stored.key_format is KeyFormat.HEX32
+    now = datetime.now(UTC)
+    grace_end = int(now.timestamp()) + 60
+    assert store.supersede(minted.record.key_hash, rotated_to="next", expires_at=grace_end) is not None
+    assert store.supersede(minted.record.key_hash, rotated_to="other", expires_at=grace_end) is None
+    superseded = store.get(minted.record.key_hash)
+    assert superseded is not None
+    assert (superseded.rotated_to, bool(superseded.superseded_at)) == ("next", True)
+    assert resolve(minted.plaintext, store, formats=hex_only, now=now + timedelta(seconds=30)) is not None
+    assert resolve(minted.plaintext, store, formats=hex_only, now=now + timedelta(seconds=61)) is None
+    assert store.supersede("missing", rotated_to="x", expires_at=None) is None
+    fresh = mint(user_id="u1", tenant_id="t1", scopes=["ingest"], store=store)
+    assert store.supersede(fresh.record.key_hash, rotated_to="next", expires_at=None) is not None
+    assert verify(fresh.plaintext, store) is None
+
+
+def test_revoke_accepts_a_hex32_plaintext(store: FakeApiKeyStore) -> None:
+    """A hex key's plaintext is hashed before revoking, as a prefixed key's is."""
+    from webbpulse.identity.api_keys import KeyFormat
+
+    minted = mint(user_id="u1", tenant_id="t1", scopes=[], store=store, key_format=KeyFormat.HEX32)
+    assert revoke(minted.plaintext, store) is not None
+    assert verify(minted.plaintext, store, formats=frozenset(KeyFormat)) is None
+
+
+def test_a_record_with_no_display_prefix_reads_as_prefixed() -> None:
+    """Only a four-character hex prefix marks a hex key; anything else falls back to the default."""
+    from webbpulse.identity.api_keys import ApiKeyRecord, KeyFormat
+
+    assert ApiKeyRecord(key_hash="h", user_id="u", tenant_id="t", prefix="").key_format is KeyFormat.PREFIXED
+    assert ApiKeyRecord(key_hash="h", user_id="u", tenant_id="t", prefix="abc").key_format is KeyFormat.PREFIXED
+    assert ApiKeyRecord(key_hash="h", user_id="u", tenant_id="t", prefix="0a9f").key_format is KeyFormat.HEX32
