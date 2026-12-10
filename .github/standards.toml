@@ -1,0 +1,12 @@
+[[allow]]
+rule = "floor"
+path = ".github/standards.toml"
+contains = "[presets] python"
+ticket = "PLAT-353"
+expires = 2027-03-09
+
+[[allow]]
+rule = "floor"
+path = "pyproject.toml"
+ticket = "PLAT-353"
+expires = 2027-03-09
