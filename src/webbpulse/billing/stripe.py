@@ -614,10 +614,20 @@ class BillingService:
             StripeSignatureError: When the signature is missing, wrong or too old, or the
                 body is not an event.
             StripeNotConfigured: When no webhook signing secret is configured.
+            Exception: Whatever processing a claimed event raised, after the claim is
+                released so Stripe's retry of the same event is processed.
         """
         event = await asyncio.to_thread(self.gateway.verify_webhook, payload, signature)
         if not await self.events.claim(WEBHOOK_PROVIDER, event.id):
             return self._outcome(event, "duplicate")
+        try:
+            return await self._apply(event)
+        except BaseException:
+            await self.events.release(WEBHOOK_PROVIDER, event.id)
+            raise
+
+    async def _apply(self, event: StripeEvent) -> WebhookOutcome:
+        """Apply one claimed Stripe event to the org it belongs to."""
         if event.type not in HANDLED_EVENT_TYPES:
             return self._outcome(event, "ignored", reason="unhandled_type")
         product = _object_product(event.data_object)

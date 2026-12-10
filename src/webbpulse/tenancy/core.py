@@ -824,3 +824,7 @@ class WebhookEventStore(Protocol):
     async def claim(self, provider: str, event_id: str) -> bool:
         """Claim the event; False when it was already claimed."""
         ...
+
+    async def release(self, provider: str, event_id: str) -> None:
+        """Forget a claim, so a redelivery of an event whose processing failed is processed."""
+        ...

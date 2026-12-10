@@ -1074,6 +1074,23 @@ class DynamoWebhookEventStore:
             return False
         return True
 
+    async def release(self, provider: str, event_id: str) -> None:
+        """Delete the claim on one webhook event, so its next delivery can claim it again.
+
+        Releasing an event that was never claimed is not an error.
+
+        Args:
+            provider: The provider, such as `stripe`.
+            event_id: The provider's event id.
+
+        Raises:
+            ValueError: When `provider` or `event_id` is empty.
+        """
+        if not provider or not event_id:
+            raise ValueError("A webhook release needs a provider and an event id.")
+        key = {_PK: f"{provider.upper()}_EVENT#{event_id}", _SK: _EVENT_SK}
+        await asyncio.to_thread(self.directory.delete, key)
+
 
 def kek_store_table_spec(logical_name: str = KEK_STORE_TABLE_NAME) -> TableSpec:
     """Declare the key-store table: `pk` `<org_id>#KEK` and `sk` the zero-padded version.

@@ -121,6 +121,23 @@ class RecordingNotifier:
         self.notices.append((org_id, notice, list(recipients), summary))
 
 
+@dataclass
+class RecordingEvents:
+    """A `WebhookEventStore` over another that keeps every release it is asked for."""
+
+    inner: DynamoWebhookEventStore
+    released: list[tuple[str, str]] = field(default_factory=list)
+
+    async def claim(self, provider: str, event_id: str) -> bool:
+        """Claim through the wrapped store."""
+        return await self.inner.claim(provider, event_id)
+
+    async def release(self, provider: str, event_id: str) -> None:
+        """Keep the release, then release through the wrapped store."""
+        self.released.append((provider, event_id))
+        await self.inner.release(provider, event_id)
+
+
 class NoKeyDirectory(DynamoOrgDirectory):
     """A directory that fails any attempt to record a key, proving billing never touches one."""
 
@@ -445,6 +462,53 @@ def test_duplicate_delivery_does_its_work_once(harness: Harness) -> None:
     assert first.result == "processed"
     assert again.result == "duplicate"
     assert harness.state(org.org_id).quantity == 3
+
+
+def test_failed_processing_releases_the_claim_so_the_retry_is_processed(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An event whose processing raises is released, and Stripe's retry of it is applied."""
+    org = harness.org()
+    customer_id, subscription_id = harness.checkout(org.org_id)
+    ids: Ids = {"org_id": org.org_id, "customer_id": customer_id, "subscription_id": subscription_id}
+    events = RecordingEvents(DynamoWebhookEventStore(Repository(DIRECTORY_TABLE_NAME, prefix="")))
+    harness.service.events = events
+    harness.subscription(subscription_id)["items"]["data"][0]["quantity"] = 7
+    retrieve = harness.gateway.retrieve_subscription
+
+    def unavailable(subscription_id: str) -> dict[str, Any]:
+        """Fail like a Stripe outage."""
+        raise ConnectionError(subscription_id)
+
+    monkeypatch.setattr(harness.gateway, "retrieve_subscription", unavailable)
+    with pytest.raises(ConnectionError):
+        harness.deliver("customer_subscription_updated.json", created=CREATED + 10, event_id="evt_retry", **ids)
+    assert events.released == [("stripe", "evt_retry")]
+    assert harness.state(org.org_id).quantity == 3
+    monkeypatch.setattr(harness.gateway, "retrieve_subscription", retrieve)
+    retried = harness.deliver("customer_subscription_updated.json", created=CREATED + 10, event_id="evt_retry", **ids)
+    assert retried.result == "processed"
+    assert harness.state(org.org_id).quantity == 7
+
+
+def test_successful_processing_never_releases_the_claim(harness: Harness) -> None:
+    """Processed, ignored and duplicate deliveries all keep their claim."""
+    events = RecordingEvents(DynamoWebhookEventStore(Repository(DIRECTORY_TABLE_NAME, prefix="")))
+    harness.service.events = events
+    org = harness.org()
+    customer_id, subscription_id = harness.checkout(org.org_id)
+    ids: Ids = {"org_id": org.org_id, "customer_id": customer_id, "subscription_id": subscription_id}
+    first = harness.deliver("customer_subscription_updated.json", created=CREATED + 10, **ids)
+    again = harness.deliver("customer_subscription_updated.json", created=CREATED + 10, **ids)
+    other = harness.deliver(
+        "customer_subscription_updated.json",
+        created=CREATED + 20,
+        event_id="evt_other_product",
+        product="flag",
+        **ids,
+    )
+    assert (first.result, again.result, other.result) == ("processed", "duplicate", "ignored")
+    assert events.released == []
 
 
 def test_out_of_order_events_cannot_regress_state(harness: Harness) -> None:
