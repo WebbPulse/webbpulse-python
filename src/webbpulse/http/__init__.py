@@ -259,12 +259,15 @@ def _source_ip(context: Any) -> str:
 
 
 def client_ip(request: Request, *, local_fallback: bool = True) -> str:
-    """The caller's IP address, as API Gateway observed it.
+    """The caller's IP address, as API Gateway or Lambda observed it.
 
-    Read from the trusted request context `request_context` returns, flat or nested under
-    `requestContext`, the HTTP API v2 `http.sourceIp` before the REST v1
-    `identity.sourceIp`. Under Mangum that is the event in the scope, never the request
-    context header, which a client can forge there. `X-Forwarded-For` is never read either.
+    Read first from the `requestContext` of the event Mangum put in the scope, whatever
+    host it names: Lambda sets that `sourceIp` itself, so it is trusted even on a Lambda
+    Function URL, which lacks only authorizer output. Without one, it is read from the
+    trusted request context `request_context` returns, which never reads a client's copy of
+    the header under Mangum and refuses a Function URL context. Either context is read flat
+    or nested under `requestContext`, the HTTP API v2 `http.sourceIp` before the REST v1
+    `identity.sourceIp`. `X-Forwarded-For` is never read.
 
     Args:
         request: The incoming request.
@@ -275,6 +278,12 @@ def client_ip(request: Request, *, local_fallback: bool = True) -> str:
         The source IP, else the peer address when `local_fallback` is set and there is one,
         else `"unknown"`.
     """
+    event = request.scope.get(MANGUM_EVENT_SCOPE_KEY)
+    if isinstance(event, Mapping):
+        source_ip = _source_ip(event.get("requestContext"))
+        if source_ip:
+            return source_ip
+
     context = request_context(request)
     if context is not None:
         source_ip = _source_ip(context) or _source_ip(context.get("requestContext"))

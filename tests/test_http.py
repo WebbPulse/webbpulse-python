@@ -193,8 +193,23 @@ def test_request_context_is_none_with_neither_source() -> None:
     assert request_context(_request()) is None
 
 
-def test_client_ip_ignores_a_function_url_context() -> None:
-    """A context naming a Lambda Function URL host is not trusted, so the peer is used."""
+def test_client_ip_reads_a_mangum_function_url_event_over_a_forged_header() -> None:
+    """Lambda sets a Function URL event's `sourceIp`, so it is the caller's IP despite the host."""
+    event = {
+        "requestContext": {"domainName": "abc123.lambda-url.us-east-1.on.aws", "http": {"sourceIp": "198.51.100.9"}}
+    }
+    request = _request(_context_header({"http": {"sourceIp": "1.2.3.4"}}), client=("127.0.0.1", 1), event=event)
+    assert client_ip(request) == "198.51.100.9"
+
+
+def test_request_context_still_refuses_a_function_url_event() -> None:
+    """Only the source IP is trusted on a Function URL; the context itself stays refused."""
+    event = {"requestContext": {"domainName": "abc123.lambda-url.us-east-1.on.aws", "routeKey": "$default"}}
+    assert request_context(_request(event=event)) is None
+
+
+def test_client_ip_ignores_a_function_url_context_in_the_header() -> None:
+    """Without an event, a header naming a Lambda Function URL host is not trusted, so the peer is used."""
     context = {"domainName": "abc123.lambda-url.us-east-1.on.aws", "http": {"sourceIp": "1.2.3.4"}}
     request = _request(_context_header(context), client=("127.0.0.1", 1))
     assert client_ip(request) == "127.0.0.1"
