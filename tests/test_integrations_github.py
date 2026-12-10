@@ -39,6 +39,7 @@ from webbpulse.integrations.github import (
     GitHubUnauthorized,
     GitHubUnavailable,
     GitHubUnprocessable,
+    InstallationToken,
     IssueComment,
     PullRequest,
     PullRequestFile,
@@ -1216,3 +1217,44 @@ def test_read_attempts_must_be_positive() -> None:
     """A client that would never try is refused at construction."""
     with pytest.raises(ValueError, match="read_attempts"):
         GitHubAppClient(app_id=1, private_key=PRIVATE_PEM, read_attempts=0)
+
+
+def test_installation_access_token_reports_the_expiry_and_reuses_the_cache(
+    client: GitHubAppClient, github: GitHub
+) -> None:
+    """The token comes back with GitHub's expiry, and a second call inside the hour reuses it."""
+    first = client.installation_access_token(INSTALLATION)
+    second = client.installation_access_token(INSTALLATION)
+
+    assert first == InstallationToken(token="ghs_token1", expires_at=NOW + 3600)
+    assert second == first
+    assert github.minted == 1
+    assert client.installation_token(INSTALLATION) == "ghs_token1"
+
+
+def test_organization_installation_reads_with_the_app_jwt(client: GitHubAppClient, github: GitHub) -> None:
+    """The org lookup is one App-JWT call answering the installation id."""
+    github.on("GET", "/orgs/WebbPulse/installation", body={"id": 77})
+
+    assert client.organization_installation("WebbPulse") == 77
+    (request,) = github.requests
+    claims = jwt.decode(
+        request.headers["Authorization"].removeprefix("Bearer "),
+        PUBLIC_PEM,
+        algorithms=["RS256"],
+        options={"verify_exp": False, "verify_iat": False},
+    )
+    assert claims["iss"] == "12345"
+
+
+def test_organization_installation_maps_an_uninstalled_org_to_not_found(client: GitHubAppClient) -> None:
+    """An org without the App installed raises `GitHubNotFound`."""
+    with pytest.raises(GitHubNotFound):
+        client.organization_installation("WebbPulse")
+
+
+@pytest.mark.parametrize("organization", ["", "-leading", "Web/bPulse", "a" * 40, "../x"])
+def test_organization_installation_refuses_a_bad_login(client: GitHubAppClient, organization: str) -> None:
+    """A login that could escape its path segment is refused before any call."""
+    with pytest.raises(ValueError, match="organization"):
+        client.organization_installation(organization)

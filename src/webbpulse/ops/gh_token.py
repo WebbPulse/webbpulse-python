@@ -1,0 +1,345 @@
+"""`webbpulse-gh-token`: mint a short-lived GitHub App installation token for an agent session.
+
+Agent sessions call the GitHub API as the WebbPulse Agent GitHub App rather than through one
+shared user token, so each session draws on the App installation's own rate limit and holds a
+credential that expires within the hour:
+
+    export GH_TOKEN="$(webbpulse-gh-token)"
+    GH_TOKEN="$(webbpulse-gh-token)" gh pr checks 123 --watch
+    eval "$(webbpulse-gh-token --shell)"
+
+The App's id and private key live in one Secrets Manager secret in the Management account,
+`webbpulse-platform/agent-github-app`, in the standard app secret shape (`GITHUB_APP_ID`,
+`GITHUB_PRIVATE_KEY`, optionally `GITHUB_APP_INSTALLATION_ID`). The tool reads it with the
+operator's SSO session on `WebbPulse-Management/AgentToolkit`, signs an RS256 App JWT, finds
+the App's installation on the organization unless the secret pins one, and exchanges the JWT
+for an installation token.
+
+The token is kept in the OS keyring until ten minutes before it expires and handed out again
+from there, so a run of separate shell calls mints one token an hour rather than one per call,
+without touching AWS. A keyring backend that stores secrets in plaintext is never used; when no
+safe keyring is available, or under `--no-cache`, every call mints afresh. The private key is
+never written anywhere and the token is written only to stdout, which must not be a terminal.
+`--shell` writes `export GH_TOKEN=...` and `export GH_TOKEN_EXPIRES_AT=<epoch seconds>` lines
+for `eval`.
+
+Diagnostics go to stderr and never carry the key or the token. The exit codes are the `EXIT_*`
+constants.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import re
+import sys
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import IO, TYPE_CHECKING, Final, Protocol
+
+import httpx
+from pydantic import ValidationError
+
+from webbpulse.integrations.github import API_ROOT, GitHubAppClient, GitHubAppSettings, GitHubError, InstallationToken
+
+if TYPE_CHECKING:
+    from webbpulse.device_login import KeyringBackend
+
+__all__ = [
+    "CACHE_MARGIN_SECONDS",
+    "DEFAULT_ORGANIZATION",
+    "DEFAULT_PROFILE",
+    "DEFAULT_REGION",
+    "DEFAULT_SECRET_ID",
+    "EXIT_FAILURE",
+    "EXIT_OK",
+    "EXIT_USAGE",
+    "KEYRING_SERVICE",
+    "PROG",
+    "SecretReader",
+    "TokenMintError",
+    "TokenStore",
+    "main",
+    "mint_organization_token",
+    "read_app_settings",
+    "render_token",
+]
+
+PROG: Final = "webbpulse-gh-token"
+DEFAULT_PROFILE: Final = "WebbPulse-Management/AgentToolkit"
+DEFAULT_REGION: Final = "us-west-2"
+DEFAULT_SECRET_ID: Final = "webbpulse-platform/agent-github-app"
+DEFAULT_ORGANIZATION: Final = "WebbPulse"
+KEYRING_SERVICE: Final = "webbpulse-gh-token"
+CACHE_MARGIN_SECONDS: Final = 600
+EXIT_OK: Final = 0
+EXIT_FAILURE: Final = 1
+EXIT_USAGE: Final = 2
+_TOKEN_PATTERN: Final = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+class TokenMintError(Exception):
+    """A token that could not be read, minted or written. Its message never carries a secret."""
+
+
+class SecretReader(Protocol):
+    """The one Secrets Manager call this tool makes."""
+
+    def get_secret_value(self, *, SecretId: str) -> object:
+        """The `GetSecretValue` response for `SecretId`.
+
+        Args:
+            SecretId: The secret's name or ARN.
+
+        Returns:
+            The response mapping, carrying `SecretString`.
+        """
+        ...
+
+
+def read_app_settings(secrets: SecretReader, secret_id: str) -> GitHubAppSettings:
+    """Read and validate the App's settings from its Secrets Manager secret.
+
+    Args:
+        secrets: A Secrets Manager client.
+        secret_id: The secret's name or ARN.
+
+    Returns:
+        The App settings, with the private key held as a `SecretStr`.
+
+    Raises:
+        TokenMintError: The secret is missing, has no value, is not a JSON object, or lacks a
+            valid `GITHUB_APP_ID` or `GITHUB_PRIVATE_KEY`. The message names keys, never values.
+        ClientError: Secrets Manager refused the read for another reason.
+    """
+    from botocore.exceptions import ClientError
+
+    try:
+        response = secrets.get_secret_value(SecretId=secret_id)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+            raise TokenMintError(f"{secret_id} is missing or holds no value yet") from None
+        raise
+    raw = response.get("SecretString") if isinstance(response, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        raise TokenMintError(f"{secret_id} is missing or holds no value yet")
+    try:
+        data: object = json.loads(raw)
+    except json.JSONDecodeError:
+        raise TokenMintError(f"{secret_id} is not a JSON object") from None
+    if not isinstance(data, dict):
+        raise TokenMintError(f"{secret_id} is not a JSON object")
+    try:
+        return GitHubAppSettings.model_validate(data)
+    except ValidationError as exc:
+        names = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
+        raise TokenMintError(f"{secret_id} has missing or invalid {', '.join(names)}") from None
+
+
+def mint_organization_token(
+    settings: GitHubAppSettings,
+    organization: str,
+    *,
+    http: httpx.Client | None = None,
+    api_url: str = API_ROOT,
+    clock: Callable[[], float] = time.time,
+) -> InstallationToken:
+    """Exchange a fresh App JWT for an installation token on `organization`.
+
+    Args:
+        settings: The App's settings. A pinned `installation_id` skips the installation lookup.
+        organization: The GitHub organization login the App is installed on.
+        http: An `httpx.Client` to send through, left open; one is built and closed when omitted.
+        api_url: The GitHub API root.
+        clock: The epoch-seconds clock the JWT is stamped with.
+
+    Returns:
+        The installation token and its expiry.
+
+    Raises:
+        GitHubError: GitHub refused the JWT, the App is not installed, or the exchange failed.
+    """
+    with GitHubAppClient.from_settings(settings, client=http, api_url=api_url, clock=clock) as client:
+        installation = settings.installation_id or client.organization_installation(organization)
+        return client.installation_access_token(installation)
+
+
+def render_token(token: InstallationToken, *, shell: bool) -> str:
+    """Render a token for stdout, bare or as `export` lines for `eval`.
+
+    Args:
+        token: The installation token.
+        shell: Write `export GH_TOKEN=...` and, when known, `export GH_TOKEN_EXPIRES_AT=...`.
+
+    Returns:
+        The text to write, ending in a newline.
+
+    Raises:
+        TokenMintError: The token holds characters that are not safe to hand to a shell.
+    """
+    if not _TOKEN_PATTERN.fullmatch(token.token):
+        raise TokenMintError("GitHub answered a token with unexpected characters")
+    if not shell:
+        return f"{token.token}\n"
+    lines = [f"export GH_TOKEN={token.token}"]
+    if token.expires_at is not None:
+        lines.append(f"export GH_TOKEN_EXPIRES_AT={int(token.expires_at)}")
+    return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True, slots=True)
+class TokenStore:
+    """The keyring entry that keeps one organization's token until shortly before it expires.
+
+    Every keyring failure is swallowed: the cache is an optimisation, and a missing or broken
+    keyring only means the next call mints afresh.
+    """
+
+    keyring: KeyringBackend
+    organization: str
+    clock: Callable[[], float] = time.time
+
+    def load(self) -> InstallationToken | None:
+        """The cached token when it has more than `CACHE_MARGIN_SECONDS` left.
+
+        Returns:
+            The cached token, or None when none is stored, it is unreadable, or it is expiring.
+        """
+        try:
+            raw = self.keyring.get_password(KEYRING_SERVICE, self.organization)
+            data: object = json.loads(raw) if raw else None
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        token = data.get("token")
+        expires_at = data.get("expires_at")
+        if not isinstance(token, str) or not isinstance(expires_at, int | float):
+            return None
+        if expires_at - CACHE_MARGIN_SECONDS <= self.clock():
+            return None
+        return InstallationToken(token=token, expires_at=float(expires_at))
+
+    def save(self, token: InstallationToken) -> None:
+        """Keep `token` for later calls, unless GitHub gave it no expiry.
+
+        Args:
+            token: The freshly minted token.
+        """
+        if token.expires_at is None:
+            return
+        entry = json.dumps({"token": token.token, "expires_at": token.expires_at})
+        with contextlib.suppress(Exception):
+            self.keyring.set_password(KEYRING_SERVICE, self.organization, entry)
+
+
+def _safe_keyring() -> KeyringBackend | None:
+    """The OS keyring, or None when it is not installed or would store tokens unsafely.
+
+    Returns:
+        The keyring module, or None.
+    """
+    from webbpulse.device_login import DeviceLoginError, _default_keyring
+
+    try:
+        return _default_keyring()
+    except DeviceLoginError:
+        return None
+
+
+def _secrets_client(profile: str | None, region: str) -> SecretReader:
+    """A Secrets Manager client on the operator's SSO profile.
+
+    Args:
+        profile: The AWS profile name, or None for the default credential chain.
+        region: The secret's region.
+
+    Returns:
+        The Secrets Manager client.
+
+    Raises:
+        TokenMintError: boto3 is not installed.
+    """
+    try:
+        import boto3
+    except ImportError:
+        raise TokenMintError(f"{PROG} needs boto3; install webbpulse[gh-token]") from None
+    client: SecretReader = boto3.Session(profile_name=profile, region_name=region).client("secretsmanager")
+    return client
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The command-line parser.
+
+    Returns:
+        The parser.
+    """
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Mint a short-lived GitHub App installation token and write it to stdout.",
+    )
+    parser.add_argument("--organization", default=DEFAULT_ORGANIZATION, help="the GitHub organization login")
+    parser.add_argument("--profile", default=DEFAULT_PROFILE, help="the AWS profile that can read the App secret")
+    parser.add_argument("--region", default=DEFAULT_REGION, help="the App secret's AWS region")
+    parser.add_argument("--secret-id", default=DEFAULT_SECRET_ID, help="the App secret's name or ARN")
+    parser.add_argument("--shell", action="store_true", help="write export lines for eval instead of the bare token")
+    parser.add_argument("--no-cache", action="store_true", help="always mint, and keep nothing in the keyring")
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    http: httpx.Client | None = None,
+    keyring_backend: KeyringBackend | None = None,
+    clock: Callable[[], float] = time.time,
+) -> int:
+    """Run the CLI and return its exit code.
+
+    Args:
+        argv: The arguments, defaulting to `sys.argv[1:]`.
+        stdout: Where the token goes, defaulting to `sys.stdout`.
+        stderr: Where diagnostics go, defaulting to `sys.stderr`.
+        http: An `httpx.Client` for GitHub, for tests.
+        keyring_backend: The keyring to cache in, defaulting to the OS keyring when it is safe.
+        clock: The epoch-seconds clock.
+
+    Returns:
+        `EXIT_OK`, `EXIT_FAILURE` or `EXIT_USAGE`.
+    """
+    out: IO[str] = stdout if stdout is not None else sys.stdout
+    err: IO[str] = stderr if stderr is not None else sys.stderr
+    args = build_parser().parse_args(argv)
+    if out.isatty():
+        print(f'{PROG}: refusing to write a token to a terminal; use export GH_TOKEN="$({PROG})"', file=err)
+        return EXIT_USAGE
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError
+    except ImportError:
+        print(f"{PROG}: needs boto3; install webbpulse[gh-token]", file=err)
+        return EXIT_FAILURE
+    keyring = None if args.no_cache else keyring_backend or _safe_keyring()
+    store = None if keyring is None else TokenStore(keyring=keyring, organization=args.organization, clock=clock)
+    try:
+        token = store.load() if store is not None else None
+        if token is None:
+            settings = read_app_settings(_secrets_client(args.profile, args.region), args.secret_id)
+            token = mint_organization_token(settings, args.organization, http=http, clock=clock)
+            if store is not None:
+                store.save(token)
+        out.write(render_token(token, shell=args.shell))
+    except (TokenMintError, GitHubError, ValueError) as exc:
+        print(f"{PROG}: {exc}", file=err)
+        return EXIT_FAILURE
+    except (BotoCoreError, ClientError) as exc:
+        print(f"{PROG}: {exc}; if the SSO session expired, run aws sso login --profile {args.profile}", file=err)
+        return EXIT_FAILURE
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

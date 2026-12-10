@@ -92,6 +92,7 @@ its dev dependencies.
 | `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
 | `webbpulse.e2e` | A pytest plugin and generic post-deploy suite: route cut, coverage, reachability, identity, frontend and hygiene against a real stage | [End to end tests: the `webbpulse.e2e` plugin](https://standupless.dev/w/webbpulse/documents/01M9CKDADKB8D2BRGPVF0V9ZZS) |
 | `webbpulse.ops.config` | The `webbpulse-config` console script: operators set keys in the `<prefix>/app` secret and the `/<prefix>/config` parameter | [Operator config CLI](#operator-config-cli) |
+| `webbpulse.ops.gh_token` | The `webbpulse-gh-token` console script: mints a short-lived WebbPulse Agent GitHub App installation token for an agent session | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
 | `webbpulse.ops.admin` | The `webbpulse-admin` console script: operators grant, revoke and list admins in a product's identity `users` table | [Operator admin CLI](#operator-admin-cli) |
 | `webbpulse.tf` | The `wp-tf` console script: device-flow login, speculative plans and run operations on the WebbPulse Terraform control plane, for what stock `terraform` cannot do | [Terraform CLI](#terraform-cli-wp-tf) |
 
@@ -290,6 +291,30 @@ when. There is no separate audit table. Addresses are only ever printed masked, 
 
 Data goes to stdout and diagnostics to stderr. Exit codes: `0` ok, `1` AWS or SDK error, `2`
 usage, `3` no such user, `4` the users table does not exist.
+
+## GitHub token CLI (`webbpulse-gh-token`)
+
+Agent sessions call GitHub as the WebbPulse Agent GitHub App, not through a shared user
+token, so each draws on the App installation's own rate limit and holds a credential that
+expires within the hour (SEC-13). Install it with the `gh-token` extra and hand its output
+to `gh` through `GH_TOKEN`:
+
+```bash
+uv tool install "webbpulse[gh-token,tf]"
+export GH_TOKEN="$(webbpulse-gh-token)"
+GH_TOKEN="$(webbpulse-gh-token)" gh pr checks 123 --watch
+eval "$(webbpulse-gh-token --shell)"   # also exports GH_TOKEN_EXPIRES_AT
+```
+
+It reads the App id and private key from the Management account's
+`webbpulse-platform/agent-github-app` secret with the `WebbPulse-Management/AgentToolkit` SSO
+profile (`--profile`, `--secret-id`, `--region`), signs an RS256 App JWT, finds the App's
+installation on `--organization` (default `WebbPulse`) unless the secret pins
+`GITHUB_APP_INSTALLATION_ID`, and exchanges the JWT for an installation token. The token is
+kept in the OS keyring until ten minutes before it expires, so separate shell calls reuse one
+token an hour without touching AWS; a plaintext keyring is never used, and `--no-cache` mints
+every time. The private key is never written anywhere, the token goes only to stdout, and a
+terminal on stdout is refused. Exit codes: `0` success, `1` failure, `2` stdout is a terminal.
 
 ## Terraform CLI (`wp-tf`)
 
