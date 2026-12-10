@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.134.0
+
+### Added
+
+- `webbpulse.abuse` adds shared abuse detection. A `Detector` protocol returns an allow, flag or suspend verdict with a reason; `SignupVelocityDetector` (per IP or card fingerprint, on `ratelimit.RateLimiter`, failing open) and `WebhookFloodDetector` are built in. `SuspensionService` moves an org between active and suspended in `DynamoOrgDirectory`, writes an audit event and emits `WebbPulse/Abuse` `OrgSuspended`, `OrgUnsuspended` and `OrgFlagged` EMF counts; `abuse_admin_router` exposes audited operator suspend and unsuspend. Consumers must merge `ABUSE_AUDIT_ACTIONS` into their `AuditCatalogue` (PLAT-359).
+
+### Changed
+
+- `DynamoOrgDirectory.set_status` takes an optional `expected` status and refuses the write when the org's current status differs (PLAT-359).
+
 ## 0.133.0
 
 ### Added

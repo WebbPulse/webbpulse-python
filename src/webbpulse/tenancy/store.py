@@ -722,27 +722,32 @@ class DynamoOrgDirectory(OrgDirectory):
         items = await asyncio.to_thread(lambda: list(self.members.iter_query(condition, consistent=True)))
         return tuple(self._membership_from_item(item) for item in items)
 
-    async def set_status(self, org_id: OrgId, status: OrgStatus) -> Org:
+    async def set_status(self, org_id: OrgId, status: OrgStatus, *, expected: OrgStatus | None = None) -> Org:
         """Move the org to `status`. `deleted` is terminal.
 
         Args:
             org_id: The org.
             status: The new status.
+            expected: When given, the write lands only while the org is still in this status,
+                so a caller that read the status first cannot overwrite a concurrent change.
 
         Returns:
             The updated org.
 
         Raises:
-            OrgNotFound: When the org is absent or already deleted.
+            OrgNotFound: When the org is absent, already deleted, or not in `expected`.
         """
         from boto3.dynamodb.conditions import Attr
 
+        condition = Attr(_PK).exists() & Attr("status").ne(_DELETED)
+        if expected is not None:
+            condition = condition & Attr("status").eq(expected)
         try:
             item = await asyncio.to_thread(
                 self.directory.set_attributes,
                 self._org_key(parse_org_id(org_id)),
                 {"status": status},
-                condition=Attr(_PK).exists() & Attr("status").ne(_DELETED),
+                condition=condition,
             )
         except ConditionFailed as exc:
             raise OrgNotFound(f"No live org {org_id}.") from exc

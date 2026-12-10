@@ -313,6 +313,16 @@ def test_set_status_moves_the_lifecycle_and_deleted_is_terminal(stores: Stores) 
         run(stores.directory.set_status(new_org_id(), "active"))
 
 
+def test_set_status_with_expected_writes_only_from_that_status(stores: Stores) -> None:
+    """An `expected` status guards the write, so a concurrent change is never overwritten."""
+    org = make_org(stores, "alpha")
+    run(stores.directory.set_status(org.org_id, "deleting"))
+    with pytest.raises(OrgNotFound):
+        run(stores.directory.set_status(org.org_id, "suspended", expected="active"))
+    assert run(stores.directory.get_org(org.org_id)) is not None
+    assert run(stores.directory.set_status(org.org_id, "deleted", expected="deleting")).status == "deleted"
+
+
 def test_link_external_is_idempotent_exclusive_and_sets_the_stripe_customer(stores: Stores) -> None:
     """An external id links to one org, relinking is a no-op, and a Stripe link lands on the org."""
     org_a, org_b = make_org(stores, "alpha"), make_org(stores, "bravo")
