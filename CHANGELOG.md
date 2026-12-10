@@ -5,6 +5,28 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.126.1
+
+### Fixed
+
+- `record_id` returns the identifier Lambda matches a partial batch failure against: `dynamodb.SequenceNumber`, then `kinesis.sequenceNumber`, then SQS `messageId`. It no longer falls back to `eventID`, which Lambda never matches, so a failed DynamoDB stream record reported by `handle_records` is now actually retried instead of being dropped. A record with none of these yields "" (PLAT-334).
+
+## 0.126.0
+
+### Security
+
+- `configure_logging` holds the `httpx` and `httpcore` loggers at WARNING, alongside `botocore` and `urllib3`. At INFO httpx logged every request URL, and a webhook URL carries its secret token, so services on 0.125.0 or earlier that call webhooks through httpx were writing those tokens to their logs (PLAT-335).
+
+### Added
+
+- `webbpulse.dynamodb.ensure_time_to_live(client, spec, prefix="")`, public, returning whether it sent `UpdateTimeToLive`. Local table scripts call it after creating a spec's table, and for a table that already existed, so a table created without its TTL converges (PLAT-331).
+
+### Changed
+
+- `create_identity_tables` enables the declared TTL on identity tables it skips because they already exist (PLAT-331).
+- `TailSamplingSpanProcessor.on_end` never calls the exporter. Traces resolved early, by the per-trace cap or by eviction, join the export queue under the processor lock and go out on the next `force_flush`, so a slow export can no longer stall the thread ending a span (PLAT-326).
+- The `stripe` extra allows `stripe>=15.6,<18.0`.
+
 ## 0.125.0
 
 ### Added
