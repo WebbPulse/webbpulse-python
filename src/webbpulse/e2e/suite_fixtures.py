@@ -73,6 +73,16 @@ def probe_every_route(
     all of them pays that lag once rather than once per route. A probe that raises is kept
     against its route rather than abandoning the sweep, so one route's exhausted budget
     costs one case and not the whole group.
+
+    Args:
+        routes: The live routes to probe.
+        route_keys: Every live route key, to detect a route a more specific key shadows.
+        client: The anonymous client the probes are sent with.
+
+    Returns:
+        Each route key's `RouteProbe`: a skip reason for a shadowed route, the error for a
+        probe that raised, and otherwise the response's status, request id, served route key
+        and error code.
     """
     probes: dict[str, RouteProbe] = {}
     for route in routes:

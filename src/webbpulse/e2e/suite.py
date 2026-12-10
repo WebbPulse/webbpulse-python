@@ -3,7 +3,18 @@
 Collect it from a product's `e2e/test_shared.py` by importing the groups it runs and the
 parametrisation hook:
 
-    from webbpulse.e2e.suite import TestCoverage, TestReachability, pytest_generate_tests
+    from webbpulse.e2e.suite import (
+        TestAccessLogHealth,
+        TestBrowser,
+        TestCoverage,
+        TestFrontend,
+        TestHygiene,
+        TestIdentity,
+        TestReachability,
+        TestRouteCoverage,
+        TestRouteCut,
+        pytest_generate_tests,
+    )
 
 The groups' session fixtures live in `webbpulse.e2e.suite_fixtures`, which the
 `webbpulse.e2e` plugin registers, so the test module never names them.
