@@ -72,6 +72,7 @@ class RefreshResult(TypedDict):
     overall: str
     changed_components: list[str]
     invalidated: bool
+    published: bool
 
 
 class _Http(BaseModel):
@@ -214,6 +215,7 @@ def handler(event: Mapping[str, Any], context: object) -> FunctionUrlResponse | 
                 overall=result.overall,
                 changed_components=list(result.changed_components),
                 invalidated=result.invalidated,
+                published=result.published,
             )
         raise UnsupportedEvent("The status page handler serves alarm changes, refreshes and Function URL requests.")
 
@@ -272,7 +274,7 @@ def _list_incidents() -> FunctionUrlResponse:
     """
     page = _runtime()
     incidents = page.list_incidents()
-    regenerated = _regenerate(page, incidents_changed=False)
+    regenerated = _regenerate(page, changed_incident=None)
     return _respond(
         200,
         {"incidents": [incident.model_dump(mode="json") for incident in incidents], "page_regenerated": regenerated},
@@ -347,26 +349,26 @@ def _after_write(page: StatusPage, status: int, incident: Incident) -> FunctionU
     Returns:
         The response, with whether the page was regenerated.
     """
-    regenerated = _regenerate(page, incidents_changed=True)
+    regenerated = _regenerate(page, changed_incident=incident)
     return _respond(status, {"incident": incident.model_dump(mode="json"), "page_regenerated": regenerated})
 
 
-def _regenerate(page: StatusPage, *, incidents_changed: bool) -> bool:
+def _regenerate(page: StatusPage, *, changed_incident: Incident | None) -> bool:
     """Regenerate the page after a route's own work, logging rather than raising a failure.
 
     Args:
         page: The configured page.
-        incidents_changed: Whether the route created or updated an incident.
+        changed_incident: The incident the route created or updated, as it wrote it.
 
     Returns:
-        Whether the page was published.
+        Whether this request's page was left published.
     """
     try:
-        page.regenerate(incidents_changed=incidents_changed)
+        result = page.regenerate(changed_incident=changed_incident)
     except Exception:
         _log.exception("Regenerating the status page failed after a Function URL request.")
         return False
-    return True
+    return result.published
 
 
 def _parse[Body: BaseModel](request: _FunctionUrlEvent, model: type[Body]) -> Body | FunctionUrlResponse:

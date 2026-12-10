@@ -17,6 +17,8 @@ from webbpulse.status_page.models import ComponentKey
 
 ENV_PREFIX: Final = "STATUS_PAGE_"
 
+MAX_COMPONENTS: Final = 49
+"""The most components a page takes, so one publish's pointer, `CURRENT` and transition writes fit one transaction."""
 ALARM_ARN_PATTERN: Final = r"^arn:aws[a-z-]*:cloudwatch:[a-z0-9-]+:\d{12}:alarm:.+$"
 """A CloudWatch alarm ARN; the alarm name is everything after `alarm:`."""
 
@@ -76,7 +78,7 @@ class StatusPageConfig(BaseModel):
     cache_max_age_seconds: Annotated[int, Field(ge=0)]
     table_name: NonEmpty
     history_days: Annotated[int, Field(ge=1)]
-    components: tuple[ComponentSpec, ...]
+    components: Annotated[tuple[ComponentSpec, ...], Field(min_length=1, max_length=MAX_COMPONENTS)]
 
     @field_validator("components", mode="before")
     @classmethod

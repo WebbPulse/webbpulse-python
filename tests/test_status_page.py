@@ -12,13 +12,19 @@ import json
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import boto3
 import pytest
 from pydantic import ValidationError
 
+from webbpulse.dynamodb import TransactionCanceled
+from webbpulse.status_page import store as store_module
+from webbpulse.status_page.config import MAX_COMPONENTS
 from webbpulse.status_page.handler import FunctionUrlResponse, UnsupportedEvent, handler, reset_runtime
+from webbpulse.status_page.models import ComponentStatus, Incident
+from webbpulse.status_page.store import PublishPointer, StatusPageStore
 from webbpulse.testing import create_table
 
 REGION: Final = "us-west-2"
@@ -96,7 +102,9 @@ class StatusPageWorld:
         """
         from boto3.dynamodb.conditions import Key
 
-        response = self.table.query(KeyConditionExpression=Key("pk").eq(f"COMPONENT#{key}"))
+        response = self.table.query(
+            KeyConditionExpression=Key("pk").eq(f"COMPONENT#{key}") & Key("sk").begins_with("TRANSITION#")
+        )
         items: list[dict[str, Any]] = response["Items"]
         return items
 
@@ -765,4 +773,228 @@ def test_a_malformed_environment_fails_the_invoke(
     monkeypatch.setenv("STATUS_PAGE_COMPONENTS", json.dumps([components[0], components[0]]))
     reset_runtime()
     with pytest.raises(ValidationError, match="repeats the keys"):
+        refresh()
+
+
+def _claim_version(table: Any, version: int) -> None:
+    """Advance the publish pointer as a competing run that claimed `version` would.
+
+    Args:
+        table: The moto table.
+        version: The version the competing run claimed.
+    """
+    table.put_item(Item={"pk": "PAGE", "sk": "META", "version": version, "invalidation_pending": False})
+
+
+def _stale_pointer_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the first pointer read return version 0, as a run that read before a competitor claimed.
+
+    Args:
+        monkeypatch: Patches the store.
+    """
+    real = StatusPageStore.read_pointer
+    calls: list[int] = []
+
+    def read_pointer(self: StatusPageStore) -> PublishPointer:
+        calls.append(1)
+        if len(calls) == 1:
+            return PublishPointer(version=0, invalidation_pending=False)
+        return real(self)
+
+    monkeypatch.setattr(StatusPageStore, "read_pointer", read_pointer)
+
+
+def test_a_new_incident_is_published_even_when_the_index_has_not_caught_up(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rebuild after a write merges the written incident in, so a lagging index cannot hide it."""
+    monkeypatch.setattr(StatusPageStore, "list_incidents", lambda self: [])
+
+    response = request(
+        "POST",
+        "/incidents",
+        {"title": "Lagging index", "impact": "major_outage", "component_keys": ["web"], "message": "m"},
+    )
+
+    assert json_body(response)["page_regenerated"] is True
+    assert status_page.statuses() == {"api": "operational", "web": "major_outage"}
+    assert [item["title"] for item in status_page.status_json()["incidents"]] == ["Lagging index"]
+    assert status_page.invalidation_count() == 1
+
+
+def test_a_resolve_is_published_even_when_the_index_still_lists_the_open_incident(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The written incident replaces the stale copy the listing returns, by id."""
+    incident = _open_incident("major_outage", ["api"])
+    stale = [Incident.model_validate(json_body(request("GET", "/incidents"))["incidents"][0])]
+    monkeypatch.setattr(StatusPageStore, "list_incidents", lambda self: stale)
+
+    request("POST", f"/incidents/{incident['id']}/updates", {"message": "Fixed.", "status": "resolved"})
+
+    assert status_page.statuses() == {"api": "operational", "web": "operational"}
+    assert [item["status"] for item in status_page.status_json()["incidents"]] == ["resolved"]
+
+
+def test_a_run_that_cannot_claim_the_publish_writes_nothing(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run whose pointer read is older than the last publish records no change and writes no object."""
+    _claim_version(status_page.table, 7)
+    monkeypatch.setattr(
+        StatusPageStore, "read_pointer", lambda self: PublishPointer(version=0, invalidation_pending=False)
+    )
+    status_page.set_alarm("api-errors", "ALARM")
+
+    result = refresh()
+
+    assert result["published"] is False
+    assert result["changed_components"] == []
+    assert status_page.s3.list_objects_v2(Bucket=BUCKET).get("KeyCount") == 0
+    assert status_page.transitions("api") == []
+    assert status_page.invalidation_count() == 0
+
+
+def test_a_run_that_loses_the_claim_starts_over_against_fresh_state(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Losing the claim once is a retry, not a lost update: the run publishes on its next pass."""
+    _claim_version(status_page.table, 1)
+    _stale_pointer_once(monkeypatch)
+    status_page.set_alarm("api-errors", "ALARM")
+
+    result = refresh()
+
+    assert result["published"] is True
+    assert result["changed_components"] == ["api"]
+    assert status_page.statuses()["api"] == "degraded"
+    assert len(status_page.transitions("api")) == 1
+
+
+def test_two_runs_cannot_record_conflicting_transitions(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that diffed against a status another run already replaced records nothing for it."""
+    status_page.set_alarm("api-errors", "ALARM")
+    refresh()
+    real = StatusPageStore.current_statuses
+    calls: list[int] = []
+
+    def current_statuses(self: StatusPageStore, keys: list[str]) -> dict[str, ComponentStatus]:
+        calls.append(1)
+        return {} if len(calls) == 1 else real(self, keys)
+
+    monkeypatch.setattr(StatusPageStore, "current_statuses", current_statuses)
+
+    result = refresh()
+
+    assert result["changed_components"] == []
+    assert len(status_page.transitions("api")) == 1, "the stale diff must not record a second transition"
+
+
+def test_a_run_overtaken_after_writing_republishes_the_newer_state(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a newer run claims a version while this one writes, this run's late objects are replaced."""
+    real = StatusPageStore.read_pointer
+    calls: list[int] = []
+
+    def read_pointer(self: StatusPageStore) -> PublishPointer:
+        calls.append(1)
+        if len(calls) == 2:
+            status_page.set_alarm("api-errors", "ALARM")
+            _claim_version(status_page.table, 2)
+        return real(self)
+
+    monkeypatch.setattr(StatusPageStore, "read_pointer", read_pointer)
+
+    result = refresh()
+
+    assert result["published"] is True
+    assert status_page.statuses()["api"] == "degraded", "the stale operational page must not be left in the bucket"
+    assert result["invalidated"] is True
+
+
+def test_a_transaction_conflict_is_not_reported_as_a_resolved_incident(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a failed condition means the incident is resolved; any other cancellation is a fault."""
+    incident = _open_incident("degraded", ["api"])
+
+    def conflict(self: StatusPageStore, actions: Any, **kwargs: Any) -> None:
+        raise TransactionCanceled([{"Code": "None"}, {"Code": "TransactionConflict"}])
+
+    monkeypatch.setattr(StatusPageStore, "transact_write", conflict)
+
+    with pytest.raises(TransactionCanceled):
+        request("POST", f"/incidents/{incident['id']}/updates", {"message": "m", "status": "monitoring"})
+
+
+def test_updates_in_the_same_millisecond_are_all_kept(status_page: StatusPageWorld) -> None:
+    """Two updates stamped with one time keep distinct keys rather than overwriting each other."""
+    store = StatusPageStore(TABLE, region_name=REGION)
+    at = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    store.create_incident(
+        incident_id="01KCA0000000000000000000AA",
+        title="t",
+        impact="degraded",
+        component_keys=["api"],
+        message="first",
+        author=CALLER,
+        at=at,
+    )
+
+    store.add_update("01KCA0000000000000000000AA", status="identified", message="second", author=CALLER, at=at)
+    incident = store.add_update(
+        "01KCA0000000000000000000AA", status="monitoring", message="third", author=CALLER, at=at
+    )
+
+    assert sorted(update.message for update in incident.updates) == ["first", "second", "third"]
+
+
+def test_the_previous_status_survives_the_expiry_of_every_transition(status_page: StatusPageWorld) -> None:
+    """With the transitions expired, an unchanged status still records nothing and invalidates nothing."""
+    status_page.set_alarm("api-errors", "ALARM")
+    refresh()
+    for transition in status_page.transitions("api"):
+        status_page.table.delete_item(Key={"pk": transition["pk"], "sk": transition["sk"]})
+    invalidations = status_page.invalidation_count()
+
+    result = refresh()
+
+    assert result["changed_components"] == []
+    assert status_page.transitions("api") == []
+    assert status_page.invalidation_count() == invalidations
+
+
+def test_an_open_incident_never_drops_off_behind_the_resolved_history(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the resolved history is capped; the oldest open incident still shows and still overrides."""
+    monkeypatch.setattr(store_module, "MAX_RESOLVED_INCIDENTS", 2)
+    _open_incident("major_outage", ["api"], title="Still open")
+    for number in range(3):
+        resolved = _open_incident("degraded", ["web"], title=f"Resolved {number}")
+        request("POST", f"/incidents/{resolved['id']}/updates", {"message": "Done.", "status": "resolved"})
+
+    refresh()
+
+    incidents = status_page.status_json()["incidents"]
+    assert "Still open" in [item["title"] for item in incidents]
+    assert len([item for item in incidents if item["status"] == "resolved"]) == 2
+    assert status_page.statuses() == {"api": "major_outage", "web": "operational"}
+
+
+def test_a_page_with_more_components_than_one_publish_can_record_is_refused(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every publish records its changes in one transaction, so the component count is capped."""
+    components: list[dict[str, object]] = [
+        {"key": f"c{index}", "name": f"C{index}", "description": None, "alarm_arns": []}
+        for index in range(MAX_COMPONENTS + 1)
+    ]
+    monkeypatch.setenv("STATUS_PAGE_COMPONENTS", json.dumps(components))
+    reset_runtime()
+
+    with pytest.raises(ValidationError, match="components"):
         refresh()
