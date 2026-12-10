@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Iterator
-from typing import Any
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, ClassVar
 
 import pytest
 from starlette.requests import Request
 
 from webbpulse.identity import (
+    DEFAULT_TIMEOUT,
     InvalidToken,
     JwksVerifier,
     KmsSigner,
@@ -248,6 +251,75 @@ def test_cached_verifier_returns_one_instance_per_key() -> None:
     assert cached_verifier(f" {ISSUER}/ ", [AUDIENCE, " "]) is first
     assert cached_verifier(ISSUER, [AUDIENCE, f"{ISSUER}/device"]) is not first
     assert cached_verifier(ISSUER, AUDIENCE, jwks_uri=f"{ISSUER}/keys") is not first
+
+
+@pytest.mark.usefixtures("fresh_cache")
+def test_cached_verifier_keys_on_the_timeout() -> None:
+    """Callers asking for different timeouts never share a verifier; equal ones do."""
+    short = cached_verifier(ISSUER, AUDIENCE, timeout=1.0)
+    long = cached_verifier(ISSUER, AUDIENCE, timeout=20.0)
+    assert short is not None
+    assert long is not None
+    assert short is not long
+    assert cached_verifier(ISSUER, AUDIENCE, timeout=1.0) is short
+    assert cached_verifier(ISSUER, AUDIENCE, timeout=20.0) is long
+
+
+@pytest.mark.usefixtures("fresh_cache")
+def test_cached_verifier_defaults_to_a_ten_second_timeout() -> None:
+    """The default fetch timeout covers an issuer Lambda cold start, and is the cache default."""
+    assert DEFAULT_TIMEOUT == 10.0
+    assert cached_verifier(ISSUER, AUDIENCE) is cached_verifier(ISSUER, AUDIENCE, timeout=10.0)
+
+
+class _SlowJwksHandler(BaseHTTPRequestHandler):
+    """Serves `body` as the key set after sleeping `delay` seconds, like a cold issuer."""
+
+    body: ClassVar[bytes] = b""
+    delay: ClassVar[float] = 0.0
+
+    def do_GET(self) -> None:
+        """Wait out the delay, then answer with the key set."""
+        time.sleep(self.delay)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Keep the test output quiet."""
+
+
+@pytest.fixture
+def slow_jwks_uri(fake_kms: FakeKms) -> Iterator[str]:
+    """The URL of a local key set endpoint that answers after 0.5 s."""
+    handler = type(
+        "Handler",
+        (_SlowJwksHandler,),
+        {"body": json.dumps(build_jwks([public_jwk_from_kms(fake_kms, KEY_ID)])).encode(), "delay": 0.5},
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/.well-known/jwks.json"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.usefixtures("fresh_cache")
+def test_cached_verifier_passes_its_timeout_to_the_key_fetch(slow_jwks_uri: str, signer: KmsSigner) -> None:
+    """A key set slower than the timeout refuses the token; a longer timeout verifies it."""
+    impatient = cached_verifier(ISSUER, AUDIENCE, jwks_uri=slow_jwks_uri, timeout=0.1)
+    patient = cached_verifier(ISSUER, AUDIENCE, jwks_uri=slow_jwks_uri, timeout=5.0)
+    assert impatient is not None
+    assert patient is not None
+    with pytest.raises(InvalidToken, match="timed out"):
+        impatient.verify(token(signer))
+    assert patient.verify(token(signer))["sub"] == "01234567-89ab-7def-8123-456789abcdef"
 
 
 @pytest.mark.usefixtures("fresh_cache")
