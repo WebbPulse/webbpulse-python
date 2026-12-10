@@ -49,6 +49,7 @@ from webbpulse.tenancy.core import (
     OrgStatus,
     SlugUnavailable,
     WrappedKek,
+    WriteCondition,
     assert_not_last_owner,
     new_org_id,
     org_key_prefix,
@@ -393,9 +394,12 @@ class OrgScopedRepository(OrgScopedTable):
         sk: str,
         item: Mapping[str, object],
         *parts: str,
-        condition: str | None = None,
+        condition: WriteCondition | str | None = None,
     ) -> None:
-        """Write one item in the caller's org.
+        """Write one item in the caller's org, only when `condition` holds if one is given.
+
+        The primary key is always built from the caller's org, so a condition can only ever
+        test attributes of the item at that key and cannot reach another org's items.
 
         Args:
             ctx: The request's org context.
@@ -403,7 +407,9 @@ class OrgScopedRepository(OrgScopedTable):
             sk: The item's sort key.
             item: The item's attributes, without its primary key.
             parts: Parent identifiers in the partition key.
-            condition: A `ConditionExpression`, such as `attribute_not_exists(pk)`.
+            condition: A boto3 condition, such as `Attr("version").eq(3)` for an optimistic
+                write, or a `ConditionExpression` string without placeholders, such as
+                `attribute_not_exists(pk)`.
 
         Raises:
             ValueError: When `item` carries a primary key attribute, or an index partition
