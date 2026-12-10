@@ -18,6 +18,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `tenancy.core.WriteCondition` is a structural Protocol that every boto3 condition satisfies. `OrgScopedRepository.put` and the `OrgScopedTable` Protocol accept `WriteCondition | str | None`, so a product can write optimistic-concurrency conditions (PLAT-349).
 - A product's `e2e/conftest.py` can implement the `pytest_e2e_slashed_routes(env)` hook to exempt fixed trailing-slash operations, each with a reason. `TestCoverage::test_slashed_route_declarations_are_live` fails on blank, unserved or unslashed entries. `concrete_path` keeps a trailing slash (PLAT-384).
 - `BATCH_WRITE_LIMIT` (25) is exported from `webbpulse.dynamodb` (PLAT-347).
+- `create_checkout_session` on `BillingGateway`, `StripeGateway` and `FakeStripeGateway` takes `line_items`, a sequence of the new `CheckoutLineItem(price_id, quantity=None)`, for a base-plus-metered Checkout. A metered price is sent without a quantity. `price_id` is now optional, and single-price callers are unchanged. `checkout_line_items` validates the two shapes and raises `ValueError` if both are given, if neither is, or if `line_items` is empty (PLAT-388).
 
 ### Changed
 
@@ -25,8 +26,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When pytest is already loaded, importing `webbpulse` registers assertion rewriting for `webbpulse.e2e` and `webbpulse.testing`, so a conftest that imports from `webbpulse.e2e` early keeps rewritten asserts (PLAT-350).
 - The `stripe` extra allows `stripe>=15.6,<18.0`. The development lock moves to stripe 17.1.0 and webauthn 3.0.1, and the minor-patch dependency group is bumped, with pytest held at 9.1.1 (PLAT-330).
 
+### Security
+
+- `webbpulse.identity.claims.trusted_request_context` reads the API Gateway request context from the raw event Mangum stores in the ASGI scope (`aws.event`) before the `x-amzn-request-context` header. When there is no such event it falls back to the header. It raises the new `UntrustedRequestContext` (a `ClaimsUnavailable`, so a 401) for a Lambda Function URL context. `read_authorizer_claims`, `gate_claims` and the identity router's claims read all go through it (SEC-27).
+
 ### Fixed
 
+- Passkey registration sets `backup_eligible` from the credential's device type (multi-device), not from whether it is already backed up. `backup_state` still reports the backup flag. Rows stored before this fix keep their old value (PLAT-400).
 - `Repository.put_many` and `delete_many` send chunked `BatchWriteItem` requests and retry only the unprocessed requests, with doubling backoff. After `max_attempts` (default 5) they raise `UnprocessedItems` instead of retrying forever. `UnprocessedItems.unprocessed` names the leftover items or keys, including chunks that were never sent (PLAT-347).
 
 ### Breaking
