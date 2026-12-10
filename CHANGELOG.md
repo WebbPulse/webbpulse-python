@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.128.1
+
+### Security
+
+- `client_ip` reads `sourceIp` first from the `requestContext` of the Lambda event Mangum puts in the scope, whatever host it names, so a Lambda Function URL returns the Lambda-observed caller IP instead of a client-supplied header. Only without an event does it fall back to `trusted_request_context`, which still refuses Function URL contexts. `request_context` goes through `trusted_request_context` as well (SEC-31).
+
 ## 0.128.0
 
 ### Added
