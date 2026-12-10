@@ -18,6 +18,7 @@ import stripe
 from webbpulse.integrations.stripe import (
     CUSTOMER_IDEMPOTENCY_PREFIX,
     BillingGateway,
+    CheckoutLineItem,
     StripeCustomerConflict,
     StripeEvent,
     StripeGateway,
@@ -365,6 +366,88 @@ def test_checkout_session_refuses_no_seats_and_a_missing_url() -> None:
         gateway.create_checkout_session(**arguments)
 
 
+BASE_PLUS_USAGE = (
+    CheckoutLineItem(price_id="price_base", quantity=1),
+    CheckoutLineItem(price_id="price_ingest"),
+    CheckoutLineItem(price_id="price_retention"),
+    CheckoutLineItem(price_id="price_analysis"),
+)
+
+
+def test_checkout_session_bills_a_base_price_and_metered_prices() -> None:
+    """Line items send every price in order, with no quantity on the metered ones."""
+    api = FakeStripeApi()
+    url = _gateway(api).create_checkout_session(
+        customer_id="cus_1",
+        reference_id="org_1",
+        success_url="https://app.test/ok",
+        cancel_url="https://app.test/cancel",
+        metadata={"org_id": "org_1"},
+        line_items=BASE_PLUS_USAGE,
+    )
+    assert url.startswith("https://checkout.test/")
+    [(_, fields)] = _calls(api, "post", "/v1/checkout/sessions")
+    sent = {name: value for name, value in fields.items() if name.startswith("line_items[")}
+    assert sent == {
+        "line_items[0][price]": "price_base",
+        "line_items[0][quantity]": "1",
+        "line_items[1][price]": "price_ingest",
+        "line_items[2][price]": "price_retention",
+        "line_items[3][price]": "price_analysis",
+    }
+    assert fields["subscription_data[metadata][org_id]"] == "org_1"
+
+
+def test_checkout_session_single_price_still_sends_one_line_item() -> None:
+    """A `price_id` caller sends exactly the one priced line item it always did."""
+    api = FakeStripeApi()
+    _gateway(api).create_checkout_session(
+        customer_id="cus_1",
+        price_id="price_premium",
+        reference_id="ws_1",
+        success_url="https://app.test/ok",
+        cancel_url="https://app.test/cancel",
+    )
+    [(_, fields)] = _calls(api, "post", "/v1/checkout/sessions")
+    sent = {name: value for name, value in fields.items() if name.startswith("line_items[")}
+    assert sent == {"line_items[0][price]": "price_premium", "line_items[0][quantity]": "1"}
+
+
+@pytest.mark.parametrize(
+    ("prices", "message"),
+    [
+        ({"price_id": "price_base", "line_items": BASE_PLUS_USAGE}, "not both"),
+        ({}, "either price_id or line_items"),
+        ({"line_items": ()}, "at least one price"),
+        ({"line_items": BASE_PLUS_USAGE, "quantity": 2}, "on each CheckoutLineItem"),
+    ],
+)
+def test_checkout_session_refuses_ambiguous_prices(prices: dict[str, Any], message: str) -> None:
+    """Both gateways refuse both, neither or no prices, and a stray quantity, before calling Stripe."""
+    api = FakeStripeApi()
+    fake = FakeStripeGateway()
+    arguments: dict[str, Any] = {
+        "customer_id": "cus_1",
+        "reference_id": "org_1",
+        "success_url": "https://app.test/ok",
+        "cancel_url": "https://app.test/cancel",
+        **prices,
+    }
+    gateways: list[BillingGateway] = [_gateway(api), fake]
+    for gateway in gateways:
+        with pytest.raises(ValueError, match=message):
+            gateway.create_checkout_session(**arguments)
+    assert api.requests == []
+    assert fake.checkout_sessions == []
+
+
+@pytest.mark.parametrize(("price_id", "quantity"), [("", None), ("price_base", 0)])
+def test_checkout_line_item_refuses_an_empty_price_and_no_units(price_id: str, quantity: int | None) -> None:
+    """A line item needs a price id, and a licensed quantity of at least 1."""
+    with pytest.raises(ValueError):
+        CheckoutLineItem(price_id=price_id, quantity=quantity)
+
+
 def test_portal_session_and_quantity() -> None:
     """The portal answers its URL, and a seat change updates the item."""
     api = FakeStripeApi()
@@ -600,6 +683,27 @@ def test_fake_gateway_billing_flow() -> None:
     assert fake.cancel_owner_subscriptions("workspace_id", "ws_1") == [subscription["id"]]
     assert fake.retrieve_subscription(subscription["id"])["status"] == "canceled"
     assert fake.cancel_subscriptions(customer_id) == []
+
+
+def test_fake_gateway_records_a_base_plus_usage_checkout() -> None:
+    """The fake records every line item in Stripe's shape, the base price first."""
+    fake = FakeStripeGateway()
+    url = fake.create_checkout_session(
+        customer_id="cus_1",
+        reference_id="org_1",
+        success_url="https://app.test/ok",
+        cancel_url="https://app.test/cancel",
+        line_items=BASE_PLUS_USAGE,
+    )
+    assert url.startswith("https://checkout.stripe.test/")
+    [session] = fake.checkout_sessions
+    assert (session["price"], session["quantity"]) == ("price_base", 1)
+    assert session["line_items"] == [
+        {"price": "price_base", "quantity": 1},
+        {"price": "price_ingest"},
+        {"price": "price_retention"},
+        {"price": "price_analysis"},
+    ]
 
 
 def test_fake_gateway_verifies_like_stripe() -> None:

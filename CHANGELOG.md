@@ -5,6 +5,40 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.128.0
+
+### Added
+
+- `webbpulse.tenancy.crypto` adds pooled per-org key encryption. `PooledKeyProvider` holds per-org KEKs under the shared CMK, with a bounded 15-minute cache, on-demand rotation, `shred` and `rotate_shared_key`. `TenantKeyring` offers `ensure_org_key`, `encrypt`, `decrypt`, `seal_object`, `open_object`, `s3_put_params`, `rotate_now` and `shred`. `S3SseParams` and `ShreddableObjectError` are new (PLAT-243).
+- `webbpulse.tenancy.lifecycle.delete_org` crypto-shreds an org: deleting, shred, deleted, audit, then a best-effort purge. `provision_org_key` is new too (PLAT-243).
+- `webbpulse.tenancy.sealed` adds SealedSecret v1 (`SealedSecret`, `seal_secret`, `open_secret`), `SealedObject` with its `x-amz-meta-wp-sealed` header (`seal_object`, `open_object`), and the KEK id helpers `kek_key_id`, `parse_kek_key_id` and `check_key_id_org` (PLAT-243).
+- `webbpulse.tenancy.core` adds `KekRef`, `WrappedKek`, `ShredReceipt`, the `KekStore` and `OrgKeyProvider` protocols, and `OrgKeyMissing`. `webbpulse.tenancy.store` adds `DynamoKekStore`, `kek_store_table_spec`, `KEK_STORE_TABLE_NAME` and `KEK_ENTITY`, and `webbpulse.tenancy` re-exports the new names (PLAT-243).
+- `webbpulse.identity.api_key_routes.router(...)` serves tenant API-key management: create, list, rotate with an optional grace period, and revoke, over the shared `api-keys` table. Products inject the principal, permission check, scope vocabulary, optional owner parameter and change hooks (PLAT-325).
+- `webbpulse.identity.api_keys` adds `KeyFormat`, whose `HEX32` member covers DSN-style public keys. It also adds `DEFAULT_FORMATS`, `resolve` with `ResolvedKey` for ingest paths, `display_prefix`, `is_key_shaped` and `key_format_of`. `ApiKeyRecord` gains `owner_id`, `ApiKeyStore` gains `set_expiry`, and `expires_at` is enforced (PLAT-325).
+- `tenancy.core.WriteCondition` is a structural Protocol that every boto3 condition satisfies. `OrgScopedRepository.put` and the `OrgScopedTable` Protocol accept `WriteCondition | str | None`, so a product can write optimistic-concurrency conditions (PLAT-349).
+- A product's `e2e/conftest.py` can implement the `pytest_e2e_slashed_routes(env)` hook to exempt fixed trailing-slash operations, each with a reason. `TestCoverage::test_slashed_route_declarations_are_live` fails on blank, unserved or unslashed entries. `concrete_path` keeps a trailing slash (PLAT-384).
+- `BATCH_WRITE_LIMIT` (25) is exported from `webbpulse.dynamodb` (PLAT-347).
+- `create_checkout_session` on `BillingGateway`, `StripeGateway` and `FakeStripeGateway` takes `line_items`, a sequence of the new `CheckoutLineItem(price_id, quantity=None)`, for a base-plus-metered Checkout. A metered price is sent without a quantity. `price_id` is now optional, and single-price callers are unchanged. `checkout_line_items` validates the two shapes and raises `ValueError` if both are given, if neither is, or if `line_items` is empty (PLAT-388).
+
+### Changed
+
+- The e2e suite fixtures (`expected_unavailable`, `route_probes`, `route_coverage`, `uncovered_routes`, `RouteProbe`, `probe_every_route`) move to `webbpulse.e2e.suite_fixtures`. The plugin registers that module, so importing the `Test*` classes and `pytest_generate_tests` is enough. `suite` still re-exports every name (PLAT-345).
+- When pytest is already loaded, importing `webbpulse` registers assertion rewriting for `webbpulse.e2e` and `webbpulse.testing`, so a conftest that imports from `webbpulse.e2e` early keeps rewritten asserts (PLAT-350).
+- The `stripe` extra allows `stripe>=15.6,<18.0`. The development lock moves to stripe 17.1.0 and webauthn 3.0.1, and the minor-patch dependency group is bumped, with pytest held at 9.1.1 (PLAT-330).
+
+### Security
+
+- `webbpulse.identity.claims.trusted_request_context` reads the API Gateway request context from the raw event Mangum stores in the ASGI scope (`aws.event`) before the `x-amzn-request-context` header. When there is no such event it falls back to the header. It raises the new `UntrustedRequestContext` (a `ClaimsUnavailable`, so a 401) for a Lambda Function URL context. `read_authorizer_claims`, `gate_claims` and the identity router's claims read all go through it (SEC-27).
+
+### Fixed
+
+- Passkey registration sets `backup_eligible` from the credential's device type (multi-device), not from whether it is already backed up. `backup_state` still reports the backup flag. Rows stored before this fix keep their old value (PLAT-400).
+- `Repository.put_many` and `delete_many` send chunked `BatchWriteItem` requests and retry only the unprocessed requests, with doubling backoff. After `max_attempts` (default 5) they raise `UnprocessedItems` instead of retrying forever. `UnprocessedItems.unprocessed` names the leftover items or keys, including chunks that were never sent (PLAT-347).
+
+### Breaking
+
+- `webbpulse.tenancy.core.KmsClient` declares only `generate_data_key_without_plaintext`, `decrypt` and `rotate_key_on_demand`, with keyword-only parameters. boto3 clients are unaffected. A hand-written fake typed as `KmsClient` must match the new signatures (PLAT-243).
+
 ## 0.127.0
 
 ### Added

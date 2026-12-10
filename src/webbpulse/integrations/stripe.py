@@ -24,7 +24,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
@@ -33,6 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, f
 if TYPE_CHECKING:  # pragma: no cover
     import stripe
     from stripe.params import CustomerCreateParams
+    from stripe.params.checkout import SessionCreateParamsLineItem
 
 __all__ = [
     "CUSTOMER_IDEMPOTENCY_PREFIX",
@@ -42,6 +43,7 @@ __all__ = [
     "EVENT_CLAIM_PREFIX",
     "SETTINGS_KEYS",
     "BillingGateway",
+    "CheckoutLineItem",
     "EventClaimStore",
     "StripeCustomerConflict",
     "StripeEvent",
@@ -50,6 +52,7 @@ __all__ = [
     "StripeNotConfigured",
     "StripeSettings",
     "StripeSignatureError",
+    "checkout_line_items",
     "claim_webhook_event",
     "customer_idempotency_key",
     "customer_search_query",
@@ -411,6 +414,89 @@ def customer_search_query(owner_key: str, owner_id: str) -> str:
     return f"metadata['{owner_key}']:'{owner_id}'"
 
 
+@dataclass(frozen=True)
+class CheckoutLineItem:
+    """One price a subscription Checkout Session bills.
+
+    A licensed price carries a `quantity`. A metered price leaves it None, because Stripe
+    refuses a quantity on a price whose `recurring.usage_type` is `metered`.
+
+    Attributes:
+        price_id: The Stripe price id, such as `price_...`.
+        quantity: How many units of a licensed price, or None for a metered price.
+
+    Raises:
+        ValueError: When `price_id` is empty or `quantity` is below 1.
+    """
+
+    price_id: str
+    quantity: int | None = None
+
+    def __post_init__(self) -> None:
+        """Refuse an empty price id and a quantity below 1.
+
+        Raises:
+            ValueError: When `price_id` is empty or `quantity` is below 1.
+        """
+        if not self.price_id:
+            raise ValueError("a Checkout line item needs a price id")
+        if self.quantity is not None and self.quantity < 1:
+            raise ValueError("quantity must be at least 1")
+
+
+def checkout_line_items(
+    *,
+    price_id: str | None,
+    quantity: int,
+    line_items: Sequence[CheckoutLineItem] | None,
+) -> tuple[CheckoutLineItem, ...]:
+    """Resolve a Checkout's prices from either the single `price_id` or `line_items`.
+
+    `create_checkout_session` on both gateways takes exactly one of the two shapes. The single
+    price shape bills `price_id` at `quantity`; the multi-price shape bills each line item as
+    given and leaves `quantity` at its default.
+
+    Args:
+        price_id: The one price of a single-price Checkout, or None when `line_items` is given.
+        quantity: The single price's quantity; with `line_items` it must stay 1.
+        line_items: Every price of a multi-price Checkout, or None when `price_id` is given.
+
+    Returns:
+        The line items the session bills, in order.
+
+    Raises:
+        ValueError: When both or neither of `price_id` and `line_items` are given, when
+            `line_items` is empty, when `quantity` is set alongside `line_items`, or when
+            `quantity` is below 1.
+    """
+    if price_id is not None and line_items is not None:
+        raise ValueError("pass either price_id or line_items, not both")
+    if line_items is None:
+        if price_id is None:
+            raise ValueError("pass either price_id or line_items")
+        return (CheckoutLineItem(price_id=price_id, quantity=quantity),)
+    if quantity != 1:
+        raise ValueError("set quantity on each CheckoutLineItem, not alongside line_items")
+    if not line_items:
+        raise ValueError("line_items must name at least one price")
+    return tuple(line_items)
+
+
+def _stripe_line_item(item: CheckoutLineItem) -> SessionCreateParamsLineItem:
+    """The Stripe request shape of one line item, without a quantity for a metered price.
+
+    Args:
+        item: The line item to send.
+
+    Returns:
+        The `line_items` entry Stripe's Checkout Session create takes.
+    """
+    params: SessionCreateParamsLineItem = {"price": item.price_id}
+    if item.quantity is not None:
+        params["quantity"] = item.quantity
+    return params
+
+
 class BillingGateway(Protocol):
     """What subscription billing needs from Stripe, satisfied by `StripeGateway` and `FakeStripeGateway`."""
 
@@ -439,14 +525,15 @@ class BillingGateway(Protocol):
         self,
         *,
         customer_id: str,
-        price_id: str,
+        price_id: str | None = None,
         reference_id: str,
         success_url: str,
         cancel_url: str,
         quantity: int = 1,
         metadata: Mapping[str, str] | None = None,
+        line_items: Sequence[CheckoutLineItem] | None = None,
     ) -> str:
-        """Create a subscription Checkout Session and return its URL."""
+        """Create a subscription Checkout Session for one price or several and return its URL."""
         ...
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
@@ -593,30 +680,50 @@ class StripeGateway:
         self,
         *,
         customer_id: str,
-        price_id: str,
+        price_id: str | None = None,
         reference_id: str,
         success_url: str,
         cancel_url: str,
         quantity: int = 1,
         metadata: Mapping[str, str] | None = None,
+        line_items: Sequence[CheckoutLineItem] | None = None,
     ) -> str:
         """Create a subscription mode Checkout Session and return its URL.
 
         `reference_id` becomes the session's `client_reference_id`, and `metadata` is set on
         both the session and the subscription it creates, so every later subscription event
-        names the owner. Raises `stripe.StripeError` when the session comes back without a URL.
+        names the owner. A single-price Checkout passes `price_id` and `quantity`; a
+        base-plus-usage Checkout passes `line_items` instead, with no quantity on its metered
+        prices.
+
+        Args:
+            customer_id: The Stripe customer the subscription bills.
+            price_id: The one price of a single-price Checkout.
+            reference_id: The owner, sent as `client_reference_id`.
+            success_url: Where Checkout sends the customer after paying.
+            cancel_url: Where Checkout sends the customer on cancel.
+            quantity: The single price's quantity.
+            metadata: Tags set on the session and on the subscription it creates.
+            line_items: Every price of a multi-price Checkout, in place of `price_id`.
+
+        Returns:
+            The Checkout Session's URL.
+
+        Raises:
+            ValueError: When the prices are not exactly one of `price_id` or `line_items`, as
+                `checkout_line_items` checks.
+            stripe.StripeError: When Stripe refuses the session or answers it without a URL.
         """
         import stripe
 
-        if quantity < 1:
-            raise ValueError("quantity must be at least 1")
+        items = checkout_line_items(price_id=price_id, quantity=quantity, line_items=line_items)
         tags = dict(metadata or {})
         session = self.client.v1.checkout.sessions.create(
             params={
                 "mode": "subscription",
                 "customer": customer_id,
                 "client_reference_id": reference_id,
-                "line_items": [{"price": price_id, "quantity": quantity}],
+                "line_items": [_stripe_line_item(item) for item in items],
                 "success_url": success_url,
                 "cancel_url": cancel_url,
                 "metadata": tags,

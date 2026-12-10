@@ -235,6 +235,7 @@ class PasskeyService:
         from webauthn import verify_registration_response
         from webauthn.helpers.cose import COSEAlgorithmIdentifier
         from webauthn.helpers.exceptions import WebAuthnException
+        from webauthn.helpers.structs import CredentialDeviceType
 
         record = self._spend_challenge(challenge_id, expected_purpose="register")
         if record.user_id != user_id:
@@ -278,7 +279,7 @@ class PasskeyService:
             created_at=now_iso(),
             transports=_transports_from(credential),
             aaguid=str(verified.aaguid or ""),
-            backup_eligible=bool(verified.credential_backed_up),
+            backup_eligible=verified.credential_device_type == CredentialDeviceType.MULTI_DEVICE,
             backup_state=bool(verified.credential_backed_up),
             user_verified=bool(verified.user_verified),
         )
