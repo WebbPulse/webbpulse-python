@@ -17,9 +17,11 @@ from typing import Any, Final
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
 from webbpulse.dynamodb import Repository, TransactionCanceled
+from webbpulse.status_page import service as service_module
 from webbpulse.status_page import store as store_module
 from webbpulse.status_page.config import MAX_COMPONENTS
 from webbpulse.status_page.handler import FunctionUrlResponse, UnsupportedEvent, handler, reset_runtime
@@ -826,6 +828,29 @@ def _stale_pointer_for(monkeypatch: pytest.MonkeyPatch, *, calls: int) -> list[i
     return reads
 
 
+def _conflicting_transactions(monkeypatch: pytest.MonkeyPatch, *, conflicts: int) -> list[int]:
+    """Make the next `conflicts` transactions fail with `TransactionConflict`, then run for real.
+
+    Args:
+        monkeypatch: Patches the store.
+        conflicts: How many transactions are cancelled before the real one runs.
+
+    Returns:
+        A list that grows by one per transaction sent, for counting them.
+    """
+    real = StatusPageStore.transact_write
+    calls: list[int] = []
+
+    def transact_write(self: StatusPageStore, actions: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        if len(calls) <= conflicts:
+            raise TransactionCanceled([{"Code": "None"}, {"Code": "TransactionConflict"}])
+        real(self, actions, **kwargs)
+
+    monkeypatch.setattr(StatusPageStore, "transact_write", transact_write)
+    return calls
+
+
 def _stale_pointer_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the first pointer read return version 0, as a run that read before a competitor claimed.
 
@@ -951,19 +976,37 @@ def test_a_run_overtaken_after_writing_republishes_the_newer_state(
     assert result["invalidated"] is True
 
 
-def test_a_transaction_conflict_is_not_reported_as_a_resolved_incident(
+def test_a_persistent_transaction_conflict_is_a_retryable_503_not_a_resolved_incident(
     status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only a failed condition means the incident is resolved; any other cancellation is a fault."""
+    """A write that conflicts on its retry too is answered 503 with Retry-After, never 409."""
     incident = _open_incident("degraded", ["api"])
+    calls = _conflicting_transactions(monkeypatch, conflicts=2)
 
-    def conflict(self: StatusPageStore, actions: Any, **kwargs: Any) -> None:
-        raise TransactionCanceled([{"Code": "None"}, {"Code": "TransactionConflict"}])
+    response = request("POST", f"/incidents/{incident['id']}/updates", {"message": "m", "status": "monitoring"})
 
-    monkeypatch.setattr(StatusPageStore, "transact_write", conflict)
+    assert len(calls) == 2
+    assert response["statusCode"] == 503
+    assert response["headers"]["Retry-After"] == "1"
+    assert json_body(response)["error"] == "write_conflict"
+
+
+def test_any_other_cancellation_of_an_incident_write_is_still_a_fault(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a conflict is retried; a throttled transaction is raised at once."""
+    incident = _open_incident("degraded", ["api"])
+    calls: list[int] = []
+
+    def throttled(self: StatusPageStore, actions: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        raise TransactionCanceled([{"Code": "None"}, {"Code": "ThrottlingError"}])
+
+    monkeypatch.setattr(StatusPageStore, "transact_write", throttled)
 
     with pytest.raises(TransactionCanceled):
         request("POST", f"/incidents/{incident['id']}/updates", {"message": "m", "status": "monitoring"})
+    assert len(calls) == 1
 
 
 def test_updates_in_the_same_millisecond_are_all_kept(status_page: StatusPageWorld) -> None:
@@ -1159,3 +1202,76 @@ def test_incidents_resolved_before_the_history_window_are_not_read(
 
     assert read == []
     assert status_page.status_json()["incidents"] == []
+
+
+def test_a_conflicting_incident_create_is_retried_once_and_succeeds(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two operators writing incidents at once share PAGE/OPEN; one conflict is absorbed."""
+    calls = _conflicting_transactions(monkeypatch, conflicts=1)
+
+    response = request(
+        "POST", "/incidents", {"title": "t", "impact": "degraded", "component_keys": ["api"], "message": "m"}
+    )
+
+    assert response["statusCode"] == 201
+    assert len(calls) >= 2
+    assert status_page.statuses()["api"] == "degraded"
+
+
+def test_a_slow_pass_stops_the_retries_before_the_invocation_runs_out(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass that took 40s is not started again with 60s left, though 60s clears the fixed margin."""
+    _claim_version(status_page.table, 1)
+    reads = _stale_pointer_for(monkeypatch, calls=100)
+    ticks = iter(range(0, 10_000, 40))
+    monkeypatch.setattr(service_module, "monotonic", lambda: float(next(ticks)))
+
+    with pytest.raises(PublishSuperseded):
+        handler({"status_page": "refresh"}, FakeLambdaContext(remaining_ms=60_000))
+
+    assert len(reads) == 1
+
+
+def test_a_transaction_conflict_clearing_the_invalidation_flag_is_left_to_the_newer_run(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UpdateItem raises TransactionConflictException while a newer claim holds the pointer; that is not a fault."""
+
+    def conflicted(self: StatusPageStore, *args: Any, **kwargs: Any) -> None:
+        raise ClientError(
+            {"Error": {"Code": "TransactionConflictException", "Message": "ongoing transaction"}}, "UpdateItem"
+        )
+
+    monkeypatch.setattr(StatusPageStore, "update", conflicted)
+    status_page.set_alarm("api-errors", "ALARM")
+
+    result = refresh()
+
+    assert result["invalidated"] is True
+    assert status_page.statuses()["api"] == "degraded"
+
+
+def test_the_open_set_empties_when_the_last_open_incident_resolves(status_page: StatusPageWorld) -> None:
+    """A leaked id in PAGE/OPEN would be invisible on the page, so the store must remove every one."""
+    store = StatusPageStore(TABLE, region_name=REGION)
+    at = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    for incident_id in ("01KCA0000000000000000000AA", "01KCA0000000000000000000AB"):
+        store.create_incident(
+            incident_id=incident_id,
+            title="t",
+            impact="degraded",
+            component_keys=["api"],
+            message="m",
+            author=CALLER,
+            at=at,
+        )
+    assert store.open_incident_ids() == ["01KCA0000000000000000000AB", "01KCA0000000000000000000AA"]
+
+    for incident_id in ("01KCA0000000000000000000AA", "01KCA0000000000000000000AB"):
+        store.add_update(incident_id, status="resolved", message="fixed", author=CALLER, at=at)
+
+    assert store.open_incident_ids() == []
+    item = status_page.table.get_item(Key={"pk": "PAGE", "sk": "OPEN"}, ConsistentRead=True).get("Item", {})
+    assert not item.get("incident_ids")

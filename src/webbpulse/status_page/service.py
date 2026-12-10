@@ -19,6 +19,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from webbpulse.dynamodb import new_ulid
@@ -52,7 +53,7 @@ SECONDS_PER_DAY: Final = 86_400
 MAX_PUBLISH_ATTEMPTS: Final = 5
 """How often a regeneration with no Lambda deadline to go by starts over before it fails."""
 PUBLISH_SAFETY_MARGIN_MS: Final = 5_000
-"""The invocation time a regeneration keeps in hand: it starts no new pass with less left."""
+"""The least invocation time a regeneration keeps in hand; twice its slowest pass if more."""
 
 
 class AlarmReader(Protocol):
@@ -245,8 +246,11 @@ class StatusPage:
         invalidated = False
         force_invalidate = False
         attempts = 0
+        slowest_pass_ms = 0
         while True:
+            started = monotonic()
             attempt = self._attempt(changed_incident, force_invalidate=force_invalidate)
+            slowest_pass_ms = max(slowest_pass_ms, int((monotonic() - started) * 1000))
             attempts += 1
             recorded.extend(key for key in attempt.result.changed_components if key not in recorded)
             invalidated = invalidated or attempt.result.invalidated
@@ -255,9 +259,9 @@ class StatusPage:
                     overall=attempt.result.overall, changed_components=tuple(recorded), invalidated=invalidated
                 )
             force_invalidate = force_invalidate or attempt.wrote_objects
-            if not _may_start_over(attempts, remaining_ms):
+            if not _may_start_over(attempts, remaining_ms, slowest_pass_ms):
                 _log.warning(
-                    "Newer runs superseded every publish attempt; failing so the page is republished.",
+                    "Newer runs superseded every publish attempt; the page may be stale until a later run publishes.",
                     extra={"event": "status_page.superseded_out", "attempts": attempts},
                 )
                 raise PublishSuperseded(attempts)
@@ -333,7 +337,7 @@ class StatusPage:
 
         published = self.store.read_pointer().version == version
         _log.info(
-            "Published the status page.",
+            "Published the status page." if published else "Wrote the status page, but a newer run superseded it.",
             extra={
                 "event": "status_page.published",
                 "version": version,
@@ -462,19 +466,23 @@ class StatusPage:
         )
 
 
-def _may_start_over(attempts: int, remaining_ms: Callable[[], int] | None) -> bool:
+def _may_start_over(attempts: int, remaining_ms: Callable[[], int] | None, slowest_pass_ms: int) -> bool:
     """Whether a superseded regeneration has the time, or attempts, to make another pass.
+
+    With a deadline, another pass needs more time left than `PUBLISH_SAFETY_MARGIN_MS` and
+    than twice the slowest pass so far, so a slow pass cannot run the invocation out.
 
     Args:
         attempts: The passes made so far.
         remaining_ms: The invocation's remaining time, when there is a Lambda deadline.
+        slowest_pass_ms: How long the slowest pass so far took, in milliseconds.
 
     Returns:
         Whether to start over.
     """
     if remaining_ms is None:
         return attempts < MAX_PUBLISH_ATTEMPTS
-    return remaining_ms() > PUBLISH_SAFETY_MARGIN_MS
+    return remaining_ms() > max(PUBLISH_SAFETY_MARGIN_MS, 2 * slowest_pass_ms)
 
 
 def _merge(incidents: Sequence[Incident], written: Incident | None) -> list[Incident]:

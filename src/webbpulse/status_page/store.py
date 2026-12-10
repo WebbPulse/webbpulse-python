@@ -19,12 +19,13 @@ transitions by time:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Final
 
 from boto3.dynamodb.conditions import Attr, Key
+from botocore.exceptions import ClientError
 
 from webbpulse.dynamodb import ConditionFailed, Item, Repository, TransactionCanceled, new_ulid, ttl_at
 from webbpulse.status_page.models import (
@@ -51,6 +52,8 @@ MAX_RESOLVED_INCIDENTS: Final = 50
 """The most resolved incidents one listing reads, newest first; open incidents are never capped."""
 LOST_CLAIM_CODES: Final = frozenset({"ConditionalCheckFailed", "TransactionConflict"})
 """Cancellation reasons that mean another run's write got to the pointer first."""
+TRANSACTION_CONFLICT: Final = "TransactionConflict"
+TRANSACTION_CONFLICT_EXCEPTION: Final = "TransactionConflictException"
 
 
 class IncidentNotFound(LookupError):
@@ -59,6 +62,13 @@ class IncidentNotFound(LookupError):
 
 class IncidentResolved(RuntimeError):
     """The incident is resolved and takes no further updates."""
+
+
+class IncidentWriteConflict(RuntimeError):
+    """A concurrent transaction on the same items cancelled an incident write twice in a row.
+
+    Nothing was written, so the caller can safely send the same request again.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,18 +163,17 @@ class StatusPageStore(Repository):
             "message": message,
             "author": author,
         }
-        self.transact_write(
-            [
-                self.put_action(meta, condition=Attr("pk").not_exists()),
-                self.put_action(update),
-                self.update_action(
-                    {"pk": PAGE_PK, "sk": OPEN_SK},
-                    update_expression="ADD #ids :id",
-                    expression_names={"#ids": "incident_ids"},
-                    expression_values={":id": {incident_id}},
-                ),
-            ]
-        )
+        actions = [
+            self.put_action(meta, condition=Attr("pk").not_exists()),
+            self.put_action(update),
+            self.update_action(
+                {"pk": PAGE_PK, "sk": OPEN_SK},
+                update_expression="ADD #ids :id",
+                expression_names={"#ids": "incident_ids"},
+                expression_values={":id": {incident_id}},
+            ),
+        ]
+        self._write_incident(lambda: self.transact_write(actions))
         return _incident(meta, [update])
 
     def add_update(
@@ -194,8 +203,8 @@ class StatusPageStore(Repository):
         Raises:
             IncidentNotFound: When no incident has that id.
             IncidentResolved: When the incident is already resolved.
-            TransactionCanceled: When DynamoDB cancelled the write for any other reason, such
-                as a conflicting transaction.
+            IncidentWriteConflict: When concurrent transactions cancelled the write twice.
+            TransactionCanceled: When DynamoDB cancelled the write for any other reason.
         """
         if self.get_incident(incident_id) is None:
             raise IncidentNotFound(incident_id)
@@ -217,31 +226,27 @@ class StatusPageStore(Repository):
             "message": message,
             "author": author,
         }
-        try:
-            self.transact_write(
-                [
-                    self.update_action(
-                        {"pk": pk, "sk": META_SK},
-                        update_expression=f"SET {expression}",
-                        expression_names=names,
-                        expression_values=values,
-                        condition=Attr("status").ne("resolved"),
-                    ),
-                    self.put_action(update),
-                    *(
-                        [
-                            self.update_action(
-                                {"pk": PAGE_PK, "sk": OPEN_SK},
-                                update_expression="DELETE #ids :id",
-                                expression_names={"#ids": "incident_ids"},
-                                expression_values={":id": {incident_id}},
-                            )
-                        ]
-                        if status == "resolved"
-                        else []
-                    ),
-                ]
+        actions = [
+            self.update_action(
+                {"pk": pk, "sk": META_SK},
+                update_expression=f"SET {expression}",
+                expression_names=names,
+                expression_values=values,
+                condition=Attr("status").ne("resolved"),
+            ),
+            self.put_action(update),
+        ]
+        if status == "resolved":
+            actions.append(
+                self.update_action(
+                    {"pk": PAGE_PK, "sk": OPEN_SK},
+                    update_expression="DELETE #ids :id",
+                    expression_names={"#ids": "incident_ids"},
+                    expression_values={":id": {incident_id}},
+                )
             )
+        try:
+            self._write_incident(lambda: self.transact_write(actions))
         except TransactionCanceled as exc:
             if exc.conditional_check_failed:
                 raise IncidentResolved(incident_id) from exc
@@ -413,10 +418,15 @@ class StatusPageStore(Repository):
         """Record that the publish at `version` invalidated the distribution.
 
         A newer publish has already taken over the flag when the pointer moved on, so a failed
-        condition is left alone.
+        condition is left alone. So is a `TransactionConflictException`: the only transaction
+        that writes the pointer is a newer run's claim, which either takes the flag over or,
+        if it is cancelled, leaves it set and costs one extra invalidation.
 
         Args:
             version: The version the run claimed.
+
+        Raises:
+            ClientError: When DynamoDB refused the write for any other reason.
         """
         try:
             self.update(
@@ -428,6 +438,35 @@ class StatusPageStore(Repository):
             )
         except ConditionFailed:
             return
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != TRANSACTION_CONFLICT_EXCEPTION:
+                raise
+
+    def _write_incident(self, write: Callable[[], None]) -> None:
+        """Run an incident transaction, retrying it once if another transaction conflicted.
+
+        Incident writes share the `PAGE`/`OPEN` item, so two operators acting at once can
+        cancel each other with `TransactionConflict`. A cancelled transaction wrote nothing, so
+        one immediate retry is safe and almost always wins.
+
+        Args:
+            write: Sends the transaction.
+
+        Raises:
+            IncidentWriteConflict: When the retry conflicted too.
+            TransactionCanceled: When DynamoDB cancelled the write for any other reason.
+        """
+        for attempt in range(2):
+            try:
+                write()
+            except TransactionCanceled as exc:
+                conflicted = any(reason.get("Code") == TRANSACTION_CONFLICT for reason in exc.reasons)
+                if exc.conditional_check_failed or not conflicted:
+                    raise
+                if attempt == 1:
+                    raise IncidentWriteConflict from exc
+            else:
+                return
 
     def _resolved_incident_ids(self, resolved_since: str) -> list[str]:
         """The ids of incidents resolved since a cutoff, newest resolution first.
@@ -470,18 +509,17 @@ def _incident(meta: Item, updates: Sequence[Item]) -> Incident:
         The incident.
     """
     ordered = sorted(updates, key=lambda item: str(item["sk"]), reverse=True)
-    fields: dict[str, Any] = {
-        "id": meta["id"],
-        "title": meta["title"],
-        "impact": meta["impact"],
-        "status": meta["status"],
-        "component_keys": list(meta.get("component_keys", [])),
-        "started_at": meta["started_at"],
-        "resolved_at": meta.get("resolved_at"),
-        "created_by": meta["created_by"],
-        "updates": [
+    return Incident(
+        id=meta["id"],
+        title=meta["title"],
+        impact=meta["impact"],
+        status=meta["status"],
+        component_keys=list(meta.get("component_keys", [])),
+        started_at=meta["started_at"],
+        resolved_at=meta.get("resolved_at"),
+        created_by=meta["created_by"],
+        updates=[
             IncidentUpdate(at=item["at"], status=item["status"], message=item["message"], author=item["author"])
             for item in ordered
         ],
-    }
-    return Incident.model_validate(fields)
+    )

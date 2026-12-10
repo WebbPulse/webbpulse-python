@@ -33,7 +33,7 @@ from webbpulse.logging import configure_logging, get_logger
 from webbpulse.status_page.config import StatusPageConfig
 from webbpulse.status_page.models import AddUpdateRequest, CreateIncidentRequest, Incident
 from webbpulse.status_page.service import AlarmReader, StatusPage, UnknownComponents
-from webbpulse.status_page.store import IncidentNotFound, IncidentResolved, StatusPageStore
+from webbpulse.status_page.store import IncidentNotFound, IncidentResolved, IncidentWriteConflict, StatusPageStore
 
 __all__ = [
     "FunctionUrlResponse",
@@ -49,6 +49,8 @@ ALARM_SOURCE: Final = "aws.cloudwatch"
 ALARM_DETAIL_TYPE: Final = "CloudWatch Alarm State Change"
 REFRESH_EVENT: Final = {"status_page": "refresh"}
 INCIDENTS_PATH: Final = "/incidents"
+WRITE_CONFLICT_RETRY_AFTER_SECONDS: Final = 1
+"""The `Retry-After` a 503 for a conflicted incident write carries."""
 _UPDATES_PATH: Final = re.compile(r"^/incidents/([0-9A-HJKMNP-TV-Z]{26})/updates$")
 
 
@@ -253,6 +255,7 @@ def _serve(event: Mapping[str, Any], remaining_ms: Callable[[], int] | None) -> 
 
     Args:
         event: The payload 2.0 event.
+        remaining_ms: The invocation's remaining-time reader, if any.
 
     Returns:
         The JSON response.
@@ -288,8 +291,9 @@ def _list_incidents(remaining_ms: Callable[[], int] | None) -> FunctionUrlRespon
         remaining_ms: The invocation's remaining-time reader, if any.
 
     Returns:
-        Every incident, newest first, with its updates and authors, after regenerating the
-        page without counting it as a change.
+        Every open incident plus the newest 50 resolved within `history_days`, newest first,
+        with their updates and authors, after regenerating the page without counting it as a
+        change.
     """
     page = _runtime()
     incidents = page.list_incidents()
@@ -319,6 +323,8 @@ def _create_incident(
     page = _runtime()
     try:
         incident = page.create_incident(body, author=caller)
+    except IncidentWriteConflict:
+        return _write_conflict()
     except UnknownComponents as exc:
         return _respond(
             422,
@@ -356,6 +362,8 @@ def _add_update(
         return _respond(404, {"error": "not_found", "message": f"No incident {incident_id}."})
     except IncidentResolved:
         return _respond(409, {"error": "conflict", "message": f"Incident {incident_id} is resolved."})
+    except IncidentWriteConflict:
+        return _write_conflict()
     _log.info(
         "Updated an incident.",
         extra={"event": "status_page.incident_updated", "incident_id": incident.id, "status": incident.status},
@@ -442,18 +450,34 @@ def _method_not_allowed(allow: str) -> FunctionUrlResponse:
     return response
 
 
-def _respond(status: int, payload: Mapping[str, object]) -> FunctionUrlResponse:
+def _write_conflict() -> FunctionUrlResponse:
+    """A retryable 503 for an incident write that concurrent writes kept cancelling.
+
+    Returns:
+        The response, with a `Retry-After`; nothing was written, so a retry is safe.
+    """
+    return _respond(
+        503,
+        {"error": "write_conflict", "message": "A concurrent incident write conflicted; nothing was written. Retry."},
+        headers={"Retry-After": str(WRITE_CONFLICT_RETRY_AFTER_SECONDS)},
+    )
+
+
+def _respond(
+    status: int, payload: Mapping[str, object], *, headers: Mapping[str, str] | None = None
+) -> FunctionUrlResponse:
     """A JSON response that no cache keeps.
 
     Args:
         status: The HTTP status code.
         payload: The JSON body.
+        headers: Extra response headers.
 
     Returns:
         The Function URL response.
     """
     return FunctionUrlResponse(
         statusCode=status,
-        headers={"Content-Type": "application/json", "Cache-Control": "no-store"},
+        headers={"Content-Type": "application/json", "Cache-Control": "no-store", **(headers or {})},
         body=json.dumps(payload),
     )
