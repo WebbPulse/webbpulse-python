@@ -78,6 +78,7 @@ __all__ = [
     "GitHubUnauthorized",
     "GitHubUnavailable",
     "GitHubUnprocessable",
+    "InstallationToken",
     "IssueComment",
     "PullRequest",
     "PullRequestFile",
@@ -137,6 +138,7 @@ SETTINGS_KEYS: Final = (
 _REQUIRED_KEYS: Final = ("GITHUB_APP_ID", "GITHUB_PRIVATE_KEY")
 
 _REPOSITORY_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_ORGANIZATION_PATTERN: Final = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 
 _SHA_PATTERN: Final = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
@@ -526,6 +528,18 @@ class _CachedToken:
     expires_at: float
 
 
+@dataclass(frozen=True, slots=True)
+class InstallationToken:
+    """An installation access token with the epoch second GitHub says it expires at.
+
+    `token` is left out of the repr. `expires_at` is None when GitHub answered no parseable
+    expiry, in which case the client never caches the token.
+    """
+
+    token: str = field(repr=False)
+    expires_at: float | None
+
+
 def _identifier(value: int | str, what: str) -> str:
     """A positive integer id rendered for a URL path, refusing anything else."""
     number = int(value)
@@ -742,11 +756,18 @@ class GitHubAppClient:
 
     def installation_token(self, installation_id: int | str) -> str:
         """An installation access token, from the cache while it has time left, else minted."""
+        return self.installation_access_token(installation_id).token
+
+    def installation_access_token(self, installation_id: int | str) -> InstallationToken:
+        """An installation access token with its expiry, from the cache while it has time left, else minted.
+
+        Raises `GitHubError` when the exchange fails or answers no token.
+        """
         key = _identifier(installation_id, "installation_id")
         with self._lock:
             cached = self._tokens.get(key)
             if cached is not None and cached.expires_at - self._refresh_margin > self._clock():
-                return cached.token
+                return InstallationToken(token=cached.token, expires_at=cached.expires_at)
             body = self._call("POST", f"/app/installations/{key}/access_tokens", token=self.app_jwt())
             token = str(body.get("token", "")) if isinstance(body, dict) else ""
             if not token:
@@ -756,7 +777,20 @@ class GitHubAppClient:
                 self._tokens.pop(key, None)
             else:
                 self._tokens[key] = _CachedToken(token=token, expires_at=expires_at)
-            return token
+            return InstallationToken(token=token, expires_at=expires_at)
+
+    def organization_installation(self, organization: str) -> int:
+        """The id of this App's installation on `organization`, read with the App JWT.
+
+        Raises `GitHubNotFound` when the App is not installed on the organization.
+        """
+        if not _ORGANIZATION_PATTERN.fullmatch(organization):
+            raise ValueError("organization must be a GitHub login")
+        body = self._call("GET", f"/orgs/{organization}/installation", token=self.app_jwt())
+        found = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(found, int) or found <= 0:
+            raise GitHubError("the organization installation read answered no id")
+        return found
 
     def repository_installation(self, repository: str) -> int:
         """The id of the installation covering `repository`, read with the App JWT and cached."""

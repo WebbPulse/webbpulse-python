@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.137.0
+
+### Added
+
+- `webbpulse-gh-token` (`webbpulse.ops.gh_token`, extra `gh-token`) mints a short-lived GitHub App installation token for an agent session, so agents stop sharing one user token and its 5,000-request hourly bucket. It reads the App's `GITHUB_APP_ID` and `GITHUB_PRIVATE_KEY` from the `webbpulse-platform/agent-github-app` secret through the `WebbPulse-Management/AgentToolkit` SSO profile, exchanges an App JWT for an org installation token, and writes the token only to stdout (`--shell` for `export` lines). The token is kept in the OS keyring until ten minutes before expiry; the private key is never written anywhere (SEC-13).
+- `GitHubAppClient.installation_access_token` returns an `InstallationToken` carrying the token and its expiry; `installation_token` is unchanged and delegates to it (SEC-13).
+- `GitHubAppClient.organization_installation` reads the App's installation id on an organization with the App JWT (SEC-13).
+
 ## 0.136.2
 
 This release supersedes 0.132.0 to 0.136.1 for billing adopters. Consumers must take 0.136.2 or later before turning billing on: under those versions the next paid invoice or plan sync silently lifts an abuse suspension.

@@ -47,12 +47,14 @@ stripe = ["stripe>=15.6,<18.0"]
 tenancy = ["boto3>=1.35", "botocore>=1.35", "fastapi>=0.115", "starlette>=0.40", "PyJWT[crypto]>=2.15.1"]
 tf = ["httpx>=0.27", "boto3>=1.35", "botocore>=1.35", "keyring>=25"]
 device-login = ["httpx>=0.27", "keyring>=25"]
+gh-token = ["boto3>=1.35", "botocore>=1.35", "httpx>=0.27", "PyJWT[crypto]>=2.15.1", "keyring>=25"]
 e2e = ["httpx>=0.27", "boto3>=1.35", "pytest>=8", "playwright>=1.47", "cryptography>=43"]
 status-page = ["boto3>=1.35", "botocore>=1.35"]
 
 [project.scripts]
 webbpulse-admin = "webbpulse.ops.admin:main"
 webbpulse-config = "webbpulse.ops.config:main"
+webbpulse-gh-token = "webbpulse.ops.gh_token:main"
 wp-tf = "webbpulse.tf.cli:main"
 
 [project.urls]
@@ -61,7 +63,7 @@ Source = "https://github.com/WebbPulse/webbpulse-python"
 
 [dependency-groups]
 dev = [
-  "webbpulse[aws-otel,device-login,dynamodb,e2e,fastapi,github,identity,oauth,otel,passkeys,safe-http,saml,security,sso,stripe,tenancy,testing,tf]",
+  "webbpulse[aws-otel,device-login,dynamodb,e2e,fastapi,gh-token,github,identity,oauth,otel,passkeys,safe-http,saml,security,sso,stripe,tenancy,testing,tf]",
   "bandit>=1.8",
   "boto3-stubs[dynamodb,kms,s3,secretsmanager,ssm]",
   "botocore-stubs",
