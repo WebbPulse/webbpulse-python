@@ -25,7 +25,13 @@ jobs:
       working-directory: "."
       ruff-target: "src tests scripts"
       coverage-source: "webbpulse"
+      coverage_min_lines: "94"
+      coverage_min_branches: "50"
+      property_tests: true
       typecheck-command: mypy
+      security-commands: |
+        bandit -r src -ll -b .bandit-baseline.json
+        uv export --frozen --no-dev --all-extras --no-emit-project --no-hashes -o /tmp/requirements-audit.txt && pip-audit --no-deps -r /tmp/requirements-audit.txt
 
   workflow-lint:
     name: Lint workflows
@@ -59,7 +65,7 @@ jobs:
           filters: |
             sso:
               - "src/webbpulse/identity/**"
-              - "tests/test_identity_sso*"
+              - "tests/domains/identity/test_identity_sso*"
               - "pyproject.toml"
               - "uv.lock"
               - ".github/workflows/ci.yml"
@@ -106,7 +112,7 @@ jobs:
       - name: Run the Keycloak OIDC and SAML sign-in tests
         run: |
           set -o pipefail
-          uv run pytest tests/test_identity_sso_keycloak.py -rs | tee pytest.log
+          uv run pytest tests/domains/identity/test_identity_sso_keycloak.py -rs | tee pytest.log
           grep -Eq "\b2 passed\b" pytest.log
 
       - name: Show Keycloak logs on failure
