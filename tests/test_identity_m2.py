@@ -1650,6 +1650,7 @@ def test_refresh_clears_the_cookie_on_every_refusal(
     """A refused refresh answers 401 and clears the refresh cookie."""
     seed_account(hooks, stores)
     client.post("/api/auth/login", json={"email": EMAIL, "password": PASSWORD})
+    client.cookies.clear()
     client.cookies.set("wp_refresh", "not a token anybody issued", path="/api/auth")
 
     response = client.post("/api/auth/refresh")
