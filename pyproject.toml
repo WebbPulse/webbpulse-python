@@ -82,7 +82,7 @@ include = ["src/webbpulse", "README.md", "LICENSE"]
 [tool.ruff]
 line-length = 120
 target-version = "py313"
-src = ["src", "tests"]
+src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = [
@@ -105,7 +105,8 @@ known-first-party = ["webbpulse"]
 [tool.mypy]
 python_version = "3.13"
 strict = true
-files = ["src/webbpulse", "tests"]
+files = ["src/webbpulse", "tests", "scripts"]
+mypy_path = "scripts"
 ignore_missing_imports = false
 warn_unused_ignores = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
@@ -124,6 +125,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 addopts = "-q --strict-markers --strict-config --maxprocesses=4"
 markers = [
   "e2e_writes: a post-deploy case that signs in, writes or mutates. Skipped when E2E_READ_ONLY is set",

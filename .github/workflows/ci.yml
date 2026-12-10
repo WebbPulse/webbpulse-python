@@ -23,7 +23,7 @@ jobs:
     with:
       python-version: "3.13"
       working-directory: "."
-      ruff-target: "src tests"
+      ruff-target: "src tests scripts"
       coverage-source: "webbpulse"
       typecheck-command: mypy
 
