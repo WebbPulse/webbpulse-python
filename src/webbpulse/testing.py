@@ -25,7 +25,7 @@ import copy
 import json
 import os
 import sys
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -37,7 +37,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from fastapi.testclient import TestClient
     from mypy_boto3_dynamodb.service_resource import Table
 
-    from webbpulse.integrations.stripe import StripeEvent
+    from webbpulse.integrations.stripe import CheckoutLineItem, StripeEvent
 
 __all__ = [
     "CheckedKey",
@@ -1161,24 +1161,53 @@ class FakeStripeGateway:
         self,
         *,
         customer_id: str,
-        price_id: str,
+        price_id: str | None = None,
         reference_id: str,
         success_url: str,
         cancel_url: str,
         quantity: int = 1,
         metadata: Mapping[str, str] | None = None,
+        line_items: Sequence[CheckoutLineItem] | None = None,
     ) -> str:
-        """Record the session and answer a fake Checkout URL."""
-        if quantity < 1:
-            raise ValueError("quantity must be at least 1")
+        """Record the session and answer a fake Checkout URL.
+
+        The recorded session's `price` and `quantity` are its first line item's, so a
+        single-price test reads them as before, and `line_items` lists every price in
+        Stripe's request shape, with no quantity on a metered price.
+
+        Args:
+            customer_id: The customer the subscription bills.
+            price_id: The one price of a single-price Checkout.
+            reference_id: The owner, recorded as `client_reference_id`.
+            success_url: Where Checkout would send the customer after paying.
+            cancel_url: Where Checkout would send the customer on cancel.
+            quantity: The single price's quantity.
+            metadata: Tags recorded on the session.
+            line_items: Every price of a multi-price Checkout, in place of `price_id`.
+
+        Returns:
+            A fake Checkout URL naming the recorded session.
+
+        Raises:
+            ValueError: When the prices are not exactly one of `price_id` or `line_items`.
+        """
+        from webbpulse.integrations.stripe import checkout_line_items
+
+        items = checkout_line_items(price_id=price_id, quantity=quantity, line_items=line_items)
         with self._lock:
             session_id = self._next("cs")
             self.checkout_sessions.append(
                 {
                     "id": session_id,
                     "customer": customer_id,
-                    "price": price_id,
-                    "quantity": quantity,
+                    "price": items[0].price_id,
+                    "quantity": items[0].quantity,
+                    "line_items": [
+                        {"price": item.price_id}
+                        if item.quantity is None
+                        else {"price": item.price_id, "quantity": item.quantity}
+                        for item in items
+                    ],
                     "client_reference_id": reference_id,
                     "success_url": success_url,
                     "cancel_url": cancel_url,
