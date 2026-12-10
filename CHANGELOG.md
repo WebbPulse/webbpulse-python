@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.130.0
+
+### Added
+
+- `TransactionCanceled.transaction_conflict` is true when any cancellation reason is `TransactionConflict`, and `TransactionCanceled.retryable` is true when the cancellation is contention or throttling with no failed condition, so a caller can retry it instead of treating it as a fault (PLAT-402).
+
+### Fixed
+
+- The `TransactionCanceled` docstring no longer calls every cause other than a failed condition a real fault (PLAT-402).
+
 ## 0.129.0
 
 ### Added
