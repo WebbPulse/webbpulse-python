@@ -13,9 +13,18 @@ from typing import Any
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
-from webbpulse.e2e.access_log import WINDOW_MARGIN_MILLISECONDS, AccessLogLookup, parse_entry
+from webbpulse.e2e import runwide
+from webbpulse.e2e.access_log import (
+    WINDOW_MARGIN_MILLISECONDS,
+    AccessLogLookup,
+    logs_client,
+    logs_client_config,
+    parse_entry,
+)
+from webbpulse.e2e.client import RequestRecord
 
 REGION = "us-west-2"
 LOG_GROUP = "/aws/apigateway/example-staging-api"
@@ -684,3 +693,135 @@ class TestCorrelateWaitsForDelivery:
         client = DelayedLogs(clock, 0.0, [])
         assert self.lookup(client, clock).correlate(["", ""]) == ()
         assert client.calls == []
+
+
+def throttled() -> ClientError:
+    """The error CloudWatch raises when FilterLogEvents is over its request quota."""
+    return ClientError(
+        {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
+        "FilterLogEvents",
+    )
+
+
+class ThrottlingLogs:
+    """A CloudWatch Logs stand-in that throttles its first calls, then serves every request id."""
+
+    def __init__(self, throttles: int, request_ids: list[str], error: ClientError | None = None) -> None:
+        """Raise `error` on the first `throttles` calls, a throttle unless told otherwise."""
+        self.throttles = throttles
+        self.request_ids = request_ids
+        self.error = error or throttled()
+        self.calls: list[dict[str, Any]] = []
+
+    def filter_log_events(self, **kwargs: Any) -> dict[str, Any]:
+        """Raise while throttling, then return the events narrowed to the filter pattern."""
+        self.calls.append(kwargs)
+        if len(self.calls) <= self.throttles:
+            raise self.error
+        pattern = str(kwargs.get("filterPattern", "")).strip('"')
+        return {
+            "events": [
+                {"message": line(requestId=request_id), "timestamp": 1_000}
+                for request_id in self.request_ids
+                if not pattern or pattern == request_id
+            ]
+        }
+
+
+class Sleeps:
+    """A sleeper that records every pause instead of waiting."""
+
+    def __init__(self) -> None:
+        """Start with no pauses."""
+        self.pauses: list[float] = []
+
+    def __call__(self, seconds: float) -> None:
+        """Record the pause."""
+        self.pauses.append(seconds)
+
+
+class TestThrottling:
+    """FilterLogEvents throttling is backed off within a bound, and surfaces once past it."""
+
+    def test_a_throttled_sweep_still_completes_the_run_wide_checks(self) -> None:
+        """Three throttles then a clean read still correlates the run and reaches a passing verdict."""
+        client = ThrottlingLogs(3, ["req-1", "req-2"])
+        sleeps = Sleeps()
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps)
+        entries = lookup.correlate(["req-1", "req-2"])
+        assert [entry.request_id for entry in entries] == ["req-1", "req-2"]
+        assert sleeps.pauses == [1.0, 2.0, 4.0]
+        requests = [
+            RequestRecord(method="POST", path="/api/build-lists", status=201, request_id="req-1"),
+            RequestRecord(method="POST", path="/api/build-lists", status=201, request_id="req-2"),
+        ]
+        served = [("POST", "/api/build-lists")]
+        verdicts = runwide.controller_verdicts(
+            requests,
+            entries,
+            runwide.coverage_for(served, requests, {}),
+            {},
+        )
+        assert verdicts.failures == ()
+
+    def test_throttling_past_the_bound_surfaces_as_a_failure(self) -> None:
+        """A throttle that outlasts every retry raises, which the controller reports as a failure."""
+        client = ThrottlingLogs(100, ["req-1"])
+        sleeps = Sleeps()
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps, throttle_retries=4)
+        with pytest.raises(ClientError, match="ThrottlingException"):
+            lookup.correlate(["req-1"])
+        assert len(client.calls) == 5
+        assert sleeps.pauses == [1.0, 2.0, 4.0, 8.0]
+
+    def test_the_backoff_is_capped(self) -> None:
+        """Doubling stops at the cap, so a long throttle never sleeps unboundedly per retry."""
+        client = ThrottlingLogs(6, ["req-1"])
+        sleeps = Sleeps()
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps, throttle_backoff_seconds=8.0)
+        lookup.scan_window(force=True)
+        assert sleeps.pauses == [8.0, 16.0, 20.0, 20.0, 20.0, 20.0]
+
+    def test_an_error_other_than_a_throttle_is_not_retried(self) -> None:
+        """An access denial is raised on the first call rather than waited on."""
+        denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "FilterLogEvents")
+        client = ThrottlingLogs(1, ["req-1"], error=denied)
+        sleeps = Sleeps()
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps)
+        with pytest.raises(ClientError, match="AccessDeniedException"):
+            lookup.read_one("req-1")
+        assert len(client.calls) == 1
+        assert sleeps.pauses == []
+
+    def test_a_throttled_filtered_read_is_retried(self) -> None:
+        """The per-id read backs off on a throttle the same way the window scan does."""
+        client = ThrottlingLogs(2, ["req-1"])
+        sleeps = Sleeps()
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps)
+        entry = lookup.read_one("req-1")
+        assert entry is not None
+        assert sleeps.pauses == [1.0, 2.0]
+
+    def test_per_id_reads_of_one_sweep_are_paced(self) -> None:
+        """Ids the scan did not cache are read one at a time with a pause between reads."""
+        client = FakeLogs([{"events": [{"message": line(requestId="req-1")}]}, {"events": []}])
+        sleeps = Sleeps()
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps, read_pace_seconds=0.5)
+        lookup.correlate(["req-1", "req-2", "req-3", "req-4"])
+        assert sleeps.pauses == [0.5, 0.5]
+        assert [call.get("filterPattern") for call in client.calls[1:]] == ['"req-2"', '"req-3"', '"req-4"']
+
+
+class TestLogsClient:
+    """The library builds its CloudWatch Logs client for the shared request quota."""
+
+    def test_the_config_uses_adaptive_retries_with_a_raised_ceiling(self) -> None:
+        """Adaptive mode with ten attempts, rather than botocore's default of three."""
+        assert vars(logs_client_config())["retries"] == {"mode": "adaptive", "max_attempts": 10}
+
+    def test_the_client_is_built_with_the_config(self) -> None:
+        """A client built from a real session carries the adaptive retry configuration."""
+        session = boto3.session.Session(region_name=REGION, aws_access_key_id="a", aws_secret_access_key="b")
+        retries = vars(vars(logs_client(session))["meta"].config)["retries"]
+        assert retries["mode"] == "adaptive"
+        assert retries["total_max_attempts"] == 11
