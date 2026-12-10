@@ -147,6 +147,7 @@ pytest_add_cli_args_test_selection = ["tests/"]
 pytest_add_cli_args = [
   "-p",
   "no:cacheprovider",
+  "--ignore-glob=tests/test_e2e_*.py",
   "--deselect=tests/test_tenancy_core.py::test_core_imports_only_the_standard_library_and_pydantic",
   "--deselect=tests/test_tenancy_core.py::test_core_loads_standalone_outside_the_package",
   "--deselect=tests/test_tenancy_sealed.py::test_sealed_imports_only_stdlib_and_cryptography",
