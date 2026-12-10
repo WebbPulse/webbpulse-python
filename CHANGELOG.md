@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.139.0
+
+### Added
+
+- `webbpulse.presets` ships the org Python lint and type presets as package data: `ruff.toml` (`select = ["ALL"]`, Google docstrings, ignoring only the formatter conflicts `COM812` and `ISC001` and the license header rule `CPY001`, with test and script per-file ignores) and `pyrightconfig.json` (`standard`, Python 3.13, `reportUnnecessaryTypeIgnoreComment` as an error). The files are published at `src/webbpulse/presets/`, where the Standards `floor` rule fetches them for a `[presets] python` version (PLAT-353).
+- `webbpulse-presets sync` vendors both presets byte-for-byte into `.webbpulse/`, refusing to overwrite a modified copy unless `--force`; `webbpulse-presets check` fails when a copy is missing or differs. Consumers set `[tool.ruff] extend = ".webbpulse/ruff.toml"` and pyright `"extends": ".webbpulse/pyrightconfig.json"`, and record the version under `[presets] python` in `.github/standards.toml` (PLAT-353).
+
 ## 0.138.5
 
 ### Changed

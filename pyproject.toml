@@ -56,6 +56,7 @@ webbpulse-admin = "webbpulse.ops.admin:main"
 webbpulse-config = "webbpulse.ops.config:main"
 webbpulse-gh = "webbpulse.ops.gh:main"
 webbpulse-gh-token = "webbpulse.ops.gh_token:main"
+webbpulse-presets = "webbpulse.presets:main"
 wp-tf = "webbpulse.tf.cli:main"
 
 [project.urls]
