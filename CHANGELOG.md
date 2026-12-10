@@ -5,6 +5,20 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.127.0
+
+### Added
+
+- `Repository.update_attributes` and `Repository.update_attributes_action` build a `SET`/`REMOVE` update from keyword values, with an optional condition, for a direct call or a `TransactWriteItems` action. An empty update with a condition raises `ValueError` (PLAT-342).
+- `Repository.count` returns the number of matching items with `Select=COUNT`. `up_to` stops the walk at a cap, and `consistent` sends `ConsistentRead` on table reads only (PLAT-342).
+- `iter_query` and `iter_scan` accept `page_size=None`, which lets DynamoDB size the pages. With `max_items` set, each request asks only for the items still wanted. A negative `max_items` raises `ValueError`, and `0` returns before any request (PLAT-342).
+- `ReturnValues` is a `Literal` alias for the update methods' `return_values` (PLAT-342).
+- `cached_verifier` takes a `timeout` for key set fetches. The timeout is part of the cache key, so callers with different timeouts never share a verifier (PLAT-322).
+
+### Changed
+
+- `identity.verifier.DEFAULT_TIMEOUT` is 10 seconds instead of 3, so a key set fetch survives a cold start of the issuer's Lambda (PLAT-322).
+
 ## 0.126.2
 
 ### Added
