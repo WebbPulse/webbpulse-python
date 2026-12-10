@@ -21,7 +21,7 @@ import binascii
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Annotated, Any, Final, Literal, TypedDict, final
@@ -72,7 +72,6 @@ class RefreshResult(TypedDict):
     overall: str
     changed_components: list[str]
     invalidated: bool
-    published: bool
 
 
 class _Http(BaseModel):
@@ -193,31 +192,48 @@ def handler(event: Mapping[str, Any], context: object) -> FunctionUrlResponse | 
 
     Args:
         event: An alarm state change, the scheduled refresh input or a Function URL request.
-        context: The Lambda context; its `aws_request_id` tags every log line.
+        context: The Lambda context; its `aws_request_id` tags every log line, and its
+            remaining time bounds how long a superseded publish keeps starting over.
 
     Returns:
         A Function URL response for a request, or what a regeneration published.
 
     Raises:
         UnsupportedEvent: When the event is none of the three kinds.
+        PublishSuperseded: When an alarm or scheduled regeneration was superseded until it
+            ran out of time, so Lambda's asynchronous retry republishes the page.
     """
     with bind_context(request_id=getattr(context, "aws_request_id", None)):
         request_context = event.get("requestContext")
         if isinstance(request_context, Mapping) and "http" in request_context:
-            return _serve(event)
+            return _serve(event, _remaining_time(context))
         if _is_alarm_change(event) or dict(event) == REFRESH_EVENT:
             _log.info(
                 "Regenerating the status page.",
                 extra={"event": "status_page.regenerate", "trigger": event.get("detail-type", "refresh")},
             )
-            result = _runtime().regenerate()
+            result = _runtime().regenerate(remaining_ms=_remaining_time(context))
             return RefreshResult(
                 overall=result.overall,
                 changed_components=list(result.changed_components),
                 invalidated=result.invalidated,
-                published=result.published,
             )
         raise UnsupportedEvent("The status page handler serves alarm changes, refreshes and Function URL requests.")
+
+
+def _remaining_time(context: object) -> Callable[[], int] | None:
+    """The Lambda context's remaining-time reader, when the invoke has one.
+
+    Args:
+        context: The Lambda context, or whatever a caller passed in its place.
+
+    Returns:
+        A function answering the invocation's remaining milliseconds, or `None` without one.
+    """
+    getter = getattr(context, "get_remaining_time_in_millis", None)
+    if not callable(getter):
+        return None
+    return lambda: int(getter())
 
 
 def _is_alarm_change(event: Mapping[str, Any]) -> bool:
@@ -232,7 +248,7 @@ def _is_alarm_change(event: Mapping[str, Any]) -> bool:
     return event.get("source") == ALARM_SOURCE and event.get("detail-type") == ALARM_DETAIL_TYPE
 
 
-def _serve(event: Mapping[str, Any]) -> FunctionUrlResponse:
+def _serve(event: Mapping[str, Any], remaining_ms: Callable[[], int] | None) -> FunctionUrlResponse:
     """Route one Function URL request.
 
     Args:
@@ -253,20 +269,23 @@ def _serve(event: Mapping[str, Any]) -> FunctionUrlResponse:
     with bind_context(user_id=caller):
         if path == INCIDENTS_PATH:
             if method == "GET":
-                return _list_incidents()
+                return _list_incidents(remaining_ms)
             if method == "POST":
-                return _create_incident(request, caller)
+                return _create_incident(request, caller, remaining_ms)
             return _method_not_allowed("GET, POST")
         match = _UPDATES_PATH.match(path)
         if match is not None:
             if method == "POST":
-                return _add_update(match.group(1), request, caller)
+                return _add_update(match.group(1), request, caller, remaining_ms)
             return _method_not_allowed("POST")
         return _respond(404, {"error": "not_found", "message": f"No route for {method} {path}."})
 
 
-def _list_incidents() -> FunctionUrlResponse:
+def _list_incidents(remaining_ms: Callable[[], int] | None) -> FunctionUrlResponse:
     """Answer `GET /incidents`.
+
+    Args:
+        remaining_ms: The invocation's remaining-time reader, if any.
 
     Returns:
         Every incident, newest first, with its updates and authors, after regenerating the
@@ -274,19 +293,22 @@ def _list_incidents() -> FunctionUrlResponse:
     """
     page = _runtime()
     incidents = page.list_incidents()
-    regenerated = _regenerate(page, changed_incident=None)
+    regenerated = _regenerate(page, changed_incident=None, remaining_ms=remaining_ms)
     return _respond(
         200,
         {"incidents": [incident.model_dump(mode="json") for incident in incidents], "page_regenerated": regenerated},
     )
 
 
-def _create_incident(request: _FunctionUrlEvent, caller: str) -> FunctionUrlResponse:
+def _create_incident(
+    request: _FunctionUrlEvent, caller: str, remaining_ms: Callable[[], int] | None
+) -> FunctionUrlResponse:
     """Answer `POST /incidents`.
 
     Args:
         request: The parsed event.
         caller: The operator's IAM ARN.
+        remaining_ms: The invocation's remaining-time reader, if any.
 
     Returns:
         201 with the incident, or the validation error.
@@ -306,16 +328,19 @@ def _create_incident(request: _FunctionUrlEvent, caller: str) -> FunctionUrlResp
             },
         )
     _log.info("Opened an incident.", extra={"event": "status_page.incident_opened", "incident_id": incident.id})
-    return _after_write(page, 201, incident)
+    return _after_write(page, 201, incident, remaining_ms)
 
 
-def _add_update(incident_id: str, request: _FunctionUrlEvent, caller: str) -> FunctionUrlResponse:
+def _add_update(
+    incident_id: str, request: _FunctionUrlEvent, caller: str, remaining_ms: Callable[[], int] | None
+) -> FunctionUrlResponse:
     """Answer `POST /incidents/{id}/updates`.
 
     Args:
         incident_id: The incident's ULID from the path.
         request: The parsed event.
         caller: The operator's IAM ARN.
+        remaining_ms: The invocation's remaining-time reader, if any.
 
     Returns:
         200 with the incident, 404 when it does not exist, 409 when it is resolved, or the
@@ -335,40 +360,47 @@ def _add_update(incident_id: str, request: _FunctionUrlEvent, caller: str) -> Fu
         "Updated an incident.",
         extra={"event": "status_page.incident_updated", "incident_id": incident.id, "status": incident.status},
     )
-    return _after_write(page, 200, incident)
+    return _after_write(page, 200, incident, remaining_ms)
 
 
-def _after_write(page: StatusPage, status: int, incident: Incident) -> FunctionUrlResponse:
+def _after_write(
+    page: StatusPage, status: int, incident: Incident, remaining_ms: Callable[[], int] | None
+) -> FunctionUrlResponse:
     """Regenerate the page after an incident changed, then answer.
 
     Args:
         page: The configured page.
         status: The success status code.
         incident: The incident as stored.
+        remaining_ms: The invocation's remaining-time reader, if any.
 
     Returns:
         The response, with whether the page was regenerated.
     """
-    regenerated = _regenerate(page, changed_incident=incident)
+    regenerated = _regenerate(page, changed_incident=incident, remaining_ms=remaining_ms)
     return _respond(status, {"incident": incident.model_dump(mode="json"), "page_regenerated": regenerated})
 
 
-def _regenerate(page: StatusPage, *, changed_incident: Incident | None) -> bool:
+def _regenerate(page: StatusPage, *, changed_incident: Incident | None, remaining_ms: Callable[[], int] | None) -> bool:
     """Regenerate the page after a route's own work, logging rather than raising a failure.
+
+    A superseded publish counts as a failure here, since the page this request wrote may be
+    the stale one; the next alarm, refresh or request republishes it.
 
     Args:
         page: The configured page.
         changed_incident: The incident the route created or updated, as it wrote it.
+        remaining_ms: The invocation's remaining-time reader, if any.
 
     Returns:
-        Whether this request's page was left published.
+        Whether the page was published.
     """
     try:
-        result = page.regenerate(changed_incident=changed_incident)
+        page.regenerate(changed_incident=changed_incident, remaining_ms=remaining_ms)
     except Exception:
         _log.exception("Regenerating the status page failed after a Function URL request.")
         return False
-    return result.published
+    return True
 
 
 def _parse[Body: BaseModel](request: _FunctionUrlEvent, model: type[Body]) -> Body | FunctionUrlResponse:

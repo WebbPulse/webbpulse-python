@@ -19,11 +19,12 @@ import boto3
 import pytest
 from pydantic import ValidationError
 
-from webbpulse.dynamodb import TransactionCanceled
+from webbpulse.dynamodb import Repository, TransactionCanceled
 from webbpulse.status_page import store as store_module
 from webbpulse.status_page.config import MAX_COMPONENTS
 from webbpulse.status_page.handler import FunctionUrlResponse, UnsupportedEvent, handler, reset_runtime
 from webbpulse.status_page.models import ComponentStatus, Incident
+from webbpulse.status_page.service import MAX_PUBLISH_ATTEMPTS, PUBLISH_SAFETY_MARGIN_MS, PublishSuperseded
 from webbpulse.status_page.store import PublishPointer, StatusPageStore
 from webbpulse.testing import create_table
 
@@ -786,6 +787,45 @@ def _claim_version(table: Any, version: int) -> None:
     table.put_item(Item={"pk": "PAGE", "sk": "META", "version": version, "invalidation_pending": False})
 
 
+@dataclass(frozen=True, slots=True)
+class FakeLambdaContext:
+    """The parts of a Lambda context the handler reads, with a fixed remaining time."""
+
+    remaining_ms: int
+    aws_request_id: str = "req-1"
+
+    def get_remaining_time_in_millis(self) -> int:
+        """The invocation's remaining time.
+
+        Returns:
+            `remaining_ms`.
+        """
+        return self.remaining_ms
+
+
+def _stale_pointer_for(monkeypatch: pytest.MonkeyPatch, *, calls: int) -> list[int]:
+    """Make the first `calls` pointer reads return version 0, as runs that keep losing the claim.
+
+    Args:
+        monkeypatch: Patches the store.
+        calls: How many reads come back stale before the real pointer is read.
+
+    Returns:
+        A list that grows by one per pointer read, for counting them.
+    """
+    real = StatusPageStore.read_pointer
+    reads: list[int] = []
+
+    def read_pointer(self: StatusPageStore) -> PublishPointer:
+        reads.append(1)
+        if len(reads) <= calls:
+            return PublishPointer(version=0, invalidation_pending=False)
+        return real(self)
+
+    monkeypatch.setattr(StatusPageStore, "read_pointer", read_pointer)
+    return reads
+
+
 def _stale_pointer_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the first pointer read return version 0, as a run that read before a competitor claimed.
 
@@ -808,7 +848,7 @@ def test_a_new_incident_is_published_even_when_the_index_has_not_caught_up(
     status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The rebuild after a write merges the written incident in, so a lagging index cannot hide it."""
-    monkeypatch.setattr(StatusPageStore, "list_incidents", lambda self: [])
+    monkeypatch.setattr(StatusPageStore, "list_incidents", lambda self, **kwargs: [])
 
     response = request(
         "POST",
@@ -828,7 +868,7 @@ def test_a_resolve_is_published_even_when_the_index_still_lists_the_open_inciden
     """The written incident replaces the stale copy the listing returns, by id."""
     incident = _open_incident("major_outage", ["api"])
     stale = [Incident.model_validate(json_body(request("GET", "/incidents"))["incidents"][0])]
-    monkeypatch.setattr(StatusPageStore, "list_incidents", lambda self: stale)
+    monkeypatch.setattr(StatusPageStore, "list_incidents", lambda self, **kwargs: stale)
 
     request("POST", f"/incidents/{incident['id']}/updates", {"message": "Fixed.", "status": "resolved"})
 
@@ -839,17 +879,15 @@ def test_a_resolve_is_published_even_when_the_index_still_lists_the_open_inciden
 def test_a_run_that_cannot_claim_the_publish_writes_nothing(
     status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A run whose pointer read is older than the last publish records no change and writes no object."""
+    """A run that never wins the pointer records no change, writes no object, and fails so it is retried."""
     _claim_version(status_page.table, 7)
-    monkeypatch.setattr(
-        StatusPageStore, "read_pointer", lambda self: PublishPointer(version=0, invalidation_pending=False)
-    )
+    _stale_pointer_for(monkeypatch, calls=MAX_PUBLISH_ATTEMPTS)
     status_page.set_alarm("api-errors", "ALARM")
 
-    result = refresh()
+    with pytest.raises(PublishSuperseded) as raised:
+        refresh()
 
-    assert result["published"] is False
-    assert result["changed_components"] == []
+    assert raised.value.attempts == MAX_PUBLISH_ATTEMPTS
     assert status_page.s3.list_objects_v2(Bucket=BUCKET).get("KeyCount") == 0
     assert status_page.transitions("api") == []
     assert status_page.invalidation_count() == 0
@@ -865,7 +903,6 @@ def test_a_run_that_loses_the_claim_starts_over_against_fresh_state(
 
     result = refresh()
 
-    assert result["published"] is True
     assert result["changed_components"] == ["api"]
     assert status_page.statuses()["api"] == "degraded"
     assert len(status_page.transitions("api")) == 1
@@ -910,7 +947,6 @@ def test_a_run_overtaken_after_writing_republishes_the_newer_state(
 
     result = refresh()
 
-    assert result["published"] is True
     assert status_page.statuses()["api"] == "degraded", "the stale operational page must not be left in the bucket"
     assert result["invalidated"] is True
 
@@ -998,3 +1034,128 @@ def test_a_page_with_more_components_than_one_publish_can_record_is_refused(
 
     with pytest.raises(ValidationError, match="components"):
         refresh()
+
+
+def test_a_transaction_conflict_on_the_pointer_is_a_lost_claim_not_a_crash(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DynamoDB usually cancels one of two overlapping claims as a conflict; that run starts over."""
+    real = StatusPageStore.transact_write
+    calls: list[int] = []
+
+    def transact_write(self: StatusPageStore, actions: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise TransactionCanceled([{"Code": "TransactionConflict"}, {"Code": "None"}])
+        real(self, actions, **kwargs)
+
+    monkeypatch.setattr(StatusPageStore, "transact_write", transact_write)
+    status_page.set_alarm("api-errors", "ALARM")
+
+    result = refresh()
+
+    assert len(calls) == 2, "the conflicted claim must be retried once"
+    assert result["changed_components"] == ["api"]
+    assert status_page.statuses()["api"] == "degraded"
+
+
+def test_a_superseded_run_keeps_starting_over_while_the_invocation_has_time(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a Lambda deadline, a run is bounded by its remaining time rather than a fixed count."""
+    _claim_version(status_page.table, 1)
+    reads = _stale_pointer_for(monkeypatch, calls=MAX_PUBLISH_ATTEMPTS + 1)
+    status_page.set_alarm("api-errors", "ALARM")
+
+    result = handler({"status_page": "refresh"}, FakeLambdaContext(remaining_ms=60_000))
+
+    assert "statusCode" not in result
+    assert result["changed_components"] == ["api"]
+    assert len(reads) > MAX_PUBLISH_ATTEMPTS + 1
+    assert status_page.statuses()["api"] == "degraded"
+
+
+def test_a_superseded_run_out_of_time_fails_instead_of_leaving_a_stale_page(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside the safety margin a superseded run raises after one pass, so Lambda retries it."""
+    _claim_version(status_page.table, 1)
+    reads = _stale_pointer_for(monkeypatch, calls=100)
+
+    with pytest.raises(PublishSuperseded):
+        handler({"status_page": "refresh"}, FakeLambdaContext(remaining_ms=PUBLISH_SAFETY_MARGIN_MS))
+
+    assert len(reads) == 1
+
+
+def test_a_superseded_request_reports_the_page_as_not_regenerated(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The incident is stored either way, but the answer must not claim the page is current."""
+    _claim_version(status_page.table, 1)
+    _stale_pointer_for(monkeypatch, calls=100)
+
+    response = request(
+        "POST", "/incidents", {"title": "t", "impact": "degraded", "component_keys": ["api"], "message": "m"}
+    )
+
+    assert response["statusCode"] == 201
+    assert json_body(response)["page_regenerated"] is False
+
+
+def test_an_open_incident_the_index_does_not_show_still_overrides_its_component(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that did not write the incident reads open incidents consistently, not from the index."""
+    _open_incident("major_outage", ["web"], title="Unindexed")
+    real = Repository.iter_query
+
+    def iter_query(self: Repository, key_condition: Any, **kwargs: Any) -> Iterator[dict[str, Any]]:
+        if kwargs.get("index_name") == "gsi1":
+            return iter(())
+        return real(self, key_condition, **kwargs)
+
+    monkeypatch.setattr(Repository, "iter_query", iter_query)
+
+    result = refresh()
+
+    assert result["changed_components"] == []
+    assert status_page.statuses() == {"api": "operational", "web": "major_outage"}
+    assert [item["title"] for item in status_page.status_json()["incidents"]] == ["Unindexed"]
+    assert len(status_page.transitions("web")) == 1, "the lagging index must not record a false recovery"
+
+
+def test_incidents_resolved_before_the_history_window_are_not_read(
+    status_page: StatusPageWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only incidents the page will publish are read in full, so old history costs nothing per run."""
+    old = "2020-01-01T00:00:00.000Z"
+    status_page.table.put_item(
+        Item={
+            "pk": "INCIDENT#01DXF6DT000000000000000000",
+            "sk": "META",
+            "gsi1pk": "INCIDENT",
+            "gsi1sk": old,
+            "id": "01DXF6DT000000000000000000",
+            "title": "Ancient",
+            "impact": "degraded",
+            "status": "resolved",
+            "component_keys": ["api"],
+            "started_at": old,
+            "resolved_at": old,
+            "created_by": CALLER,
+        }
+    )
+    real = StatusPageStore.get_incident
+    read: list[str] = []
+
+    def get_incident(self: StatusPageStore, incident_id: str) -> Incident | None:
+        read.append(incident_id)
+        return real(self, incident_id)
+
+    monkeypatch.setattr(StatusPageStore, "get_incident", get_incident)
+
+    refresh()
+
+    assert read == []
+    assert status_page.status_json()["incidents"] == []

@@ -49,8 +49,10 @@ DESCRIBE_ALARMS_BATCH: Final = 100
 """The most names one `DescribeAlarms` call accepts, and the most records it returns."""
 ALARM_TYPES: Final = ("MetricAlarm", "CompositeAlarm")
 SECONDS_PER_DAY: Final = 86_400
-MAX_PUBLISH_ATTEMPTS: Final = 3
-"""How often one regeneration starts over after a newer run superseded it before giving way."""
+MAX_PUBLISH_ATTEMPTS: Final = 5
+"""How often a regeneration with no Lambda deadline to go by starts over before it fails."""
+PUBLISH_SAFETY_MARGIN_MS: Final = 5_000
+"""The invocation time a regeneration keeps in hand: it starts no new pass with less left."""
 
 
 class AlarmReader(Protocol):
@@ -67,6 +69,24 @@ class Invalidator(Protocol):
     def create_invalidation(self, **kwargs: Any) -> Any:
         """Invalidate paths on a distribution."""
         ...
+
+
+class PublishSuperseded(RuntimeError):
+    """Newer runs kept superseding this publish until it ran out of time or attempts.
+
+    Raised rather than returned, since the page this run last wrote may be the stale one left
+    in the bucket: the alarm path fails so Lambda's asynchronous retry republishes, and the
+    Function URL path reports the page as not regenerated.
+    """
+
+    def __init__(self, attempts: int) -> None:
+        """Record how many passes the run made.
+
+        Args:
+            attempts: The passes made, every one superseded.
+        """
+        self.attempts = attempts
+        super().__init__(f"Newer runs superseded all {attempts} publish attempts.")
 
 
 class UnknownComponents(ValueError):
@@ -89,8 +109,6 @@ class RegenerateResult:
     overall: ComponentStatus
     changed_components: tuple[str, ...]
     invalidated: bool
-    published: bool
-    """Whether this run's page is the one left in the bucket; `False` when newer runs kept superseding it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +116,7 @@ class _Attempt:
     """One pass at publishing: what it computed, and whether a newer run superseded it."""
 
     result: RegenerateResult
+    published: bool
     wrote_objects: bool
 
 
@@ -194,48 +213,55 @@ class StatusPage:
                 statuses[component.key] = "operational"
         return statuses
 
-    def regenerate(self, *, changed_incident: Incident | None = None) -> RegenerateResult:
+    def regenerate(
+        self,
+        *,
+        changed_incident: Incident | None = None,
+        remaining_ms: Callable[[], int] | None = None,
+    ) -> RegenerateResult:
         """Publish the page from the current alarms and incidents.
 
-        Both objects are written on every published run. The distribution is invalidated only
-        when invalidation is enabled and a component's status changed, an incident changed,
-        or an earlier publish still owes an invalidation. A run superseded by a newer one
-        starts over, up to `MAX_PUBLISH_ATTEMPTS` times.
+        Both objects are written on every published pass. The distribution is invalidated
+        only when invalidation is enabled and a component's status changed, an incident
+        changed, or an earlier publish still owes an invalidation. A pass superseded by a
+        newer run starts over for as long as the invocation has more than
+        `PUBLISH_SAFETY_MARGIN_MS` left, or `MAX_PUBLISH_ATTEMPTS` times without a deadline.
 
         Args:
             changed_incident: The incident the caller just created or updated, as it wrote it.
-                It is merged into the listing by id, since the index the listing reads is
-                eventually consistent and may not show the write yet.
+                It is merged into the listing by id, so the page shows the write even when a
+                read of the table does not yet.
+            remaining_ms: Returns the invocation's remaining time in milliseconds, as the
+                Lambda context's `get_remaining_time_in_millis` does.
 
         Returns:
-            The overall status, the components whose change this run recorded, whether the
-            distribution was invalidated, and whether this run's page was left published.
+            The overall status, the components whose change this run recorded, and whether the
+            distribution was invalidated.
+
+        Raises:
+            PublishSuperseded: When every pass was superseded and no time or attempt is left.
         """
         recorded: list[str] = []
         invalidated = False
         force_invalidate = False
-        attempt: _Attempt | None = None
-        for _ in range(MAX_PUBLISH_ATTEMPTS):
+        attempts = 0
+        while True:
             attempt = self._attempt(changed_incident, force_invalidate=force_invalidate)
+            attempts += 1
             recorded.extend(key for key in attempt.result.changed_components if key not in recorded)
             invalidated = invalidated or attempt.result.invalidated
-            if attempt.result.published:
-                break
+            if attempt.published:
+                return RegenerateResult(
+                    overall=attempt.result.overall, changed_components=tuple(recorded), invalidated=invalidated
+                )
             force_invalidate = force_invalidate or attempt.wrote_objects
-            _log.info("A newer run superseded this publish.", extra={"event": "status_page.superseded"})
-        if attempt is None:
-            raise RuntimeError("MAX_PUBLISH_ATTEMPTS must be at least 1.")
-        if not attempt.result.published:
-            _log.warning(
-                "Newer runs kept superseding this publish; leaving the page to them.",
-                extra={"event": "status_page.gave_way", "attempts": MAX_PUBLISH_ATTEMPTS},
-            )
-        return RegenerateResult(
-            overall=attempt.result.overall,
-            changed_components=tuple(recorded),
-            invalidated=invalidated,
-            published=attempt.result.published,
-        )
+            if not _may_start_over(attempts, remaining_ms):
+                _log.warning(
+                    "Newer runs superseded every publish attempt; failing so the page is republished.",
+                    extra={"event": "status_page.superseded_out", "attempts": attempts},
+                )
+                raise PublishSuperseded(attempts)
+            _log.info("A newer run superseded this publish; starting over.", extra={"event": "status_page.superseded"})
 
     def _attempt(self, changed_incident: Incident | None, *, force_invalidate: bool) -> _Attempt:
         """Make one pass at publishing, claiming the next pointer version first.
@@ -252,7 +278,7 @@ class StatusPage:
         pointer = self.store.read_pointer()
         now = self._clock()
         states = self.alarm_states()
-        incidents = _merge(self.store.list_incidents(), changed_incident)
+        incidents = _merge(self.store.list_incidents(resolved_since=self._cutoff(now)), changed_incident)
         statuses = self.component_statuses(states, incidents)
         current = self.store.current_statuses(list(statuses))
         changes = [
@@ -279,7 +305,8 @@ class StatusPage:
         )
         if not claimed:
             return _Attempt(
-                RegenerateResult(overall=overall, changed_components=(), invalidated=False, published=False),
+                RegenerateResult(overall=overall, changed_components=(), invalidated=False),
+                published=False,
                 wrote_objects=False,
             )
 
@@ -317,7 +344,8 @@ class StatusPage:
             },
         )
         return _Attempt(
-            RegenerateResult(overall=overall, changed_components=changed, invalidated=invalidate, published=published),
+            RegenerateResult(overall=overall, changed_components=changed, invalidated=invalidate),
+            published=published,
             wrote_objects=True,
         )
 
@@ -336,12 +364,12 @@ class StatusPage:
         )
 
     def list_incidents(self) -> list[Incident]:
-        """Every incident, newest first.
+        """Every open incident and those resolved inside the history window, newest first.
 
         Returns:
             The incidents with their updates and authors.
         """
-        return self.store.list_incidents()
+        return self.store.list_incidents(resolved_since=self._cutoff(self._clock()))
 
     def create_incident(self, request: CreateIncidentRequest, *, author: str) -> Incident:
         """Open an incident against configured components.
@@ -389,6 +417,17 @@ class StatusPage:
             incident_id, status=request.status, message=request.message, author=author, at=self._clock()
         )
 
+    def _cutoff(self, now: datetime) -> str:
+        """The earliest resolution time the page still shows.
+
+        Args:
+            now: The time of this regeneration.
+
+        Returns:
+            The cutoff, as `iso` renders it.
+        """
+        return iso(now - timedelta(days=self.config.history_days))
+
     def _published(self, incidents: Sequence[Incident], now: datetime) -> list[Incident]:
         """The incidents the page shows: every open one, and those resolved inside the history window.
 
@@ -399,7 +438,7 @@ class StatusPage:
         Returns:
             The incidents to publish, newest first.
         """
-        cutoff = iso(now - timedelta(days=self.config.history_days))
+        cutoff = self._cutoff(now)
         return [
             incident
             for incident in incidents
@@ -421,6 +460,21 @@ class StatusPage:
             ContentType=content_type,
             CacheControl=self.config.cache_control,
         )
+
+
+def _may_start_over(attempts: int, remaining_ms: Callable[[], int] | None) -> bool:
+    """Whether a superseded regeneration has the time, or attempts, to make another pass.
+
+    Args:
+        attempts: The passes made so far.
+        remaining_ms: The invocation's remaining time, when there is a Lambda deadline.
+
+    Returns:
+        Whether to start over.
+    """
+    if remaining_ms is None:
+        return attempts < MAX_PUBLISH_ATTEMPTS
+    return remaining_ms() > PUBLISH_SAFETY_MARGIN_MS
 
 
 def _merge(incidents: Sequence[Incident], written: Incident | None) -> list[Incident]:

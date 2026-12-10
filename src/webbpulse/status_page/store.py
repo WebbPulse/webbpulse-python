@@ -1,10 +1,12 @@
 """The status page's DynamoDB table: incidents, their updates, component status and transitions.
 
-One table, keyed `pk`/`sk`, with the `gsi1` index listing incidents and transitions by time:
+One table, keyed `pk`/`sk`, with the sparse `gsi1` index listing resolved incidents and
+transitions by time:
 
-- an incident is `INCIDENT#<ulid>`/`META`, indexed by its start time under `INCIDENT_OPEN`
-  while it is open and under `INCIDENT` once it is resolved, so every open incident is read
-  in full and only the resolved history is capped;
+- an incident is `INCIDENT#<ulid>`/`META`. While it is open its id sits in the string set of
+  `PAGE`/`OPEN`, which is read consistently, so a run never misses an open incident however far
+  the index lags; once resolved it leaves that set and is indexed under `INCIDENT` by its
+  resolution time, so only resolved history inside the page's window is read;
 - each update is `INCIDENT#<ulid>`/`UPDATE#<iso>#<ulid>`, so one query reads an incident
   whole and two updates in one millisecond keep distinct keys;
 - a component's published status is `COMPONENT#<key>`/`CURRENT`, which never expires, so the
@@ -40,13 +42,15 @@ UPDATE_PREFIX: Final = "UPDATE#"
 TRANSITION_PREFIX: Final = "TRANSITION#"
 META_SK: Final = "META"
 CURRENT_SK: Final = "CURRENT"
+OPEN_SK: Final = "OPEN"
 PAGE_PK: Final = "PAGE"
 GSI1: Final = "gsi1"
-OPEN_INCIDENT_INDEX_PK: Final = "INCIDENT_OPEN"
 RESOLVED_INCIDENT_INDEX_PK: Final = "INCIDENT"
 TRANSITION_INDEX_PK: Final = "TRANSITION"
-MAX_RESOLVED_INCIDENTS: Final = 200
+MAX_RESOLVED_INCIDENTS: Final = 50
 """The most resolved incidents one listing reads, newest first; open incidents are never capped."""
+LOST_CLAIM_CODES: Final = frozenset({"ConditionalCheckFailed", "TransactionConflict"})
+"""Cancellation reasons that mean another run's write got to the pointer first."""
 
 
 class IncidentNotFound(LookupError):
@@ -132,8 +136,6 @@ class StatusPageStore(Repository):
         meta: Item = {
             "pk": pk,
             "sk": META_SK,
-            "gsi1pk": OPEN_INCIDENT_INDEX_PK,
-            "gsi1sk": started_at,
             "id": incident_id,
             "title": title,
             "impact": impact,
@@ -155,6 +157,12 @@ class StatusPageStore(Repository):
             [
                 self.put_action(meta, condition=Attr("pk").not_exists()),
                 self.put_action(update),
+                self.update_action(
+                    {"pk": PAGE_PK, "sk": OPEN_SK},
+                    update_expression="ADD #ids :id",
+                    expression_names={"#ids": "incident_ids"},
+                    expression_values={":id": {incident_id}},
+                ),
             ]
         )
         return _incident(meta, [update])
@@ -170,8 +178,8 @@ class StatusPageStore(Repository):
     ) -> Incident:
         """Record an update and move the incident to its status, in one transaction.
 
-        A `resolved` update also stamps `resolved_at` and moves the incident from the open
-        index partition to the resolved one.
+        A `resolved` update also stamps `resolved_at`, removes the incident from the open set
+        and indexes it under `INCIDENT` by its resolution time, in the same transaction.
 
         Args:
             incident_id: The incident's ULID.
@@ -197,6 +205,7 @@ class StatusPageStore(Repository):
         if status == "resolved":
             assignments["resolved_at"] = stamp
             assignments["gsi1pk"] = RESOLVED_INCIDENT_INDEX_PK
+            assignments["gsi1sk"] = stamp
         names = {f"#a{index}": name for index, name in enumerate(assignments)}
         values = {f":a{index}": value for index, value in enumerate(assignments.values())}
         expression = ", ".join(f"#a{index} = :a{index}" for index in range(len(assignments)))
@@ -219,6 +228,18 @@ class StatusPageStore(Repository):
                         condition=Attr("status").ne("resolved"),
                     ),
                     self.put_action(update),
+                    *(
+                        [
+                            self.update_action(
+                                {"pk": PAGE_PK, "sk": OPEN_SK},
+                                update_expression="DELETE #ids :id",
+                                expression_names={"#ids": "incident_ids"},
+                                expression_values={":id": {incident_id}},
+                            )
+                        ]
+                        if status == "resolved"
+                        else []
+                    ),
                 ]
             )
         except TransactionCanceled as exc:
@@ -246,28 +267,35 @@ class StatusPageStore(Repository):
         updates = [item for item in items if str(item["sk"]).startswith(UPDATE_PREFIX)]
         return _incident(meta, updates)
 
-    def list_incidents(self) -> list[Incident]:
-        """Every open incident and the newest resolved ones, newest first.
+    def list_incidents(self, *, resolved_since: str) -> list[Incident]:
+        """Every open incident and the newest incidents resolved since a cutoff, newest first.
 
-        Open incidents are read in full, since each one can override a component's status;
-        only the resolved history is capped at `MAX_RESOLVED_INCIDENTS`. The index supplies
-        the ids and each incident is then read consistently from the table, so the listing
-        holds whatever the index projects and shows an incident's current state even while
-        the index still files it under its old partition.
+        Open incidents come from the consistently read `PAGE`/`OPEN` set and are never capped,
+        since each one can override a component's status. Resolved incidents come from the
+        index, bounded by `resolved_since` and by `MAX_RESOLVED_INCIDENTS`, so only incidents
+        the page would publish are read in full.
+
+        Args:
+            resolved_since: The earliest resolution time, as `iso` renders it, worth reading.
 
         Returns:
             The incidents with their updates.
         """
-        incident_ids = dict.fromkeys(
-            [
-                *self._incident_ids(OPEN_INCIDENT_INDEX_PK, max_items=None),
-                *self._incident_ids(RESOLVED_INCIDENT_INDEX_PK, max_items=MAX_RESOLVED_INCIDENTS),
-            ]
-        )
+        incident_ids = dict.fromkeys([*self.open_incident_ids(), *self._resolved_incident_ids(resolved_since)])
         incidents = [
             incident for incident_id in incident_ids if (incident := self.get_incident(incident_id)) is not None
         ]
         return sorted(incidents, key=lambda incident: incident.started_at, reverse=True)
+
+    def open_incident_ids(self) -> list[str]:
+        """The ids of every open incident, read consistently from the `PAGE`/`OPEN` set.
+
+        Returns:
+            The ids, newest first, since a ULID sorts by creation time.
+        """
+        item = self.get({"pk": PAGE_PK, "sk": OPEN_SK}, consistent=True)
+        ids = item.get("incident_ids", set()) if item is not None else set()
+        return sorted((str(incident_id) for incident_id in ids), reverse=True)
 
     def read_pointer(self) -> PublishPointer:
         """The publish pointer, read consistently.
@@ -327,7 +355,8 @@ class StatusPageStore(Repository):
             expires_at: When the transitions may expire.
 
         Returns:
-            Whether the publish was claimed; `False` means a newer run already published.
+            Whether the publish was claimed; `False` means another run's write to the pointer
+            won, by a failed condition or a conflicting transaction.
 
         Raises:
             TransactionCanceled: When DynamoDB cancelled the write for a reason other than a
@@ -375,7 +404,7 @@ class StatusPageStore(Repository):
         try:
             self.transact_write(actions)
         except TransactionCanceled as exc:
-            if exc.conditional_check_failed:
+            if any(reason.get("Code") in LOST_CLAIM_CODES for reason in exc.reasons):
                 return False
             raise
         return True
@@ -400,17 +429,21 @@ class StatusPageStore(Repository):
         except ConditionFailed:
             return
 
-    def _incident_ids(self, index_pk: str, *, max_items: int | None) -> list[str]:
-        """The ids one incident index partition files, newest first.
+    def _resolved_incident_ids(self, resolved_since: str) -> list[str]:
+        """The ids of incidents resolved since a cutoff, newest resolution first.
 
         Args:
-            index_pk: `OPEN_INCIDENT_INDEX_PK` or `RESOLVED_INCIDENT_INDEX_PK`.
-            max_items: The most ids to read, or `None` for all of them.
+            resolved_since: The earliest resolution time to read.
 
         Returns:
-            The incident ids.
+            At most `MAX_RESOLVED_INCIDENTS` ids.
         """
-        items = self.iter_query(Key("gsi1pk").eq(index_pk), index_name=GSI1, ascending=False, max_items=max_items)
+        items = self.iter_query(
+            Key("gsi1pk").eq(RESOLVED_INCIDENT_INDEX_PK) & Key("gsi1sk").gte(resolved_since),
+            index_name=GSI1,
+            ascending=False,
+            max_items=MAX_RESOLVED_INCIDENTS,
+        )
         return [str(item["pk"]).removeprefix(INCIDENT_PREFIX) for item in items]
 
 
