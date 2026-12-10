@@ -129,8 +129,8 @@ def test_a_read_only_repository_refuses_the_new_writes(dynamodb_resource: Any) -
         repo.update_attributes_action({"pk": "t1", "sk": "a"}, set_values={"name": "x"})
 
 
-def test_count_covers_every_page_of_a_partition(threads: Repository) -> None:
-    """The count spans more rows than one response returns, and only the asked partition."""
+def test_count_covers_only_the_asked_partition(threads: Repository) -> None:
+    """The count includes every row of the asked partition and nothing from another."""
     seed(threads, 30, pk="t1")
     seed(threads, 4, pk="t2")
     assert threads.count(Key("pk").eq("t1")) == 30
@@ -164,7 +164,7 @@ def test_count_follows_last_evaluated_key(threads: Repository, monkeypatch: pyte
     assert all(call["Select"] == "COUNT" and call["IndexName"] == "by-x" for call in calls)
 
 
-def test_a_query_with_no_limit_sends_no_limit(threads: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_query_with_no_limit_sends_no_limit(threads: Repository) -> None:
     """`limit=None` omits `Limit`, while the default still sends the default page size."""
     seed(threads, 120)
     page = threads.query(Key("pk").eq("t1"), limit=None)
@@ -186,3 +186,82 @@ def test_iterators_accept_an_unlimited_page_size(threads: Repository) -> None:
     seed(threads, 120)
     assert len(list(threads.iter_query(Key("pk").eq("t1"), page_size=None))) == 120
     assert len(list(threads.iter_scan(page_size=None))) == 120
+
+
+def test_count_stops_at_up_to(threads: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`up_to` caps the result and each page asks for no more than the items still needed."""
+    seed(threads, 30)
+    limits: list[int] = []
+    real_query = threads.table.query
+
+    def recording_query(**kwargs: Any) -> dict[str, Any]:
+        """Record each page's Limit and pass the call through."""
+        limits.append(kwargs["Limit"])
+        return dict(real_query(**kwargs))
+
+    monkeypatch.setattr(threads.table, "query", recording_query)
+    assert threads.count(Key("pk").eq("t1"), up_to=10) == 10
+    assert limits == [10]
+    assert threads.count(Key("pk").eq("t1"), up_to=50) == 30
+
+
+def test_count_up_to_keeps_paging_past_filtered_pages(threads: Repository) -> None:
+    """A filter can leave a bounded page short, so the walk continues until `up_to` or the end."""
+    seed(threads, 10)
+    for index in range(0, 10, 2):
+        threads.remove_attributes({"pk": "t1", "sk": f"{index:04d}"}, ["unread"])
+    assert threads.count(Key("pk").eq("t1"), filter_expression=Attr("unread").exists(), up_to=3) == 3
+    assert threads.count(Key("pk").eq("t1"), filter_expression=Attr("unread").exists(), up_to=9) == 5
+
+
+def test_count_refuses_a_non_positive_up_to(threads: Repository) -> None:
+    """An `up_to` below one has no useful meaning and is refused."""
+    with pytest.raises(ValueError):
+        threads.count(Key("pk").eq("t1"), up_to=0)
+
+
+def test_count_sends_consistent_read_only_on_the_table(threads: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`consistent` becomes ConsistentRead on the table and is left out on an index."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_query(**kwargs: Any) -> dict[str, Any]:
+        """Record the request and answer an empty last page."""
+        calls.append(dict(kwargs))
+        return {"Count": 0}
+
+    monkeypatch.setattr(threads.table, "query", fake_query)
+    threads.count(Key("pk").eq("t1"), consistent=True)
+    threads.count(Key("pk").eq("t1"), index_name="by-x", consistent=True)
+    assert calls[0]["ConsistentRead"] is True
+    assert "ConsistentRead" not in calls[1]
+
+
+def test_an_empty_conditional_update_is_refused(threads: Repository) -> None:
+    """A condition with nothing to change would skip its check silently, so it is an error."""
+    with pytest.raises(ValueError):
+        threads.update_attributes({"pk": "t1", "sk": "a"}, condition=Attr("pk").exists())
+
+
+def test_max_items_bounds_unlimited_pages(threads: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With `page_size=None`, each page's Limit is what `max_items` still allows."""
+    seed(threads, 30)
+    limits: list[Any] = []
+    real_query = threads.table.query
+    real_scan = threads.table.scan
+
+    def recording_query(**kwargs: Any) -> dict[str, Any]:
+        """Record the query's Limit and pass the call through."""
+        limits.append(kwargs.get("Limit"))
+        return dict(real_query(**kwargs))
+
+    def recording_scan(**kwargs: Any) -> dict[str, Any]:
+        """Record the scan's Limit and pass the call through."""
+        limits.append(kwargs.get("Limit"))
+        return dict(real_scan(**kwargs))
+
+    monkeypatch.setattr(threads.table, "query", recording_query)
+    monkeypatch.setattr(threads.table, "scan", recording_scan)
+    assert len(list(threads.iter_query(Key("pk").eq("t1"), page_size=None, max_items=7))) == 7
+    assert len(list(threads.iter_scan(page_size=None, max_items=4))) == 4
+    assert len(list(threads.iter_scan(page_size=None))) == 30
+    assert limits == [7, 4, None]

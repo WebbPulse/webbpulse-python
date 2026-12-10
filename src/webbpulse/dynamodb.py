@@ -638,6 +638,9 @@ type BillingMode = Literal["PAY_PER_REQUEST", "PROVISIONED"]
 
 DEFAULT_BILLING_MODE: Final[BillingMode] = "PAY_PER_REQUEST"
 
+type ReturnValues = Literal["NONE", "ALL_OLD", "UPDATED_OLD", "ALL_NEW", "UPDATED_NEW"]
+"""Which attributes an `UpdateItem` returns: none, or the old or new image, whole or changed."""
+
 _TTL_ACTIVE_STATUSES: Final = frozenset({"ENABLED", "ENABLING"})
 
 _AWS_HOST_SUFFIXES: Final = (
@@ -1135,6 +1138,23 @@ class TableResolver:
         return True
 
 
+def _page_limit(page_size: int | None, max_items: int | None, yielded: int) -> int | None:
+    """The `Limit` for the next page of an `iter_query` or `iter_scan` walk.
+
+    Args:
+        page_size: The caller's page size, or `None` for DynamoDB's 1 MB page.
+        max_items: The most items the walk will yield, or `None` for no bound.
+        yielded: How many items the walk has yielded so far.
+
+    Returns:
+        `page_size` when one was given; otherwise the items still wanted when `max_items`
+        bounds the walk, so an unlimited page cannot read past it; otherwise `None`.
+    """
+    if page_size is not None or max_items is None:
+        return page_size
+    return max_items - yielded
+
+
 def _set_remove_expression(
     set_values: Mapping[str, Any] | None,
     remove_names: Sequence[str] | None,
@@ -1292,12 +1312,15 @@ class Repository:
         """Yield every matching item, following `LastEvaluatedKey` across pages.
 
         The default read path: it handles empty filtered pages, and `max_items` bounds the
-        work so an unfiltered call cannot walk an entire partition.
+        work so an unfiltered call cannot walk an entire partition. With `page_size=None` each
+        page asks for no more than the items still wanted, so `max_items` bounds the read too.
         """
         yielded = 0
         start_key: Item | None = kwargs.pop("start_key", None)
         while True:
-            page = self.query(key_condition, limit=page_size, start_key=start_key, **kwargs)
+            page = self.query(
+                key_condition, limit=_page_limit(page_size, max_items, yielded), start_key=start_key, **kwargs
+            )
             for item in page.items:
                 yield item
                 yielded += 1
@@ -1313,30 +1336,48 @@ class Repository:
         *,
         index_name: str | None = None,
         filter_expression: Any | None = None,
+        up_to: int | None = None,
+        consistent: bool = False,
     ) -> int:
         """How many items match `key_condition`, counted by DynamoDB without returning them.
 
         A `Select=COUNT` query followed across every page, so a partition larger than one
         1 MB response is counted whole. With a `filter_expression` the count is of the items
-        left after the filter, though every item read is still charged.
+        left after the filter, though every item read is still charged. `up_to` bounds the
+        work for callers that only need to know whether a threshold is reached: each page
+        reads at most the items still needed, and the walk stops once the total gets there.
 
         Args:
             key_condition: The key condition, as for `query`.
             index_name: A secondary index to count on instead of the table.
             filter_expression: An optional filter applied before counting.
+            up_to: Stop counting at this many, or `None` to count every match.
+            consistent: Use a strongly consistent read. Ignored on an index, which DynamoDB
+                only reads eventually consistently.
 
         Returns:
-            The number of matching items.
+            The number of matching items, no more than `up_to` when it is given.
+
+        Raises:
+            ValueError: When `up_to` is less than one.
         """
+        if up_to is not None and up_to < 1:
+            raise ValueError("up_to must be at least 1.")
         kwargs: dict[str, Any] = {"KeyConditionExpression": key_condition, "Select": "COUNT"}
         if index_name is not None:
             kwargs["IndexName"] = index_name
+        else:
+            kwargs["ConsistentRead"] = consistent
         if filter_expression is not None:
             kwargs["FilterExpression"] = filter_expression
         total = 0
         while True:
+            if up_to is not None:
+                kwargs["Limit"] = up_to - total
             response = self.table.query(**kwargs)
             total += int(response.get("Count", 0))
+            if up_to is not None and total >= up_to:
+                return up_to
             last_key = response.get("LastEvaluatedKey")
             if not last_key:
                 return total
@@ -1525,7 +1566,7 @@ class Repository:
         set_values: Mapping[str, Any] | None = None,
         remove_names: Sequence[str] | None = None,
         condition: Any | None = None,
-        return_values: str = "ALL_NEW",
+        return_values: ReturnValues = "ALL_NEW",
     ) -> Item | None:
         """`SET` some attributes and `REMOVE` others on one item in a single atomic update.
 
@@ -1540,7 +1581,9 @@ class Repository:
             key: The item's full primary key.
             set_values: The attribute names and values to set.
             remove_names: The attribute names to remove. A name repeated is sent once.
-            condition: An optional condition guarding the write.
+            condition: An optional condition guarding the write. Pass an `Attr` condition:
+                a string condition cannot add placeholders of its own, since the update's
+                names and values are the only ones sent.
             return_values: DynamoDB's `ReturnValues`, defaulting to `ALL_NEW`.
 
         Returns:
@@ -1548,11 +1591,14 @@ class Repository:
             change, since DynamoDB rejects an empty `UpdateExpression`.
 
         Raises:
-            ValueError: When one name is both set and removed.
+            ValueError: When one name is both set and removed, or when a `condition` is
+                given with nothing to change, which would otherwise skip the check silently.
             ConditionFailed: When a `condition` was given and did not hold.
         """
         expression = _set_remove_expression(set_values, remove_names)
         if expression is None:
+            if condition is not None:
+                raise ValueError("A conditional update_attributes needs something to set or remove.")
             return None
         update_expression, names, values = expression
         return self.update(
@@ -1695,12 +1741,13 @@ class Repository:
         The scan counterpart of `iter_query`, and the reason neither product should keep its
         own paging loop: an empty page with a cursor still set is normal after a filter and
         is the bug a hand-rolled loop reliably has. `max_items` bounds the work, since an
-        unbounded scan of a large table is rarely what was wanted.
+        unbounded scan of a large table is rarely what was wanted, and with `page_size=None`
+        each page asks for no more than the items still wanted.
         """
         yielded = 0
         start_key: Item | None = kwargs.pop("start_key", None)
         while True:
-            page = self.scan(limit=page_size, start_key=start_key, **kwargs)
+            page = self.scan(limit=_page_limit(page_size, max_items, yielded), start_key=start_key, **kwargs)
             for item in page.items:
                 yield item
                 yielded += 1
@@ -1854,7 +1901,8 @@ class Repository:
             key: The item's full primary key.
             set_values: The attribute names and values to set.
             remove_names: The attribute names to remove.
-            condition: An optional condition the transaction requires of the item.
+            condition: An optional condition the transaction requires of the item. Pass an
+                `Attr` condition: a string condition cannot add placeholders of its own.
 
         Returns:
             The Update action.
