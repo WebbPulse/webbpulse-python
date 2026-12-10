@@ -274,6 +274,23 @@ def test_delete_many_raises_rather_than_looping_when_keys_stay_unprocessed(
     assert len(stub.calls) == 2
 
 
+def test_a_failed_chunk_reports_every_later_chunk_as_unprocessed(
+    widgets: Widgets, monkeypatch: pytest.MonkeyPatch, no_sleep: list[float]
+) -> None:
+    """Chunks after the one that gave up were never sent, so the error names them too."""
+    stub = WriteStub(widgets.table_name)
+    stub_client(monkeypatch, widgets, stub)
+    items = [{"pk": f"w-{index:04d}"} for index in range(BATCH_WRITE_LIMIT * 2 + 10)]
+
+    with pytest.raises(UnprocessedItems) as caught:
+        widgets.put_many(items, max_attempts=2)
+
+    assert caught.value.count == len(items)
+    assert caught.value.unprocessed == tuple(items)
+    sent = {request["PutRequest"]["Item"]["pk"] for call in stub.calls for request in call}
+    assert sent == {item["pk"] for item in items[:BATCH_WRITE_LIMIT]}
+
+
 def test_put_many_retries_unprocessed_items_until_they_drain(
     widgets: Widgets, monkeypatch: pytest.MonkeyPatch, no_sleep: list[float]
 ) -> None:

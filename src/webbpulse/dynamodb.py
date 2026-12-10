@@ -536,7 +536,15 @@ def _chunks(values: Sequence[Any], size: int) -> Iterator[list[Any]]:
 
 
 def _write_target(request: WriteRequest) -> dict[str, Any]:
-    """The item of a `PutRequest` or the key of a `DeleteRequest` in a batch write."""
+    """The item of a `PutRequest` or the key of a `DeleteRequest` in a batch write.
+
+    Args:
+        request: One `BatchWriteItem` write request.
+
+    Returns:
+        The item a put would write or the key a delete would remove, or an empty dict for a
+        request that carries neither.
+    """
     put = request.get("PutRequest")
     if put is not None:
         return dict(put["Item"])
@@ -1709,7 +1717,8 @@ class Repository:
         Raises:
             ValueError: When `max_attempts` is below one.
             UnprocessedItems: When items were still unprocessed after the last attempt; its
-                `unprocessed` holds those items.
+                `unprocessed` holds every item not yet written, including later chunks that
+                were never sent.
         """
         self._batch_write([{"PutRequest": {"Item": encode_numbers(item)}} for item in items], max_attempts)
 
@@ -1730,7 +1739,8 @@ class Repository:
         Raises:
             ValueError: When `max_attempts` is below one.
             UnprocessedItems: When keys were still unprocessed after the last attempt; its
-                `unprocessed` holds those keys.
+                `unprocessed` holds every key not yet deleted, including later chunks that
+                were never sent.
         """
         self._batch_write([{"DeleteRequest": {"Key": dict(key)}} for key in keys], max_attempts)
         return len(keys)
@@ -1749,7 +1759,9 @@ class Repository:
 
         Raises:
             ValueError: When `max_attempts` is below one.
-            UnprocessedItems: When requests were still unprocessed after the last attempt.
+            UnprocessedItems: When requests were still unprocessed after the last attempt. Its
+                `unprocessed` covers the failed chunk's leftovers and every later chunk, which
+                was never sent, so retrying exactly those finishes the write.
         """
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
@@ -1759,16 +1771,17 @@ class Repository:
         import time
 
         client = _resource(self._region_name, self._endpoint_url).meta.client
-        for chunk in _chunks(requests, BATCH_WRITE_LIMIT):
-            pending: Sequence[WriteRequest] = chunk
+        for start in range(0, len(requests), BATCH_WRITE_LIMIT):
+            pending: Sequence[WriteRequest] = list(requests[start : start + BATCH_WRITE_LIMIT])
             for attempt in range(max_attempts):
                 response = client.batch_write_item(RequestItems={self.table_name: pending})
                 pending = list(response.get("UnprocessedItems", {}).get(self.table_name, []))
                 if not pending:
                     break
                 if attempt == max_attempts - 1:
+                    leftover = [*pending, *requests[start + BATCH_WRITE_LIMIT :]]
                     raise UnprocessedItems(
-                        self.table_name, len(pending), max_attempts, [_write_target(entry) for entry in pending]
+                        self.table_name, len(leftover), max_attempts, [_write_target(entry) for entry in leftover]
                     )
                 time.sleep(UNPROCESSED_RETRY_BASE_DELAY * (2**attempt))
 
@@ -1880,7 +1893,9 @@ class Repository:
 
         Raises:
             ValueError: When `max_attempts` is below one.
-            UnprocessedItems: When keys were still unprocessed after the last attempt.
+            UnprocessedItems: When keys were still unprocessed after the last attempt. Its
+                `unprocessed` covers only the chunk that failed, since a read leaves nothing
+                half-written and the caller retries the whole call.
         """
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
