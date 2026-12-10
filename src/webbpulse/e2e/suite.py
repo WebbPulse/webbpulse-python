@@ -466,7 +466,7 @@ class TestCoverage:
             operation: The OpenAPI operation under test.
             slashed_routes: The product's declared slashed operations and their reasons.
         """
-        if operation.path == "/" or not operation.path.endswith("/"):
+        if not _has_trailing_slash(operation.path):
             return
         reason = slashed_routes.get((operation.method.upper(), operation.path), "").strip()
         if reason:
@@ -1111,12 +1111,24 @@ def _identity_probe_from_operations(routes: Sequence[Route], operations: Sequenc
     answered 404 before the auth dependency runs. Candidates are ordered safest first by
     `_operation_probe_rank`; a bare mutation is never one because an accepted admin token
     would run it for real, and the logout path is never one because the probe would end the
-    run's own session.
+    run's own session. A slashed operation is never one either: its request can only land on
+    a `{proxy+}` catch-all with no authorizer claims, so the identity cases would fail for a
+    reason that has nothing to do with the token.
+
+    Args:
+        routes: The live routes the candidate must resolve to.
+        operations: The operations the deployed document declares.
+
+    Returns:
+        The safest declared operation as a probe target, or None when none qualifies.
     """
     candidates = [
         operation
         for operation in operations
-        if operation.requires_auth and not operation.is_bare_mutation and operation.path not in UNSAFE_PROBE_PATHS
+        if operation.requires_auth
+        and not operation.is_bare_mutation
+        and operation.path not in UNSAFE_PROBE_PATHS
+        and not _has_trailing_slash(operation.path)
     ]
     for operation in sorted(candidates, key=_operation_probe_rank):
         route = matching_route(operation, routes)
@@ -1124,6 +1136,18 @@ def _identity_probe_from_operations(routes: Sequence[Route], operations: Sequenc
             continue
         return ProbeTarget(method=operation.method, path=concrete_path(operation.path), route_key=route.route_key)
     return None
+
+
+def _has_trailing_slash(path: str) -> bool:
+    """Whether a path other than the root ends in a slash.
+
+    Args:
+        path: An operation path as the OpenAPI document spells it.
+
+    Returns:
+        True when the path is not `/` and ends in `/`.
+    """
+    return path != "/" and path.endswith("/")
 
 
 def _first_identity_probe(

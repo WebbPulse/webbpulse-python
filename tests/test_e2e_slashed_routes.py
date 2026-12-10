@@ -98,9 +98,15 @@ class TestSlashExemption:
 
     def test_a_declared_slashed_route_passes(self, pytester: pytest.Pytester) -> None:
         """A slashed operation declared with a reason is skipped with that reason."""
-        result = _run(pytester, {("post", ENVELOPE): "Sentry SDKs post to the slashed path"})
+        result = _run(pytester, {("POST", ENVELOPE): "Sentry SDKs post to the slashed path"})
         result.assert_outcomes(passed=2, skipped=1)
         result.stdout.fnmatch_lines(["*Sentry SDKs post to the slashed path*"])
+
+    def test_a_lowercase_method_is_normalised(self, pytester: pytest.Pytester) -> None:
+        """A declaration spelling the method in lowercase still excuses the operation."""
+        result = _run(pytester, {("post", ENVELOPE): "Sentry SDKs post to the slashed path"})
+        result.assert_outcomes(passed=2, skipped=1)
+        result.stdout.fnmatch_lines([f"SKIPPED *POST {ENVELOPE} is declared*"])
 
     def test_an_undeclared_slashed_route_fails(self, pytester: pytest.Pytester) -> None:
         """With no declaration the slashed operation still fails the slash check."""
