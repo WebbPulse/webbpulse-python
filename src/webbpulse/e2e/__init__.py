@@ -4,9 +4,13 @@ Enable it from a product's `e2e/conftest.py`:
 
     pytest_plugins = ["webbpulse.e2e"]
 
-and re-export the generic suite from `e2e/test_shared.py`:
+and collect the generic suite from `e2e/test_shared.py` by importing its groups and the
+parametrisation hook:
 
-    from webbpulse.e2e.suite import *  # noqa: F401,F403
+    from webbpulse.e2e.suite import TestCoverage, TestReachability, pytest_generate_tests
+
+The suite's session fixtures come from `webbpulse.e2e.suite_fixtures`, which this plugin
+registers through `pytest_plugins`.
 
 The product conftest supplies the two things the plugin cannot know: `openapi_document`,
 from its own app factory so the document describes exactly the deployed commit, and
@@ -103,7 +107,7 @@ __all__ = [
     "suite_requests",
 ]
 
-pytest_plugins = ["webbpulse.e2e.gate", "webbpulse.e2e.browser"]
+pytest_plugins = ["webbpulse.e2e.gate", "webbpulse.e2e.browser", "webbpulse.e2e.suite_fixtures"]
 
 _REQUIRED = (
     "E2E_ENVIRONMENT",
