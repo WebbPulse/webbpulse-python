@@ -17,10 +17,13 @@ from webbpulse.dynamodb import (
     BATCH_GET_LIMIT,
     BATCH_WRITE_LIMIT,
     TRANSACT_WRITE_LIMIT,
+    TRANSACTION_RETRY_ATTEMPTS,
+    TRANSACTION_RETRY_BASE_DELAY,
     UNPROCESSED_RETRY_ATTEMPTS,
     Repository,
     TransactionCanceled,
     UnprocessedItems,
+    retry_transaction,
     transact_write,
 )
 from webbpulse.testing import create_table
@@ -550,3 +553,70 @@ def test_transaction_conflict_is_read_from_every_reason(reasons: list[dict[str, 
 def test_retryable_means_only_contention_or_throttling(reasons: list[dict[str, str]] | None, expected: bool) -> None:
     """A retry can only help when every fault is transient and no condition was refused."""
     assert TransactionCanceled(reasons).retryable is expected
+
+
+class FlakyTransaction:
+    """A transaction that is cancelled with `codes` for its first `failures` sends, then succeeds."""
+
+    def __init__(self, failures: int, codes: list[str]) -> None:
+        """Record how many sends fail and the reasons each failure carries."""
+        self.failures = failures
+        self.codes = codes
+        self.calls = 0
+
+    def __call__(self) -> str:
+        """Send once: cancelled while failures remain, then `"committed"`."""
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise TransactionCanceled([{"Code": code} for code in self.codes])
+        return "committed"
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record every backoff pause instead of taking it."""
+    taken: list[float] = []
+    monkeypatch.setattr("time.sleep", taken.append)
+    return taken
+
+
+def test_retry_transaction_retries_contention_until_it_commits(sleeps: list[float]) -> None:
+    """A conflicted transaction wrote nothing, so it is sent again after a doubling pause."""
+    operation = FlakyTransaction(2, ["None", "TransactionConflict"])
+
+    assert retry_transaction(operation) == "committed"
+    assert operation.calls == 3
+    assert sleeps == [TRANSACTION_RETRY_BASE_DELAY, TRANSACTION_RETRY_BASE_DELAY * 2]
+
+
+def test_retry_transaction_gives_up_after_its_attempts(sleeps: list[float]) -> None:
+    """Contention that outlasts the cap is raised, so the retries are bounded."""
+    operation = FlakyTransaction(100, ["TransactionConflict"])
+
+    with pytest.raises(TransactionCanceled) as caught:
+        retry_transaction(operation)
+
+    assert caught.value.retryable
+    assert operation.calls == TRANSACTION_RETRY_ATTEMPTS
+    assert len(sleeps) == TRANSACTION_RETRY_ATTEMPTS - 1
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [["ConditionalCheckFailed"], ["ConditionalCheckFailed", "TransactionConflict"], ["ValidationError"]],
+)
+def test_retry_transaction_raises_anything_not_retryable_at_once(codes: list[str], sleeps: list[float]) -> None:
+    """A failed condition or a real fault would fail the same way again, so it is not retried."""
+    operation = FlakyTransaction(1, codes)
+
+    with pytest.raises(TransactionCanceled):
+        retry_transaction(operation)
+
+    assert operation.calls == 1
+    assert sleeps == []
+
+
+def test_retry_transaction_refuses_fewer_than_one_attempt() -> None:
+    """Zero attempts would never send the transaction at all."""
+    with pytest.raises(ValueError, match="at least 1"):
+        retry_transaction(FlakyTransaction(0, []), max_attempts=0)

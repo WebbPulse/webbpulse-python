@@ -8,6 +8,7 @@ changing a single byte any caller already reads.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
 from typing import Any, ClassVar
@@ -93,8 +94,13 @@ def _router() -> APIRouter:
 
     @router.get("/canceled-other")
     async def canceled_other() -> None:
-        """Raise a transaction cancelled for a reason that is not a conflict."""
-        raise TransactionCanceled([{"Code": "TransactionConflict"}])
+        """Raise a transaction cancelled for a reason that is a real fault."""
+        raise TransactionCanceled([{"Code": "None"}, {"Code": "ValidationError"}])
+
+    @router.get("/canceled-contention")
+    async def canceled_contention() -> None:
+        """Raise a transaction cancelled only because another transaction held an item."""
+        raise TransactionCanceled([{"Code": "None"}, {"Code": "TransactionConflict"}])
 
     @router.post("/validate")
     async def validate(payload: _Payload) -> dict[str, str]:
@@ -328,13 +334,32 @@ class TestDynamoDbErrorHandlers:
         response = detailed.get("/canceled-other")
         assert response.status_code == 500
         assert_exact(response.json(), self.INTERNAL)
+        assert "ValidationError" not in response.text
+
+    def test_transaction_cancelled_by_contention_is_a_retryable_503(self, detailed: TestClient) -> None:
+        """A `TransactionConflict` is contention, so it renders like shed load, never a 500."""
+        response = detailed.get("/canceled-contention")
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "1"
+        assert_exact(response.json(), self.UNPROCESSED)
         assert "TransactionConflict" not in response.text
+
+    def test_transaction_cancelled_by_contention_logs_a_warning_not_an_error(
+        self, detailed: TestClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Contention is expected under load and must not page anyone."""
+        with caplog.at_level(logging.WARNING, logger="webbpulse.http"):
+            detailed.get("/canceled-contention")
+        levels = [record.levelno for record in caplog.records if record.name == "webbpulse.http"]
+        assert logging.WARNING in levels
+        assert logging.ERROR not in levels
 
     def test_the_handlers_render_the_default_shape_too(self, default: TestClient) -> None:
         """The same three conditions under the default envelope, with no `error_code`."""
         assert default.get("/missing").json().keys() == BASE_KEYS
         assert default.get("/duplicate").status_code == 409
         assert default.get("/canceled-other").status_code == 500
+        assert default.get("/canceled-contention").status_code == 503
 
     def test_the_messages_are_overridable(self) -> None:
         """A consumer can keep its own wording without writing a handler."""
@@ -396,8 +421,8 @@ class TestDynamoDbErrorHandlers:
 
         @app.get("/canceled-other")
         async def canceled_other() -> None:
-            """Raise a transaction cancelled for a reason that is not a conflict."""
-            raise TransactionCanceled([{"Code": "TransactionConflict"}])
+            """Raise a transaction cancelled for a reason that is a real fault."""
+            raise TransactionCanceled([{"Code": "ValidationError"}])
 
         client = TestClient(app, raise_server_exceptions=False)
         response = client.get("/canceled-other")

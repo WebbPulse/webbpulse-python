@@ -27,8 +27,10 @@ from webbpulse.identity import (
     DEVICE_VERIFY_PATH,
     LOGOUT_ALL_PATH,
     BaseIdentityHooks,
+    DeviceCodeRecord,
     DeviceGrantService,
     DeviceGrantStores,
+    DynamoDeviceCodeStore,
     IdentitySettings,
     IdentityStores,
     InMemoryCredentialStore,
@@ -1012,6 +1014,59 @@ def test_the_dynamo_stores_run_the_whole_flow(fake_kms: Any) -> None:
         assert [grant["grant_id"] for grant in service.list_grants(USER)] == [_grant_id(other)]
         assert service.revoke_all(USER) == 1
         assert service.list_grants(USER) == []
+
+
+def _device_code(suffix: str) -> DeviceCodeRecord:
+    """A pending request whose hashes end in `suffix`, so two never collide."""
+    return DeviceCodeRecord(
+        device_code_hash=f"device-{suffix}",
+        user_code_hash=f"user-{suffix}",
+        client_id=CLIENT,
+        scopes=("openid",),
+        created_at="2026-12-09T00:00:00Z",
+        expires_at=int(time.time()) + 600,
+        interval=5,
+    )
+
+
+@pytest.mark.parametrize(("conflicts", "written"), [(1, True), (100, False)])
+def test_the_dynamo_code_store_retries_a_conflicted_put_a_bounded_number_of_times(
+    aws_credentials: None, monkeypatch: pytest.MonkeyPatch, conflicts: int, written: bool
+) -> None:
+    """Contention on the reservation is retried; contention that outlasts the retries is raised."""
+    import boto3
+    from moto import mock_aws
+
+    from webbpulse.dynamodb import TRANSACTION_RETRY_ATTEMPTS, Repository, TransactionCanceled
+
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    with mock_aws():
+        client = boto3.client("dynamodb", region_name="us-west-2")
+        for spec in DEVICE_GRANT_TABLES:
+            client.create_table(**spec.create_table_request("wp-test"))
+        repository = Repository("device-codes", prefix="wp-test", region_name="us-west-2")
+        real = repository.transact_write
+        sends: list[int] = []
+
+        def flaky(actions: Any, **kwargs: Any) -> None:
+            """Lose to a concurrent writer while conflicts remain."""
+            sends.append(1)
+            if len(sends) <= conflicts:
+                raise TransactionCanceled([{"Code": "TransactionConflict"}, {"Code": "None"}])
+            real(actions, **kwargs)
+
+        monkeypatch.setattr(repository, "transact_write", flaky)
+        store = DynamoDeviceCodeStore(repository)
+        record = _device_code("a")
+
+        if written:
+            assert store.put(record) is True
+            assert store.get(record.device_code_hash) == record
+            assert len(sends) == conflicts + 1
+        else:
+            with pytest.raises(TransactionCanceled):
+                store.put(record)
+            assert len(sends) == TRANSACTION_RETRY_ATTEMPTS
 
 
 def test_the_device_tables_create_against_dynamodb(aws_credentials: None) -> None:

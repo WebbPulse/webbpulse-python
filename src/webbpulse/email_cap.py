@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
-from webbpulse.dynamodb import ConditionFailed, Repository, TransactionCanceled
+from webbpulse.dynamodb import ConditionFailed, Repository, TransactionCanceled, retry_transaction
 from webbpulse.metrics import emit, metrics_enabled_from_env
 from webbpulse.ratelimit import RATE_LIMIT_TABLE, TTL_ATTRIBUTE
 
@@ -248,6 +248,7 @@ class EmailSendCap(Repository):
     def _count(self, counters: Sequence[_Counter]) -> tuple[CapScope, ...]:
         """Apply every increment in one write and return the scopes that were at their limit.
 
+        A transaction cancelled only by contention is retried with bounded backoff first.
         Raises anything other than a failed condition, which the caller turns into a fail
         open.
         """
@@ -261,7 +262,7 @@ class EmailSendCap(Repository):
 
         actions = [self.update_action({"pk": counter.key}, **self._update_arguments(counter)) for counter in counters]
         try:
-            self.transact_write(actions)
+            retry_transaction(lambda: self.transact_write(actions))
         except TransactionCanceled as exc:
             if not exc.conditional_check_failed:
                 raise

@@ -1411,7 +1411,8 @@ def install_dynamodb_handlers(
     """Install exception handlers for botocore `ClientError` raised by DynamoDB.
 
     Maps a failed condition to 409, throttling to 503 with `Retry-After`, a missing table to
-    500, and a cancelled transaction to either by its reasons. `exception_map` covers the
+    500, and a cancelled transaction by its reasons: a failed condition to 409, contention
+    or throttling alone to 503 with `Retry-After`, and anything else to 500. `exception_map` covers the
     service's own types, and `error_envelope` chooses the body shape. Opt in, since it needs
     the `dynamodb` extra.
     """
@@ -1422,6 +1423,8 @@ def install_dynamodb_handlers(
     render_codes = _renders_codes(renderer, error_codes=error_codes)
 
     from botocore.exceptions import ClientError
+
+    from webbpulse.dynamodb import TransactionCanceled
 
     def _code(status_code: int, override: str | None = None) -> str | None:
         """The `error_code` for a response, or `None` when codes are off."""
@@ -1494,6 +1497,16 @@ def install_dynamodb_handlers(
                         exc,
                     ),
                 )
+            if TransactionCanceled(reasons).retryable:
+                _log.warning(
+                    "DynamoDB transaction cancelled by contention.",
+                    extra={**log_extra, "cancellation_reasons": codes},
+                )
+                return JSONResponse(
+                    status_code=503,
+                    content=_body(503, "The service is busy. Try again shortly.", request, exc),
+                    headers={"Retry-After": str(DYNAMODB_RETRY_AFTER_SECONDS)},
+                )
             _log.error(
                 "DynamoDB transaction cancelled.",
                 extra={**log_extra, "cancellation_reasons": codes},
@@ -1552,7 +1565,8 @@ def install_dynamodb_error_handlers(
 
     `ItemNotFound` renders as a 404, `ConditionFailed` as a 409, `UnprocessedItems` as a 503
     with `Retry-After`, and `TransactionCanceled` as a 409 when any cancellation reason is a
-    failed condition and a 500 otherwise. Opt in, and needs no extra: the types live in
+    failed condition, a 503 with `Retry-After` when it is `retryable` (contention such as
+    `TransactionConflict`, or throttling), and a 500 otherwise. Opt in, and needs no extra: the types live in
     `webbpulse.dynamodb` and importing them pulls in no botocore. Pair it with
     `install_dynamodb_handlers` when raw `ClientError` can also escape.
 
@@ -1623,12 +1637,24 @@ def install_dynamodb_error_handlers(
 
     @app.exception_handler(TransactionCanceled)
     async def _transaction_canceled(request: Request, exc: TransactionCanceled) -> JSONResponse:
-        """Render a cancelled transaction as a 409 only when a condition failed."""
+        """Render a cancelled transaction by its reasons.
+
+        A failed condition is a 409. Contention or throttling alone (`retryable`) is a 503
+        with `Retry-After`, the way an exhausted batch renders, since the same request can
+        succeed shortly. Anything else is a real fault and a 500.
+        """
         codes = [str(reason.get("Code", "")) for reason in exc.reasons]
         extra = {**_log_extra(request, exc), "cancellation_reasons": codes}
         if exc.conditional_check_failed:
             _log.warning("DynamoDB transaction cancelled by a failed condition.", extra=extra)
             return JSONResponse(status_code=409, content=_body(409, conflict, request, exc))
+        if exc.retryable:
+            _log.warning("DynamoDB transaction cancelled by contention.", extra=extra)
+            return JSONResponse(
+                status_code=503,
+                content=_body(503, unprocessed, request, exc),
+                headers={"Retry-After": str(DYNAMODB_RETRY_AFTER_SECONDS)},
+            )
         _log.error("DynamoDB transaction cancelled.", extra=extra, exc_info=True)
         return JSONResponse(status_code=500, content=_body(500, internal, request, exc))
 

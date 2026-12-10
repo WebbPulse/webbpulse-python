@@ -44,6 +44,8 @@ __all__ = [
     "DEFAULT_BILLING_MODE",
     "MAX_START_KEY_LENGTH",
     "TABLE_PREFIX_ENV",
+    "TRANSACTION_RETRY_ATTEMPTS",
+    "TRANSACTION_RETRY_BASE_DELAY",
     "TRANSACT_WRITE_LIMIT",
     "ULID_LENGTH",
     "UNPROCESSED_RETRY_ATTEMPTS",
@@ -81,6 +83,7 @@ __all__ = [
     "now_iso",
     "read_all_pages",
     "reset_resource_cache",
+    "retry_transaction",
     "table_name",
     "transact_write",
     "ttl_at",
@@ -238,6 +241,16 @@ sustained throttling, so an unbounded loop is a hang rather than a retry.
 
 UNPROCESSED_RETRY_BASE_DELAY: Final = 0.05
 """The first backoff pause, in seconds. Each attempt doubles it."""
+
+TRANSACTION_RETRY_ATTEMPTS: Final = 4
+"""How many times `retry_transaction` sends a transaction before it gives up.
+
+Bounded for the same reason as `UNPROCESSED_RETRY_ATTEMPTS`: contention that outlasts a few
+backoffs is better surfaced to the caller, as a 503 with `Retry-After`, than waited out.
+"""
+
+TRANSACTION_RETRY_BASE_DELAY: Final = 0.05
+"""The first pause `retry_transaction` takes, in seconds. Each attempt doubles it."""
 
 ULID_LENGTH: Final = 26
 """How many characters a ULID renders as, fixed so string ordering is time ordering.
@@ -679,6 +692,42 @@ def transact_write(
             raise
         reasons = exc.response.get("CancellationReasons", [])
         raise TransactionCanceled(reasons) from exc
+
+
+def retry_transaction[T](operation: Callable[[], T], *, max_attempts: int = TRANSACTION_RETRY_ATTEMPTS) -> T:
+    """Run `operation`, retrying it with backoff while its transaction is cancelled by contention.
+
+    Only a `TransactionCanceled` that is `retryable` is retried: a cancelled transaction wrote
+    nothing, so sending it again is safe, and contention or throttling clears with time. A
+    failed condition or a real fault is raised at once, as is the last retryable cancellation
+    once `max_attempts` are spent, so the caller still decides what an exhausted retry means.
+
+    Args:
+        operation: Sends the transaction, typically a `transact_write` call.
+        max_attempts: How many times to send it, at least one.
+
+    Returns:
+        Whatever `operation` returns.
+
+    Raises:
+        ValueError: When `max_attempts` is below one.
+        TransactionCanceled: When the transaction was cancelled for a reason that is not
+            retryable, or was still cancelled by contention on the last attempt.
+    """
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
+
+    import time
+
+    attempt = 0
+    while True:
+        try:
+            return operation()
+        except TransactionCanceled as exc:
+            attempt += 1
+            if not exc.retryable or attempt >= max_attempts:
+                raise
+            time.sleep(TRANSACTION_RETRY_BASE_DELAY * (2 ** (attempt - 1)))
 
 
 @lru_cache(maxsize=4)

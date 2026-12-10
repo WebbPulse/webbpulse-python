@@ -5,6 +5,23 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.131.0
+
+### Added
+
+- `retry_transaction` runs a transaction and retries it with doubling backoff while it is cancelled only by contention or throttling (`TransactionCanceled.retryable`), up to `TRANSACTION_RETRY_ATTEMPTS`. A failed condition or a real fault is raised at once, as is contention that outlasts the retries (PLAT-428).
+- Staging e2e now checks route auth against the gate's identity route keys (from `E2E_IDENTITY_ROUTE_KEYS` or the deployed gate package) instead of skipping (PLAT-432).
+
+### Changed
+
+- `install_dynamodb_error_handlers` renders a `TransactionCanceled` that is `retryable` as a 503 with `Retry-After` and the `unprocessed` message, the way `UnprocessedItems` renders, and logs it at warning. It was a 500 logged at error. `install_dynamodb_handlers` does the same for a raw `TransactionCanceledException` whose reasons are contention or throttling only (PLAT-428).
+- `StatusPageStore` reads `TransactionCanceled.transaction_conflict` instead of matching reason codes itself, and the unused `LOST_CLAIM_CODES` and `TRANSACTION_CONFLICT` constants in `webbpulse.status_page.store` are gone. Behaviour is unchanged (PLAT-402).
+
+### Fixed
+
+- `EmailSendCap`, `DynamoDeviceCodeStore.put`, and the `DynamoOrgDirectory` and `DynamoKekStore` transactions retry a cancellation caused by a concurrent writer instead of failing it at once. The email cap no longer fails open on ordinary contention, and the device code and tenancy writes no longer surface it as a 500 (PLAT-428).
+- `DynamoOrgDirectory` membership changes raise `MembershipConflict` ("changed concurrently; retry") for a `TransactionConflict` that outlasts the retries, as they already did for a lost version race (PLAT-428).
+
 ## 0.130.0
 
 ### Added

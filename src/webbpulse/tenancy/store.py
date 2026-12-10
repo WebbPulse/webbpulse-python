@@ -28,6 +28,7 @@ from webbpulse.dynamodb import (
     TransactionCanceled,
     decode_start_key,
     encode_start_key,
+    retry_transaction,
     ttl_in,
 )
 from webbpulse.tenancy.core import (
@@ -587,7 +588,7 @@ class DynamoOrgDirectory(OrgDirectory):
             ),
         ]
         try:
-            await asyncio.to_thread(self.directory.transact_write, actions)
+            await asyncio.to_thread(retry_transaction, lambda: self.directory.transact_write(actions))
         except TransactionCanceled as exc:
             if exc.conditional_check_failed:
                 raise SlugUnavailable(f"The slug {slug!r} is taken and can never be reused.") from exc
@@ -654,7 +655,7 @@ class DynamoOrgDirectory(OrgDirectory):
                 condition=Attr(_PK).exists() & Attr("status").ne(_DELETED),
             )
         try:
-            await asyncio.to_thread(self.directory.transact_write, actions)
+            await asyncio.to_thread(retry_transaction, lambda: self.directory.transact_write(actions))
         except TransactionCanceled as exc:
             codes = [str(reason.get("Code", "")) for reason in exc.reasons]
             if codes and codes[0] == "ConditionalCheckFailed":
@@ -798,11 +799,15 @@ class DynamoOrgDirectory(OrgDirectory):
         )
 
     async def _commit_membership(self, actions: Sequence[Mapping[str, Any]]) -> None:
-        """Run a membership transaction, turning a lost version race into `MembershipConflict`."""
+        """Run a membership transaction, turning a lost version race into `MembershipConflict`.
+
+        Contention is retried with bounded backoff first; a `TransactionConflict` that outlasts
+        it is a concurrent change too, and raises the same `MembershipConflict`.
+        """
         try:
-            await asyncio.to_thread(self.directory.transact_write, actions)
+            await asyncio.to_thread(retry_transaction, lambda: self.directory.transact_write(actions))
         except TransactionCanceled as exc:
-            if exc.conditional_check_failed:
+            if exc.conditional_check_failed or exc.transaction_conflict:
                 raise MembershipConflict("The org's membership changed concurrently; retry.") from exc
             raise
 
@@ -963,7 +968,7 @@ class DynamoOrgDirectory(OrgDirectory):
             self.directory.put_action({**self._metered_key(org_id), "org_id": org_id}),
         ]
         try:
-            await asyncio.to_thread(self.directory.transact_write, actions)
+            await asyncio.to_thread(retry_transaction, lambda: self.directory.transact_write(actions))
         except TransactionCanceled as exc:
             if exc.conditional_check_failed:
                 raise OrgNotFound(f"No live org {org_id}.") from exc
@@ -1163,7 +1168,7 @@ class DynamoKekStore(KekStore):
             self.repository.put_action(item, condition=Attr(_PK).not_exists()),
         ]
         try:
-            await asyncio.to_thread(self.repository.transact_write, actions)
+            await asyncio.to_thread(retry_transaction, lambda: self.repository.transact_write(actions))
         except TransactionCanceled as exc:
             tombstone, version = (_cancelled_by_condition(exc, index) for index in (0, 1))
             if tombstone:

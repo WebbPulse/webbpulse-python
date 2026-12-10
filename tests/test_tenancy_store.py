@@ -9,11 +9,19 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from webbpulse.dynamodb import ConditionFailed, InvalidStartKey, Repository, create_tables
+from webbpulse.dynamodb import (
+    TRANSACTION_RETRY_ATTEMPTS,
+    ConditionFailed,
+    InvalidStartKey,
+    Repository,
+    TransactionCanceled,
+    create_tables,
+)
 from webbpulse.tenancy.core import (
     EXTERNAL_KINDS,
     ExternalIdConflict,
     LastOwnerError,
+    MembershipConflict,
     Org,
     OrgContext,
     OrgId,
@@ -36,7 +44,7 @@ from webbpulse.tenancy.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
 
 DATA_TABLE = "org-data"
 MEMBERS_TABLE = "org-members"
@@ -475,3 +483,90 @@ def test_webhook_claims_succeed_once_and_expire(stores: Stores) -> None:
         run(events.claim("", "evt"))
     with pytest.raises(ValueError):
         DynamoWebhookEventStore(stores.directory_repo, ttl_seconds=0)
+
+
+def conflict_next(repository: Repository, monkeypatch: pytest.MonkeyPatch, conflicts: int) -> list[int]:
+    """Cancel `repository`'s next `conflicts` transactions with `TransactionConflict`, then write for real.
+
+    Returns the list the stub appends to on every send, so a test can count them.
+    """
+    real = repository.transact_write
+    sends: list[int] = []
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+
+    def flaky(actions: Any, **kwargs: Any) -> None:
+        """Lose to a concurrent writer while conflicts remain."""
+        sends.append(1)
+        if len(sends) <= conflicts:
+            raise TransactionCanceled([{"Code": "None"}, {"Code": "TransactionConflict"}])
+        real(actions, **kwargs)
+
+    monkeypatch.setattr(repository, "transact_write", flaky)
+    return sends
+
+
+def _create(stores: Stores, org: Org) -> None:
+    """Create a second org, the transaction under test."""
+    created = make_org(stores, "bravo")
+    assert created.org_id != org.org_id
+    assert run(stores.directory.get_org(created.org_id)) == created
+
+
+def _link(stores: Stores, org: Org) -> None:
+    """Link an external id, the transaction under test."""
+    run(stores.directory.link_external(org.org_id, "stripe_customer", "cus_1"))
+    linked = run(stores.directory.org_by_external("stripe_customer", "cus_1"))
+    assert linked is not None
+    assert linked.stripe_customer_id == "cus_1"
+
+
+def _add_member(stores: Stores, org: Org) -> None:
+    """Add a member, the transaction under test."""
+    run(stores.directory.set_role(org.org_id, "u2", "member"))
+    assert run(stores.directory.get_membership(org.org_id, "u2")) is not None
+
+
+def _meter(stores: Stores, org: Org) -> None:
+    """Put the org on the metered list, the transaction under test."""
+    run(stores.directory.set_metered(org.org_id, metered=True))
+    assert run(stores.directory.metered_org_ids()) == (org.org_id,)
+
+
+@pytest.mark.parametrize("write", [_create, _link, _add_member, _meter], ids=["create", "link", "member", "metered"])
+def test_directory_transactions_retry_contention(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch, write: Callable[[Stores, Org], None]
+) -> None:
+    """A transaction cancelled by a concurrent writer is retried and lands, rather than raising."""
+    org = make_org(stores, "alpha")
+    sends = conflict_next(stores.directory_repo, monkeypatch, conflicts=2)
+
+    write(stores, org)
+
+    assert len(sends) == 3
+
+
+def test_directory_contention_that_outlasts_the_retries_is_raised(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The retries are bounded, and what they could not clear still reaches the caller as retryable."""
+    org = make_org(stores, "alpha")
+    sends = conflict_next(stores.directory_repo, monkeypatch, conflicts=100)
+
+    with pytest.raises(TransactionCanceled) as caught:
+        run(stores.directory.set_metered(org.org_id, metered=True))
+
+    assert caught.value.retryable
+    assert len(sends) == TRANSACTION_RETRY_ATTEMPTS
+
+
+def test_membership_contention_that_outlasts_the_retries_is_a_membership_conflict(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A conflict that will not clear is a concurrent change, so it reads as one, never a fault."""
+    org = make_org(stores, "alpha")
+    sends = conflict_next(stores.directory_repo, monkeypatch, conflicts=100)
+
+    with pytest.raises(MembershipConflict, match="changed concurrently; retry"):
+        run(stores.directory.set_role(org.org_id, "u2", "member"))
+
+    assert len(sends) == TRANSACTION_RETRY_ATTEMPTS
