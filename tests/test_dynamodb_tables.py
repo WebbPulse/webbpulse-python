@@ -24,8 +24,10 @@ from webbpulse.dynamodb import (
     TableResolver,
     TableSpec,
     create_tables,
+    ensure_time_to_live,
     is_aws_endpoint,
 )
+from webbpulse.identity import DEVICE_GRANT_TABLES, OAUTH_SERVER_TABLES
 from webbpulse.identity import storage as identity_storage
 
 LOCAL_ENDPOINT = "http://dynamodb-local:8000"
@@ -279,6 +281,34 @@ def test_a_rerun_creates_nothing_and_turns_on_a_missing_ttl(dynamodb_resource: A
     ttl = client.describe_time_to_live(TableName="sessions")["TimeToLiveDescription"]
     assert (ttl["TimeToLiveStatus"], ttl["AttributeName"]) == ("ENABLED", "expires_at")
     assert client.list_tables()["TableNames"] == ["sessions"]
+
+
+def test_ensure_time_to_live_reports_whether_it_enabled_ttl(dynamodb_resource: Any) -> None:
+    """It sends `UpdateTimeToLive` once, and not for a table with no declared TTL."""
+    client = dynamodb_resource.meta.client
+    with_ttl = TableSpec(logical_name="sessions", ttl_attribute="expires_at")
+    client.create_table(**with_ttl.create_table_request("p"))
+
+    assert ensure_time_to_live(client, with_ttl, "p") is True
+    assert ensure_time_to_live(client, with_ttl, "p") is False
+    assert ensure_time_to_live(client, TableSpec(logical_name="sessions"), "p") is False
+
+    ttl = client.describe_time_to_live(TableName="p-sessions")["TimeToLiveDescription"]
+    assert (ttl["TimeToLiveStatus"], ttl["AttributeName"]) == ("ENABLED", "expires_at")
+
+
+def test_create_tables_enables_ttl_on_every_identity_table_that_declares_one(dynamodb_resource: Any) -> None:
+    """Local creation of the identity tables through the library leaves every declared TTL on."""
+    client = dynamodb_resource.meta.client
+    specs = (*identity_storage.TABLES, *OAUTH_SERVER_TABLES, *DEVICE_GRANT_TABLES)
+
+    create_tables(client, specs, "local", allow_aws=True)
+
+    expiring = [spec for spec in specs if spec.ttl_attribute is not None]
+    assert len(expiring) == 10
+    for spec in expiring:
+        ttl = client.describe_time_to_live(TableName=spec.table_name("local"))["TimeToLiveDescription"]
+        assert (ttl["TimeToLiveStatus"], ttl["AttributeName"]) == ("ENABLED", spec.ttl_attribute), spec.logical_name
 
 
 def test_the_resolver_names_tables_by_its_prefix_or_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:

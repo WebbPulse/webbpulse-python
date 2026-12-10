@@ -69,6 +69,7 @@ __all__ = [
     "decode_start_key",
     "encode_numbers",
     "encode_start_key",
+    "ensure_time_to_live",
     "is_aws_endpoint",
     "iter_all_pages",
     "new_ulid",
@@ -1018,28 +1019,36 @@ def create_tables(
         for name in created:
             waiter.wait(TableName=name)
     for spec in spec_list:
-        _ensure_time_to_live(client, spec, prefix)
+        ensure_time_to_live(client, spec, prefix)
     return created
 
 
-def _ensure_time_to_live(client: DynamoDBClient, spec: TableSpec, prefix: str) -> None:
+def ensure_time_to_live(client: DynamoDBClient, spec: TableSpec, prefix: str = "") -> bool:
     """Enable the spec's TTL unless DynamoDB already reports it on the declared attribute.
+
+    `CreateTable` cannot carry TTL, so a local script that builds its tables from specs calls
+    this for each one after creating it, and again for a table it skipped because it already
+    existed, so a table created before its TTL was applied converges too.
 
     Args:
         client: The DynamoDB client.
-        spec: The table whose TTL to converge.
-        prefix: The environment prefix.
+        spec: The table whose TTL to converge. A spec with no `ttl_attribute` is a no-op.
+        prefix: The environment prefix the physical name takes.
+
+    Returns:
+        True when this call sent `UpdateTimeToLive`, False when there was nothing to do.
     """
     request = spec.time_to_live_request(prefix)
     if request is None:
-        return
+        return False
     current = client.describe_time_to_live(TableName=request["TableName"]).get("TimeToLiveDescription", {})
     if (
         current.get("TimeToLiveStatus") in _TTL_ACTIVE_STATUSES
         and current.get("AttributeName") == request["TimeToLiveSpecification"]["AttributeName"]
     ):
-        return
+        return False
     client.update_time_to_live(**request)
+    return True
 
 
 class TableResolver:

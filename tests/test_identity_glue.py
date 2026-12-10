@@ -365,6 +365,28 @@ def test_create_identity_tables_applies_the_declared_ttls(dynamodb_resource: Any
         assert description["AttributeName"] == spec.ttl_attribute
 
 
+def test_create_identity_tables_enables_ttl_on_tables_that_already_exist(dynamodb_resource: Any) -> None:
+    """A local volume whose identity tables were created without TTL is repaired by the next run."""
+    client = dynamodb_resource.meta.client
+    for spec in TABLES:
+        client.create_table(**spec.create_table_request(PREFIX))
+
+    assert create_identity_tables(client, PREFIX, include_users=False) == []
+
+    expiring = {spec.logical_name: spec.ttl_attribute for spec in TABLES if spec.ttl_attribute is not None}
+    assert expiring == {
+        "refresh-tokens": "expires_at",
+        "login-attempts": "expires_at",
+        "identity-tokens": "expires_at",
+        "webauthn-challenges": "expires_at",
+        "oauth-states": "expires_at",
+        "share-tokens": "expires_at",
+    }
+    for logical_name, attribute in expiring.items():
+        description = client.describe_time_to_live(TableName=f"{PREFIX}-{logical_name}")["TimeToLiveDescription"]
+        assert (description["TimeToLiveStatus"], description["AttributeName"]) == ("ENABLED", attribute)
+
+
 def test_create_identity_tables_skips_what_is_already_there(dynamodb_resource: Any) -> None:
     """A second run creates nothing rather than raising `ResourceInUseException`."""
     client = dynamodb_resource.meta.client
