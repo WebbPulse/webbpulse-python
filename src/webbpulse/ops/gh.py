@@ -133,6 +133,7 @@ BUILTIN_COMMANDS: Final = frozenset(
         "workflow",
     }
 )
+BARE_FLAGS: Final = frozenset({"--help", "-h", "--version"})
 SHOW_TOKEN_FLAG: Final = "--show-token"
 SHORT_SHOW_TOKEN: Final = "t"
 SHORT_FLAGS_TAKING_VALUES: Final = frozenset("h")
@@ -240,15 +241,18 @@ def refusal(args: Sequence[str]) -> str | None:
     Returns:
         The reason for `auth token` and `auth status` with `-t` or `--show-token`, which print
         the token; for `alias`, `extension`, `ext` and `copilot`; and for a first command word
-        that is not in `BUILTIN_COMMANDS`. None for everything else, `auth git-credential` and a
-        bare `--help` or `--version` included.
+        that is not in `BUILTIN_COMMANDS`, including none before `--` or only flags other than
+        `BARE_FLAGS`. None for everything else, `auth git-credential` included.
     """
     words = list(args)
-    if "--" in words:
+    ended = "--" in words
+    if ended:
         words = words[: words.index("--")]
     positions = [index for index, word in enumerate(words) if not word.startswith("-")]
     if not positions:
-        return None
+        if not ended and all(word in BARE_FLAGS for word in words):
+            return None
+        return "refusing gh without a built-in command word: only --help and --version may stand alone"
     command = words[positions[0]]
     if command in REFUSED_COMMANDS:
         return f"refusing gh {command}: {REFUSED_COMMANDS[command]}"

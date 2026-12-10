@@ -825,10 +825,24 @@ def test_other_commands_pass_through(run: Wrapper, execute: Exec, argv: tuple[st
 
 
 def test_refusal_ignores_words_after_the_end_of_options() -> None:
-    """Arguments after `--` are operands, never `auth` subcommands or flags."""
-    assert refusal(["--", "auth", "token"]) is None
+    """Arguments after a command's `--` are operands, never `auth` subcommands or flags."""
     assert refusal(["auth", "status", "--", "--show-token"]) is None
     assert refusal(["auth", "token", "--"]) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--", "t"], ["--", "auth", "token"], ["--"], ["--help", "--", "t"], ["--repo"], ["-x", "--version"]],
+)
+def test_refusal_fails_closed_without_a_command_word(argv: list[str]) -> None:
+    """`--` before any command word, or flags other than help and version alone, are refused."""
+    assert refusal(argv) is not None
+
+
+@pytest.mark.parametrize("argv", [[], ["--help"], ["-h"], ["--version"], ["--help", "--version"]])
+def test_refusal_allows_bare_help_and_version(argv: list[str]) -> None:
+    """With no command word, only `--help`, `-h` and `--version` reach `gh`."""
+    assert refusal(argv) is None
 
 
 @pytest.mark.parametrize(
