@@ -25,6 +25,7 @@ import hashlib
 import logging
 import re
 import secrets
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
@@ -50,6 +51,7 @@ __all__ = [
     "API_KEY_TABLE",
     "API_KEY_TENANT_INDEX",
     "API_KEY_USER_INDEX",
+    "DEFAULT_FORMATS",
     "HEX32_DISPLAY_LENGTH",
     "KEY_BYTES",
     "KIND_USER",
@@ -125,6 +127,7 @@ spend the first characters on: twelve would reveal 48 of its 128 bits, and four 
 """
 
 _HEX32_PATTERN: Final = re.compile(r"[0-9a-f]{32}")
+_HEX32_DISPLAY_PATTERN: Final = re.compile(r"[0-9a-f]{4}")
 
 TENANT_CLAIM: Final = "tenant_id"
 """The claim carrying the tenant a key acts inside, matching what the gateway emits."""
@@ -156,6 +159,14 @@ class KeyFormat(StrEnum):
 
     PREFIXED = "prefixed"
     HEX32 = "hex32"
+
+
+DEFAULT_FORMATS: Final[frozenset[KeyFormat]] = frozenset({KeyFormat.PREFIXED})
+"""The formats `verify` and `resolve` accept unless a caller names others.
+
+Prefixed only, so a bearer-auth path such as SCIM never accepts a bare hex key: that shape
+exists for a protocol that fixes it, and only a caller serving that protocol opts in.
+"""
 
 
 def new_key_id() -> str:
@@ -217,7 +228,16 @@ def is_key_shaped(candidate: str) -> bool:
     Returns:
         True for a prefixed key or exactly 32 lowercase hex characters.
     """
-    return is_api_key(candidate) or _HEX32_PATTERN.fullmatch(candidate) is not None
+    return _shape_of(candidate) is not None
+
+
+def _shape_of(candidate: str) -> KeyFormat | None:
+    """The `KeyFormat` a presented plaintext has, or `None` when it has neither shape."""
+    if is_api_key(candidate):
+        return KeyFormat.PREFIXED
+    if _HEX32_PATTERN.fullmatch(candidate) is not None:
+        return KeyFormat.HEX32
+    return None
 
 
 def key_format_of(plaintext_or_prefix: str) -> KeyFormat:
@@ -227,9 +247,15 @@ def key_format_of(plaintext_or_prefix: str) -> KeyFormat:
         plaintext_or_prefix: A plaintext key or a record's `prefix`.
 
     Returns:
-        `KeyFormat.PREFIXED` when it starts with `API_KEY_PREFIX`, otherwise `KeyFormat.HEX32`.
+        `KeyFormat.HEX32` for a 32-character hex key or a 4-character hex display prefix, and
+        `KeyFormat.PREFIXED` for anything else, an empty prefix from an old row included.
     """
-    return KeyFormat.PREFIXED if is_api_key(plaintext_or_prefix) else KeyFormat.HEX32
+    if (
+        _HEX32_PATTERN.fullmatch(plaintext_or_prefix) is not None
+        or _HEX32_DISPLAY_PATTERN.fullmatch(plaintext_or_prefix) is not None
+    ):
+        return KeyFormat.HEX32
+    return KeyFormat.PREFIXED
 
 
 def display_prefix(plaintext: str) -> str:
@@ -280,6 +306,10 @@ class ApiKeyRecord:
     that belongs to the tenant as a whole. The management router never lets a caller reach a
     key whose owner differs from the one its path names.
 
+    `rotated_to` and `superseded_at` mark a key that rotation has replaced: the id of its
+    replacement and when. A superseded key may still be usable through its grace period, but
+    it is never rotated again, so a repeated or concurrent rotation cannot multiply live keys.
+
     `kind`, `created_by` and `metadata` are the product's own dimensions, none of which this
     package interprets. `metadata` round-trips through the store untouched, so a product does
     not grow a second table beside this one to hold two extra fields.
@@ -300,6 +330,8 @@ class ApiKeyRecord:
     created_by: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     owner_id: str = ""
+    rotated_to: str = ""
+    superseded_at: str = ""
 
     @property
     def key_format(self) -> KeyFormat:
@@ -321,6 +353,11 @@ class ApiKeyRecord:
     def is_revoked(self) -> bool:
         """Whether this key has been revoked."""
         return bool(self.revoked_at)
+
+    @property
+    def is_superseded(self) -> bool:
+        """Whether rotation has already replaced this key."""
+        return bool(self.superseded_at)
 
     def is_expired(self, *, now: datetime | None = None) -> bool:
         """Whether this key's expiry has passed. A zero `expires_at` never expires."""
@@ -456,27 +493,39 @@ class ApiKeyStore(ABC):
         """
         return len(self.list_for_tenant(tenant_id))
 
-    def set_expiry(self, key_hash: str, expires_at: int) -> ApiKeyRecord | None:
-        """Move a live key's expiry to `expires_at`, returning the record as it was, or `None`.
+    def supersede(
+        self,
+        key_hash: str,
+        *,
+        rotated_to: str,
+        expires_at: int | None,
+        superseded_at: str | None = None,
+    ) -> ApiKeyRecord | None:
+        """Mark a live key replaced by rotation, returning the record as it was, or `None`.
 
-        The rotation grace period: the old key keeps working until `expires_at` and no longer.
-        `None` when the key is unknown or already revoked.
+        The old key keeps working until `expires_at`, the rotation grace period, or is revoked
+        at once when `expires_at` is `None`. Either way it records `rotated_to` and
+        `superseded_at`, and the write is refused for a key that is unknown, revoked or already
+        superseded, so of two rotations racing on one key exactly one wins.
 
         Concrete rather than abstract so a store written before this method existed keeps
-        satisfying the protocol. The default reads the row and writes it back through `put`;
+        satisfying the protocol. The default reads the row and writes it back through `put`,
+        which is not atomic; `InMemoryApiKeyStore` holds a lock across the two and
         `DynamoApiKeyStore` overrides it with a conditional update.
 
         Args:
             key_hash: The key's stored hash.
-            expires_at: The new expiry, as a Unix timestamp.
+            rotated_to: The replacement's key id.
+            expires_at: The end of the grace period as a Unix timestamp, or `None` to revoke now.
+            superseded_at: When, defaulting to now.
 
         Returns:
-            The record before the change, or `None` when nothing live was changed.
+            The record before the change, or `None` when nothing was changed.
         """
         existing = self.get(key_hash)
-        if existing is None or existing.is_revoked:
+        if existing is None or existing.is_revoked or existing.is_superseded:
             return None
-        self.put(dataclasses.replace(existing, expires_at=expires_at))
+        self.put(_superseded(existing, rotated_to=rotated_to, expires_at=expires_at, superseded_at=superseded_at))
         return existing
 
     def revoke_all_for_tenant(self, tenant_id: str, *, revoked_at: str | None = None) -> int:
@@ -496,12 +545,51 @@ class ApiKeyStore(ABC):
         return revoked
 
 
+def _superseded(
+    record: ApiKeyRecord,
+    *,
+    rotated_to: str,
+    expires_at: int | None,
+    superseded_at: str | None,
+) -> ApiKeyRecord:
+    """`record` as `ApiKeyStore.supersede` leaves it."""
+    stamp = superseded_at or now_iso()
+    if expires_at is None:
+        return dataclasses.replace(record, rotated_to=rotated_to, superseded_at=stamp, revoked_at=stamp)
+    return dataclasses.replace(record, rotated_to=rotated_to, superseded_at=stamp, expires_at=expires_at)
+
+
 class InMemoryApiKeyStore(ApiKeyStore):
     """Dict-backed `ApiKeyStore`, keyed as the table is."""
 
     def __init__(self) -> None:
         """Start with an empty backing dict."""
         self._items: dict[str, ApiKeyRecord] = {}
+        self._lock = threading.Lock()
+
+    def supersede(
+        self,
+        key_hash: str,
+        *,
+        rotated_to: str,
+        expires_at: int | None,
+        superseded_at: str | None = None,
+    ) -> ApiKeyRecord | None:
+        """`ApiKeyStore.supersede`, atomic under a lock as the table's conditional update is.
+
+        Args:
+            key_hash: The key's stored hash.
+            rotated_to: The replacement's key id.
+            expires_at: The end of the grace period as a Unix timestamp, or `None` to revoke now.
+            superseded_at: When, defaulting to now.
+
+        Returns:
+            The record before the change, or `None` when nothing was changed.
+        """
+        with self._lock:
+            return super().supersede(
+                key_hash, rotated_to=rotated_to, expires_at=expires_at, superseded_at=superseded_at
+            )
 
     def get(self, key_hash: str) -> ApiKeyRecord | None:
         """The record, revoked and expired ones included. The caller checks `is_usable`."""
@@ -583,6 +671,8 @@ def _record_to_item(record: ApiKeyRecord) -> dict[str, Any]:
         "created_by": record.created_by or "",
         "metadata": dict(record.metadata),
         "owner_id": record.owner_id,
+        "rotated_to": record.rotated_to,
+        "superseded_at": record.superseded_at,
     }
 
 
@@ -615,6 +705,8 @@ def _record_from_item(item: Mapping[str, Any]) -> ApiKeyRecord:
         created_by=created_by or None,
         metadata=metadata,
         owner_id=str(item.get("owner_id", "") or ""),
+        rotated_to=str(item.get("rotated_to", "") or ""),
+        superseded_at=str(item.get("superseded_at", "") or ""),
     )
 
 
@@ -685,26 +777,50 @@ class DynamoApiKeyStore(ApiKeyStore):
         except (ClientError, ReadOnlyTable) as exc:
             _log.debug("Could not stamp last_used_at on an API key: %s", exc)
 
-    def set_expiry(self, key_hash: str, expires_at: int) -> ApiKeyRecord | None:
-        """Atomically move a live key's expiry, returning it as it was, or `None`.
+    def supersede(
+        self,
+        key_hash: str,
+        *,
+        rotated_to: str,
+        expires_at: int | None,
+        superseded_at: str | None = None,
+    ) -> ApiKeyRecord | None:
+        """Atomically mark a live key replaced by rotation, returning it as it was, or `None`.
+
+        One conditional update: the key must exist, be unrevoked and not already superseded,
+        so of two rotations racing on one key exactly one write lands.
 
         Args:
             key_hash: The key's stored hash.
-            expires_at: The new expiry, as a Unix timestamp.
+            rotated_to: The replacement's key id.
+            expires_at: The end of the grace period as a Unix timestamp, or `None` to revoke now.
+            superseded_at: When, defaulting to now.
 
         Returns:
-            The record before the change, or `None` when the key is unknown or revoked.
+            The record before the change, or `None` when the key is unknown, revoked or
+            already superseded.
         """
         from boto3.dynamodb.conditions import Attr
 
         from webbpulse.dynamodb import ConditionFailed
 
+        stamp = superseded_at or now_iso()
+        values: dict[str, Any] = {":rotated_to": rotated_to, ":stamp": stamp}
+        if expires_at is None:
+            expression = "SET rotated_to = :rotated_to, superseded_at = :stamp, revoked_at = :stamp"
+        else:
+            expression = "SET rotated_to = :rotated_to, superseded_at = :stamp, expires_at = :expires_at"
+            values[":expires_at"] = expires_at
         try:
             old = self._repo.update(
                 {"key_hash": key_hash},
-                update_expression="SET expires_at = :expires_at",
-                expression_values={":expires_at": expires_at},
-                condition=(Attr("key_hash").exists() & (Attr("revoked_at").not_exists() | Attr("revoked_at").eq(""))),
+                update_expression=expression,
+                expression_values=values,
+                condition=(
+                    Attr("key_hash").exists()
+                    & (Attr("revoked_at").not_exists() | Attr("revoked_at").eq(""))
+                    & (Attr("superseded_at").not_exists() | Attr("superseded_at").eq(""))
+                ),
                 return_values="ALL_OLD",
             )
         except ConditionFailed:
@@ -865,6 +981,7 @@ def verify(
     *,
     now: datetime | None = None,
     touch: bool = True,
+    formats: frozenset[KeyFormat] = DEFAULT_FORMATS,
 ) -> ApiKeyRecord | None:
     """Resolve a presented plaintext to its usable record, or `None`.
 
@@ -875,8 +992,12 @@ def verify(
     The stored hash is compared with `constant_time_equals` even though the lookup already
     matched on it, so the comparison never becomes a timing oracle if the store is later
     reimplemented over something that matches loosely.
+
+    `formats` names the `KeyFormat`s this caller accepts, `DEFAULT_FORMATS` (prefixed only)
+    unless it opts in to more, so a bare hex key never authenticates a path that did not ask
+    for one.
     """
-    if not is_key_shaped(plaintext):
+    if _shape_of(plaintext) not in formats:
         return None
     key_hash = hash_key(plaintext)
     record = store.get(key_hash)
@@ -896,6 +1017,7 @@ def verify_for_tenant(
     *,
     now: datetime | None = None,
     touch: bool = True,
+    formats: frozenset[KeyFormat] = DEFAULT_FORMATS,
 ) -> ApiKeyRecord | None:
     """Resolve a presented plaintext against one tenant, or `None`.
 
@@ -914,7 +1036,7 @@ def verify_for_tenant(
     """
     if not tenant_id:
         return None
-    record = verify(plaintext, store, now=now, touch=False)
+    record = verify(plaintext, store, now=now, touch=False, formats=formats)
     if record is None or not constant_time_equals(record.tenant_id, tenant_id):
         return None
     if touch:
@@ -928,8 +1050,9 @@ def resolve(
     *,
     now: datetime | None = None,
     touch: bool = False,
+    formats: frozenset[KeyFormat] = DEFAULT_FORMATS,
 ) -> ResolvedKey | None:
-    """Resolve a presented key of any `KeyFormat` to what it authorizes, or `None`.
+    """Resolve a presented key in an accepted `KeyFormat` to what it authorizes, or `None`.
 
     The lookup for an ingest path, where a key arrives with no signed-in principal: one point
     read on the key's hash. Revoked, expired, unknown and malformed keys all resolve to `None`.
@@ -944,11 +1067,13 @@ def resolve(
         now: The time to check expiry against, defaulting to now. A seam for tests.
         touch: Whether to stamp `last_used_at`. Off by default, because an ingest hot path
             should not pay a write per event.
+        formats: The `KeyFormat`s this caller accepts. Prefixed only unless it opts in, so an
+            ingest path taking hex keys passes `frozenset({KeyFormat.HEX32})` or both.
 
     Returns:
         The resolved key, or `None`.
     """
-    record = verify(raw_key, store, now=now, touch=touch)
+    record = verify(raw_key, store, now=now, touch=touch, formats=formats)
     if record is None:
         return None
     return ResolvedKey(

@@ -6,15 +6,21 @@ the injected principal resolved, and by the owner the path names when the router
 one, so a key id from another tenant or another owner answers 404, exactly as an unknown id
 does.
 
-Mounting it for keys bound to a project::
+Mounting it for keys bound to a project, with the scopes a caller may grant derived from its
+role rather than handed the whole vocabulary, so a member cannot mint an admin's key::
 
-    from webbpulse.identity.api_key_routes import ApiKeyPrincipal, router as api_key_router
+    from webbpulse.identity.api_key_routes import principal_from_org_context, router as api_key_router
+
+    ROLE_SCOPES = {"owner": INGEST_SCOPES, "admin": INGEST_SCOPES, "member": {"ingest:read"}}
 
     async def principal(ctx: OrgContext = Depends(org_context)) -> ApiKeyPrincipal:
-        return principal_from_org_context(ctx, scopes=INGEST_SCOPES)
+        return principal_from_org_context(ctx, scopes_by_role=ROLE_SCOPES)
 
     app.include_router(
-        api_key_router(store=key_store, principal=principal, scopes=INGEST_SCOPES, owner_param="project_id"),
+        api_key_router(
+            store=key_store, principal=principal, scopes=INGEST_SCOPES,
+            owner_param="project_id", owner_check=project_in_org,
+        ),
         prefix="/orgs/{org_id}/projects/{project_id}",
     )
 
@@ -23,11 +29,11 @@ plus `POST .../api-keys/{key_id}/rotate`.
 """
 
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import Final, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Final, Literal, Protocol, Self
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -42,6 +48,9 @@ from webbpulse.identity.api_keys import (
     mint,
 )
 from webbpulse.messages import forbidden, not_found
+
+if TYPE_CHECKING:  # pragma: no cover
+    from webbpulse.tenancy.core import OrgContext
 
 __all__ = [
     "API_KEYS_PATH",
@@ -79,10 +88,15 @@ NAME_MAX_LENGTH: Final = 200
 
 FORBIDDEN_ERROR_CODE: Final = "FORBIDDEN"
 NOT_FOUND_ERROR_CODE: Final = "NOT_FOUND"
+CONFLICT_ERROR_CODE: Final = "CONFLICT"
 VALIDATION_ERROR_CODE: Final = "VALIDATION_ERROR"
 
-ApiKeyAction = Literal["create", "list", "revoke", "rotate"]
-"""What a caller is asking the router to do, as the permission check sees it."""
+ApiKeyAction = Literal["create", "list", "revoke", "rotate", "rotate_others"]
+"""What a caller is asking the router to do, as the permission check sees it.
+
+`rotate_others` is asked in addition to `rotate` when the key acts as a different user than
+the caller, because its replacement keeps acting as that user.
+"""
 
 ApiKeyChange = Literal["created", "revoked", "rotated"]
 """What a hook is being told happened, or is about to."""
@@ -313,7 +327,15 @@ def require_permission(permission: str = DEFAULT_MANAGE_PERMISSION) -> ApiKeyPer
     """
 
     def check(principal: ApiKeyPrincipal, action: ApiKeyAction, /) -> bool:
-        """Whether the principal holds the permission, whatever the action."""
+        """Whether the principal holds the permission, whatever the action.
+
+        Args:
+            principal: The resolved principal.
+            action: The action requested, ignored: one permission gates them all.
+
+        Returns:
+            True when the principal holds `permission`.
+        """
         del action
         return permission in principal.permissions
 
@@ -321,33 +343,33 @@ def require_permission(permission: str = DEFAULT_MANAGE_PERMISSION) -> ApiKeyPer
 
 
 def principal_from_org_context(
-    ctx: object,
+    ctx: "OrgContext",
     *,
-    scopes: Iterable[str],
+    scopes_by_role: Mapping[str, Iterable[str]],
     kind: str = KIND_USER,
 ) -> ApiKeyPrincipal:
     """Build a principal from the shared tenancy model's `OrgContext`.
 
+    The scopes the principal holds come from its role, never from the router's whole
+    vocabulary: they are the escalation guard's ceiling, so handing every caller the full set
+    would let a member mint, or rotate into, a key carrying scopes only an admin should grant.
+
     Args:
-        ctx: A `webbpulse.tenancy.core.OrgContext`.
-        scopes: The scopes the caller holds in the org, the escalation guard's ceiling.
+        ctx: The caller's org membership.
+        scopes_by_role: The scopes each role may grant. A role missing from it holds none.
         kind: The `kind` new keys are stored with.
 
     Returns:
-        A principal in the context's org, acting as its user, holding its role's permissions.
-
-    Raises:
-        TypeError: When `ctx` is not an `OrgContext`.
+        A principal in the context's org, acting as its user, holding its role's permissions
+        and its role's scopes.
     """
-    from webbpulse.tenancy.core import ROLE_PERMISSIONS, OrgContext
+    from webbpulse.tenancy.core import ROLE_PERMISSIONS
 
-    if not isinstance(ctx, OrgContext):
-        raise TypeError("principal_from_org_context needs a webbpulse.tenancy.core.OrgContext.")
     return ApiKeyPrincipal(
         tenant_id=str(ctx.org_id),
         user_id=ctx.user_id,
         permissions=frozenset(ROLE_PERMISSIONS[ctx.role]),
-        scopes=frozenset(scopes),
+        scopes=frozenset(scopes_by_role.get(ctx.role, ())),
         kind=kind,
     )
 
@@ -360,6 +382,16 @@ def _refusal(status_code: int, message: str, error_code: str) -> HTTPException:
 def _not_found() -> HTTPException:
     """The one 404 for an unknown, foreign, revoked or expired key."""
     return _refusal(404, not_found("API key"), NOT_FOUND_ERROR_CODE)
+
+
+def _conflict() -> HTTPException:
+    """The 409 for a key that rotation has already replaced."""
+    return _refusal(409, "This API key has already been rotated.", CONFLICT_ERROR_CODE)
+
+
+def _forbidden_scopes() -> HTTPException:
+    """The 403 for a key carrying scopes the caller does not hold."""
+    return _refusal(403, forbidden("grant", "scopes you do not hold"), FORBIDDEN_ERROR_CODE)
 
 
 def _invalid(message: str) -> HTTPException:
@@ -404,10 +436,12 @@ class _Config:
 
         Raises:
             HTTPException: 404 for a principal with no tenant or an owner outside it, 403 for
-                a principal the permission check refuses.
+                a principal the permission check refuses. The permission check runs first, so
+                a caller who may not manage keys learns nothing about which owners exist.
         """
         if not principal.tenant_id:
             raise _not_found()
+        await self.permit(principal, action)
         owner_id = ""
         if self.owner_param is not None:
             owner_id = str(request.path_params.get(self.owner_param, "") or "")
@@ -415,9 +449,20 @@ class _Config:
                 raise _not_found()
             if self.owner_check is not None and not await _maybe_await(self.owner_check(principal, owner_id)):
                 raise _not_found()
+        return owner_id
+
+    async def permit(self, principal: ApiKeyPrincipal, action: ApiKeyAction) -> None:
+        """Refuse a principal the permission check refuses for `action`.
+
+        Args:
+            principal: The resolved principal.
+            action: The action requested.
+
+        Raises:
+            HTTPException: 403 when the check refuses.
+        """
         if not await _maybe_await(self.permission_check(principal, action)):
             raise _refusal(403, forbidden("manage", "API keys"), FORBIDDEN_ERROR_CODE)
-        return owner_id
 
     async def live_key(self, principal: ApiKeyPrincipal, owner_id: str, key_id: str) -> ApiKeyRecord:
         """The usable key `key_id` names inside the principal's tenant and owner.
@@ -428,12 +473,16 @@ class _Config:
             key_id: The key id from the path.
 
         Returns:
-            The record.
+            The record, read consistently by its hash after the id lookup, so a key revoked a
+            moment ago is not acted on through a stale index entry.
 
         Raises:
             HTTPException: 404 for an unknown, foreign, revoked or expired key alike.
         """
-        record = await run_in_threadpool(self.store.get_by_id, principal.tenant_id, key_id)
+        indexed = await run_in_threadpool(self.store.get_by_id, principal.tenant_id, key_id)
+        if indexed is None:
+            raise _not_found()
+        record = await run_in_threadpool(self.store.get, indexed.key_hash)
         if (
             record is None
             or record.tenant_id != principal.tenant_id
@@ -488,10 +537,16 @@ def router(
       format, and revoke the old key now or after `grace_seconds`. 201 with the new secret.
     - `DELETE /api-keys/{key_id}`: revoke, effective on the very next verify. 204.
 
-    Refusals: 403 when the permission check refuses or a requested scope exceeds what the
+    Rotation keeps the old key's subject: the replacement acts as the same `user_id`, with the
+    caller recorded as `created_by`. Rotating a key that acts as someone else also asks the
+    permission check for `rotate_others`, and the escalation guard applies to the old key's
+    scopes exactly as it does to a create. The old key is marked superseded in one conditional
+    write, so a second rotation of it answers 409 rather than minting another live key.
+
+    Refusals: 403 when the permission check refuses or a key's scopes exceed what the
     principal holds; 404 for an unknown, foreign-tenant, foreign-owner, revoked or expired key
-    id alike; 422 for an unknown scope, a disallowed format, a past expiry or a grace period
-    longer than `max_grace_seconds`.
+    id alike; 409 for a key already rotated; 422 for an unknown scope, a disallowed format, a
+    past expiry or a grace period longer than `max_grace_seconds`.
 
     Args:
         store: The key store, normally a `DynamoApiKeyStore` over the `api-keys` table.
@@ -502,9 +557,10 @@ def router(
             the shared tenancy model's `org:manage`.
         owner_param: A path parameter naming the owner keys are bound to, such as
             `project_id`. `None` manages the tenant's own keys, the ones with no owner.
-        owner_check: Confirms the path's owner belongs to the principal's tenant. Without it
-            an owner id is trusted as given, so the product should pass one whenever owners are
-            not already checked by its `principal` dependency.
+        owner_check: Confirms the path's owner belongs to the principal's tenant. Required
+            with `owner_param`, because an owner id taken from the path is otherwise trusted as
+            given. A product whose `principal` dependency already checks the owner passes a
+            check that returns True.
         before_change: Awaited before a key is written or revoked. Its exception aborts the
             change and propagates, so an `HTTPException` it raises is the response.
         on_change: Awaited after a change. Its exception is logged and swallowed.
@@ -517,7 +573,12 @@ def router(
 
     Returns:
         The router.
+
+    Raises:
+        ValueError: When `owner_param` is set without an `owner_check`.
     """
+    if owner_param is not None and owner_check is None:
+        raise ValueError("A router bound to owner_param needs an owner_check to confirm the owner is the tenant's.")
     config = _Config(
         store=store,
         scopes=frozenset(scopes),
@@ -546,7 +607,7 @@ def router(
         if unknown:
             raise _invalid(f"Unknown scopes: {', '.join(unknown)}.")
         if config.enforce_held_scopes and not requested <= caller.scopes:
-            raise _refusal(403, forbidden("grant", "scopes you do not hold"), FORBIDDEN_ERROR_CODE)
+            raise _forbidden_scopes()
         key_format = body.key_format if body.key_format is not None else config.default_format
         if key_format not in config.allowed_formats:
             raise _invalid(f"Key format {key_format.value} is not allowed here.")
@@ -594,6 +655,12 @@ def router(
         if body.grace_seconds > config.max_grace_seconds:
             raise _invalid(f"grace_seconds may be at most {config.max_grace_seconds}.")
         previous = await config.live_key(caller, owner_id, key_id)
+        if previous.is_superseded:
+            raise _conflict()
+        if previous.user_id != caller.user_id:
+            await config.permit(caller, "rotate_others")
+        if config.enforce_held_scopes and not frozenset(previous.scopes) <= caller.scopes:
+            raise _forbidden_scopes()
         minted = mint(
             user_id=previous.user_id,
             tenant_id=previous.tenant_id,
@@ -601,7 +668,7 @@ def router(
             name=previous.name,
             expires_at=previous.expires_at or None,
             kind=previous.kind,
-            created_by=caller.created_by if caller.created_by is not None else previous.created_by,
+            created_by=caller.created_by or caller.user_id,
             metadata=previous.metadata,
             key_format=previous.key_format,
             owner_id=previous.owner_id,
@@ -615,15 +682,22 @@ def router(
         )
         await config.before(event)
         await run_in_threadpool(config.store.put, minted.record)
+        grace_end: int | None = None
         if body.grace_seconds:
             grace_end = int((config.clock() + timedelta(seconds=body.grace_seconds)).timestamp())
-            new_expiry = min(grace_end, previous.expires_at) if previous.expires_at else grace_end
-            retired = await run_in_threadpool(config.store.set_expiry, previous.key_hash, new_expiry)
-        else:
-            retired = await run_in_threadpool(config.store.revoke, previous.key_hash)
+            if previous.expires_at:
+                grace_end = min(grace_end, previous.expires_at)
+        retired = await run_in_threadpool(
+            partial(
+                config.store.supersede,
+                previous.key_hash,
+                rotated_to=minted.record.revoke_handle,
+                expires_at=grace_end,
+            )
+        )
         if retired is None:
             await run_in_threadpool(config.store.revoke, minted.record.key_hash)
-            raise _not_found()
+            raise _conflict()
         await config.after(event)
         return ApiKeyCreatedResponse.from_minted(minted)
 

@@ -326,6 +326,18 @@ def test_a_revoked_token_is_refused(service: ScimService, keys: api_keys.InMemor
     assert _client(service, minted.plaintext).get("/scim/v2/Users").status_code == 401
 
 
+def test_a_hex32_key_is_never_a_scim_token(service: ScimService, keys: api_keys.InMemoryApiKeyStore) -> None:
+    """A bare hex key carrying the scim scope still cannot authenticate SCIM."""
+    minted = api_keys.mint(
+        user_id="admin-1",
+        tenant_id=TENANT,
+        scopes=(SCIM_SCOPE,),
+        store=keys,
+        key_format=api_keys.KeyFormat.HEX32,
+    )
+    assert _client(service, minted.plaintext).get("/scim/v2/Users").status_code == 401
+
+
 def test_a_disabled_tenant_is_forbidden(client: TestClient, hooks: MemoryHooks) -> None:
     """`scim_enabled` false answers 403."""
     hooks.disabled.add(TENANT)
