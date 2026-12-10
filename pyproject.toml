@@ -151,5 +151,6 @@ pytest_add_cli_args = [
   "--deselect=tests/test_tenancy_core.py::test_core_loads_standalone_outside_the_package",
   "--deselect=tests/test_tenancy_sealed.py::test_sealed_imports_only_stdlib_and_cryptography",
   "--deselect=tests/test_tenancy_sealed.py::test_core_runs_as_a_standalone_copy",
+  "--deselect=tests/domains/dynamodb/test_dynamodb.py::test_write_methods_covers_every_public_method_that_is_not_a_read",
 ]
 mutate_only_covered_lines = true
