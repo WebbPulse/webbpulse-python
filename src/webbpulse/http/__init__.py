@@ -198,20 +198,30 @@ _ROUTING_DETAILS: Final[Mapping[str, str]] = {
 
 
 def request_context(request: Request) -> Mapping[str, Any] | None:
-    """The API Gateway request context the Lambda Web Adapter forwards, or None.
+    """The API Gateway request context for this request, from a source a client cannot set.
 
-    None on a local run, where nothing sets the header, and on a header that is not JSON,
-    which is logged once and then ignored rather than failing the request.
+    Reads it through `webbpulse.identity.trusted_request_context`: the `requestContext` of
+    the event Mangum put in the scope when there is one, since Mangum forwards client
+    headers verbatim, and otherwise the header the Lambda Web Adapter overwrites. A context
+    naming a Lambda Function URL host is not trusted.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The request context, or None when neither source carries one, as on a local run,
+        when the header is not a JSON object, which is logged and then ignored rather than
+        failing the request, or when the context describes a Function URL.
     """
-    raw = request.headers.get(REQUEST_CONTEXT_HEADER)
-    if not raw:
-        return None
+    from webbpulse.identity.claims import ClaimsUnavailable, UnparseableRequestContext, trusted_request_context
+
     try:
-        context = json.loads(raw)
-    except (TypeError, ValueError):
-        _log.warning("Could not parse %s as JSON; ignoring it.", REQUEST_CONTEXT_HEADER)
+        return trusted_request_context(request)
+    except UnparseableRequestContext:
+        _log.warning("Could not parse %s as a JSON object; ignoring it.", REQUEST_CONTEXT_HEADER)
         return None
-    return context if isinstance(context, Mapping) else None
+    except ClaimsUnavailable:
+        return None
 
 
 def route_key(request: Request) -> str:
@@ -220,6 +230,13 @@ def route_key(request: Request) -> str:
     The access log is the other place that says which route key served a request, and it
     takes half a minute to deliver. This is the same fact on the response itself, so a
     route cut is provable the moment the probe answers.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The `routeKey` of the trusted request context from `request_context`, or "" when
+        there is no context or it carries no non-empty string `routeKey`.
     """
     context = request_context(request)
     if context is None:
@@ -242,23 +259,34 @@ def _source_ip(context: Any) -> str:
 
 
 def client_ip(request: Request, *, local_fallback: bool = True) -> str:
-    """The caller's IP address, as API Gateway observed it.
+    """The caller's IP address, as API Gateway or Lambda observed it.
 
-    Read in order from the request context header, the same header's context nested under
-    `requestContext`, and the `requestContext` of the `aws.event` scope key Mangum sets.
-    Each reads the HTTP API v2 `http.sourceIp` before the REST v1 `identity.sourceIp`.
-    `X-Forwarded-For` is never read, because a client can forge it. Falls back to the peer
-    address when `local_fallback` is set, and returns `"unknown"` otherwise.
+    Read first from the `requestContext` of the event Mangum put in the scope, whatever
+    host it names: Lambda sets that `sourceIp` itself, so it is trusted even on a Lambda
+    Function URL, which lacks only authorizer output. Without one, it is read from the
+    trusted request context `request_context` returns, which never reads a client's copy of
+    the header under Mangum and refuses a Function URL context. Either context is read flat
+    or nested under `requestContext`, the HTTP API v2 `http.sourceIp` before the REST v1
+    `identity.sourceIp`. `X-Forwarded-For` is never read.
+
+    Args:
+        request: The incoming request.
+        local_fallback: Whether to fall back to the peer address when no trusted context
+            carries a source IP.
+
+    Returns:
+        The source IP, else the peer address when `local_fallback` is set and there is one,
+        else `"unknown"`.
     """
-    context = request_context(request)
-    if context is not None:
-        source_ip = _source_ip(context) or _source_ip(context.get("requestContext"))
-        if source_ip:
-            return source_ip
-
     event = request.scope.get(MANGUM_EVENT_SCOPE_KEY)
     if isinstance(event, Mapping):
         source_ip = _source_ip(event.get("requestContext"))
+        if source_ip:
+            return source_ip
+
+    context = request_context(request)
+    if context is not None:
+        source_ip = _source_ip(context) or _source_ip(context.get("requestContext"))
         if source_ip:
             return source_ip
 
