@@ -19,7 +19,7 @@ from webbpulse.e2e.access_log import AccessLogEntry
 from webbpulse.e2e.browser import BrowserFailure, ConsoleErrors
 from webbpulse.e2e.client import E2EClient, RateLimitExhausted
 from webbpulse.e2e.ephemeral import Credentials
-from webbpulse.e2e.gateway import ABSENT_ID, Operation, Route
+from webbpulse.e2e.gateway import ABSENT_ID, IdentityRouteKeys, Operation, Route
 from webbpulse.e2e.journeys import ExpectText, LoginForm
 from webbpulse.e2e.suite import (
     SETTLE_POLL_MS,
@@ -37,6 +37,7 @@ from webbpulse.e2e.suite import (
     route_probes,
 )
 from webbpulse.e2e.suite import TestBrowser as BrowserGroup
+from webbpulse.e2e.suite import TestCoverage as CoverageGroup
 from webbpulse.e2e.suite import TestIdentity as IdentityGroup
 from webbpulse.e2e.suite import TestRouteCut as RouteCutGroup
 from webbpulse.e2e.unavailable import ExpectedUnavailable
@@ -905,3 +906,69 @@ class TestSignedInMarkerIsStrictModeSafe:
                 Credentials(email="e2e@e2e.invalid", password="unused"),
                 ConsoleErrors(),
             )
+
+
+STAGING_ROUTES = (
+    gated("GET /health"),
+    gated("GET /v1/me"),
+    gated("POST /v1/alerts"),
+)
+STAGING_KEYS = IdentityRouteKeys(frozenset({"GET /v1/me"}), "E2E_IDENTITY_ROUTE_KEYS")
+
+
+class TestStagingAuthorizerMatchesTheOperation:
+    """On a gate-only staging table, the gate's identity route keys decide what requires identity.
+
+    This is the STUP-955 shape: production failed `POST /v1/alerts` because the spec says it
+    needs user auth while its route requires no identity, and staging skipped every operation
+    because only the gate's authorizer was on the route table.
+    """
+
+    def test_an_operation_needing_auth_on_an_unenforced_route_fails(self) -> None:
+        """`POST /v1/alerts` declares auth but its key is not one the gate enforces."""
+        with pytest.raises(AssertionError, match="POST /v1/alerts declares requires_auth=True"):
+            CoverageGroup().test_authorizer_matches_the_operation(
+                operation("POST", "/v1/alerts"), STAGING_ROUTES, GATE_IDS, STAGING_KEYS
+            )
+
+    def test_an_operation_needing_auth_on_an_enforced_route_passes(self) -> None:
+        """`GET /v1/me` declares auth and the gate enforces a token on it."""
+        CoverageGroup().test_authorizer_matches_the_operation(
+            operation("GET", "/v1/me"), STAGING_ROUTES, GATE_IDS, STAGING_KEYS
+        )
+
+    def test_a_public_operation_on_an_unenforced_route_passes(self) -> None:
+        """`GET /health` declares no auth and the gate enforces no token on it."""
+        CoverageGroup().test_authorizer_matches_the_operation(
+            operation("GET", "/health", requires_auth=False), STAGING_ROUTES, GATE_IDS, STAGING_KEYS
+        )
+
+    def test_a_public_operation_on_an_enforced_route_fails(self) -> None:
+        """An open operation the gate demands a token for is unreachable to anonymous callers."""
+        with pytest.raises(AssertionError, match="requires_identity=True"):
+            CoverageGroup().test_authorizer_matches_the_operation(
+                operation("GET", "/v1/me", requires_auth=False), STAGING_ROUTES, GATE_IDS, STAGING_KEYS
+            )
+
+    def test_no_key_source_skips_with_the_reason(self) -> None:
+        """With neither the variable nor the gate package, the case skips and says why."""
+        unknown = IdentityRouteKeys(None, "E2E_IDENTITY_ROUTE_KEYS is unset and lambda:GetFunction was denied")
+        with pytest.raises(Skipped, match="lambda:GetFunction was denied"):
+            CoverageGroup().test_authorizer_matches_the_operation(
+                operation("POST", "/v1/alerts"), STAGING_ROUTES, GATE_IDS, unknown
+            )
+
+    def test_a_coarse_staging_route_skips_like_production(self) -> None:
+        """A gate-only `{proxy+}` route outside the keys is native mode, as it is in production."""
+        routes = (*STAGING_ROUTES, gated("ANY /v1/{proxy+}"))
+        with pytest.raises(Skipped, match="coarse native mode route"):
+            CoverageGroup().test_authorizer_matches_the_operation(
+                operation("GET", "/v1/widgets/{widget_id}"), routes, GATE_IDS, STAGING_KEYS
+            )
+
+    def test_production_needs_no_key_source(self) -> None:
+        """Production's identity authorizer is observable on its own, so no keys are consulted."""
+        routes = (route("GET /health"), identity_protected("POST /v1/alerts"))
+        CoverageGroup().test_authorizer_matches_the_operation(
+            operation("POST", "/v1/alerts"), routes, frozenset(), IdentityRouteKeys(None, "the API has no access gate")
+        )

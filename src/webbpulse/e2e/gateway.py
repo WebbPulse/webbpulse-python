@@ -10,28 +10,38 @@ Terraform, so the expectation describes the deployed stage and not a plan.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import io
+import json
+import zipfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
     "ABSENT_ID",
     "GATE_AUTHORIZER_SUFFIX",
+    "GATE_IDENTITY_CONFIG_FILE",
     "GREEDY",
     "IDENTITY_PREFIX",
+    "IDENTITY_ROUTE_KEYS_VARIABLE",
     "LITERAL",
     "VARIABLE",
     "Authorizer",
+    "IdentityRouteKeys",
     "Operation",
     "Route",
     "concrete_path",
     "fetch_authorizers",
+    "fetch_gate_identity_route_keys",
     "fetch_routes",
     "gate_authorizer_ids",
+    "gate_identity_route_keys",
     "identity_authorization_is_observable",
+    "identity_route_keys_from_package",
     "matching_route",
     "native_identity_mode",
     "operations_from_openapi",
+    "parse_identity_route_keys",
     "probe_method",
     "probe_path",
     "resolve",
@@ -49,6 +59,14 @@ LOCAL_TARGET = "local/in-process"
 LOCAL_AUTHORIZER_ID = "local-identity"
 
 GATE_AUTHORIZER_SUFFIX = "-access-gate-origin-verify"
+
+GATE_IDENTITY_CONFIG_FILE = "identity_jwt_config.json"
+
+IDENTITY_ROUTE_KEYS_VARIABLE = "E2E_IDENTITY_ROUTE_KEYS"
+
+_INVOKE_URI_FUNCTIONS = "/functions/"
+
+_INVOKE_URI_SUFFIX = "/invocations"
 
 IDENTITY_PREFIX = "/api/auth"
 
@@ -106,12 +124,27 @@ class Authorizer:
     """One authorizer declared on the HTTP API.
 
     `kind` is the API Gateway type, `REQUEST` for a Lambda authorizer and `JWT` for a
-    native one.
+    native one. `authorizer_uri` is the Lambda invoke URI a REQUEST authorizer calls, and
+    is empty for a JWT authorizer.
     """
 
     authorizer_id: str
     name: str
     kind: str
+    authorizer_uri: str = ""
+
+    @property
+    def function_arn(self) -> str:
+        """The ARN of the Lambda function this authorizer invokes, or "" when it invokes none.
+
+        API Gateway reports a Lambda authorizer as an invoke URI of the form
+        `arn:aws:apigateway:<region>:lambda:path/2015-03-31/functions/<function arn>/invocations`,
+        so the function ARN is the part between `/functions/` and `/invocations`.
+        """
+        _, found, tail = self.authorizer_uri.partition(_INVOKE_URI_FUNCTIONS)
+        if not found or not tail.endswith(_INVOKE_URI_SUFFIX):
+            return ""
+        return tail.removesuffix(_INVOKE_URI_SUFFIX)
 
     @property
     def is_gate(self) -> bool:
@@ -144,6 +177,7 @@ def fetch_authorizers(client: Any, api_id: str) -> tuple[Authorizer, ...]:
                     authorizer_id=str(item.get("AuthorizerId", "")),
                     name=str(item.get("Name", "")),
                     kind=str(item.get("AuthorizerType", "")),
+                    authorizer_uri=str(item.get("AuthorizerUri", "")),
                 )
             )
         next_token = response.get("NextToken")
@@ -157,32 +191,279 @@ def gate_authorizer_ids(authorizers: Iterable[Authorizer]) -> frozenset[str]:
     return frozenset(authorizer.authorizer_id for authorizer in authorizers if authorizer.is_gate)
 
 
-def route_requires_identity(route: Route, gate_ids: frozenset[str]) -> bool:
+def route_requires_identity(
+    route: Route,
+    gate_ids: frozenset[str],
+    identity_route_keys: frozenset[str] = frozenset(),
+) -> bool:
     """Whether a route is behind an authorizer that checks caller identity.
 
     The staging access gate admits any request carrying the `x-origin-verify` header or the
     signed gate cookies, with no notion of who is calling, and the http-api module attaches
     it to every route it creates including deliberately public ones. Counting it as identity
-    authorization makes every public operation look protected, so it is excluded here and
-    only a non-gate authorizer counts.
+    authorization makes every public operation look protected, so a gate-only route counts
+    only when its key is one of the gate's enforced identity route keys: on those routes the
+    gate's Lambda verifies the identity token itself, exactly as a production JWT authorizer
+    would.
+
+    Args:
+        route: The live route under test.
+        gate_ids: The ids of the access gate authorizers on the API.
+        identity_route_keys: The route keys on which the gate enforces an identity token,
+            empty when they are unknown or the API has no gate.
+
+    Returns:
+        True when a request to the route must carry a valid identity token.
     """
     if not route.has_authorizer:
         return False
-    return route.authorizer_id not in gate_ids
+    if route.authorizer_id not in gate_ids:
+        return True
+    return route.route_key in identity_route_keys
 
 
-def identity_authorization_is_observable(routes: Iterable[Route], gate_ids: frozenset[str]) -> bool:
-    """Whether any live route carries a non-gate authorizer, so the structural check means something.
+def identity_authorization_is_observable(
+    routes: Iterable[Route],
+    gate_ids: frozenset[str],
+    identity_route_keys: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether the deployed configuration can say which operations require an identity token.
 
     On a staging API with `identity_jwt` null the gate's Lambda authorizer holds each route's
-    only authorizer slot and verifies the identity token itself, so no route carries a
-    separate identity authorizer and the deployed configuration cannot say which operations
-    require a token. The caller skips rather than failing in that case.
+    only authorizer slot and verifies the identity token itself, so the route table alone
+    cannot say which operations require a token. The gate's own enforced route keys can, so
+    knowing them makes identity observable; without them, a live route carrying a non-gate
+    authorizer is the only evidence. The caller skips rather than failing when neither holds.
+
+    Args:
+        routes: Every live route on the API.
+        gate_ids: The ids of the access gate authorizers on the API.
+        identity_route_keys: The route keys on which the gate enforces an identity token,
+            empty when they are unknown or the API has no gate.
+
+    Returns:
+        True when per-route identity can be compared with each operation's declaration.
     """
+    if identity_route_keys:
+        return True
     return any(route_requires_identity(route, gate_ids) for route in routes)
 
 
-def native_identity_mode(routes: Iterable[Route]) -> bool:
+@dataclass(frozen=True)
+class IdentityRouteKeys:
+    """The route keys on which the staging access gate enforces an identity token.
+
+    `keys` is None when no source could supply them, and then `detail` says why. When they
+    were found, `detail` names the source, so a failure message can say where the truth it
+    compared against came from.
+    """
+
+    keys: frozenset[str] | None
+    detail: str
+
+
+def parse_identity_route_keys(raw: str) -> frozenset[str]:
+    """The route keys an `E2E_IDENTITY_ROUTE_KEYS` value names.
+
+    Two formats are accepted, so a workflow can pass a Terraform output either way: a JSON
+    array of strings, such as `["GET /v1/me", "POST /v1/alerts"]`, which is what
+    `jsonencode(module.api.identity_jwt_route_keys)` produces, or the same keys separated by
+    commas or newlines, such as `GET /v1/me,POST /v1/alerts`. Each key is an API Gateway
+    route key, `METHOD /path`, exactly as the gate's `identity_jwt_route_keys` lists it.
+    A blank value names no keys.
+
+    Args:
+        raw: The variable's value.
+
+    Returns:
+        The named route keys, empty for a blank value.
+
+    Raises:
+        ValueError: The value is not a JSON array of strings when it starts with `[`, or a
+            key is not a legal HTTP API route key.
+    """
+    text = raw.strip()
+    if not text:
+        return frozenset()
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"{IDENTITY_ROUTE_KEYS_VARIABLE} starts with '[' but is not valid JSON: {error}"
+            ) from error
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise ValueError(f"{IDENTITY_ROUTE_KEYS_VARIABLE} must be a JSON array of route key strings")
+        candidates: list[str] = [str(item) for item in parsed]
+    else:
+        candidates = text.replace("\n", ",").split(",")
+    keys = frozenset(" ".join(candidate.split()) for candidate in candidates if candidate.strip())
+    malformed = sorted(key for key in keys if not route_key_is_expressible(key))
+    if malformed:
+        raise ValueError(
+            f"{IDENTITY_ROUTE_KEYS_VARIABLE} names {', '.join(repr(key) for key in malformed)}, which "
+            "is not a route key of the form 'METHOD /path'"
+        )
+    return keys
+
+
+def identity_route_keys_from_package(archive: bytes) -> frozenset[str]:
+    """The enforced route keys inside a gate authorizer's deployment package.
+
+    `modules/staging-access-gate` bakes the keys into the authorizer zip as
+    `identity_jwt_config.json`, whose `route_keys` array is the exact set the Lambda checks
+    an identity token on, so reading it reads what is deployed rather than what a plan says.
+
+    Args:
+        archive: The deployment package's zip bytes.
+
+    Returns:
+        The enforced route keys, empty when the gate enforces identity on no route.
+
+    Raises:
+        ValueError: The archive is not a zip, carries no `identity_jwt_config.json`, or its
+            `route_keys` is not an array of strings.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            payload = package.read(GATE_IDENTITY_CONFIG_FILE)
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"the gate authorizer's deployment package is not a zip: {error}") from error
+    except KeyError as error:
+        raise ValueError(
+            f"the gate authorizer's deployment package carries no {GATE_IDENTITY_CONFIG_FILE}, so it "
+            "predates per-route identity enforcement"
+        ) from error
+    try:
+        config = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{GATE_IDENTITY_CONFIG_FILE} is not valid JSON: {error}") from error
+    route_keys = config.get("route_keys", []) if isinstance(config, dict) else None
+    if not isinstance(route_keys, list) or not all(isinstance(key, str) for key in route_keys):
+        raise ValueError(f"{GATE_IDENTITY_CONFIG_FILE} has no route_keys array of strings")
+    return frozenset(str(key).strip() for key in route_keys if str(key).strip())
+
+
+def fetch_gate_identity_route_keys(
+    lambda_client: Any, function_arn: str, download: Callable[[str], bytes]
+) -> frozenset[str]:
+    """The enforced route keys of one gate authorizer function, read through `lambda get-function`.
+
+    `GetFunctionConfiguration` is not enough: the keys are in the deployment package, not in
+    the environment, so this needs `lambda:GetFunction` on the authorizer and fetches the
+    package from the presigned `Code.Location` URL the call returns.
+
+    Args:
+        lambda_client: A boto3 `lambda` client.
+        function_arn: The gate authorizer function's ARN.
+        download: Fetches a URL's bytes, raising on any failure.
+
+    Returns:
+        The route keys the deployed authorizer enforces an identity token on.
+
+    Raises:
+        ValueError: The call returned no package location, or the package is unreadable.
+    """
+    response = lambda_client.get_function(FunctionName=function_arn)
+    code = response.get("Code", {})
+    location = code.get("Location", "") if isinstance(code, dict) else ""
+    if not location:
+        raise ValueError(f"lambda get-function returned no Code.Location for {function_arn}")
+    return identity_route_keys_from_package(download(str(location)))
+
+
+def gate_identity_route_keys(
+    environ: Mapping[str, str],
+    authorizers: Iterable[Authorizer],
+    lambda_client: Callable[[], Any],
+    download: Callable[[str], bytes],
+) -> IdentityRouteKeys:
+    """The gate's enforced identity route keys, from the first source that has them.
+
+    `E2E_IDENTITY_ROUTE_KEYS` wins when it is set and names at least one key, so a workflow
+    can pin the set it expects; its format is described on `parse_identity_route_keys`.
+    Otherwise each gate authorizer's deployment package is read through the e2e role, which
+    needs `lambda:GetFunction` on the authorizer function. An API with no gate, a gate whose
+    package enforces no route, and a read that fails all yield no keys, with the reason in
+    `detail`.
+
+    Args:
+        environ: The process environment, or a stand-in for it.
+        authorizers: Every authorizer declared on the API.
+        lambda_client: Builds a boto3 `lambda` client, called only if the package is read.
+        download: Fetches a URL's bytes, raising on any failure.
+
+    Returns:
+        The keys and where they came from, or no keys and why not.
+
+    Raises:
+        ValueError: `E2E_IDENTITY_ROUTE_KEYS` is set but malformed.
+    """
+    from_variable = parse_identity_route_keys(environ.get(IDENTITY_ROUTE_KEYS_VARIABLE, ""))
+    if from_variable:
+        return IdentityRouteKeys(from_variable, IDENTITY_ROUTE_KEYS_VARIABLE)
+    gates = [authorizer for authorizer in authorizers if authorizer.is_gate]
+    if not gates:
+        return IdentityRouteKeys(None, f"{IDENTITY_ROUTE_KEYS_VARIABLE} is unset and the API has no access gate")
+    from botocore.exceptions import BotoCoreError, ClientError
+    from httpx import HTTPError
+
+    keys: set[str] = set()
+    sources: list[str] = []
+    client: Any = None
+    for gate in gates:
+        arn = gate.function_arn
+        if not arn:
+            return IdentityRouteKeys(
+                None,
+                f"{IDENTITY_ROUTE_KEYS_VARIABLE} is unset and the gate authorizer {gate.name!r} reports no "
+                f"Lambda invoke URI ({gate.authorizer_uri!r}) to read its enforced route keys from",
+            )
+        if client is None:
+            client = lambda_client()
+        try:
+            keys.update(fetch_gate_identity_route_keys(client, arn, download))
+        except (BotoCoreError, ClientError, HTTPError, ValueError) as error:
+            return IdentityRouteKeys(
+                None,
+                f"{IDENTITY_ROUTE_KEYS_VARIABLE} is unset and the gate authorizer's route keys could not "
+                f"be read from {arn}: {error}. The e2e role needs lambda:GetFunction on it, or the "
+                f"workflow can pass {IDENTITY_ROUTE_KEYS_VARIABLE}",
+            )
+        sources.append(arn)
+    if not keys:
+        return IdentityRouteKeys(
+            None,
+            f"{IDENTITY_ROUTE_KEYS_VARIABLE} is unset and the gate authorizer at {', '.join(sources)} "
+            "enforces an identity token on no route",
+        )
+    return IdentityRouteKeys(frozenset(keys), f"{GATE_IDENTITY_CONFIG_FILE} in {', '.join(sources)}")
+
+
+def download_package(url: str) -> bytes:
+    """Fetch a presigned deployment package URL, raising on any non-2xx answer.
+
+    Args:
+        url: The presigned `Code.Location` URL `lambda get-function` returned.
+
+    Returns:
+        The response body.
+
+    Raises:
+        httpx.HTTPError: The request failed or answered an error status.
+    """
+    import httpx
+
+    response = httpx.get(url, timeout=30.0)
+    response.raise_for_status()
+    return response.content
+
+
+def native_identity_mode(
+    routes: Iterable[Route],
+    gate_ids: frozenset[str] | None = None,
+    identity_route_keys: frozenset[str] = frozenset(),
+) -> bool:
     """Whether the API is deployed in native JWT mode, read from the route table itself.
 
     In native mode the products publish coarse `ANY /api/<prefix>` and `{proxy+}` routes and
@@ -191,8 +472,25 @@ def native_identity_mode(routes: Iterable[Route]) -> bool:
     authorizer. The presence of a coarse route carrying no identity authorizer is therefore
     the mode, and reading it here avoids a new environment variable the reusable workflow
     would have to learn.
+
+    Staging attaches the access gate to those same coarse routes, so with no gate ids every
+    staging route reads as authorized and the API reads as gate mode. Given the gate ids and
+    the gate's enforced identity route keys, a coarse route the gate enforces no identity on
+    counts as unauthorized, which reads staging the way production reads.
+
+    Args:
+        routes: Every live route on the API.
+        gate_ids: The ids of the access gate authorizers, or None to count any authorizer.
+        identity_route_keys: The route keys on which the gate enforces an identity token.
+
+    Returns:
+        True when the API serves coarse routes that verify identity in process.
     """
-    return any(route.is_coarse and not route.has_authorizer for route in routes)
+    if gate_ids is None:
+        return any(route.is_coarse and not route.has_authorizer for route in routes)
+    return any(
+        route.is_coarse and not route_requires_identity(route, gate_ids, identity_route_keys) for route in routes
+    )
 
 
 @dataclass(frozen=True)

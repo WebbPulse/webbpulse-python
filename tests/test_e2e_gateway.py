@@ -8,21 +8,30 @@ trailing slash that matches nothing at all.
 
 from __future__ import annotations
 
+import io
+import json
+import zipfile
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 
 from webbpulse.e2e.gateway import (
+    GATE_IDENTITY_CONFIG_FILE,
+    IDENTITY_ROUTE_KEYS_VARIABLE,
     Authorizer,
     Operation,
     Route,
     fetch_authorizers,
     fetch_routes,
     gate_authorizer_ids,
+    gate_identity_route_keys,
     identity_authorization_is_observable,
+    identity_route_keys_from_package,
     matching_route,
     native_identity_mode,
     operations_from_openapi,
+    parse_identity_route_keys,
     resolve,
     route_key_is_expressible,
     route_requires_identity,
@@ -476,3 +485,240 @@ class TestNativeIdentityMode:
             )
             is False
         )
+
+
+GATE_FUNCTION_ARN = "arn:aws:lambda:us-east-1:111122223333:function:standupless-staging-access-gate-authorizer"
+GATE_INVOKE_URI = f"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{GATE_FUNCTION_ARN}/invocations"
+INVOKING_GATE = Authorizer(
+    authorizer_id=GATE_ID,
+    name="standupless-staging-access-gate-origin-verify",
+    kind="REQUEST",
+    authorizer_uri=GATE_INVOKE_URI,
+)
+PACKAGE_URL = "https://awslambda-us-east-1-tasks.s3.amazonaws.com/snapshots/authorizer.zip"
+
+
+def gate_package(config: object) -> bytes:
+    """A gate authorizer zip carrying `identity_jwt_config.json` with the given content."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as package:
+        package.writestr("index.js", "exports.handler = async () => ({});")
+        package.writestr(GATE_IDENTITY_CONFIG_FILE, json.dumps(config))
+    return buffer.getvalue()
+
+
+class FakeLambda:
+    """A stand-in for the `lambda` client, answering `get_function` or raising a set error."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        """Remember the error to raise, if any, and record every call."""
+        self.error = error
+        self.calls: list[str] = []
+
+    def get_function(self, **kwargs: Any) -> dict[str, Any]:
+        """Answer a package location, or raise the configured error."""
+        self.calls.append(str(kwargs["FunctionName"]))
+        if self.error is not None:
+            raise self.error
+        return {"Configuration": {"FunctionName": kwargs["FunctionName"]}, "Code": {"Location": PACKAGE_URL}}
+
+
+def serve(archive: bytes) -> Any:
+    """A download callable that answers the package only for the expected URL."""
+
+    def download(url: str) -> bytes:
+        """Return the package bytes for the presigned URL `get_function` handed out."""
+        assert url == PACKAGE_URL
+        return archive
+
+    return download
+
+
+def no_download(url: str) -> bytes:
+    """A download callable for paths that must never fetch anything."""
+    raise AssertionError(f"unexpected download of {url}")
+
+
+class TestAuthorizerFunctionArn:
+    """The gate's function ARN is read off the authorizer's own invoke URI."""
+
+    def test_the_function_arn_is_extracted(self) -> None:
+        """The ARN between `/functions/` and `/invocations` is the function."""
+        assert INVOKING_GATE.function_arn == GATE_FUNCTION_ARN
+
+    def test_a_jwt_authorizer_has_no_function(self) -> None:
+        """A native JWT authorizer invokes no Lambda."""
+        assert IDENTITY.function_arn == ""
+
+    def test_fetch_authorizers_keeps_the_uri(self) -> None:
+        """`get-authorizers` reports the invoke URI and it survives into the record."""
+        client = FakeApiGateway(
+            [
+                {
+                    "Items": [
+                        {
+                            "AuthorizerId": GATE_ID,
+                            "Name": INVOKING_GATE.name,
+                            "AuthorizerType": "REQUEST",
+                            "AuthorizerUri": GATE_INVOKE_URI,
+                        }
+                    ]
+                }
+            ]
+        )
+        (authorizer,) = fetch_authorizers(client, "api-1")
+        assert authorizer.function_arn == GATE_FUNCTION_ARN
+
+
+class TestParseIdentityRouteKeys:
+    """`E2E_IDENTITY_ROUTE_KEYS` accepts a JSON array or a comma or newline separated list."""
+
+    def test_a_json_array_is_parsed(self) -> None:
+        """The `jsonencode` of a Terraform list of route keys is accepted as is."""
+        raw = json.dumps(["GET /v1/me", "DELETE /v1/alerts/{alert_id}"])
+        assert parse_identity_route_keys(raw) == frozenset({"GET /v1/me", "DELETE /v1/alerts/{alert_id}"})
+
+    def test_a_comma_separated_list_is_parsed(self) -> None:
+        """Commas separate keys, and surrounding whitespace is dropped."""
+        assert parse_identity_route_keys(" GET /v1/me , POST /v1/alerts ,") == frozenset(
+            {"GET /v1/me", "POST /v1/alerts"}
+        )
+
+    def test_a_newline_separated_list_is_parsed(self) -> None:
+        """A multi-line workflow value reads one key per line."""
+        assert parse_identity_route_keys("GET /v1/me\nPOST /v1/alerts\n") == frozenset(
+            {"GET /v1/me", "POST /v1/alerts"}
+        )
+
+    def test_a_blank_value_names_no_keys(self) -> None:
+        """Unset and blank are the same: no keys, so the next source is tried."""
+        assert parse_identity_route_keys("  ") == frozenset()
+
+    def test_invalid_json_is_refused(self) -> None:
+        """A value that starts like JSON but is not fails loudly instead of reading as no keys."""
+        with pytest.raises(ValueError, match="not valid JSON"):
+            parse_identity_route_keys('["GET /v1/me"')
+
+    def test_a_json_array_of_non_strings_is_refused(self) -> None:
+        """Only an array of route key strings is a key list."""
+        with pytest.raises(ValueError, match="JSON array of route key strings"):
+            parse_identity_route_keys('[{"route": "GET /v1/me"}]')
+
+    def test_a_key_without_a_method_is_refused(self) -> None:
+        """A bare path is not a route key, and would silently match nothing."""
+        with pytest.raises(ValueError, match="'/v1/me'"):
+            parse_identity_route_keys("/v1/me")
+
+
+class TestIdentityRouteKeysFromPackage:
+    """The deployed gate package's `identity_jwt_config.json` is the enforced key set."""
+
+    def test_the_route_keys_are_read(self) -> None:
+        """`route_keys` is returned as a set."""
+        archive = gate_package({"route_keys": ["GET /v1/me", "POST /v1/alerts"], "api_key_prefixes": []})
+        assert identity_route_keys_from_package(archive) == frozenset({"GET /v1/me", "POST /v1/alerts"})
+
+    def test_a_package_without_the_config_is_refused(self) -> None:
+        """An older gate package predates per-route enforcement and says so."""
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("index.js", "")
+        with pytest.raises(ValueError, match="predates per-route identity enforcement"):
+            identity_route_keys_from_package(buffer.getvalue())
+
+    def test_bytes_that_are_not_a_zip_are_refused(self) -> None:
+        """A download that answered an error page is not read as an empty key set."""
+        with pytest.raises(ValueError, match="not a zip"):
+            identity_route_keys_from_package(b"<Error>AccessDenied</Error>")
+
+
+class TestGateIdentityRouteKeys:
+    """The variable wins, the deployed package is next, and no source is reported with a reason."""
+
+    def test_the_variable_wins_without_reading_the_lambda(self) -> None:
+        """A set variable is used as is, and no Lambda client is even built."""
+
+        def no_client() -> Any:
+            """Fail if the Lambda path is taken."""
+            raise AssertionError("the Lambda client must not be built when the variable is set")
+
+        found = gate_identity_route_keys(
+            {IDENTITY_ROUTE_KEYS_VARIABLE: '["POST /v1/alerts"]'}, [INVOKING_GATE], no_client, no_download
+        )
+        assert found.keys == frozenset({"POST /v1/alerts"})
+        assert found.detail == IDENTITY_ROUTE_KEYS_VARIABLE
+
+    def test_the_gate_package_is_read_when_the_variable_is_unset(self) -> None:
+        """With no variable, the gate authorizer's deployed package supplies the keys."""
+        client = FakeLambda()
+        found = gate_identity_route_keys(
+            {}, [INVOKING_GATE, IDENTITY], lambda: client, serve(gate_package({"route_keys": ["GET /v1/me"]}))
+        )
+        assert found.keys == frozenset({"GET /v1/me"})
+        assert GATE_FUNCTION_ARN in found.detail
+        assert client.calls == [GATE_FUNCTION_ARN]
+
+    def test_no_gate_and_no_variable_is_no_source(self) -> None:
+        """Production has no gate, so there is nothing to read and nothing is called."""
+
+        def no_client() -> Any:
+            """Fail if the Lambda path is taken."""
+            raise AssertionError("no Lambda client is needed without a gate")
+
+        found = gate_identity_route_keys({}, [IDENTITY], no_client, no_download)
+        assert found.keys is None
+        assert "no access gate" in found.detail
+
+    def test_a_denied_read_is_no_source_with_the_reason(self) -> None:
+        """An e2e role without `lambda:GetFunction` yields no keys and names the permission."""
+        denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}}, "GetFunction")
+        found = gate_identity_route_keys({}, [INVOKING_GATE], lambda: FakeLambda(denied), no_download)
+        assert found.keys is None
+        assert "lambda:GetFunction" in found.detail
+        assert IDENTITY_ROUTE_KEYS_VARIABLE in found.detail
+
+    def test_a_gate_enforcing_no_route_is_no_source(self) -> None:
+        """An empty `route_keys` means the gate checks no token, which says nothing per route."""
+        found = gate_identity_route_keys(
+            {}, [INVOKING_GATE], lambda: FakeLambda(), serve(gate_package({"route_keys": []}))
+        )
+        assert found.keys is None
+        assert "no route" in found.detail
+
+    def test_a_malformed_variable_raises(self) -> None:
+        """A broken variable is a configuration error, not a reason to fall back quietly."""
+        with pytest.raises(ValueError, match=IDENTITY_ROUTE_KEYS_VARIABLE):
+            gate_identity_route_keys(
+                {IDENTITY_ROUTE_KEYS_VARIABLE: "[oops"}, [INVOKING_GATE], lambda: FakeLambda(), no_download
+            )
+
+
+class TestGateEnforcedIdentity:
+    """A gate-only route requires identity exactly when its key is one the gate enforces."""
+
+    def test_an_enforced_key_requires_identity(self) -> None:
+        """The gate verifies the token on its enforced keys, which is identity authorization."""
+        keys = frozenset({"GET /v1/me"})
+        assert route_requires_identity(gated("GET /v1/me"), frozenset({GATE_ID}), keys)
+
+    def test_an_unenforced_gated_key_does_not(self) -> None:
+        """The gate alone on any other route is still not identity."""
+        keys = frozenset({"GET /v1/me"})
+        assert not route_requires_identity(gated("POST /v1/alerts"), frozenset({GATE_ID}), keys)
+
+    def test_an_unattached_route_never_does(self) -> None:
+        """A key in the set means nothing on a route the gate is not attached to."""
+        keys = frozenset({"GET /v1/me"})
+        assert not route_requires_identity(public("GET /v1/me"), frozenset({GATE_ID}), keys)
+
+    def test_known_keys_make_identity_observable(self) -> None:
+        """A gate-only table with known keys can be checked per route."""
+        routes = [gated("GET /v1/me"), gated("POST /v1/alerts")]
+        assert identity_authorization_is_observable(routes, frozenset({GATE_ID}), frozenset({"GET /v1/me"}))
+
+    def test_coarse_gated_routes_outside_the_keys_are_native_mode(self) -> None:
+        """Staging reads as native mode the way production does once the gate's keys are known."""
+        routes = [gated("ANY /v1/{proxy+}"), gated("GET /v1/me")]
+        keys = frozenset({"GET /v1/me"})
+        assert native_identity_mode(routes, frozenset({GATE_ID}), keys) is True
+        assert native_identity_mode(routes) is False

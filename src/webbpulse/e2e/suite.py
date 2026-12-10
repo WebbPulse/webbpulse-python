@@ -68,6 +68,7 @@ from .frontend import fetch_bundle, missing_allowed_headers, shell_looks_like_an
 from .gateway import (
     ABSENT_ID,
     IDENTITY_PREFIX,
+    IdentityRouteKeys,
     Operation,
     Route,
     concrete_path,
@@ -500,31 +501,44 @@ class TestCoverage:
         operation: Operation,
         gateway_routes: Sequence[Route],
         gate_authorizers: frozenset[str],
+        gate_identity_route_keys: IdentityRouteKeys,
     ) -> None:
         """An operation needing auth lands on a route with an identity authorizer, and vice versa.
 
         The access gate is not identity: it admits any caller presenting the `x-origin-verify`
         header or the signed gate cookies, and the http-api module attaches it to every route
-        it creates, public ones included. Only a non-gate authorizer counts here.
+        it creates, public ones included. A gate-only route counts as requiring identity only
+        when its key is one of the gate's enforced identity route keys, which is how staging,
+        where the gate's Lambda holds every route's only authorizer slot, is checked the same
+        way production is. Those keys come from `E2E_IDENTITY_ROUTE_KEYS` or the gate
+        authorizer's deployed package, and the case skips only when neither has them.
 
         The equality holds only in gate mode, where every operation has its own route and so
         its own authorizer slot. In native mode the products publish coarse `ANY` and
         `{proxy+}` routes and verify the token in process, so a coarse route carries no per
         operation opinion to compare against and the reachability group is what proves a
         protected operation refuses an anonymous caller.
+
+        Args:
+            operation: The OpenAPI operation under test.
+            gateway_routes: Every live route on the API.
+            gate_authorizers: The ids of the access gate authorizers on the API.
+            gate_identity_route_keys: The gate's enforced identity route keys, or why none.
         """
         route = matching_route(operation, gateway_routes)
         if route is None:
             pytest.skip("no live route matches, which the coverage case above already reports")
-        if not identity_authorization_is_observable(gateway_routes, gate_authorizers):
+        keys = gate_identity_route_keys.keys or frozenset()
+        if not identity_authorization_is_observable(gateway_routes, gate_authorizers, keys):
             pytest.skip(
-                "no live route carries an authorizer other than the staging access gate, so "
-                "the gate's Lambda authorizer holds every route's only authorizer slot and "
-                "verifies the identity token itself. The deployed route configuration cannot "
-                "say which operations require a token, so there is nothing structural to check."
+                "no live route carries an authorizer other than the staging access gate, and the "
+                "gate's enforced identity route keys are unknown: "
+                f"{gate_identity_route_keys.detail}. Without them the deployed configuration "
+                "cannot say which operations require a token, so there is nothing structural to check."
             )
-        requires_identity = route_requires_identity(route, gate_authorizers)
-        if native_identity_mode(gateway_routes):
+        requires_identity = route_requires_identity(route, gate_authorizers, keys)
+        native = native_identity_mode(gateway_routes, gate_authorizers if keys else None, keys)
+        if native:
             self._assert_native_mode_authorizer(operation, route, requires_identity)
             return
         assert requires_identity == operation.requires_auth, (
@@ -532,6 +546,7 @@ class TestCoverage:
             f"to {route.route_key!r}, which requires_identity={requires_identity}. A "
             "protected operation behind an unflagged route is served with no claims; an open "
             "one behind an authorizer is unreachable."
+            + (f" The gate's identity route keys came from {gate_identity_route_keys.detail}." if keys else "")
         )
 
     @staticmethod
