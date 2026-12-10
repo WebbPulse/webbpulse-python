@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.138.5
+
+### Changed
+
+- `IdentitySettings` refuses `email_verification_ttl`, `password_reset_ttl` and `email_change_ttl` unless each is positive and at most one day (`MAX_EMAIL_TOKEN_TTL`). These links are written to `identity_tokens`, which user purge leaves to its TTL, so the cap bounds how long a purged user's emailed links outlive them. The defaults are unchanged (PLAT-469).
+
 ## 0.138.4
 
 ### Fixed

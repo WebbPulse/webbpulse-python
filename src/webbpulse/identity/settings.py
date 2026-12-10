@@ -23,6 +23,7 @@ __all__ = [
     "MAX_AUTHORIZATION_CODE_TTL",
     "MAX_DEVICE_CODE_TTL",
     "MAX_DEVICE_SESSION_TTL",
+    "MAX_EMAIL_TOKEN_TTL",
     "MAX_HANDOFF_CODE_TTL",
     "MAX_SIGNING_KEYS",
     "UNSET_ENVIRONMENT",
@@ -51,6 +52,8 @@ MAX_DEVICE_CODE_TTL: Final = timedelta(minutes=30)
 MAX_DEVICE_SESSION_TTL: Final = timedelta(hours=24)
 
 MAX_HANDOFF_CODE_TTL: Final = timedelta(minutes=2)
+
+MAX_EMAIL_TOKEN_TTL: Final = timedelta(hours=24)
 
 _HANDOFF_SCHEME_PATTERN: Final = re.compile(r"^[a-z][a-z0-9+.-]*$")
 
@@ -918,7 +921,7 @@ class IdentitySettings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_lifetimes(self) -> IdentitySettings:
-        """Keep the access token short and the refresh windows mutually consistent."""
+        """Keep the access token and emailed links short, and the refresh windows mutually consistent."""
         if self.access_token_ttl <= timedelta(0):
             raise ValueError("access_token_ttl must be positive.")
         if self.access_token_ttl > MAX_ACCESS_TOKEN_TTL:
@@ -935,6 +938,13 @@ class IdentitySettings(BaseSettings):
             )
         if self.refresh_reuse_grace < timedelta(0):
             raise ValueError("refresh_reuse_grace cannot be negative; zero disables the grace.")
+        for name in ("email_verification_ttl", "password_reset_ttl", "email_change_ttl"):
+            ttl: timedelta = getattr(self, name)
+            if not timedelta(0) < ttl <= MAX_EMAIL_TOKEN_TTL:
+                raise ValueError(
+                    f"{name} must be positive and at most {MAX_EMAIL_TOKEN_TTL}. A purged user's "
+                    "emailed links are left to expire, so their lifetime bounds how long they outlive the user."
+                )
         return self
 
     @property
