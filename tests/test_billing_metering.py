@@ -30,7 +30,7 @@ from webbpulse.billing.metering import (
     reserve_quota,
     usage_period,
 )
-from webbpulse.dynamodb import Repository, create_tables, ttl_at
+from webbpulse.dynamodb import Repository, TransactionCanceled, create_tables, ttl_at
 from webbpulse.tenancy.core import Org, OrgContext, OrgId, new_org_id
 from webbpulse.tenancy.store import org_scoped_table_spec
 
@@ -148,12 +148,9 @@ def test_counters_are_hourly_items_with_a_ttl_and_no_per_event_items(harness: Ha
     assert items[0]["expires_at"] == ttl_at(datetime(2026, 12, 9, 13, tzinfo=UTC) + timedelta(days=USAGE_TTL_DAYS))
 
 
-def test_no_write_is_transactional(harness: Harness) -> None:
-    """Counting, ledgering, gauges, reserving and settling never call TransactWriteItems."""
+def test_only_a_ledgered_record_is_transactional(harness: Harness) -> None:
+    """Batches, gauges, reserving and settling never call TransactWriteItems; a ledgered record does."""
     org_id = new_org()
-    event = UsageEvent(org_id=org_id, meter=RUNS.name, value=1, idempotency_key="run-1:plan", occurred_at=NOW)
-    run(harness.counter.record(event))
-    run(harness.counter.record(event))
     run(harness.counter.add(UsageBatch(org_id=org_id, meter=REQUESTS.name, batch_id="b", value=1, event_count=1)))
     run(harness.counter.set_gauge(org_id, SEATS.name, 3))
     reservation = run(harness.counter.reserve(ctx_for(org_id), RUNS.name, 2, limit=10))
@@ -161,6 +158,59 @@ def test_no_write_is_transactional(harness: Harness) -> None:
     assert "UpdateItem" in harness.operations
     assert "TransactWriteItems" not in harness.operations
     assert "TransactGetItems" not in harness.operations
+    event = UsageEvent(org_id=org_id, meter=RUNS.name, value=1, idempotency_key="run-1:plan", occurred_at=NOW)
+    harness.operations.clear()
+    run(harness.counter.record(event))
+    assert harness.operations == ["TransactWriteItems"]
+
+
+def test_record_leaves_batch_ids_unchanged(harness: Harness) -> None:
+    """Ledgered events add to the hourly counter without adding a batch id per event."""
+    org_id = new_org()
+    batch = UsageBatch(org_id=org_id, meter=RUNS.name, batch_id="flush-1", value=2, event_count=2)
+    assert run(harness.counter.add(batch)) is True
+    for index in range(3):
+        event = UsageEvent(org_id=org_id, meter=RUNS.name, value=1, idempotency_key=f"run-{index}", occurred_at=NOW)
+        assert run(harness.counter.record(event)) is True
+    counter = harness.repo.get({"pk": usage_pk(org_id), "sk": f"COUNT#{RUNS.name}#2026-12-09T13:00:00Z"})
+    assert counter is not None
+    assert counter["value"] == 5
+    assert counter["batch_ids"] == {"flush-1"}
+    assert counter["expires_at"] == ttl_at(datetime(2026, 12, 9, 13, tzinfo=UTC) + timedelta(days=USAGE_TTL_DAYS))
+    assert run(harness.counter.add(batch)) is False
+    assert run(harness.counter.total(org_id, RUNS.name, "2026-12")) == 5
+
+
+def test_a_retried_record_counts_once_after_a_failure_between_attempts(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write conflict counts nothing and is re-raised; a lost answer after a commit counts once."""
+    org_id = new_org()
+    event = UsageEvent(org_id=org_id, meter=RUNS.name, value=4, idempotency_key="turn-1:1", occurred_at=NOW)
+    commit = harness.repo.transact_write
+
+    def conflicted(actions: Any, **_: Any) -> None:
+        """Cancel like another request holding the counter."""
+        raise TransactionCanceled([{"Code": "None"}, {"Code": "TransactionConflict"}])
+
+    monkeypatch.setattr(harness.repo, "transact_write", conflicted)
+    with pytest.raises(TransactionCanceled) as raised:
+        run(harness.counter.record(event))
+    assert raised.value.retryable
+    assert harness.items(usage_pk(org_id)) == []
+
+    def lost_answer(actions: Any, **kwargs: Any) -> None:
+        """Commit, then fail before the caller hears back."""
+        commit(actions, **kwargs)
+        raise ConnectionError("connection reset")
+
+    monkeypatch.setattr(harness.repo, "transact_write", lost_answer)
+    with pytest.raises(ConnectionError):
+        run(harness.counter.record(event))
+    monkeypatch.setattr(harness.repo, "transact_write", commit)
+    assert run(harness.counter.record(event)) is False
+    assert run(harness.counter.record(event)) is False
+    assert run(harness.counter.total(org_id, RUNS.name, "2026-12")) == 4
 
 
 def test_a_duplicate_ledgered_event_counts_once_even_in_a_later_hour(harness: Harness) -> None:

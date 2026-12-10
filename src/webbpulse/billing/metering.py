@@ -4,8 +4,10 @@ Products aggregate usage in process with `UsageAggregator` and flush one `UsageB
 (org, meter). `DynamoUsageCounter.add` writes a batch as one non-transactional `UpdateItem`
 on the org's hourly counter, `ADD value :n, batch_ids :id`, conditioned on `batch_ids` not
 already holding the batch id, so a retried flush counts nothing. Only `ledgered` meters, the
-TF and OMNI meters that cost WebbPulse money, also keep one ledger line per event, and both
-writes are idempotent on their own, so no transaction is needed anywhere.
+TF and OMNI meters that cost WebbPulse money, also keep one ledger line per event:
+`DynamoUsageCounter.record` writes the line and the counter increment in one transaction,
+conditioned on the line not existing, so the counter never grows a per-event batch id. That is
+the only transactional write; batches, gauges, reservations and reporting use none.
 
 `report_usage_handler` sends each org's closed hour of every billed `sum` meter to a Stripe
 Billing Meter, `report_gauges_handler` sends `last` gauges once a day, and
@@ -43,7 +45,7 @@ from webbpulse.billing.core import (
     meter_event_identifier,
     window_start,
 )
-from webbpulse.dynamodb import ConditionFailed, new_ulid, ttl_at
+from webbpulse.dynamodb import ConditionFailed, TransactionCanceled, new_ulid, ttl_at
 from webbpulse.metrics import emit
 from webbpulse.tenancy.core import OrgContext, OrgId, parse_org_id, partition_key
 
@@ -137,6 +139,17 @@ class UnknownMeter(MeteringError, LookupError):
 def _utcnow() -> datetime:
     """The current UTC time."""
     return datetime.now(UTC)
+
+
+def _ledger_already_written(exc: TransactionCanceled) -> bool:
+    """Whether `record`'s transaction was cancelled because its ledger line already exists.
+
+    The ledger put is the transaction's first action, so its reason comes first. A conflict
+    or throttle that leaves the ledger condition unfailed is not this, and is re-raised for
+    the caller to retry.
+    """
+    first = exc.reasons[0] if exc.reasons else {}
+    return first.get("Code") == "ConditionalCheckFailed"
 
 
 def _hour_iso(moment: datetime) -> str:
@@ -598,8 +611,10 @@ class DynamoUsageCounter:
     - `<org_id>#RESERVE#<meter>` / `HELD#<YYYY-MM>`: the budget held by open reservations.
     - `<org_id>#RESERVE#<meter>` / `<reservation_id>`: one reservation.
 
-    No write is transactional. `total` caches the month's closed hours until the hour turns
-    and the open hour for `total_cache_seconds`; `reserve` always reads the open hour.
+    Only `record` writes transactionally, putting the ledger line and adding to the counter
+    together; every other write is a single item write. `total` caches the month's closed
+    hours until the hour turns and the open hour for `total_cache_seconds`; `reserve` always
+    reads the open hour.
     """
 
     def __init__(
@@ -712,10 +727,12 @@ class DynamoUsageCounter:
         return True
 
     async def record(self, event: UsageEvent) -> bool:
-        """Write a ledger line for a ledgered event, then count it.
+        """Write a ledger line for a ledgered event and count it, in one transaction.
 
-        The ledger line is a conditional put that keeps the hour its count went to, so a
-        retry, even in a later hour, adds to the same counter and counts nothing twice.
+        The ledger put is conditioned on the line not existing, and the counter update adds
+        the value without touching `batch_ids`, so the counter item stays small however many
+        events an org sends in an hour. A retry, even in a later hour, fails the ledger
+        condition and the whole transaction counts nothing.
 
         Args:
             event: The event.
@@ -726,6 +743,9 @@ class DynamoUsageCounter:
         Raises:
             UnknownMeter: When the meter is unknown.
             MeteringError: When the meter is not ledgered.
+            TransactionCanceled: When the transaction was cancelled for any reason other
+                than the ledger line already existing, such as a `TransactionConflict` a
+                retry can clear.
         """
         from boto3.dynamodb.conditions import Attr
 
@@ -734,12 +754,9 @@ class DynamoUsageCounter:
             raise MeteringError(f"{meter.name} is not ledgered; aggregate it with UsageAggregator.")
         now = self._clock()
         window = window_start(now)
-        key = {
+        item: Item = {
             _PK: self._usage_pk(event.org_id, usage_period(event.occurred_at)),
             _SK: f"LEDGER#{meter.name}#{event.idempotency_key}",
-        }
-        item: Item = {
-            **key,
             "org_id": event.org_id,
             "meter": meter.name,
             _VALUE: event.value,
@@ -749,22 +766,28 @@ class DynamoUsageCounter:
             "dimensions": dict(event.dimensions),
             _TTL: ttl_at(now + timedelta(days=meter.ledger_ttl_days)),
         }
+        actions = [
+            self.repository.put_action(item, condition=Attr(_PK).not_exists()),
+            self.repository.update_action(
+                self._count_key(event.org_id, meter.name, window),
+                update_expression="SET #ttl = :ttl, #org = :org, #meter = :meter ADD #value :n",
+                expression_names={"#ttl": _TTL, "#org": "org_id", "#meter": "meter", "#value": _VALUE},
+                expression_values={
+                    ":ttl": ttl_at(window + timedelta(days=USAGE_TTL_DAYS)),
+                    ":org": event.org_id,
+                    ":meter": meter.name,
+                    ":n": event.value,
+                },
+            ),
+        ]
         try:
-            await asyncio.to_thread(self.repository.put, item, condition=Attr(_PK).not_exists())
-        except ConditionFailed:
-            existing = await asyncio.to_thread(self.repository.get, key, consistent=True)
-            stored = existing.get("window_start") if existing is not None else None
-            if isinstance(stored, str):
-                window = _parse_iso(stored)
-        batch = UsageBatch(
-            org_id=event.org_id,
-            meter=meter.name,
-            batch_id=f"evt:{event.idempotency_key}",
-            value=event.value,
-            event_count=1,
-            window_start=window,
-        )
-        return await self.add(batch)
+            await asyncio.to_thread(self.repository.transact_write, actions)
+        except TransactionCanceled as exc:
+            if _ledger_already_written(exc):
+                return False
+            raise
+        self._open.pop((event.org_id, meter.name, window), None)
+        return True
 
     async def set_gauge(self, org_id: OrgId, meter: str, value: int) -> None:
         """Store the latest snapshot of a `last` meter for the current month.
