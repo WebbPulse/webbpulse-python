@@ -26,7 +26,7 @@ jobs:
       ruff-target: "src tests scripts"
       coverage-source: "webbpulse"
       coverage_min_lines: "94"
-      coverage_min_branches: "50"
+      coverage_min_branches: "86"
       property_tests: true
       typecheck-command: mypy
       security-commands: |
