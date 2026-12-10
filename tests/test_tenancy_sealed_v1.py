@@ -203,6 +203,18 @@ def test_kek_key_ids_round_trip() -> None:
             parse_kek_key_id(bad)
 
 
+def test_kek_key_ids_stay_within_four_digits() -> None:
+    """Versions run 1 to 9999, as the key store pads them; longer ones are refused, not crashed on."""
+    assert parse_kek_key_id(f"kek/{ORG}/9999") == (ORG, 9999)
+    for bad in (f"kek/{ORG}/10000", f"kek/{ORG}/{'9' * 5000}"):
+        with pytest.raises(InvalidEnvelope):
+            parse_kek_key_id(bad)
+        with pytest.raises(EnvelopeOpenFailed):
+            check_key_id_org(ORG, bad)
+    with pytest.raises(ValueError, match="9999"):
+        kek_key_id(ORG, 10000)
+
+
 def test_a_kid_for_another_org_is_refused() -> None:
     """A KEK id naming another org, or a malformed one, fails the org check."""
     check_key_id_org(ORG, f"kek/{ORG}/1")

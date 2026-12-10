@@ -62,6 +62,7 @@ __all__ = [
     "OrgPermission",
     "OrgRole",
     "OrgScopedTable",
+    "OrgShredded",
     "OrgStatus",
     "ShredReceipt",
     "SlugUnavailable",
@@ -220,6 +221,10 @@ class MembershipConflict(TenancyError):
 
 class OrgKeyMissing(TenancyError):
     """The org has no KEK: it was never provisioned, or it has been shredded."""
+
+
+class OrgShredded(OrgKeyMissing):
+    """The org's KEK was shredded, and the key store refuses to give it another."""
 
 
 def new_org_id(moment: datetime | None = None) -> OrgId:
@@ -744,15 +749,15 @@ class KekStore(Protocol):
     """The key-store table: one `<org_id>#KEK` item per KEK version, written by the service role."""
 
     async def get(self, org_id: OrgId, version: int | None = None) -> WrappedKek | None:
-        """One KEK version, the latest when `version` is `None`, or `None` when absent."""
+        """One KEK version, or `None` when absent; the latest, or `OrgShredded`, when `version` is `None`."""
         ...
 
     async def put_new(self, kek: WrappedKek) -> bool:
-        """Write a KEK version unless it exists; False when it already does."""
+        """Write a KEK version unless it exists; False when it does, `OrgShredded` once shredded."""
         ...
 
     async def delete_all(self, org_id: OrgId) -> int:
-        """Delete every KEK version of the org, the crypto-shred; returns how many."""
+        """Tombstone the org, then delete every KEK version, the crypto-shred; returns how many."""
         ...
 
 

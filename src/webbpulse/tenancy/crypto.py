@@ -105,7 +105,9 @@ class _KekCache:
     """A bounded, expiring map of unwrapped KEKs and each org's latest KEK version.
 
     Least recently used entries are evicted first once `max_entries` is reached. The
-    plaintext KEKs it holds never leave the process and never appear in a repr.
+    plaintext KEKs it holds never leave the process and never appear in a repr. Every
+    shred bumps `generation`; a fill read before that bump is dropped, so a fetch that was
+    in flight while an org was shredded cannot put its KEK back.
     """
 
     def __init__(self, *, ttl_seconds: float, max_entries: int, clock: Callable[[], float]) -> None:
@@ -121,6 +123,12 @@ class _KekCache:
         self._clock = clock
         self._keys: OrderedDict[tuple[str, int], tuple[float, bytes]] = OrderedDict()
         self._latest: OrderedDict[str, tuple[float, KekRef]] = OrderedDict()
+        self._generation = 0
+
+    @property
+    def generation(self) -> int:
+        """How many shreds this cache has seen; read it before a fetch that will fill it."""
+        return self._generation
 
     def __repr__(self) -> str:
         """Describe the cache without its keys.
@@ -147,14 +155,17 @@ class _KekCache:
         self._keys.move_to_end((org_id, version))
         return entry[1]
 
-    def put_key(self, org_id: str, version: int, plaintext: bytes) -> None:
-        """Cache a plaintext KEK.
+    def put_key(self, org_id: str, version: int, plaintext: bytes, *, generation: int) -> None:
+        """Cache a plaintext KEK, unless a shred happened since `generation` was read.
 
         Args:
             org_id: The org.
             version: The KEK version.
             plaintext: The unwrapped KEK.
+            generation: The cache's `generation` when the fetch began.
         """
+        if generation != self._generation:
+            return
         self._keys[(org_id, version)] = (self._clock() + self._ttl, plaintext)
         self._keys.move_to_end((org_id, version))
         while len(self._keys) > self._max:
@@ -176,12 +187,15 @@ class _KekCache:
         self._latest.move_to_end(org_id)
         return entry[1]
 
-    def put_latest(self, ref: KekRef) -> None:
-        """Cache an org's latest KEK reference, unless a newer one is already cached.
+    def put_latest(self, ref: KekRef, *, generation: int) -> None:
+        """Cache an org's latest KEK reference, unless a newer one is cached or a shred intervened.
 
         Args:
             ref: The reference.
+            generation: The cache's `generation` when the fetch began.
         """
+        if generation != self._generation:
+            return
         cached = self.latest(ref.org_id)
         if cached is not None and cached.version > ref.version:
             return
@@ -191,11 +205,12 @@ class _KekCache:
             self._latest.popitem(last=False)
 
     def evict_org(self, org_id: str) -> None:
-        """Drop every entry of one org.
+        """Drop every entry of one org and bump `generation`.
 
         Args:
             org_id: The org.
         """
+        self._generation += 1
         self._latest.pop(org_id, None)
         for cached in [cached for cached in self._keys if cached[0] == org_id]:
             del self._keys[cached]
@@ -206,7 +221,8 @@ class PooledKeyProvider(OrgKeyProvider):
 
     One provider per product per environment, built once per container so its cache is
     shared by every request. `ensure_org_key` is called at org creation and is idempotent.
-    `rotate` is on demand only; older versions keep opening. `shred` deletes every version.
+    `rotate` is on demand only; older versions keep opening. `shred` deletes every version
+    and leaves a tombstone, after which the org can never get a KEK again.
 
     A shred in another container leaves this container's cached KEK usable for at most
     the cache lifetime. The org is `deleting` before its shred, so no request reaches it.
@@ -280,6 +296,7 @@ class PooledKeyProvider(OrgKeyProvider):
 
         Raises:
             InvalidOrgId: When `org_id` is not a canonical ULID.
+            OrgShredded: When the org has been shredded.
             ValueError: When KMS returns a malformed response.
         """
         org_id = parse_org_id(org_id)
@@ -290,9 +307,10 @@ class PooledKeyProvider(OrgKeyProvider):
             cached = self._cache.latest(org_id)
             if cached is not None:
                 return cached
+            generation = self._cache.generation
             existing = await self._store.get(org_id)
             if existing is not None:
-                return self._remember(existing)
+                return self._remember(existing, generation)
             return await self._write_version(org_id, 1)
 
     async def current(self, org_id: OrgId) -> tuple[KekRef, bytes]:
@@ -307,18 +325,20 @@ class PooledKeyProvider(OrgKeyProvider):
         Raises:
             InvalidOrgId: When `org_id` is not a canonical ULID.
             OrgKeyMissing: When the org has no KEK.
+            OrgShredded: When the org has been shredded.
             EnvelopeOpenFailed: When KMS refuses to unwrap the KEK.
         """
         org_id = parse_org_id(org_id)
         ref = self._cache.latest(org_id)
         if ref is None:
+            generation = self._cache.generation
             latest = await self._store.get(org_id)
             if latest is None:
                 raise OrgKeyMissing(f"Org {org_id} has no KEK.")
-            ref = self._remember(latest)
+            ref = self._remember(latest, generation)
             plaintext = self._cache.key(org_id, latest.version)
             if plaintext is None:
-                plaintext = self._unwrap(latest)
+                plaintext = self._unwrap(latest, generation)
             return ref, plaintext
         return ref, await self._plaintext(org_id, ref.version)
 
@@ -335,7 +355,8 @@ class PooledKeyProvider(OrgKeyProvider):
         Raises:
             InvalidOrgId: When `org_id` is not a canonical ULID.
             EnvelopeOpenFailed: When `kid` is malformed or names another org, the version
-                no longer exists (shredded), or KMS refuses to unwrap it.
+                no longer exists (shredded) or is out of the key store's range, or KMS
+                refuses to unwrap it.
         """
         org_id = parse_org_id(org_id)
         check_key_id_org(org_id, kid)
@@ -356,6 +377,7 @@ class PooledKeyProvider(OrgKeyProvider):
 
         Raises:
             InvalidOrgId: When `org_id` is not a canonical ULID.
+            OrgShredded: When the org has been shredded.
             ValueError: When KMS returns a malformed response.
         """
         org_id = parse_org_id(org_id)
@@ -365,7 +387,7 @@ class PooledKeyProvider(OrgKeyProvider):
             return await self._write_version(org_id, version)
 
     async def shred(self, org_id: OrgId) -> ShredReceipt:
-        """Delete every KEK version of the org and forget any cached copy.
+        """Tombstone the org, delete every KEK version and forget any cached copy.
 
         Args:
             org_id: The org.
@@ -427,8 +449,10 @@ class PooledKeyProvider(OrgKeyProvider):
 
         Raises:
             ValueError: When KMS returns a malformed response.
+            OrgShredded: When the org has been shredded.
             OrgKeyMissing: When the conditional put lost and the winner's row is gone.
         """
+        generation = self._cache.generation
         response = self._kms.generate_data_key_without_plaintext(
             KeyId=self._cmk_arn,
             KeySpec="AES_256",
@@ -439,11 +463,11 @@ class PooledKeyProvider(OrgKeyProvider):
             raise ValueError("KMS GenerateDataKeyWithoutPlaintext returned no CiphertextBlob.")
         kek = WrappedKek(org_id=org_id, version=version, wrapped=wrapped, cmk_arn=self._cmk_arn, created_at=self._now())
         if await self._store.put_new(kek):
-            return self._remember(kek)
+            return self._remember(kek, generation)
         winner = await self._store.get(org_id, version)
         if winner is None:
             raise OrgKeyMissing(f"Org {org_id} lost a KEK write race and the winning version is gone.")
-        return self._remember(winner)
+        return self._remember(winner, generation)
 
     async def _plaintext(self, org_id: OrgId, version: int) -> bytes:
         """One KEK version's plaintext, from the cache or one KMS `Decrypt`.
@@ -456,21 +480,28 @@ class PooledKeyProvider(OrgKeyProvider):
             The plaintext KEK.
 
         Raises:
-            EnvelopeOpenFailed: When the version does not exist or KMS refuses it.
+            EnvelopeOpenFailed: When the version does not exist, is out of the key store's
+                range, or KMS refuses it.
         """
         cached = self._cache.key(org_id, version)
         if cached is not None:
             return cached
-        stored = await self._store.get(org_id, version)
+        generation = self._cache.generation
+        try:
+            stored = await self._store.get(org_id, version)
+        except ValueError as exc:
+            raise EnvelopeOpenFailed(f"KEK version {version} is out of the key store's range") from exc
         if stored is None:
             raise EnvelopeOpenFailed(f"KEK version {version} of the org does not exist")
-        return self._unwrap(stored)
+        return self._unwrap(stored, generation)
 
-    def _unwrap(self, kek: WrappedKek) -> bytes:
+    def _unwrap(self, kek: WrappedKek, generation: int) -> bytes:
         """Unwrap a stored KEK with one KMS `Decrypt` and cache the plaintext.
 
         Args:
             kek: The stored KEK.
+            generation: The cache's generation when the KEK was fetched; a shred since
+                then leaves the plaintext uncached.
 
         Returns:
             The plaintext KEK.
@@ -494,20 +525,22 @@ class PooledKeyProvider(OrgKeyProvider):
         plaintext = response.get("Plaintext")
         if not isinstance(plaintext, bytes) or len(plaintext) != DATA_KEY_BYTES:
             raise EnvelopeOpenFailed("KMS Decrypt did not return a 32-byte KEK")
-        self._cache.put_key(kek.org_id, kek.version, plaintext)
+        self._cache.put_key(kek.org_id, kek.version, plaintext, generation=generation)
         return plaintext
 
-    def _remember(self, kek: WrappedKek) -> KekRef:
+    def _remember(self, kek: WrappedKek, generation: int) -> KekRef:
         """Cache a stored KEK as the org's latest and return its reference.
 
         Args:
             kek: The stored KEK.
+            generation: The cache's generation when the KEK was fetched or written; a
+                shred since then leaves it uncached.
 
         Returns:
             The reference.
         """
         ref = KekRef(org_id=kek.org_id, mode=_POOLED, version=kek.version, kid=kek_key_id(kek.org_id, kek.version))
-        self._cache.put_latest(ref)
+        self._cache.put_latest(ref, generation=generation)
         return ref
 
     def _kek_context(self, org_id: str) -> dict[str, str]:
@@ -528,7 +561,8 @@ class TenantKeyring:
     Fields and secrets become SealedSecret v1 and shreddable S3 objects become
     `SealedObject`, each under a fresh data key wrapped by the org's latest KEK. Sealing
     provisions a missing KEK lazily, so an org created before its key, or a free org that
-    never checks out, can still seal. Objects that need no shred use `s3_put_params`.
+    never checks out, can still seal; a shredded org cannot, and sealing for it raises
+    `OrgShredded`. Objects that need no shred use `s3_put_params`.
     """
 
     def __init__(self, provider: OrgKeyProvider, *, product: str, s3_cmk_arn: str) -> None:
@@ -556,6 +590,9 @@ class TenantKeyring:
 
         Returns:
             The org's latest KEK; record its version with `OrgDirectory.set_kek_version`.
+
+        Raises:
+            OrgShredded: When the org has been shredded.
         """
         return await self._provider.ensure_org_key(org_id)
 
@@ -572,6 +609,7 @@ class TenantKeyring:
 
         Raises:
             ValueError: When `purpose` is empty.
+            OrgShredded: When the org has been shredded.
         """
         kek = await self._sealing_key(org_id)
         return seal_secret(kek, org_id, plaintext, context=self._context(org_id, purpose))
@@ -612,6 +650,7 @@ class TenantKeyring:
 
         Raises:
             ValueError: When `purpose` is empty.
+            OrgShredded: When the org has been shredded.
         """
         kek = await self._sealing_key(org_id)
         return seal_object(kek, org_id, body, context=self._context(org_id, purpose))
@@ -664,6 +703,9 @@ class TenantKeyring:
 
         Returns:
             The new latest KEK; record its version with `OrgDirectory.set_kek_version`.
+
+        Raises:
+            OrgShredded: When the org has been shredded.
         """
         return await self._provider.rotate(org_id)
 
@@ -686,6 +728,9 @@ class TenantKeyring:
 
         Returns:
             A `LocalKeyProvider` stamped with the KEK's `kid`.
+
+        Raises:
+            OrgShredded: When the org has been shredded.
         """
         await self._provider.ensure_org_key(org_id)
         ref, plaintext = await self._provider.current(org_id)

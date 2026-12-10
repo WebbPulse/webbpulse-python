@@ -45,6 +45,7 @@ from webbpulse.tenancy.core import (
     OrgPage,
     OrgRole,
     OrgScopedTable,
+    OrgShredded,
     OrgStatus,
     SlugUnavailable,
     WrappedKek,
@@ -111,6 +112,7 @@ _EXTERNAL_SK: Final = "EXTERNAL"
 _EVENT_SK: Final = "EVENT"
 _METERED_PK: Final = "METERED"
 _MAX_KEK_VERSION: Final = 9999
+_SHREDDED_SK: Final = "SHREDDED"
 _KEK_VERSION: Final = "kek_version"
 _MEMBER_VERSION: Final = "member_version"
 _BILLING: Final = "billing"
@@ -1081,7 +1083,10 @@ class DynamoKekStore(KekStore):
     """A `KekStore` over the key-store table: `<org_id>#KEK` / `0001`, `0002`, and so on.
 
     Each item holds only the KMS-wrapped KEK, the CMK that wrapped it and when it was
-    written. Reads are strongly consistent, so a KEK written a moment ago is found.
+    written. Reads are strongly consistent, so a KEK written a moment ago is found. A shred
+    leaves one `<org_id>#KEK` / `SHREDDED` tombstone, which sorts after every version, and
+    every later write of a version is conditioned on it being absent, so no KEK ever comes
+    back for a shredded org.
     """
 
     def __init__(self, repository: Repository) -> None:
@@ -1104,6 +1109,7 @@ class DynamoKekStore(KekStore):
 
         Raises:
             InvalidOrgId: When `org_id` is not a canonical ULID.
+            OrgShredded: When `version` is `None` and the org has been shredded.
             ValueError: When `version` is out of range.
         """
         from boto3.dynamodb.conditions import Key
@@ -1116,10 +1122,15 @@ class DynamoKekStore(KekStore):
                 self.repository.query, Key(_PK).eq(pk), limit=1, ascending=False, consistent=True
             )
             item = page.items[0] if page.items else None
+            if item is not None and item[_SK] == _SHREDDED_SK:
+                raise OrgShredded(f"Org {parse_org_id(org_id)} has been shredded.")
         return None if item is None else _kek_from_item(item)
 
     async def put_new(self, kek: WrappedKek) -> bool:
-        """Write a KEK version unless it already exists.
+        """Write a KEK version unless it already exists or the org has been shredded.
+
+        One transaction checks the org's shred tombstone and writes the version, so a write
+        racing a shred either lands before the tombstone, and the shred deletes it, or fails.
 
         Args:
             kek: The wrapped KEK.
@@ -1128,25 +1139,39 @@ class DynamoKekStore(KekStore):
             True when written, False when the version already existed.
 
         Raises:
+            OrgShredded: When the org has been shredded.
             ValueError: When the version is out of range.
         """
         from boto3.dynamodb.conditions import Attr
 
+        pk = self._pk(kek.org_id)
         item: OrgItem = {
-            _PK: self._pk(kek.org_id),
+            _PK: pk,
             _SK: _kek_sk(kek.version),
             "wrapped": kek.wrapped,
             "cmk_arn": kek.cmk_arn,
             "created_at": _iso(kek.created_at),
         }
+        actions = [
+            self.repository.condition_check({_PK: pk, _SK: _SHREDDED_SK}, condition=Attr(_PK).not_exists()),
+            self.repository.put_action(item, condition=Attr(_PK).not_exists()),
+        ]
         try:
-            await asyncio.to_thread(self.repository.put, item, condition=Attr(_PK).not_exists())
-        except ConditionFailed:
-            return False
+            await asyncio.to_thread(self.repository.transact_write, actions)
+        except TransactionCanceled as exc:
+            tombstone, version = (_cancelled_by_condition(exc, index) for index in (0, 1))
+            if tombstone:
+                raise OrgShredded(f"Org {kek.org_id} has been shredded.") from exc
+            if version:
+                return False
+            raise
         return True
 
     async def delete_all(self, org_id: OrgId) -> int:
-        """Delete every KEK version of the org: the crypto-shred.
+        """Tombstone the org, then delete every KEK version of it: the crypto-shred.
+
+        The tombstone is written first and stays, so a version written concurrently either
+        committed before it, and is found and deleted here, or is refused by `put_new`.
 
         Args:
             org_id: The org.
@@ -1160,12 +1185,14 @@ class DynamoKekStore(KekStore):
         from boto3.dynamodb.conditions import Key
 
         pk = self._pk(org_id)
+        tombstone: OrgItem = {_PK: pk, _SK: _SHREDDED_SK, "shredded_at": _iso(datetime.now(UTC))}
 
         def keys() -> list[Mapping[str, Any]]:
-            """Every KEK item key of the org."""
+            """Every KEK version item key of the org, the tombstone excluded."""
             items = self.repository.iter_query(Key(_PK).eq(pk), consistent=True, projection=f"{_PK}, {_SK}")
-            return [{_PK: item[_PK], _SK: item[_SK]} for item in items]
+            return [{_PK: item[_PK], _SK: item[_SK]} for item in items if item[_SK] != _SHREDDED_SK]
 
+        await asyncio.to_thread(self.repository.put, tombstone)
         found = await asyncio.to_thread(keys)
         return await asyncio.to_thread(self.repository.delete_many, found)
 
@@ -1197,6 +1224,19 @@ def _kek_sk(version: int) -> str:
     if not 1 <= version <= _MAX_KEK_VERSION:
         raise ValueError(f"A KEK version is between 1 and {_MAX_KEK_VERSION}, got {version}.")
     return f"{version:04d}"
+
+
+def _cancelled_by_condition(exc: TransactionCanceled, index: int) -> bool:
+    """Whether one action of a cancelled transaction failed its condition.
+
+    Args:
+        exc: The cancellation.
+        index: The action's position in the transaction.
+
+    Returns:
+        True when DynamoDB reports `ConditionalCheckFailed` for that action.
+    """
+    return index < len(exc.reasons) and exc.reasons[index].get("Code") == "ConditionalCheckFailed"
 
 
 def _kek_from_item(item: Mapping[str, Any]) -> WrappedKek:

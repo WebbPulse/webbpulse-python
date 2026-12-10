@@ -14,7 +14,7 @@ import pytest
 from boto3.dynamodb.conditions import Key
 
 from webbpulse.dynamodb import Repository, create_tables
-from webbpulse.tenancy.core import OrgId, OrgNotFound, WrappedKek
+from webbpulse.tenancy.core import OrgId, OrgNotFound, OrgShredded, WrappedKek
 from webbpulse.tenancy.crypto import PooledKeyProvider, TenantKeyring
 from webbpulse.tenancy.lifecycle import ORG_DELETED_ACTION, delete_org, provision_org_key
 from webbpulse.tenancy.sealed import EnvelopeOpenFailed
@@ -134,8 +134,41 @@ def test_the_kek_store_deletes_every_version(world: World) -> None:
     for version in (1, 2, 3):
         run(world.store.put_new(kek(version)))
     assert run(world.store.delete_all(ORG)) == 3
-    assert run(world.store.get(ORG)) is None
+    assert run(world.store.get(ORG, 1)) is None
     assert run(world.store.delete_all(ORG)) == 0
+    items = list(world.kek_repo.iter_query(Key("pk").eq(f"{ORG}#KEK"), consistent=True))
+    assert [item["sk"] for item in items] == ["SHREDDED"]
+
+
+def test_the_kek_store_never_writes_a_version_after_a_shred(world: World) -> None:
+    """The shred tombstone refuses every later write and makes the latest read raise."""
+    run(world.store.put_new(kek(1)))
+    run(world.store.delete_all(ORG))
+    for version in (1, 2):
+        with pytest.raises(OrgShredded):
+            run(world.store.put_new(kek(version)))
+    with pytest.raises(OrgShredded):
+        run(world.store.get(ORG))
+    assert run(world.store.get(ORG, 1)) is None
+
+
+def test_a_deleted_org_never_gets_a_kek_again(world: World) -> None:
+    """After `delete_org`, sealing, ensuring and rotating are refused and no KEK item reappears."""
+    org = run(world.directory.create_org(slug="alpha", name="Alpha", owner_user_id="owner-1"))
+    run(world.keyring.encrypt(org.org_id, b"token", purpose="vcs_token"))
+
+    async def purge(org_id: OrgId) -> None:
+        """Hard-delete nothing."""
+        del org_id
+
+    run(delete_org(org.org_id, directory=world.directory, keyring=world.keyring, purge=purge, audit=RecordingAudit()))
+    with pytest.raises(OrgShredded):
+        run(world.keyring.encrypt(org.org_id, b"after", purpose="vcs_token"))
+    with pytest.raises(OrgShredded):
+        run(world.keyring.ensure_org_key(org.org_id))
+    with pytest.raises(OrgShredded):
+        run(world.keyring.rotate_now(org.org_id))
+    assert kek_items_gone(world, org.org_id)
 
 
 def test_the_kek_store_refuses_out_of_range_versions(world: World) -> None:
@@ -179,7 +212,8 @@ def test_delete_org_closes_shreds_marks_deleted_and_purges(world: World) -> None
     deleted = run(world.directory.get_org(org.org_id))
     assert deleted is not None
     assert deleted.status == "deleted"
-    assert run(world.store.get(org.org_id)) is None
+    with pytest.raises(OrgShredded):
+        run(world.store.get(org.org_id))
     with pytest.raises(EnvelopeOpenFailed):
         run(world.keyring.decrypt(org.org_id, sealed, purpose="vcs_token"))
     [event] = audit.events
@@ -193,9 +227,9 @@ def test_delete_org_closes_shreds_marks_deleted_and_purges(world: World) -> None
 
 
 def kek_items_gone(world: World, org_id: OrgId) -> bool:
-    """Whether the org's KEK is already gone when the purge runs."""
+    """Whether only the org's shred tombstone is left of its KEK when the purge runs."""
     items = list(world.kek_repo.iter_query(Key("pk").eq(f"{org_id}#KEK"), consistent=True))
-    return not items
+    return [item["sk"] for item in items] == ["SHREDDED"]
 
 
 def test_a_failed_purge_is_logged_not_raised(world: World, caplog: pytest.LogCaptureFixture) -> None:

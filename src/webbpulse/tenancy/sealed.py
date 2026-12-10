@@ -126,7 +126,8 @@ KEK_PURPOSE: Final = "kek"
 _VERSION_PREFIX: Final = f"v{ENVELOPE_VERSION}"
 _FIELD_COUNT: Final = 5
 _B64URL: Final = re.compile(r"[A-Za-z0-9_-]*")
-_KEK_KEY_ID: Final = re.compile(r"kek/([^/]+)/([1-9][0-9]*)")
+_KEK_KEY_ID: Final = re.compile(r"kek/([^/]+)/([1-9][0-9]{0,3})")
+_MAX_KEK_VERSION: Final = 9999
 
 
 class EnvelopeOpenFailed(Exception):
@@ -524,13 +525,14 @@ def kek_key_id(org_id: str, version: int) -> str:
         `kek/<org_id>/<version>`.
 
     Raises:
-        ValueError: When `org_id` is empty or contains `/`, or `version` is below 1.
+        ValueError: When `org_id` is empty or contains `/`, or `version` is not between 1
+            and 9999.
     """
     _require_org(org_id)
     if "/" in org_id:
         raise ValueError("A KEK key id's org_id must not contain '/'.")
-    if version < 1:
-        raise ValueError("A KEK version starts at 1.")
+    if not 1 <= version <= _MAX_KEK_VERSION:
+        raise ValueError(f"A KEK version is between 1 and {_MAX_KEK_VERSION}.")
     return f"{KEK_KEY_ID_PREFIX}{org_id}/{version}"
 
 
@@ -538,7 +540,7 @@ def parse_kek_key_id(kid: str) -> tuple[str, int]:
     """Split a pooled-mode `kid` into its org and KEK version.
 
     Args:
-        kid: A key id of the form `kek/<org_id>/<version>`.
+        kid: A key id of the form `kek/<org_id>/<version>`, the version 1 to 9999.
 
     Returns:
         The org id and the version.

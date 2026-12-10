@@ -19,7 +19,7 @@ import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from moto import mock_aws
 
-from webbpulse.tenancy.core import KekStore, KmsClient, OrgId, OrgKeyMissing, WrappedKek
+from webbpulse.tenancy.core import KekStore, KmsClient, OrgId, OrgKeyMissing, OrgShredded, WrappedKek
 from webbpulse.tenancy.crypto import (
     DEFAULT_CACHE_TTL_SECONDS,
     PooledKeyProvider,
@@ -27,11 +27,15 @@ from webbpulse.tenancy.crypto import (
     TenantKeyring,
 )
 from webbpulse.tenancy.sealed import (
+    DataKey,
     EnvelopeOpenFailed,
+    LocalKeyProvider,
     SealedObject,
     SealedSecret,
     canonical_json,
     encryption_context,
+    kek_key_id,
+    open_secret,
 )
 
 if TYPE_CHECKING:
@@ -125,26 +129,32 @@ class FakeKms:
 
 @dataclass
 class MemoryKekStore(KekStore):
-    """An in-memory `KekStore`."""
+    """An in-memory `KekStore` with shred tombstones."""
 
     items: dict[tuple[OrgId, int], WrappedKek] = field(default_factory=dict)
+    shredded: set[OrgId] = field(default_factory=set)
 
     async def get(self, org_id: OrgId, version: int | None = None) -> WrappedKek | None:
-        """The requested or latest version."""
+        """The requested or latest version; the latest of a shredded org raises."""
         if version is not None:
             return self.items.get((org_id, version))
+        if org_id in self.shredded:
+            raise OrgShredded(org_id)
         versions = [kek for (org, _), kek in self.items.items() if org == org_id]
         return max(versions, key=lambda kek: kek.version, default=None)
 
     async def put_new(self, kek: WrappedKek) -> bool:
-        """Write unless the version exists."""
+        """Write unless the version exists or the org is shredded."""
+        if kek.org_id in self.shredded:
+            raise OrgShredded(kek.org_id)
         if (kek.org_id, kek.version) in self.items:
             return False
         self.items[(kek.org_id, kek.version)] = kek
         return True
 
     async def delete_all(self, org_id: OrgId) -> int:
-        """Delete every version of the org."""
+        """Tombstone the org and delete every version of it."""
+        self.shredded.add(org_id)
         doomed = [key for key in self.items if key[0] == org_id]
         for key in doomed:
             del self.items[key]
@@ -375,6 +385,134 @@ def test_shred_makes_every_version_unopenable(rig: Rig) -> None:
     assert run(rig.keyring.decrypt(OTHER_ORG, survivor, purpose="p")) == b"other"
 
 
+def test_a_shredded_org_cannot_seal_or_get_a_new_kek(rig: Rig) -> None:
+    """After a shred, sealing, ensuring and rotating are refused, here and in a fresh container."""
+    run(rig.keyring.encrypt(ORG, b"v", purpose="p"))
+    run(rig.keyring.shred(ORG))
+    for keyring in (rig.keyring, make_rig(rig.kms, rig.store).keyring):
+        with pytest.raises(OrgShredded):
+            run(keyring.encrypt(ORG, b"after", purpose="p"))
+        with pytest.raises(OrgShredded):
+            run(keyring.seal_object(ORG, b"after", purpose="p"))
+        with pytest.raises(OrgShredded):
+            run(keyring.ensure_org_key(ORG))
+        with pytest.raises(OrgShredded):
+            run(keyring.rotate_now(ORG))
+    with pytest.raises(OrgKeyMissing):
+        run(rig.provider.current(ORG))
+    assert all(org != ORG for org, _ in rig.store.items)
+
+
+@dataclass
+class PausingStore(MemoryKekStore):
+    """A store whose next read pauses after reading, until the test releases it."""
+
+    pause_next: bool = False
+    reading: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def get(self, org_id: OrgId, version: int | None = None) -> WrappedKek | None:
+        """Read, then, when armed, signal and wait before returning what was read."""
+        found = await super().get(org_id, version)
+        if self.pause_next:
+            self.pause_next = False
+            self.reading.set()
+            await self.release.wait()
+        return found
+
+
+@pytest.mark.parametrize("read", ["resolve", "current"])
+def test_a_fetch_in_flight_during_a_shred_does_not_recache_the_kek(read: str) -> None:
+    """A KEK read before a shred in this container and returned after it is not cached again."""
+    store = PausingStore()
+    sealer = make_rig(store=store)
+    sealed = run(sealer.keyring.encrypt(ORG, b"v", purpose="p"))
+    rig = make_rig(sealer.kms, store)
+
+    def fetch() -> Coroutine[Any, Any, object]:
+        """The uncached read under test."""
+        if read == "resolve":
+            return rig.provider.resolve(ORG, sealed.kid)
+        return rig.provider.current(ORG)
+
+    async def interleave() -> None:
+        """Pause a fetch mid-read, shred the org, then let the fetch finish."""
+        store.pause_next = True
+        in_flight = asyncio.create_task(fetch())
+        await store.reading.wait()
+        await rig.provider.shred(ORG)
+        store.release.set()
+        await in_flight
+
+    run(interleave())
+    with pytest.raises(EnvelopeOpenFailed):
+        run(rig.keyring.decrypt(ORG, sealed, purpose="p"))
+    with pytest.raises(OrgKeyMissing):
+        run(rig.provider.current(ORG))
+
+
+def test_an_out_of_range_kek_version_is_an_open_failure(rig: Rig) -> None:
+    """A `kid` whose version no key store can hold fails to open rather than escaping as a ValueError."""
+    sealed = run(rig.keyring.encrypt(ORG, b"v", purpose="p"))
+    for version in ("10000", "9" * 5000):
+        forged = SealedSecret(kid=f"kek/{ORG}/{version}", wk=sealed.wk, iv=sealed.iv, ct=sealed.ct, ctx=sealed.ctx)
+        with pytest.raises(EnvelopeOpenFailed):
+            run(rig.keyring.decrypt(ORG, forged, purpose="p"))
+        with pytest.raises(EnvelopeOpenFailed):
+            run(rig.provider.resolve(ORG, forged.kid))
+
+
+@dataclass
+class NarrowStore(MemoryKekStore):
+    """A store that, like the DynamoDB one past 9999, refuses versions above 5."""
+
+    async def get(self, org_id: OrgId, version: int | None = None) -> WrappedKek | None:
+        """Refuse an out-of-range version as the real store does."""
+        if version is not None and version > 5:
+            raise ValueError(f"A KEK version is between 1 and 5, got {version}.")
+        return await super().get(org_id, version)
+
+
+def test_a_key_store_range_error_is_an_open_failure() -> None:
+    """The key store's range `ValueError` on a parsed version becomes `EnvelopeOpenFailed`."""
+    rig = make_rig(store=NarrowStore())
+    run(rig.keyring.ensure_org_key(ORG))
+    with pytest.raises(EnvelopeOpenFailed):
+        run(rig.provider.resolve(ORG, kek_key_id(ORG, 6)))
+
+
+@dataclass
+class OrgBlindKek:
+    """A KEK that unwraps data keys under `ORG`'s wrap context whatever org asks: no wrap fence."""
+
+    kek: LocalKeyProvider
+
+    def generate_data_key(self, org_id: str, context: Mapping[str, str]) -> DataKey:
+        """Issue a data key as the real KEK does."""
+        return self.kek.generate_data_key(org_id, context)
+
+    def unwrap(self, org_id: str, wrapped: bytes, key_id: str, context: Mapping[str, str]) -> bytes:
+        """Unwrap as though the caller were `ORG`, ignoring `org_id`."""
+        del org_id, key_id
+        return self.kek.unwrap(ORG, wrapped, self.kek.key_id, {**context, "org_id": ORG})
+
+
+def test_org_id_is_bound_into_the_wrap_and_the_payload(rig: Rig) -> None:
+    """The same KEK bytes under another org's kid and context open neither the wrap nor the value."""
+    sealed = run(rig.keyring.encrypt(ORG, b"v", purpose="p"))
+    _, plaintext = run(rig.provider.current(ORG))
+    other_ctx = encryption_context(OTHER_ORG, product=PRODUCT, purpose="p")
+    other_kid = kek_key_id(OTHER_ORG, 1)
+    relabelled = SealedSecret(kid=other_kid, wk=sealed.wk, iv=sealed.iv, ct=sealed.ct, ctx=other_ctx)
+    same_bytes = LocalKeyProvider(plaintext, key_id=other_kid)
+    with pytest.raises(EnvelopeOpenFailed):
+        open_secret(same_bytes, OTHER_ORG, relabelled, context=other_ctx)
+    blind = OrgBlindKek(LocalKeyProvider(plaintext, key_id=sealed.kid))
+    assert open_secret(blind, ORG, sealed, context=sealed.ctx) == b"v"
+    with pytest.raises(EnvelopeOpenFailed):
+        open_secret(blind, OTHER_ORG, relabelled, context=other_ctx)
+
+
 def test_shredding_an_unkeyed_org_deletes_nothing(rig: Rig) -> None:
     """A shred is safe to repeat."""
     assert run(rig.keyring.shred(ORG)).versions_deleted == 0
@@ -456,7 +594,7 @@ def test_no_plaintext_kek_is_logged_or_persisted(rig: Rig, caplog: pytest.LogCap
         assert repr(plaintext) not in caplog.text
         assert plaintext not in sealed.to_json().encode()
         assert plaintext.hex() not in repr(rig.provider)
-    run(rig.keyring.ensure_org_key(ORG))
+    run(rig.keyring.ensure_org_key(OTHER_ORG))
     for kek in rig.store.items.values():
         assert kek.wrapped not in rig.kms.plaintexts
         assert all(plaintext not in kek.wrapped for plaintext in rig.kms.plaintexts)
