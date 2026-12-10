@@ -36,6 +36,7 @@ from webbpulse.identity import (
 )
 from webbpulse.identity.hooks import AuthenticationRefused
 from webbpulse.identity.router import DISCOVERY_CACHE_CONTROL, JWKS_CACHE_CONTROL
+from webbpulse.identity.settings import MAX_EMAIL_TOKEN_TTL
 
 cryptography = pytest.importorskip("cryptography")
 
@@ -240,6 +241,23 @@ def test_access_token_ttl_is_capped() -> None:
     """An access token TTL over the cap raises."""
     with pytest.raises(ValueError):
         make_settings(access_token_ttl="PT4H")
+
+
+EMAILED_TOKEN_LIFETIMES = ("email_verification_ttl", "password_reset_ttl", "email_change_ttl")
+
+
+@pytest.mark.parametrize("name", EMAILED_TOKEN_LIFETIMES)
+@pytest.mark.parametrize("ttl", ["P2D", "PT24H1S", "PT0S", "-PT1S"])
+def test_emailed_token_lifetimes_are_positive_and_capped_at_a_day(name: str, ttl: str) -> None:
+    """An emailed link may not live past one day, because a purged user's links are left to expire."""
+    with pytest.raises(ValueError, match=name):
+        make_settings(**{name: ttl})
+
+
+@pytest.mark.parametrize("name", EMAILED_TOKEN_LIFETIMES)
+def test_emailed_token_lifetimes_accept_exactly_a_day(name: str) -> None:
+    """The cap is inclusive, so the 24-hour verification default stays valid."""
+    assert getattr(make_settings(**{name: "PT24H"}), name) == MAX_EMAIL_TOKEN_TTL
 
 
 def test_samesite_none_requires_secure() -> None:
