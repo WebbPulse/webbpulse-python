@@ -89,8 +89,8 @@ _REFUSED_ENVIRONMENTS: Final[frozenset[str]] = frozenset({"production", "prod"})
 FUNCTION_URL_HOST_MARKER: Final = ".lambda-url."
 """The label every Lambda Function URL host carries, as in `<id>.lambda-url.<region>.on.aws`."""
 
-FUNCTION_URL_HOST_SUFFIX: Final = ".on.aws"
-"""The domain every Lambda Function URL host ends in."""
+FUNCTION_URL_HOST_SUFFIXES: Final[tuple[str, ...]] = (".on.aws", ".on.amazonwebservices.com.cn")
+"""The domains a Lambda Function URL host ends in: the commercial partition, then China."""
 
 GATE_CLAIMS_KEY: Final = "jwt.claims"
 """The single `authorizer.lambda` context key the staging access gate publishes.
@@ -192,12 +192,19 @@ def _mangum_event_scope_key() -> str:
 
 
 def _is_function_url_context(context: Mapping[str, Any]) -> bool:
-    """Whether a request context names a Lambda Function URL host as its `domainName`."""
+    """Whether a request context names a Lambda Function URL host as its `domainName`.
+
+    Args:
+        context: A parsed API Gateway or Function URL request context.
+
+    Returns:
+        `True` when `domainName` is a Function URL host in any partition, else `False`.
+    """
     domain = context.get("domainName")
     if not isinstance(domain, str):
         return False
     host = domain.strip().lower()
-    return FUNCTION_URL_HOST_MARKER in host and host.endswith(FUNCTION_URL_HOST_SUFFIX)
+    return FUNCTION_URL_HOST_MARKER in host and host.endswith(FUNCTION_URL_HOST_SUFFIXES)
 
 
 def _header_request_context(request: Request) -> Mapping[str, Any]:
@@ -407,9 +414,20 @@ def coerce_claims(claims: Mapping[str, Any]) -> dict[str, Any]:
 def read_authorizer_claims(request: Request) -> AuthorizerClaims:
     """Return the verified claims for this request.
 
-    The context comes from `trusted_request_context`. Raises one of the `ClaimsUnavailable`
-    types instead of failing closed, so a parse fault is never mistaken for an anonymous
-    caller.
+    The context comes from `trusted_request_context`. A `ClaimsUnavailable` is raised rather
+    than an empty result, so a parse fault is never mistaken for an anonymous caller.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The coerced authorizer claims, with the wire form kept alongside.
+
+    Raises:
+        MissingRequestContext: Neither the event nor the header carries a context.
+        UnparseableRequestContext: The header is not a JSON object.
+        UntrustedRequestContext: The context describes a Lambda Function URL.
+        NoClaimsSection: The context carries no authorizer claims.
     """
     context = trusted_request_context(request)
 

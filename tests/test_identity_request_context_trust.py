@@ -14,6 +14,9 @@ from starlette.requests import Request
 from webbpulse.identity import (
     GATE_CLAIMS_KEY,
     AuthorizerClaims,
+    IdentitySettings,
+    MissingRequestContext,
+    TokenService,
     UntrustedRequestContext,
     authorizer_claims,
     gate_claims,
@@ -21,6 +24,8 @@ from webbpulse.identity import (
     read_authorizer_claims,
     trusted_request_context,
 )
+from webbpulse.identity.router import _presented_claims
+from webbpulse.testing import FakeKms
 
 HEADER: Final = "x-amzn-request-context"
 
@@ -174,3 +179,37 @@ def test_trusted_request_context_reads_the_event_over_the_header() -> None:
     event = {"version": "2.0", "requestContext": API_GATEWAY_CONTEXT}
     context = trusted_request_context(make_request(forged_header(), event=event))
     assert context["apiId"] == "api123"
+
+
+def test_an_event_in_scope_without_a_request_context_is_missing_not_the_header() -> None:
+    """An `aws.event` with no `requestContext` is a fault, and the client header is not consulted."""
+    request = make_request(forged_header(), event={"version": "2.0"})
+    with pytest.raises(MissingRequestContext):
+        trusted_request_context(request)
+    assert identity_claims(request) is None
+
+
+def test_a_china_partition_function_url_context_is_refused() -> None:
+    """A Function URL host in the China partition is refused like a commercial one."""
+    context = {**API_GATEWAY_CONTEXT, "domainName": "abcdefghij.lambda-url.cn-north-1.on.amazonwebservices.com.cn"}
+    with pytest.raises(UntrustedRequestContext):
+        read_authorizer_claims(make_request({HEADER: json.dumps(context)}))
+
+
+def test_the_identity_router_ignores_forged_claims_and_falls_back_to_the_bearer(fake_kms: FakeKms) -> None:
+    """`_presented_claims` refuses a forged Function URL context and verifies the bearer instead."""
+    settings = IdentitySettings(
+        environment="test",
+        issuer="https://id.example.test",
+        audience="example-api",
+        signing_key_arns=["arn:aws:kms:us-east-1:123456789012:key/test"],
+    )
+    tokens = TokenService(settings, fake_kms)
+    forged = {**FUNCTION_URL_CONTEXT, "authorizer": {"jwt": {"claims": FORGED_CLAIMS}}}
+    assert _presented_claims(make_request({HEADER: json.dumps(forged)}), tokens) is None
+
+    token = tokens.mint_access_token("genuine-user")
+    request = make_request({HEADER: json.dumps(forged), "authorization": f"Bearer {token}"})
+    claims = _presented_claims(request, tokens)
+    assert claims is not None
+    assert claims["sub"] == "genuine-user"
