@@ -322,7 +322,8 @@ fall back to the operator's own login, so the wrapper obtains the token in-proce
 same keyring-or-mint path and replaces itself with `gh` only once it holds a non-empty,
 unexpired token. Every argument goes to `gh`; settings come from `WEBBPULSE_GH_ORGANIZATION`,
 `WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`. `gh` gets the token
-as `GH_TOKEN` with `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN` removed, and its exit code is the
+as `GH_TOKEN` after `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+`GITHUB_ENTERPRISE_TOKEN` are removed, and its exit code is the
 wrapper's. Any failure exits `1` without starting `gh`.
 
 ```bash

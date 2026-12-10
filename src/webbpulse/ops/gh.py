@@ -15,8 +15,9 @@ settings come from the environment, each defaulting to the `webbpulse-gh-token` 
 When anything goes wrong (no `gh` on `PATH`, no AWS credentials, a missing secret, a GitHub
 refusal, or a token that is empty, expired or not shell-safe) it writes the failure to stderr
 and exits `EXIT_FAILURE` without starting `gh`. On success `gh` runs with `GH_TOKEN` set in its
-environment, never in its arguments, and with `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN` removed
-so neither can outrank it. Because the process becomes `gh`, `gh`'s exit code is the exit code.
+environment, never in its arguments, after every token variable `gh` reads (`GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) is removed, so no ambient
+credential can outrank it. Because the process becomes `gh`, `gh`'s exit code is the exit code.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ __all__ = [
 
 PROG: Final = "webbpulse-gh"
 GH_EXECUTABLE: Final = "gh"
-STRIPPED_VARIABLES: Final = ("GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+STRIPPED_VARIABLES: Final = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 ORGANIZATION_VARIABLE: Final = "WEBBPULSE_GH_ORGANIZATION"
 PROFILE_VARIABLE: Final = "WEBBPULSE_GH_PROFILE"
 REGION_VARIABLE: Final = "WEBBPULSE_GH_REGION"

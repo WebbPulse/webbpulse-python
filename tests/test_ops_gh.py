@@ -404,16 +404,23 @@ def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) 
     assert argv == [GH_PATH, "--help", "--profile", "x", "--no-cache"]
 
 
-def test_ambient_tokens_are_stripped_and_gh_token_overridden(run: Wrapper, execute: Exec) -> None:
-    """Neither `GITHUB_TOKEN` nor `GH_ENTERPRISE_TOKEN` reaches `gh`, and `GH_TOKEN` is the App's."""
+def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: Wrapper, execute: Exec) -> None:
+    """No token variable `gh` reads survives from the parent; the child holds only the App's `GH_TOKEN`."""
     _store_secret()
-    parent = {"GITHUB_TOKEN": "ghp_us.er-1", "GH_ENTERPRISE_TOKEN": "ghp_ent.er-2", "GH_TOKEN": "ghp_st.ale-3"}
+    parent = {
+        "GH_TOKEN": "ghp_st.ale-3",
+        "GITHUB_TOKEN": "ghp_us.er-1",
+        "GH_ENTERPRISE_TOKEN": "ghp_ent.er-2",
+        "GITHUB_ENTERPRISE_TOKEN": "ghp_gh.es-4",
+        "HOME": "/home/agent",
+    }
+    snapshot = dict(parent)
 
     run("api", "user", environ=parent)
 
     [(_, _, env)] = execute.calls
-    assert env == {"GH_TOKEN": f"{TOKEN_PREFIX}1"}
-    assert parent == {"GITHUB_TOKEN": "ghp_us.er-1", "GH_ENTERPRISE_TOKEN": "ghp_ent.er-2", "GH_TOKEN": "ghp_st.ale-3"}
+    assert env == {"GH_TOKEN": f"{TOKEN_PREFIX}1", "HOME": "/home/agent"}
+    assert parent == snapshot
 
 
 def test_the_token_never_appears_in_output_or_argv(
