@@ -1135,6 +1135,48 @@ class TableResolver:
         return True
 
 
+def _set_remove_expression(
+    set_values: Mapping[str, Any] | None,
+    remove_names: Sequence[str] | None,
+) -> tuple[str, dict[str, str], dict[str, Any]] | None:
+    """Build a `SET ... REMOVE ...` expression with every name aliased.
+
+    Args:
+        set_values: The attribute names and values to set.
+        remove_names: The attribute names to remove.
+
+    Returns:
+        The update expression, its name aliases and its value placeholders, or `None` when
+        there is nothing to set or remove.
+
+    Raises:
+        ValueError: When one name is both set and removed, which DynamoDB rejects as two
+            operations on one path.
+    """
+    to_set = dict(set_values or {})
+    to_remove = list(dict.fromkeys(remove_names or ()))
+    overlap = sorted(set(to_set).intersection(to_remove))
+    if overlap:
+        raise ValueError(f"Cannot both set and remove {', '.join(overlap)} in one update.")
+    if not to_set and not to_remove:
+        return None
+    names: dict[str, str] = {}
+    values: dict[str, Any] = {}
+    clauses: list[str] = []
+    if to_set:
+        assignments: list[str] = []
+        for index, (name, value) in enumerate(to_set.items()):
+            names[f"#set{index}"] = name
+            values[f":set{index}"] = value
+            assignments.append(f"#set{index} = :set{index}")
+        clauses.append("SET " + ", ".join(assignments))
+    if to_remove:
+        for index, name in enumerate(to_remove):
+            names[f"#rm{index}"] = name
+        clauses.append("REMOVE " + ", ".join(f"#rm{index}" for index in range(len(to_remove))))
+    return " ".join(clauses), names, values
+
+
 class Repository:
     """Typed helpers over one DynamoDB table.
 
@@ -1202,7 +1244,7 @@ class Repository:
         *,
         index_name: str | None = None,
         filter_expression: Any | None = None,
-        limit: int = DEFAULT_PAGE_SIZE,
+        limit: int | None = DEFAULT_PAGE_SIZE,
         start_key: Item | None = None,
         ascending: bool = True,
         consistent: bool = False,
@@ -1211,13 +1253,15 @@ class Repository:
         """Run one query and return a single `Page`.
 
         `limit` bounds the items DynamoDB reads, not the items left after a filter, so
-        prefer `iter_query` unless you are paginating for a client.
+        prefer `iter_query` unless you are paginating for a client. `None` sends no `Limit`,
+        so the page ends at DynamoDB's 1 MB response cap instead.
         """
         kwargs: dict[str, Any] = {
             "KeyConditionExpression": key_condition,
-            "Limit": limit,
             "ScanIndexForward": ascending,
         }
+        if limit is not None:
+            kwargs["Limit"] = limit
         if index_name is not None:
             kwargs["IndexName"] = index_name
         else:
@@ -1242,7 +1286,7 @@ class Repository:
         key_condition: Any,
         *,
         max_items: int | None = None,
-        page_size: int = DEFAULT_PAGE_SIZE,
+        page_size: int | None = DEFAULT_PAGE_SIZE,
         **kwargs: Any,
     ) -> Iterator[Item]:
         """Yield every matching item, following `LastEvaluatedKey` across pages.
@@ -1262,6 +1306,41 @@ class Repository:
             if not page.has_more:
                 return
             start_key = page.last_evaluated_key
+
+    def count(
+        self,
+        key_condition: Any,
+        *,
+        index_name: str | None = None,
+        filter_expression: Any | None = None,
+    ) -> int:
+        """How many items match `key_condition`, counted by DynamoDB without returning them.
+
+        A `Select=COUNT` query followed across every page, so a partition larger than one
+        1 MB response is counted whole. With a `filter_expression` the count is of the items
+        left after the filter, though every item read is still charged.
+
+        Args:
+            key_condition: The key condition, as for `query`.
+            index_name: A secondary index to count on instead of the table.
+            filter_expression: An optional filter applied before counting.
+
+        Returns:
+            The number of matching items.
+        """
+        kwargs: dict[str, Any] = {"KeyConditionExpression": key_condition, "Select": "COUNT"}
+        if index_name is not None:
+            kwargs["IndexName"] = index_name
+        if filter_expression is not None:
+            kwargs["FilterExpression"] = filter_expression
+        total = 0
+        while True:
+            response = self.table.query(**kwargs)
+            total += int(response.get("Count", 0))
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                return total
+            kwargs["ExclusiveStartKey"] = last_key
 
     @contextmanager
     def _conditional(self, condition: Any, key: Key | None) -> Iterator[None]:
@@ -1439,6 +1518,52 @@ class Repository:
             return_values=return_values,
         )
 
+    def update_attributes(
+        self,
+        key: Key,
+        *,
+        set_values: Mapping[str, Any] | None = None,
+        remove_names: Sequence[str] | None = None,
+        condition: Any | None = None,
+        return_values: str = "ALL_NEW",
+    ) -> Item | None:
+        """`SET` some attributes and `REMOVE` others on one item in a single atomic update.
+
+        The partial write a model update needs when some fields change and others are
+        cleared: clearing has to be a `REMOVE` so the item leaves any sparse index, and doing
+        it as a second call after `set_attributes` would let a reader see half the change
+        and lose the second half to a crash. Aliasing follows `set_attributes` and
+        `remove_attributes`, in their `#set{index}` and `#rm{index}` namespaces, so an `Attr`
+        condition's generated placeholders cannot collide.
+
+        Args:
+            key: The item's full primary key.
+            set_values: The attribute names and values to set.
+            remove_names: The attribute names to remove. A name repeated is sent once.
+            condition: An optional condition guarding the write.
+            return_values: DynamoDB's `ReturnValues`, defaulting to `ALL_NEW`.
+
+        Returns:
+            The attributes `return_values` asked for, or `None` when there was nothing to
+            change, since DynamoDB rejects an empty `UpdateExpression`.
+
+        Raises:
+            ValueError: When one name is both set and removed.
+            ConditionFailed: When a `condition` was given and did not hold.
+        """
+        expression = _set_remove_expression(set_values, remove_names)
+        if expression is None:
+            return None
+        update_expression, names, values = expression
+        return self.update(
+            key,
+            update_expression=update_expression,
+            expression_values=values,
+            expression_names=names,
+            condition=condition,
+            return_values=return_values,
+        )
+
     def increment(self, key: Key, attribute: str, by: int = 1) -> int:
         """Atomically add `by` to a numeric attribute and return what it now holds.
 
@@ -1511,7 +1636,7 @@ class Repository:
         self,
         *,
         filter_expression: Any | None = None,
-        limit: int = DEFAULT_PAGE_SIZE,
+        limit: int | None = DEFAULT_PAGE_SIZE,
         start_key: Item | None = None,
         index_name: str | None = None,
         consistent: bool = False,
@@ -1523,7 +1648,8 @@ class Repository:
 
         A scan reads every item and charges for every item read, filtered or not, so reach
         for `query` whenever a key condition can express the same thing. `segment` and
-        `total_segments` together run one worker of a parallel scan.
+        `total_segments` together run one worker of a parallel scan. A `limit` of `None`
+        sends no `Limit`, so the page ends at DynamoDB's 1 MB response cap instead.
 
         Raises:
             ValueError: When only one of `segment` and `total_segments` is given, which
@@ -1532,7 +1658,9 @@ class Repository:
         if (segment is None) != (total_segments is None):
             raise ValueError("A parallel scan needs both segment and total_segments, or neither.")
 
-        kwargs: dict[str, Any] = {"Limit": limit}
+        kwargs: dict[str, Any] = {}
+        if limit is not None:
+            kwargs["Limit"] = limit
         if index_name is not None:
             kwargs["IndexName"] = index_name
         else:
@@ -1559,7 +1687,7 @@ class Repository:
         self,
         *,
         max_items: int | None = None,
-        page_size: int = DEFAULT_PAGE_SIZE,
+        page_size: int | None = DEFAULT_PAGE_SIZE,
         **kwargs: Any,
     ) -> Iterator[Item]:
         """Yield every item in the table or index, following `LastEvaluatedKey` across pages.
@@ -1710,6 +1838,43 @@ class Repository:
             _apply_condition(action, condition)
         return {"Update": action}
 
+    def update_attributes_action(
+        self,
+        key: Key,
+        *,
+        set_values: Mapping[str, Any] | None = None,
+        remove_names: Sequence[str] | None = None,
+        condition: Any | None = None,
+    ) -> dict[str, Any]:
+        """A `TransactWriteItems` Update that sets and removes attributes, for `transact_write`.
+
+        The transaction form of `update_attributes`, with the same aliasing.
+
+        Args:
+            key: The item's full primary key.
+            set_values: The attribute names and values to set.
+            remove_names: The attribute names to remove.
+            condition: An optional condition the transaction requires of the item.
+
+        Returns:
+            The Update action.
+
+        Raises:
+            ValueError: When there is nothing to set or remove, since a transaction cannot
+                carry an empty update, or when one name is both set and removed.
+        """
+        expression = _set_remove_expression(set_values, remove_names)
+        if expression is None:
+            raise ValueError("update_attributes_action needs at least one attribute to set or remove.")
+        update_expression, names, values = expression
+        return self.update_action(
+            key,
+            update_expression=update_expression,
+            expression_values=values,
+            expression_names=names,
+            condition=condition,
+        )
+
     def condition_check(self, key: Key, *, condition: Any) -> dict[str, Any]:
         """A `TransactWriteItems` ConditionCheck on `key`, for `transact_write`.
 
@@ -1753,6 +1918,8 @@ WRITE_METHODS: Final[tuple[str, ...]] = (
     "transact_write",
     "update",
     "update_action",
+    "update_attributes",
+    "update_attributes_action",
 )
 
 
