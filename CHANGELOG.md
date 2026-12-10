@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.138.3
+
+### Changed
+
+- At user purge, `identity_tokens` and `webauthn_challenges` are left to their DynamoDB TTL and logged at INFO as `identity.purge_covered_by_ttl` instead of a WARNING. Both tables are keyed by a hash with no user index, and their rows expire within a day; refresh tokens, which have a user index, are still deleted. Their stores raise the new `PurgeCoveredByTtl` (a `NotImplementedError` subclass) from `delete_all_for_user`; `PurgeResult.ttl_covered` and the `identity.user_purged` summary's `ttl_covered_tables` list them, and any other unsupported store still warns (PLAT-282).
+
+### Documentation
+
+- The README gives one command that installs or upgrades the `webbpulse` uv tool from CodeArtifact (PLAT-468).
+
 ## 0.138.2
 
 ### Security

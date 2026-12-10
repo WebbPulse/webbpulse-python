@@ -66,6 +66,7 @@ __all__ = [
     "InMemoryWebAuthnChallengeStore",
     "PasskeyRecord",
     "PasskeyStore",
+    "PurgeCoveredByTtl",
     "RecoveryCodeRecord",
     "RecoveryCodeStore",
     "RefreshTokenRecord",
@@ -112,6 +113,17 @@ type IdentityTokenPurpose = Literal["verify_email", "reset_password", "mfa_ticke
 type WebAuthnChallengePurpose = Literal["register", "login", "step_up"]
 
 TOKEN_BYTES: Final = 32
+
+
+class PurgeCoveredByTtl(NotImplementedError):
+    """A store cannot enumerate a user's rows, and needs not: every row expires on its own.
+
+    Raised by `delete_all_for_user` on a table with no user index whose rows are short-lived
+    session state, never a long-lived secret, so the table's TTL is the purge. A subclass of
+    `NotImplementedError`, so a caller catching that still catches this; `purge_user` tells
+    the two apart, reporting this one in `PurgeResult.ttl_covered` at INFO rather than in
+    `unsupported` at WARNING.
+    """
 
 
 def new_token() -> str:
@@ -439,7 +451,8 @@ class IdentityTokenStore(ABC):
         """Delete every outstanding link for a user, of any purpose, returning how many went.
 
         The account deletion purge. An implementation whose table carries no user index
-        raises `NotImplementedError`, which `purge_user` reports as nothing deleted.
+        raises `PurgeCoveredByTtl`, since every row expires within a day, which `purge_user`
+        reports as nothing deleted.
         """
 
 
@@ -591,7 +604,7 @@ class WebAuthnChallengeStore(ABC):
 
         A login challenge for a discoverable credential carries no user id and is therefore
         out of reach here; the TTL reclaims it within five minutes either way. An
-        implementation whose table carries no user index raises `NotImplementedError`.
+        implementation whose table carries no user index raises `PurgeCoveredByTtl`.
         """
 
 
@@ -1385,15 +1398,20 @@ class DynamoIdentityTokenStore(IdentityTokenStore):
         )
 
     def delete_all_for_user(self, user_id: str) -> int:
-        """Not available: `identity-tokens` carries no user index, so a user's rows cannot be found.
+        """Not available: `identity-tokens` carries no user index, and its TTL is the purge.
 
-        `purge_user` reports this as nothing deleted and logs it. The rows expire on their
-        own within a day, which is why the table has never carried the index.
+        Every row is a single-use link or ticket that `consume` refuses once expired: an
+        email verification link lasts a day by default, a password reset or email change
+        link an hour, an MFA ticket five minutes and a desktop handoff code at most two.
+        Refresh tokens live in `refresh-tokens`, not here, so nothing long-lived outlives
+        the user.
+
+        Raises:
+            PurgeCoveredByTtl: Always, which `purge_user` records in `ttl_covered`.
         """
-        raise NotImplementedError(
-            "delete_all_for_user needs a user index on `identity-tokens`, which the table "
-            "does not carry. Every row has a TTL of at most a day, so a purged user's "
-            "outstanding links expire without one."
+        raise PurgeCoveredByTtl(
+            "`identity-tokens` carries no user index. Every row is a short-lived single-use "
+            "link with a TTL, so a purged user's outstanding links expire without one."
         )
 
 
@@ -1685,15 +1703,17 @@ class DynamoWebAuthnChallengeStore(WebAuthnChallengeStore):
         return None if is_expired(record.expires_at) else record
 
     def delete_all_for_user(self, user_id: str) -> int:
-        """Not available: `webauthn-challenges` carries no user index.
+        """Not available: `webauthn-challenges` carries no user index, and its TTL is the purge.
 
-        `purge_user` reports this as nothing deleted and logs it. Every row has a five
-        minute TTL, which is why the table has never carried the index.
+        Every row is a challenge that `consume` refuses five minutes after it was minted,
+        and a challenge is a nonce rather than a secret, so nothing outlives the user.
+
+        Raises:
+            PurgeCoveredByTtl: Always, which `purge_user` records in `ttl_covered`.
         """
-        raise NotImplementedError(
-            "delete_all_for_user needs a user index on `webauthn-challenges`, which the "
-            "table does not carry. Every row expires within five minutes, so a purged "
-            "user's outstanding challenges go without one."
+        raise PurgeCoveredByTtl(
+            "`webauthn-challenges` carries no user index. Every row expires within five "
+            "minutes, so a purged user's outstanding challenges go without one."
         )
 
 

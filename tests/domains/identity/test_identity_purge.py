@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -33,6 +34,7 @@ from webbpulse.identity import (
     InMemoryWebAuthnChallengeStore,
     OAuthLinkRecord,
     PasskeyRecord,
+    PurgeCoveredByTtl,
     PurgeResult,
     RecoveryCodeRecord,
     RefreshTokenRecord,
@@ -764,17 +766,92 @@ def test_dynamo_oauth_links_delete_every_provider_for_one_user(dynamo_oauth_link
 
 
 def test_dynamo_identity_tokens_and_challenges_report_no_index(dynamodb_resource: Any) -> None:
-    """Neither table carries a user index, and both say so rather than scanning."""
+    """Neither table carries a user index, and both leave the purge to their TTL rather than scanning."""
     from webbpulse.dynamodb import Repository
     from webbpulse.identity.storage import DynamoIdentityTokenStore, DynamoWebAuthnChallengeStore
 
     tokens = DynamoIdentityTokenStore(Repository("identity-tokens", prefix="", region_name="us-west-2"))
     challenges = DynamoWebAuthnChallengeStore(Repository("webauthn-challenges", prefix="", region_name="us-west-2"))
 
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(PurgeCoveredByTtl):
         tokens.delete_all_for_user(USER_ID)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(PurgeCoveredByTtl):
         challenges.delete_all_for_user(USER_ID)
+    assert issubclass(PurgeCoveredByTtl, NotImplementedError)
+
+
+def _ttl_table_flows(kms: FakeKms) -> tuple[IdentityFlows, IdentityStores]:
+    """Flows whose `identity-tokens` and `webauthn-challenges` stores are the DynamoDB ones.
+
+    Both raise before touching the table, so no table is created; the other stores are in
+    memory so the purge has real rows to delete alongside them.
+    """
+    from webbpulse.dynamodb import Repository
+    from webbpulse.identity.storage import DynamoIdentityTokenStore, DynamoWebAuthnChallengeStore
+
+    stores = IdentityStores(
+        credentials=InMemoryCredentialStore(),
+        refresh_tokens=InMemoryRefreshTokenStore(),
+        identity_tokens=DynamoIdentityTokenStore(Repository("identity-tokens", prefix="", region_name="us-west-2")),
+        webauthn_challenges=DynamoWebAuthnChallengeStore(
+            Repository("webauthn-challenges", prefix="", region_name="us-west-2")
+        ),
+    )
+    settings = make_settings()
+    return IdentityFlows(settings, FakeHooks(), stores, TokenService(settings, kms)), stores
+
+
+def test_user_purge_leaves_ttl_tables_to_their_ttl_without_a_warning(
+    dynamodb_resource: Any, kms: FakeKms, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The two TTL-only tables log at INFO, never WARNING, and the rest of the user still goes."""
+    flows, stores = _ttl_table_flows(kms)
+    stores.require_credentials().put(CredentialRecord(user_id=USER_ID, credential_type="password", secret="hashed"))
+
+    with caplog.at_level("DEBUG"):
+        UserPurge(flows).purge_record(remove_record(USER_ID))
+
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+    covered = [record for record in caplog.records if record.__dict__.get("event") == "identity.purge_covered_by_ttl"]
+    assert sorted(record.__dict__["table"] for record in covered) == ["identity_tokens", "webauthn_challenges"]
+    assert all(record.levelno == logging.INFO for record in covered)
+    assert not any(record.__dict__.get("event") == "identity.purge_unsupported" for record in caplog.records)
+    summary = next(record for record in caplog.records if record.__dict__.get("event") == "identity.user_purged")
+    assert summary.__dict__["ttl_covered_tables"] == ["identity_tokens", "webauthn_challenges"]
+    assert summary.__dict__["unsupported_tables"] == []
+    assert stores.require_credentials().get(USER_ID, "password") is None
+
+
+def test_purge_user_reports_ttl_tables_apart_from_unsupported_ones(dynamodb_resource: Any, kms: FakeKms) -> None:
+    """`ttl_covered` names the TTL-only tables, and `unsupported` stays for a missing index."""
+    flows, _ = _ttl_table_flows(kms)
+
+    result = flows.purge_user(USER_ID)
+
+    assert result.ttl_covered == ("identity_tokens", "webauthn_challenges")
+    assert result.unsupported == ()
+    assert result.identity_tokens == 0
+    assert result.webauthn_challenges == 0
+
+
+def test_user_purge_still_warns_for_a_table_missing_its_index(
+    flows: IdentityFlows, stores: IdentityStores, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A plain `NotImplementedError`, such as refresh tokens with no user index, keeps its WARNING."""
+    seed_every_table(stores)
+
+    def refuse(user_id: str) -> int:
+        """Stand in for a refresh table provisioned before its user index."""
+        raise NotImplementedError("no user index")
+
+    stores.require_refresh_tokens().delete_all_for_user = refuse  # type: ignore[method-assign]
+
+    with caplog.at_level("INFO"):
+        UserPurge(flows).purge_record(remove_record(USER_ID))
+
+    warnings = [record for record in caplog.records if record.__dict__.get("event") == "identity.purge_unsupported"]
+    assert [(record.levelno, record.__dict__["table"]) for record in warnings] == [(logging.WARNING, "refresh_tokens")]
+    assert not any(record.__dict__.get("event") == "identity.purge_covered_by_ttl" for record in caplog.records)
 
 
 def test_repository_delete_many_tolerates_an_empty_key_list(dynamo_passkeys: Any) -> None:

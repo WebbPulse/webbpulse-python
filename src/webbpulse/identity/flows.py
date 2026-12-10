@@ -38,6 +38,7 @@ from webbpulse.identity.passwords import (
     normalise_password,
 )
 from webbpulse.identity.sessions import SessionService
+from webbpulse.identity.storage import PurgeCoveredByTtl
 from webbpulse.messages import rate_limited
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -168,10 +169,12 @@ class AuthResult:
 class PurgeResult:
     """How many rows each identity table gave up for one purged user.
 
-    `unsupported` names the tables whose store could not enumerate the user's rows, which
-    is a table with no user index rather than a failure. Every row in such a table carries
-    a TTL, so nothing is left behind permanently. `provider_tokens_revoked` counts calls to
-    a provider rather than rows, so it stays out of `total` and `counts`.
+    `ttl_covered` names the tables whose store has no user index but needs none, because
+    every row is short-lived session state its TTL reclaims; see `PurgeCoveredByTtl`.
+    `unsupported` names any other table whose store could not enumerate the user's rows,
+    which is a table missing an index it should have rather than a failure.
+    `provider_tokens_revoked` counts calls to a provider rather than rows, so it stays out
+    of `total` and `counts`.
     """
 
     user_id: str
@@ -187,6 +190,7 @@ class PurgeResult:
     device_grants: int = 0
     device_codes: int = 0
     unsupported: tuple[str, ...] = ()
+    ttl_covered: tuple[str, ...] = ()
     provider_tokens_revoked: int = 0
 
     @property
@@ -1605,10 +1609,12 @@ class IdentityFlows:
         at-least-once delivery and any retry of a partially applied purge both converge; a
         user with no rows succeeds with zero counts.
 
-        A store whose table carries no user index raises `NotImplementedError`, which is
-        recorded in `unsupported` rather than failing the purge: every such table has a TTL
-        that reclaims the rows within a day. Any other error propagates, so the stream
-        retries that record.
+        A store whose table needs no user index, because a short TTL reclaims every row,
+        raises `PurgeCoveredByTtl`, which is recorded in `ttl_covered` and logged at INFO:
+        `identity-tokens` and `webauthn-challenges` are such tables. Any other
+        `NotImplementedError` is a table missing an index it should have, recorded in
+        `unsupported` and logged as a WARNING, and neither fails the purge. Any other error
+        propagates, so the stream retries that record.
 
         The user's API keys go too when `IdentityStores.api_keys` is set. That table has no
         TTL, so a failed key delete raises and is retried rather than leaving keys behind
@@ -1626,11 +1632,19 @@ class IdentityFlows:
             raise ValueError("purge_user needs a user id, and was given an empty one.")
 
         unsupported: list[str] = []
+        ttl_covered: list[str] = []
 
         def counted(table: str, delete: Callable[[], int]) -> int:
-            """Run one table's delete, recording an unsupported table instead of failing."""
+            """Run one table's delete, recording a TTL-covered or unsupported table instead of failing."""
             try:
                 return delete()
+            except PurgeCoveredByTtl:
+                ttl_covered.append(table)
+                _log.info(
+                    "A table was left to its TTL, which reclaims a purged user's short-lived rows.",
+                    extra={"event": "identity.purge_covered_by_ttl", "user_id": cleaned, "table": table},
+                )
+                return 0
             except NotImplementedError:
                 unsupported.append(table)
                 _log.warning(
@@ -1702,6 +1716,7 @@ class IdentityFlows:
                 else 0
             ),
             unsupported=tuple(unsupported),
+            ttl_covered=tuple(ttl_covered),
         )
 
         _log.info(
@@ -1711,6 +1726,7 @@ class IdentityFlows:
                 "user_id": cleaned,
                 "total_rows": result.total,
                 "unsupported_tables": list(result.unsupported),
+                "ttl_covered_tables": list(result.ttl_covered),
                 "provider_tokens_revoked": result.provider_tokens_revoked,
                 **result.counts(),
             },
