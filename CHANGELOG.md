@@ -9,7 +9,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
-- `webbpulse-gh` refuses `gh auth token` and `gh auth status` with `-t`, `--show-token` or `--show-token=<value>`, wherever the flag sits, before it obtains a token, and exits `1` without starting `gh`, so the App token cannot be printed through the wrapper. `auth git-credential` passes through, because git runs it as its credential helper; words after `--` are operands and never trigger the refusal. `webbpulse.ops.gh.refusal` is the public check (PLAT-463).
+- `webbpulse-gh` refuses, before it obtains a token and without starting `gh`, every command that could print the App token: `auth token`; `auth status` with `-t`, `--show-token` or `--show-token=<value>`, wherever the flag sits; `alias`, `extension`, `ext` and `copilot`; and any first command word not in `BUILTIN_COMMANDS`, which would otherwise run a user alias or extension with `GH_TOKEN` in its environment. `gh` now runs with `GH_PAGER=cat`, `GH_EDITOR=false` and `GH_BROWSER=echo` (`PINNED_PROGRAMS`), so a pager, editor or browser setting cannot run a program that prints the environment. `auth git-credential` passes through because git runs it as its credential helper; words after `--` are operands. `webbpulse.ops.gh.refusal` is the public check (PLAT-463).
 
 ## 0.138.1
 
