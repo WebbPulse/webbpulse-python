@@ -11,8 +11,8 @@ The key set is cached across invocations. An unknown `kid` triggers at most one 
 per `cooldown`, which is what lets a signing key rotation be picked up without turning an
 unknown `kid` into an unbounded fetch loop.
 
-`cached_verifier` hands out one verifier per issuer, audience and JWKS URI for the life of
-the process, and `verified_bearer_subject` is the optional-auth read on top of it: the
+`cached_verifier` hands out one verifier per issuer, audience, JWKS URI and fetch timeout
+for the life of the process, and `verified_bearer_subject` is the optional-auth read on top of it: the
 `sub` of a verified Bearer token, or `""` for anything else.
 """
 
@@ -46,7 +46,7 @@ DEFAULT_CACHE_LIFESPAN: Final = 600.0
 
 DEFAULT_COOLDOWN: Final = 30.0
 
-DEFAULT_TIMEOUT: Final = 3.0
+DEFAULT_TIMEOUT: Final = 10.0
 
 _REQUIRED_CLAIMS: Final[list[str]] = ["exp", "iat", "iss", "sub"]
 
@@ -206,7 +206,7 @@ class JwksVerifier:
                 raise InvalidToken(f"no signing key for the token's kid: {exc}") from exc
 
 
-_VERIFIERS: dict[tuple[str, tuple[str, ...], str], JwksVerifier] = {}
+_VERIFIERS: dict[tuple[str, tuple[str, ...], str, float], JwksVerifier] = {}
 
 _VERIFIERS_LOCK = threading.Lock()
 
@@ -227,20 +227,32 @@ def cached_verifier(
     audience: str | Sequence[str],
     *,
     jwks_uri: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> JwksVerifier | None:
-    """The process-wide `JwksVerifier` for this issuer, audience and JWKS URI, or None.
+    """The process-wide `JwksVerifier` for this issuer, audience, JWKS URI and timeout.
 
     None when the issuer or every audience is blank, which is how a function without the
     identity environment reads, and when the verifier cannot be built. Blank `jwks_uri`
     means the issuer's default. One instance per key, so its key set cache is shared by
-    every caller in the execution environment.
+    every caller in the execution environment. `timeout` is part of the key, so a caller
+    never receives a verifier built with another caller's key set fetch timeout.
+
+    Args:
+        issuer: The token issuer; surrounding blanks and a trailing slash are ignored.
+        audience: One audience or several; blank entries are dropped.
+        jwks_uri: The key set URL, or None or blank for the issuer's default path.
+        timeout: Seconds allowed for each key set fetch. The default covers a cold start
+            of the issuer's own Lambda.
+
+    Returns:
+        The shared verifier, or None when the inputs are blank or it cannot be built.
     """
     normalised = issuer.strip().rstrip("/")
     audiences = _audiences(audience)
     if not normalised or not audiences:
         return None
     uri = (jwks_uri or "").strip()
-    key = (normalised, audiences, uri)
+    key = (normalised, audiences, uri, timeout)
     with _VERIFIERS_LOCK:
         verifier = _VERIFIERS.get(key)
         if verifier is not None:
@@ -250,6 +262,7 @@ def cached_verifier(
                 issuer=normalised,
                 audience=audiences[0] if len(audiences) == 1 else list(audiences),
                 jwks_uri=uri or None,
+                timeout=timeout,
             )
         except Exception:
             _log.debug("Could not build a JWKS verifier for %s.", normalised, exc_info=True)
