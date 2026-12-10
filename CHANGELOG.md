@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.135.0
+
+### Added
+
+- `webbpulse.integrations.github_install` binds GitHub App installations to orgs. A signed, single-redeem, audience-pinned install `state` carries the org id; `InstallationStore` keeps one record per installation in the org-scoped table and reuses the org directory's `github_installation` link as the global lookup, so a second org binding the same installation fails with `ExternalIdConflict`. `github_install_router` serves install start (`org:manage`), the setup callback, which refuses installations held by another org or created before the `state`, and webhook ingress verified with `verify_hmac_signature`, which hands `(org_id, event)` to `GitHubInstallHooks` and drops unknown, uninstalled or suspended installations with a logged reason (PLAT-358).
+- `AppInstallation.created_at`, read from GitHub's response (PLAT-358).
+
 ## 0.134.0
 
 ### Added
