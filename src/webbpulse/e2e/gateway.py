@@ -293,7 +293,9 @@ def concrete_path(template: str) -> str:
     """A path template with every variable filled with the absent-id marker.
 
     Variables are filled with a marker rather than a plausible id so the request is a
-    lookup that misses, which every handler answers without writing anything.
+    lookup that misses, which every handler answers without writing anything. A trailing
+    slash survives, so a declared slashed operation is called the way its clients call it
+    and its request is credited to its own slashed path by coverage.
     """
     segments = []
     for segment in template.strip("/").split("/"):
@@ -301,7 +303,10 @@ def concrete_path(template: str) -> str:
             segments.append(ABSENT_ID)
         else:
             segments.append(segment)
-    return "/" + "/".join(segment for segment in segments if segment)
+    joined = "/" + "/".join(segment for segment in segments if segment)
+    if joined != "/" and template.endswith("/"):
+        joined += "/"
+    return joined
 
 
 def probe_path(route: Route) -> str:

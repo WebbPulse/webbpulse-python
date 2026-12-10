@@ -1,8 +1,23 @@
 """The generic post-deploy suite, derived from the live gateway and the deployed OpenAPI.
 
-Re-export it from a product with:
+Collect it from a product's `e2e/test_shared.py` by importing the groups it runs and the
+parametrisation hook:
 
-    from webbpulse.e2e.suite import *  # noqa: F401,F403
+    from webbpulse.e2e.suite import (
+        TestAccessLogHealth,
+        TestBrowser,
+        TestCoverage,
+        TestFrontend,
+        TestHygiene,
+        TestIdentity,
+        TestReachability,
+        TestRouteCoverage,
+        TestRouteCut,
+        pytest_generate_tests,
+    )
+
+The groups' session fixtures live in `webbpulse.e2e.suite_fixtures`, which the
+`webbpulse.e2e` plugin registers, so the test module never names them.
 
 Nothing here is hand-listed. Every case is parametrised from a fixture, so a route added in
 Terraform or an operation added to the app appears in the next run with no edit, which is
@@ -61,7 +76,6 @@ from .gateway import (
     native_identity_mode,
     probe_method,
     probe_path,
-    resolve,
     route_key_is_expressible,
     route_requires_identity,
 )
@@ -79,6 +93,15 @@ from .journeys import (
     RouteSpec,
     expand,
     url_matches,
+)
+from .suite_fixtures import (
+    RouteProbe,
+    expected_unavailable,
+    probe_every_route,
+    route_coverage,
+    route_probes,
+    slashed_routes,
+    uncovered_routes,
 )
 from .unavailable import (
     ExpectedUnavailable,
@@ -107,6 +130,8 @@ __all__ = [
     "route_id",
     "route_probes",
     "route_spec_id",
+    "slashed_route_declaration_problems",
+    "slashed_routes",
     "uncovered_routes",
 ]
 
@@ -317,92 +342,6 @@ def _product_openapi_document(config: pytest.Config) -> Mapping[str, Any]:
     )
 
 
-@dataclass(frozen=True)
-class RouteProbe:
-    """What one route's up-front probe produced, which the access log case then asks about.
-
-    `served_route_key` is what the app itself reported on the response, which is empty when
-    the gateway answered before the function ran. A route every path of which a more
-    specific key shadows is never probed, and carries the `skip_reason` its case skips with
-    instead of a request id. A probe that raised carries the `error` its case re-raises, so
-    a limiter that exhausted the budget fails that route rather than quietly skipping it.
-
-    `error_code` is what the response's error envelope carried, captured here because the
-    response itself is not kept and a route declared in `pytest_e2e_expected_unavailable` is
-    judged on that code as well as on the status.
-    """
-
-    route_key: str
-    method: str
-    path: str
-    request_id: str = ""
-    served_route_key: str = ""
-    status: int = 0
-    error_code: str = ""
-    skip_reason: str = ""
-    error: Exception | None = None
-
-
-def probe_every_route(
-    routes: Sequence[Route],
-    route_keys: Sequence[str],
-    client: E2EClient,
-) -> dict[str, RouteProbe]:
-    """Probe every live route once, returning each route key's probe.
-
-    Probing the whole group before any log is read is what makes the group fast: delivery
-    lags roughly half a minute per stream, and one probe per route followed by one wait for
-    all of them pays that lag once rather than once per route. A probe that raises is kept
-    against its route rather than abandoning the sweep, so one route's exhausted budget
-    costs one case and not the whole group.
-    """
-    probes: dict[str, RouteProbe] = {}
-    for route in routes:
-        method = probe_method(route)
-        path = probe_path(route)
-        expected = resolve(path, method, route_keys)
-        if expected != route.route_key:
-            probes[route.route_key] = RouteProbe(
-                route_key=route.route_key,
-                method=method,
-                path=path,
-                skip_reason=f"{path} resolves to {expected or 'no route'}, which shadows {route.route_key}",
-            )
-            continue
-        try:
-            response = client.request(method, path)
-        except Exception as error:
-            probes[route.route_key] = RouteProbe(route_key=route.route_key, method=method, path=path, error=error)
-            continue
-        probes[route.route_key] = RouteProbe(
-            route_key=route.route_key,
-            method=method,
-            path=path,
-            request_id=response.headers.get("apigw-requestid", ""),
-            served_route_key=response.headers.get(ROUTE_KEY_HEADER.lower(), ""),
-            status=response.status_code,
-            error_code=response_error_code(response),
-        )
-    return probes
-
-
-@pytest.fixture(scope="session")
-def route_probes(
-    gateway_routes: Sequence[Route],
-    route_keys: Sequence[str],
-    anon: E2EClient,
-    access_log: AccessLogLookup,
-) -> Mapping[str, RouteProbe]:
-    """Every live route probed once, up front, before any access log entry is asked for.
-
-    Opens the lookup's delivery window at the first probe, so the later per-route cases scan
-    that one window instead of filtering for one request id at a time.
-    """
-    first_probe_ms = int(time.time() * 1000)
-    access_log.open_window(first_probe_ms)
-    return probe_every_route(gateway_routes, route_keys, anon)
-
-
 class TestRouteCut:
     """Group 1: every live route is served by the integration its route key declares.
 
@@ -512,18 +451,49 @@ class TestCoverage:
             "nowhere."
         )
 
-    def test_operation_path_has_no_trailing_slash(self, operation: Operation) -> None:
+    def test_operation_path_has_no_trailing_slash(
+        self, operation: Operation, slashed_routes: Mapping[tuple[str, str], str]
+    ) -> None:
         """No operation path ends in a slash, which the gateway can never match.
 
         The gateway refuses a route key ending in a slash and does not normalise an inbound
         one, so a slashed path falls through to an unflagged catch-all, arrives with no
-        authorizer claims and is rejected as unauthenticated.
+        authorizer claims and is rejected as unauthenticated. An operation the product
+        declares in `pytest_e2e_slashed_routes` with a reason is excused, because its wire
+        protocol fixes the slash; a declaration with an empty reason excuses nothing.
+
+        Args:
+            operation: The OpenAPI operation under test.
+            slashed_routes: The product's declared slashed operations and their reasons.
         """
-        assert operation.path == "/" or not operation.path.endswith("/"), (
+        if not _has_trailing_slash(operation.path):
+            return
+        reason = slashed_routes.get((operation.method.upper(), operation.path), "").strip()
+        if reason:
+            pytest.skip(f"{operation.label} is declared in pytest_e2e_slashed_routes: {reason}")
+        pytest.fail(
             f"{operation.label} ends in a trailing slash. API Gateway will not match it to "
             "its own route key, so it falls through to the catch-all with no authorizer "
-            "claims and answers 401 to a valid token."
+            "claims and answers 401 to a valid token. If a wire protocol fixes the slash, "
+            "declare it with a reason in pytest_e2e_slashed_routes."
         )
+
+    def test_slashed_route_declarations_are_live(
+        self,
+        slashed_routes: Mapping[tuple[str, str], str],
+        openapi_operations: Sequence[Operation],
+    ) -> None:
+        """Every slashed route declaration carries a reason and names a served slashed operation.
+
+        A declaration that outlives its operation, or that names a path without a slash,
+        excuses nothing while looking like it excuses something, so it fails until removed.
+
+        Args:
+            slashed_routes: The product's declared slashed operations and their reasons.
+            openapi_operations: Every operation the deployed document serves.
+        """
+        failure = slashed_route_declaration_problems(slashed_routes, openapi_operations)
+        assert failure is None, failure
 
     def test_authorizer_matches_the_operation(
         self,
@@ -676,6 +646,38 @@ class TestReachability:
                 f"{operation.label} called {who} answered {response.status_code}, which its "
                 f"own spec does not declare. The spec declares {operation.expected_statuses}."
             )
+
+
+def slashed_route_declaration_problems(
+    declared: Mapping[tuple[str, str], str], operations: Sequence[Operation]
+) -> str | None:
+    """What is wrong with a product's slashed route declarations, or None when nothing is.
+
+    Args:
+        declared: The normalised `pytest_e2e_slashed_routes` mapping.
+        operations: Every operation the deployed document serves.
+
+    Returns:
+        A failure message naming every entry with no reason, every entry naming an
+        operation the document does not serve, and every entry whose path has no trailing
+        slash, or None when every entry is sound.
+    """
+    served = {(operation.method.upper(), operation.path) for operation in operations}
+    unexplained = sorted(pair for pair, reason in declared.items() if not reason.strip())
+    unserved = sorted(pair for pair in declared if pair not in served)
+    unslashed = sorted(pair for pair in declared if pair[1] == "/" or not pair[1].endswith("/"))
+    sections = [
+        (unexplained, "carry no reason, and an exception with no reason cannot be reviewed or retired"),
+        (unserved, "name an operation the deployed document does not serve"),
+        (unslashed, "name a path with no trailing slash, so there is nothing to excuse"),
+    ]
+    lines = [
+        f"These pytest_e2e_slashed_routes entries {problem}:\n"
+        + "\n".join(f"  {method} {path}" for method, path in pairs)
+        for pairs, problem in sections
+        if pairs
+    ]
+    return "\n".join(lines) if lines else None
 
 
 def _looks_like_a_gateway_404(response: Any) -> bool:
@@ -1109,12 +1111,24 @@ def _identity_probe_from_operations(routes: Sequence[Route], operations: Sequenc
     answered 404 before the auth dependency runs. Candidates are ordered safest first by
     `_operation_probe_rank`; a bare mutation is never one because an accepted admin token
     would run it for real, and the logout path is never one because the probe would end the
-    run's own session.
+    run's own session. A slashed operation is never one either: its request can only land on
+    a `{proxy+}` catch-all with no authorizer claims, so the identity cases would fail for a
+    reason that has nothing to do with the token.
+
+    Args:
+        routes: The live routes the candidate must resolve to.
+        operations: The operations the deployed document declares.
+
+    Returns:
+        The safest declared operation as a probe target, or None when none qualifies.
     """
     candidates = [
         operation
         for operation in operations
-        if operation.requires_auth and not operation.is_bare_mutation and operation.path not in UNSAFE_PROBE_PATHS
+        if operation.requires_auth
+        and not operation.is_bare_mutation
+        and operation.path not in UNSAFE_PROBE_PATHS
+        and not _has_trailing_slash(operation.path)
     ]
     for operation in sorted(candidates, key=_operation_probe_rank):
         route = matching_route(operation, routes)
@@ -1122,6 +1136,18 @@ def _identity_probe_from_operations(routes: Sequence[Route], operations: Sequenc
             continue
         return ProbeTarget(method=operation.method, path=concrete_path(operation.path), route_key=route.route_key)
     return None
+
+
+def _has_trailing_slash(path: str) -> bool:
+    """Whether a path other than the root ends in a slash.
+
+    Args:
+        path: An operation path as the OpenAPI document spells it.
+
+    Returns:
+        True when the path is not `/` and ends in `/`.
+    """
+    return path != "/" and path.endswith("/")
 
 
 def _first_identity_probe(
@@ -1364,45 +1390,6 @@ class TestRouteCoverage:
         """Every allowlisted route says why, so the exception can be reviewed later."""
         failure = runwide.the_allowlist_carries_reasons(uncovered_routes)
         assert failure is None, failure
-
-
-@pytest.fixture(scope="session")
-def uncovered_routes(request: pytest.FixtureRequest, e2e_env: Any) -> Mapping[tuple[str, str], str]:
-    """The product's coverage allowlist, or an empty mapping when it declares none.
-
-    Normalised to uppercase methods here so a product may spell them either way.
-    """
-    declared = request.config.hook.pytest_e2e_uncovered_routes(env=e2e_env)
-    return runwide.normalise_allowlist(declared)
-
-
-@pytest.fixture(scope="session")
-def expected_unavailable(request: pytest.FixtureRequest, e2e_env: Any) -> Mapping[tuple[str, str], ExpectedUnavailable]:
-    """The routes this stage deliberately answers 503 on, or an empty mapping for none.
-
-    Parsed and normalised here, so a malformed declaration fails every case that consults it
-    with the same message rather than being read as no declaration at all.
-    """
-    try:
-        return runwide.expected_unavailable_from_config(request.config, e2e_env)
-    except ValueError as error:
-        raise pytest.UsageError(str(error)) from error
-
-
-@pytest.fixture(scope="session")
-def route_coverage(
-    openapi_operations: Sequence[Operation],
-    suite_requests: Sequence[RequestRecord],
-    uncovered_routes: Mapping[tuple[str, str], str],
-) -> RouteCoverage:
-    """This run's coverage of the deployed operations, measured once for the group.
-
-    The served routes come from the deployed OpenAPI document rather than from the gateway's
-    route table, because the table is prefix routes with `{proxy+}` catch-alls and says
-    nothing about which operations sit behind them.
-    """
-    served = [(operation.method, operation.path) for operation in openapi_operations]
-    return runwide.coverage_for(served, suite_requests, uncovered_routes)
 
 
 class TestBrowser:

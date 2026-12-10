@@ -227,7 +227,7 @@ def test_the_client_fixture_renders_error_envelopes_rather_than_raising(
     """`raise_server_exceptions=False` by default, so the 500 handler is what gets tested."""
     from webbpulse.http import create_app
 
-    app = create_app(service="svc", version="1.0.0")
+    app = create_app(service_name="svc", version="1.0.0")
 
     @app.get("/boom")
     async def boom() -> None:
