@@ -49,13 +49,32 @@ def _stream_event(*records: Mapping[str, Any]) -> dict[str, Any]:
     return {"Records": list(records)}
 
 
-def _remove(event_id: str, user_id: str) -> dict[str, Any]:
-    """One `REMOVE` record for `user_id`, in the attribute-value shape the stream sends."""
+def _remove(sequence: str, user_id: str) -> dict[str, Any]:
+    """One `REMOVE` record for `user_id`, in the attribute-value shape the stream sends.
+
+    The `eventID` deliberately differs from `sequence`, as it does on a real stream, so a
+    test that expects the sequence number cannot pass on the event id.
+    """
     return {
-        "eventID": event_id,
+        "eventID": f"event-{user_id}",
         "eventName": "REMOVE",
-        "dynamodb": {"Keys": {"id": {"S": user_id}}},
+        "dynamodb": {"Keys": {"id": {"S": user_id}}, "SequenceNumber": sequence},
     }
+
+
+def _kinesis(sequence: str, partition_key: str) -> dict[str, Any]:
+    """One Kinesis Data Streams record whose `eventID` differs from its sequence number."""
+    return {
+        "eventID": f"shardId-000000000000:{sequence}-{partition_key}",
+        "eventName": "aws:kinesis:record",
+        "eventSource": "aws:kinesis",
+        "kinesis": {"partitionKey": partition_key, "sequenceNumber": sequence, "data": ""},
+    }
+
+
+def _sqs(message_id: str) -> dict[str, Any]:
+    """One SQS record, which carries `messageId` and no sequence number."""
+    return {"messageId": message_id, "eventSource": "aws:sqs", "body": "{}"}
 
 
 def test_the_path_prefers_the_explicit_variable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -121,10 +140,10 @@ def test_every_record_reaches_the_handler() -> None:
     app = stream_consumer_app(lambda record: seen.append(record_id(record)), title="Votes consumer")
 
     with TestClient(app) as client:
-        response = client.post(DEFAULT_EVENTS_PATH, json=_stream_event(_remove("evt-1", "u1"), _remove("evt-2", "u2")))
+        response = client.post(DEFAULT_EVENTS_PATH, json=_stream_event(_remove("111", "u1"), _remove("222", "u2")))
 
     assert response.json() == {"batchItemFailures": []}
-    assert seen == ["evt-1", "evt-2"]
+    assert seen == ["111", "222"]
 
 
 def test_a_raising_record_is_the_only_one_reported() -> None:
@@ -133,19 +152,19 @@ def test_a_raising_record_is_the_only_one_reported() -> None:
 
     def handle(record: Mapping[str, Any]) -> None:
         """Fail the second record and record the others."""
-        if record_id(record) == "evt-2":
+        if record_id(record) == "222":
             raise RuntimeError("the write failed")
         handled.append(record_id(record))
 
     app = stream_consumer_app(handle, title="Votes consumer")
-    batch = _stream_event(_remove("evt-1", "u1"), _remove("evt-2", "u2"), _remove("evt-3", "u3"))
+    batch = _stream_event(_remove("111", "u1"), _remove("222", "u2"), _remove("333", "u3"))
 
     with TestClient(app) as client:
         response = client.post(DEFAULT_EVENTS_PATH, json=batch)
 
     assert response.status_code == 200
-    assert response.json() == {"batchItemFailures": [{"itemIdentifier": "evt-2"}]}
-    assert handled == ["evt-1", "evt-3"]
+    assert response.json() == {"batchItemFailures": [{"itemIdentifier": "222"}]}
+    assert handled == ["111", "333"]
 
 
 def test_an_sqs_record_is_reported_under_its_message_id() -> None:
@@ -172,16 +191,16 @@ def test_event_names_filter_the_batch() -> None:
         event_names={"REMOVE"},
     )
     batch = _stream_event(
-        {"eventID": "evt-1", "eventName": "INSERT"},
-        _remove("evt-2", "u2"),
-        {"eventID": "evt-3", "eventName": "MODIFY"},
+        {"eventID": "111", "eventName": "INSERT", "dynamodb": {"SequenceNumber": "111"}},
+        _remove("222", "u2"),
+        {"eventID": "333", "eventName": "MODIFY", "dynamodb": {"SequenceNumber": "333"}},
     )
 
     with TestClient(app) as client:
         response = client.post(DEFAULT_EVENTS_PATH, json=batch)
 
     assert response.json() == {"batchItemFailures": []}
-    assert seen == ["evt-2"]
+    assert seen == ["222"]
 
 
 def test_a_gateway_originated_request_is_refused() -> None:
@@ -192,7 +211,7 @@ def test_a_gateway_originated_request_is_refused() -> None:
     with TestClient(app) as client:
         response = client.post(
             DEFAULT_EVENTS_PATH,
-            json=_stream_event(_remove("evt-1", "u1")),
+            json=_stream_event(_remove("111", "u1")),
             headers={"x-amzn-request-context": GATEWAY_CONTEXT},
         )
 
@@ -208,12 +227,12 @@ def test_the_adapters_pass_through_is_admitted() -> None:
     with TestClient(app) as client:
         response = client.post(
             DEFAULT_EVENTS_PATH,
-            json=_stream_event(_remove("evt-1", "u1")),
+            json=_stream_event(_remove("111", "u1")),
             headers={"x-amzn-request-context": "null", "x-amzn-lambda-context": json.dumps({"request_id": "r"})},
         )
 
     assert response.status_code == 200
-    assert seen == ["evt-1"]
+    assert seen == ["111"]
 
 
 def test_the_guard_can_be_turned_off() -> None:
@@ -223,7 +242,7 @@ def test_the_guard_can_be_turned_off() -> None:
     with TestClient(app) as client:
         response = client.post(
             DEFAULT_EVENTS_PATH,
-            json=_stream_event(_remove("evt-1", "u1")),
+            json=_stream_event(_remove("111", "u1")),
             headers={"x-amzn-request-context": GATEWAY_CONTEXT},
         )
 
@@ -240,7 +259,7 @@ def test_a_batch_handler_owns_the_envelope() -> None:
         return batch_item_failures(["evt-9"])
 
     app = stream_consumer_app(handle, title="Votes consumer", per_record=False)
-    batch = _stream_event(_remove("evt-1", "u1"))
+    batch = _stream_event(_remove("111", "u1"))
 
     with TestClient(app) as client:
         response = client.post(DEFAULT_EVENTS_PATH, json=batch)
@@ -278,10 +297,10 @@ def test_the_primitive_mounts_on_an_existing_router() -> None:
     app.include_router(router)
 
     with TestClient(app) as client:
-        response = client.post("/internal/events", json=_stream_event(_remove("evt-1", "u1")))
+        response = client.post("/internal/events", json=_stream_event(_remove("111", "u1")))
 
     assert response.json() == {"batchItemFailures": []}
-    assert seen == ["evt-1"]
+    assert seen == ["111"]
 
 
 def test_middleware_is_added_in_order() -> None:
@@ -315,7 +334,71 @@ def test_event_records_takes_only_mappings() -> None:
 def test_a_record_with_no_identifier_reports_an_empty_string() -> None:
     """An unidentifiable record still gets an entry, so the batch is not silently dropped."""
     assert record_id({}) == ""
-    assert record_id({"eventID": "a", "messageId": "b"}) == "a"
+
+
+def test_a_dynamodb_record_is_identified_by_its_sequence_number() -> None:
+    """DynamoDB Streams matches `itemIdentifier` against the sequence number, never `eventID`."""
+    assert record_id({"eventID": "evt-1", "dynamodb": {"SequenceNumber": "4421"}}) == "4421"
+
+
+def test_a_kinesis_record_is_identified_by_its_sequence_number() -> None:
+    """Kinesis matches `itemIdentifier` against `kinesis.sequenceNumber`, never `eventID`."""
+    assert record_id(_kinesis("49590338271490256608559692538361571095921575989136588898", "pk")) == (
+        "49590338271490256608559692538361571095921575989136588898"
+    )
+
+
+def test_an_sqs_record_is_identified_by_its_message_id() -> None:
+    """SQS matches `itemIdentifier` against `messageId`."""
+    assert record_id(_sqs("msg-1")) == "msg-1"
+    assert record_id({"eventID": "a", "messageId": "b"}) == "b"
+
+
+def test_event_id_is_never_the_identifier() -> None:
+    """No event source mapping matches `eventID`, so a record with nothing else has no identifier."""
+    assert record_id({"eventID": "evt-1"}) == ""
+    assert record_id({"eventID": "evt-1", "dynamodb": {"Keys": {}}}) == ""
+    assert record_id({"eventID": "evt-1", "dynamodb": {"SequenceNumber": ""}}) == ""
+    assert record_id({"eventId": "evt-2"}) == ""
+
+
+def test_handle_records_reports_a_dynamodb_failure_by_sequence_number() -> None:
+    """A failed DynamoDB Streams record is named by sequence number, so only it is retried."""
+
+    def handle(record: Mapping[str, Any]) -> None:
+        """Fail the record for `u2`."""
+        if record["dynamodb"]["Keys"]["id"]["S"] == "u2":
+            raise RuntimeError("throttled")
+
+    result = handle_records(_stream_event(_remove("111", "u1"), _remove("222", "u2")), handle)
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "222"}]}
+
+
+def test_handle_records_reports_a_kinesis_failure_by_sequence_number() -> None:
+    """A failed Kinesis record is named by `kinesis.sequenceNumber`, not its `eventID`."""
+
+    def handle(record: Mapping[str, Any]) -> None:
+        """Fail the record for partition `b`."""
+        if record["kinesis"]["partitionKey"] == "b":
+            raise RuntimeError("throttled")
+
+    result = handle_records({"Records": [_kinesis("100", "a"), _kinesis("200", "b")]}, handle)
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "200"}]}
+
+
+def test_handle_records_reports_an_sqs_failure_by_message_id() -> None:
+    """A failed SQS record is named by `messageId`."""
+
+    def handle(record: Mapping[str, Any]) -> None:
+        """Fail `msg-2`."""
+        if record["messageId"] == "msg-2":
+            raise RuntimeError("throttled")
+
+    result = handle_records({"Records": [_sqs("msg-1"), _sqs("msg-2") | {"eventID": "evt-2"}]}, handle)
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "msg-2"}]}
 
 
 def test_a_bare_request_id_is_not_a_gateway_call() -> None:
@@ -341,31 +424,29 @@ def test_handle_records_runs_without_fastapi_and_reports_only_the_raising_record
 
     def handle(record: Mapping[str, Any]) -> None:
         """Fail one record, as a throttled write would."""
-        if record_id(record) == "evt-bad":
+        if record_id(record) == "999":
             raise RuntimeError("throttled")
         seen.append(record_id(record))
 
-    result = handle_records(
-        _stream_event(_remove("evt-1", "u1"), _remove("evt-bad", "u2"), _remove("evt-3", "u3")), handle
-    )
+    result = handle_records(_stream_event(_remove("111", "u1"), _remove("999", "u2"), _remove("333", "u3")), handle)
 
-    assert result == {"batchItemFailures": [{"itemIdentifier": "evt-bad"}]}
-    assert seen == ["evt-1", "evt-3"]
+    assert result == {"batchItemFailures": [{"itemIdentifier": "999"}]}
+    assert seen == ["111", "333"]
 
 
 def test_handle_records_filters_on_event_names() -> None:
     """Only records whose `eventName` is wanted reach the handler."""
     seen: list[str] = []
-    insert = _remove("evt-insert", "u1") | {"eventName": "INSERT"}
+    insert = _remove("444", "u1") | {"eventName": "INSERT"}
 
     result = handle_records(
-        _stream_event(insert, _remove("evt-remove", "u2")),
+        _stream_event(insert, _remove("555", "u2")),
         lambda record: seen.append(record_id(record)),
         event_names={"REMOVE"},
     )
 
     assert result == {"batchItemFailures": []}
-    assert seen == ["evt-remove"]
+    assert seen == ["555"]
 
 
 @pytest.mark.parametrize("event", [{}, [], None, "x", {"Records": "nope"}])

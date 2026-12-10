@@ -464,7 +464,7 @@ def test_a_failing_api_key_delete_is_reported_to_the_stream(kms: FakeKms, stores
         response = client.post(DEFAULT_EVENTS_PATH, json={"Records": [remove_record(USER_ID, event_id="evt-keys")]})
 
     assert response.status_code == 200
-    assert response.json() == {"batchItemFailures": [{"itemIdentifier": "evt-keys"}]}
+    assert response.json() == {"batchItemFailures": [{"itemIdentifier": "seq-evt-keys"}]}
 
 
 def test_purge_user_refuses_an_empty_user_id(flows: IdentityFlows) -> None:
@@ -808,11 +808,11 @@ def test_users_key_attribute_defaults_to_id(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def remove_record(user_id: str, *, event_id: str = "evt-1", key_attribute: str = "id") -> dict[str, Any]:
-    """One `REMOVE` record as a DynamoDB Stream sends it."""
+    """One `REMOVE` record as a DynamoDB Stream sends it, its sequence number distinct from `eventID`."""
     return {
         "eventID": event_id,
         "eventName": "REMOVE",
-        "dynamodb": {"Keys": {key_attribute: {"S": user_id}}},
+        "dynamodb": {"Keys": {key_attribute: {"S": user_id}}, "SequenceNumber": f"seq-{event_id}"},
     }
 
 
@@ -882,7 +882,7 @@ def test_a_failing_record_is_reported_and_the_rest_still_purge(
     )
 
     assert response.status_code == 200
-    assert response.json() == {"batchItemFailures": [{"itemIdentifier": "evt-bad"}]}
+    assert response.json() == {"batchItemFailures": [{"itemIdentifier": "seq-evt-bad"}]}
     assert stores.require_credentials().get(OTHER_USER_ID, "password") is None
 
 
@@ -1167,7 +1167,7 @@ def test_user_purge_handle_reports_only_the_failing_record(flows: IdentityFlows,
         {"Records": [remove_record(USER_ID, event_id="evt-bad"), remove_record(OTHER_USER_ID, event_id="evt-good")]}
     )
 
-    assert result == {"batchItemFailures": [{"itemIdentifier": "evt-bad"}]}
+    assert result == {"batchItemFailures": [{"itemIdentifier": "seq-evt-bad"}]}
     assert stores.require_credentials().get(OTHER_USER_ID, "password") is None
 
 

@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.126.1
+
+### Fixed
+
+- `record_id` returns the identifier Lambda matches a partial batch failure against: `dynamodb.SequenceNumber`, then `kinesis.sequenceNumber`, then SQS `messageId`. It no longer falls back to `eventID`, which Lambda never matches, so a failed DynamoDB stream record reported by `handle_records` is now actually retried instead of being dropped. A record with none of these yields "" (PLAT-334).
+
 ## 0.126.0
 
 ### Security
