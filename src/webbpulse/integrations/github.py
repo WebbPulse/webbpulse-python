@@ -10,8 +10,9 @@ belongs to. Through an installation it reads commits, comparisons, pull requests
 commits and files, check runs, issue comments, tags and releases, and downloads repository
 archives and release assets. Reads retry a transport failure, a 5xx or a refused token with
 backoff, and listings page to a bounded number of pages. `convert_manifest_code` finishes
-the App manifest flow, before any App configuration exists. Nothing here routes webhooks or
-knows any product's naming.
+the App manifest flow, before any App configuration exists. Binding installations to orgs
+and routing webhooks by installation live in `webbpulse.integrations.github_install`; nothing
+here knows any product's naming.
 
 Every failure is a `GitHubError` subclass chosen by status, so a caller can tell a missing
 repository from a rate limit without reading status codes. Only a 2xx is success: redirects
@@ -468,7 +469,9 @@ class AppInstallation:
     """An installation of this App as GitHub reports it to the App.
 
     `permissions` maps each permission to `read` or `write`. `suspended_at` is set while an
-    account admin has suspended the App on this installation.
+    account admin has suspended the App on this installation. `created_at` is when the
+    account installed the App, which an install callback compares with its `state` so a
+    redirect cannot claim an installation made before the flow started.
     """
 
     id: int
@@ -480,6 +483,7 @@ class AppInstallation:
     html_url: str
     permissions: Mapping[str, str]
     suspended_at: datetime | None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -803,6 +807,7 @@ class GitHubAppClient:
             html_url=str(body.get("html_url", "")),
             permissions={str(k): str(v) for k, v in permissions.items()} if isinstance(permissions, dict) else {},
             suspended_at=_timestamp(body.get("suspended_at")),
+            created_at=_timestamp(body.get("created_at")),
         )
 
     def list_installation_repositories(self, installation_id: int | str) -> list[dict[str, Any]]:

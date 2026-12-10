@@ -305,6 +305,12 @@ def test_get_app_installation_active_has_no_suspension(client: GitHubAppClient, 
     assert client.get_app_installation(7).suspended_at is None
 
 
+def test_get_app_installation_reads_when_it_was_created(client: GitHubAppClient, github: GitHub) -> None:
+    """`created_at` is parsed, so an install callback can date the installation it is handed."""
+    github.on("GET", "/app/installations/7", 200, {"id": 7, "app_id": 1, "created_at": "2026-09-01T12:00:00Z"})
+    assert client.get_app_installation(7).created_at == datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
+
+
 def test_get_app_installation_not_found(client: GitHubAppClient, github: GitHub) -> None:
     """An id naming no installation of this App raises a clear `GitHubNotFound`."""
     with pytest.raises(GitHubNotFound, match="not an installation of this App") as caught:
