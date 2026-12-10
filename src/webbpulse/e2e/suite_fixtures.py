@@ -30,6 +30,7 @@ __all__ = [
     "probe_every_route",
     "route_coverage",
     "route_probes",
+    "slashed_routes",
     "uncovered_routes",
 ]
 
@@ -127,6 +128,24 @@ def uncovered_routes(request: pytest.FixtureRequest, e2e_env: Any) -> Mapping[tu
     Normalised to uppercase methods here so a product may spell them either way.
     """
     declared = request.config.hook.pytest_e2e_uncovered_routes(env=e2e_env)
+    return runwide.normalise_allowlist(declared)
+
+
+@pytest.fixture(scope="session")
+def slashed_routes(request: pytest.FixtureRequest, e2e_env: Any) -> Mapping[tuple[str, str], str]:
+    """The operations the product declares must keep their trailing slash, with reasons.
+
+    Normalised to uppercase methods the same way as `uncovered_routes`, so a product may
+    spell them either way.
+
+    Args:
+        request: The fixture request, whose config carries the product's hook.
+        e2e_env: The environment under test, passed to the hook.
+
+    Returns:
+        A mapping of `(METHOD, path)` to the reason the slash is fixed, empty for none.
+    """
+    declared = request.config.hook.pytest_e2e_slashed_routes(env=e2e_env)
     return runwide.normalise_allowlist(declared)
 
 

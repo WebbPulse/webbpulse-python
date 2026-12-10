@@ -89,6 +89,7 @@ from .suite_fixtures import (
     probe_every_route,
     route_coverage,
     route_probes,
+    slashed_routes,
     uncovered_routes,
 )
 from .unavailable import (
@@ -118,6 +119,8 @@ __all__ = [
     "route_id",
     "route_probes",
     "route_spec_id",
+    "slashed_route_declaration_problems",
+    "slashed_routes",
     "uncovered_routes",
 ]
 
@@ -437,18 +440,49 @@ class TestCoverage:
             "nowhere."
         )
 
-    def test_operation_path_has_no_trailing_slash(self, operation: Operation) -> None:
+    def test_operation_path_has_no_trailing_slash(
+        self, operation: Operation, slashed_routes: Mapping[tuple[str, str], str]
+    ) -> None:
         """No operation path ends in a slash, which the gateway can never match.
 
         The gateway refuses a route key ending in a slash and does not normalise an inbound
         one, so a slashed path falls through to an unflagged catch-all, arrives with no
-        authorizer claims and is rejected as unauthenticated.
+        authorizer claims and is rejected as unauthenticated. An operation the product
+        declares in `pytest_e2e_slashed_routes` with a reason is excused, because its wire
+        protocol fixes the slash; a declaration with an empty reason excuses nothing.
+
+        Args:
+            operation: The OpenAPI operation under test.
+            slashed_routes: The product's declared slashed operations and their reasons.
         """
-        assert operation.path == "/" or not operation.path.endswith("/"), (
+        if operation.path == "/" or not operation.path.endswith("/"):
+            return
+        reason = slashed_routes.get((operation.method.upper(), operation.path), "").strip()
+        if reason:
+            pytest.skip(f"{operation.label} is declared in pytest_e2e_slashed_routes: {reason}")
+        pytest.fail(
             f"{operation.label} ends in a trailing slash. API Gateway will not match it to "
             "its own route key, so it falls through to the catch-all with no authorizer "
-            "claims and answers 401 to a valid token."
+            "claims and answers 401 to a valid token. If a wire protocol fixes the slash, "
+            "declare it with a reason in pytest_e2e_slashed_routes."
         )
+
+    def test_slashed_route_declarations_are_live(
+        self,
+        slashed_routes: Mapping[tuple[str, str], str],
+        openapi_operations: Sequence[Operation],
+    ) -> None:
+        """Every slashed route declaration carries a reason and names a served slashed operation.
+
+        A declaration that outlives its operation, or that names a path without a slash,
+        excuses nothing while looking like it excuses something, so it fails until removed.
+
+        Args:
+            slashed_routes: The product's declared slashed operations and their reasons.
+            openapi_operations: Every operation the deployed document serves.
+        """
+        failure = slashed_route_declaration_problems(slashed_routes, openapi_operations)
+        assert failure is None, failure
 
     def test_authorizer_matches_the_operation(
         self,
@@ -601,6 +635,38 @@ class TestReachability:
                 f"{operation.label} called {who} answered {response.status_code}, which its "
                 f"own spec does not declare. The spec declares {operation.expected_statuses}."
             )
+
+
+def slashed_route_declaration_problems(
+    declared: Mapping[tuple[str, str], str], operations: Sequence[Operation]
+) -> str | None:
+    """What is wrong with a product's slashed route declarations, or None when nothing is.
+
+    Args:
+        declared: The normalised `pytest_e2e_slashed_routes` mapping.
+        operations: Every operation the deployed document serves.
+
+    Returns:
+        A failure message naming every entry with no reason, every entry naming an
+        operation the document does not serve, and every entry whose path has no trailing
+        slash, or None when every entry is sound.
+    """
+    served = {(operation.method.upper(), operation.path) for operation in operations}
+    unexplained = sorted(pair for pair, reason in declared.items() if not reason.strip())
+    unserved = sorted(pair for pair in declared if pair not in served)
+    unslashed = sorted(pair for pair in declared if pair[1] == "/" or not pair[1].endswith("/"))
+    sections = [
+        (unexplained, "carry no reason, and an exception with no reason cannot be reviewed or retired"),
+        (unserved, "name an operation the deployed document does not serve"),
+        (unslashed, "name a path with no trailing slash, so there is nothing to excuse"),
+    ]
+    lines = [
+        f"These pytest_e2e_slashed_routes entries {problem}:\n"
+        + "\n".join(f"  {method} {path}" for method, path in pairs)
+        for pairs, problem in sections
+        if pairs
+    ]
+    return "\n".join(lines) if lines else None
 
 
 def _looks_like_a_gateway_404(response: Any) -> bool:
