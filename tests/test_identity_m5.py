@@ -114,12 +114,14 @@ class SoftAuthenticator:
         *,
         origin: str = ORIGIN,
         user_verified: bool = True,
+        backup_eligible: bool = True,
         backed_up: bool = True,
     ) -> None:
         """Build an authenticator with a fresh P-256 key and a random credential id."""
         self.rp_id = rp_id
         self.origin = origin
         self.user_verified = user_verified
+        self.backup_eligible = backup_eligible
         self.backed_up = backed_up
         self.key = ec.generate_private_key(ec.SECP256R1())
         self.credential_id = os.urandom(32)
@@ -135,8 +137,10 @@ class SoftAuthenticator:
         flags = FLAG_USER_PRESENT
         if self.user_verified:
             flags |= FLAG_USER_VERIFIED
+        if self.backup_eligible:
+            flags |= FLAG_BACKUP_ELIGIBLE
         if self.backed_up:
-            flags |= FLAG_BACKUP_ELIGIBLE | FLAG_BACKUP_STATE
+            flags |= FLAG_BACKUP_STATE
         if attested:
             flags |= FLAG_ATTESTED_DATA
         return flags
@@ -623,6 +627,24 @@ class TestRegistration:
         """The authenticator's backup state is stored on the record."""
         _, record = enrol_passkey(passkeys)
         assert record.backup_state is True
+
+    def test_multi_device_credential_not_yet_backed_up_is_eligible(self, passkeys: PasskeyService) -> None:
+        """A synced passkey that has not been backed up yet is recorded as eligible but not backed up."""
+        authenticator = SoftAuthenticator(backup_eligible=True, backed_up=False)
+        challenge = passkeys.begin_registration(USER_ID, user_name=EMAIL)
+        credential = authenticator.register(_challenge_of(challenge.options))
+        record = passkeys.finish_registration(USER_ID, challenge_id=challenge.challenge_id, credential=credential)
+        assert record.backup_eligible is True
+        assert record.backup_state is False
+
+    def test_single_device_credential_is_not_eligible(self, passkeys: PasskeyService) -> None:
+        """A device-bound passkey is recorded as neither backup eligible nor backed up."""
+        authenticator = SoftAuthenticator(backup_eligible=False, backed_up=False)
+        challenge = passkeys.begin_registration(USER_ID, user_name=EMAIL)
+        credential = authenticator.register(_challenge_of(challenge.options))
+        record = passkeys.finish_registration(USER_ID, challenge_id=challenge.challenge_id, credential=credential)
+        assert record.backup_eligible is False
+        assert record.backup_state is False
 
     def test_options_offer_the_named_algorithm_set(self, passkeys: PasskeyService) -> None:
         """Registration offers exactly EdDSA, ES256 and RS256, whichever py_webauthn major resolves.
