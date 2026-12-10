@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Final, Literal, Self, get_args
 
@@ -30,16 +31,21 @@ __all__ = [
     "SUBSCRIPTION_STATUSES",
     "BillingError",
     "BillingState",
+    "BillingSummary",
     "EntitlementState",
     "Entitlements",
     "GrantSource",
     "Limit",
     "LimitKind",
+    "LimitView",
     "MeterAggregation",
     "Plan",
     "PlanCatalogue",
+    "PlanView",
     "SubscriptionStatus",
     "UnknownPlan",
+    "UsageView",
+    "billing_summary",
     "deletion_due_at",
     "entitlement_state",
     "entitlements",
@@ -171,6 +177,7 @@ class Plan(BaseModel):
             and never creates a Stripe customer.
         metered_lookup_keys: Lookup keys of the usage prices Checkout adds alongside the plan's
             licensed price, each attached to a Stripe Billing Meter.
+        name: The display name, or None to show the lookup key.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -183,6 +190,7 @@ class Plan(BaseModel):
     requires_paid_invoice: frozenset[str] = frozenset()
     is_free: bool = False
     metered_lookup_keys: tuple[str, ...] = ()
+    name: str | None = None
 
     @field_validator("product")
     @classmethod
@@ -359,8 +367,6 @@ class BillingState(BaseModel):
 
 def _plain(value: object) -> object:
     """Turn a DynamoDB `Decimal` holding a whole number into an `int`, leaving other values alone."""
-    from decimal import Decimal
-
     if isinstance(value, Decimal) and value == value.to_integral_value():
         return int(value)
     return value
@@ -586,3 +592,145 @@ def gauge_event_identifier(org_id: str, meter: str, day: datetime) -> str:
         ValueError: When `day` is naive.
     """
     return f"{org_id}:{meter}:{_aware(day).date().isoformat()}"
+
+
+class LimitView(BaseModel):
+    """One plan limit as the frontend reads it.
+
+    Attributes:
+        meter: The meter, `<product>.<meter>`.
+        kind: How the limit is enforced.
+        included: The amount included per billing period, or the concurrent ceiling for `queue`.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    meter: str
+    kind: LimitKind
+    included: int
+
+
+class PlanView(BaseModel):
+    """One plan as the frontend reads it.
+
+    Attributes:
+        lookup_key: The plan's lookup key.
+        name: The display name, the lookup key when the plan has none.
+        features: The features the plan grants, sorted.
+        limits: The plan's limits, as configured.
+        is_free: Whether this is the product's free plan. Always present, because the frontend
+            reads a missing value as false.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lookup_key: str
+    name: str
+    features: tuple[str, ...]
+    limits: tuple[LimitView, ...]
+    is_free: bool
+
+    @classmethod
+    def from_plan(cls, plan: Plan) -> PlanView:
+        """The view of `plan`.
+
+        Args:
+            plan: The configured plan.
+
+        Returns:
+            The plan as the frontend reads it.
+        """
+        return cls(
+            lookup_key=plan.lookup_key,
+            name=plan.name or plan.lookup_key,
+            features=tuple(sorted(plan.features)),
+            limits=tuple(
+                LimitView(meter=limit.meter, kind=limit.kind, included=limit.included) for limit in plan.limits
+            ),
+            is_free=plan.is_free,
+        )
+
+
+class UsageView(BaseModel):
+    """One meter's usage in the current billing period, as the frontend reads it.
+
+    Attributes:
+        meter: The meter.
+        used: Units used so far this period.
+        included: Units included, or None when the plan does not limit the meter.
+        period_end: When the period ends.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    meter: str
+    used: int = Field(ge=0)
+    included: int | None = Field(default=None, ge=0)
+    period_end: datetime
+
+
+class BillingSummary(BaseModel):
+    """An org's billing as `GET /orgs/{org_id}/billing` answers it, snake case on the wire.
+
+    Attributes:
+        state: The entitlement state.
+        status: The subscription's Stripe status, or None with no subscription.
+        plan: The plan in force, or None.
+        quantity: The subscription quantity.
+        trial_end: When the trial ends.
+        current_period_end: When the current billing period ends.
+        grace_ends_at: When a `past_due` subscription's grace ends.
+        source: `stripe` or `comp`.
+        usage: Usage per meter this period.
+        is_free: Whether the org is on the product's free plan. Always present, because the
+            frontend reads a missing value as false.
+        deletion_due_at: When an org whose subscription ended is due for deletion.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    state: EntitlementState
+    status: SubscriptionStatus | None
+    plan: PlanView | None
+    quantity: int
+    trial_end: datetime | None
+    current_period_end: datetime | None
+    grace_ends_at: datetime | None
+    source: GrantSource
+    usage: tuple[UsageView, ...] = ()
+    is_free: bool
+    deletion_due_at: datetime | None = None
+
+
+def billing_summary(
+    state: BillingState,
+    catalogue: PlanCatalogue,
+    *,
+    now: datetime,
+    usage: tuple[UsageView, ...] = (),
+) -> BillingSummary:
+    """Summarise an org's billing for the frontend.
+
+    Args:
+        state: The org's billing state.
+        catalogue: The product's plans.
+        now: The current time, aware.
+        usage: Usage per meter this period, when the caller meters any.
+
+    Returns:
+        The summary, with `is_free` set from the entitlements.
+    """
+    granted = entitlements(state, catalogue, now=now)
+    return BillingSummary(
+        state=granted.state,
+        status=state.status,
+        plan=PlanView.from_plan(granted.plan) if granted.plan is not None else None,
+        quantity=granted.quantity,
+        trial_end=state.trial_end,
+        current_period_end=state.current_period_end,
+        grace_ends_at=grace_ends_at(state, grace_days=catalogue.grace_days),
+        source=state.source,
+        usage=usage,
+        is_free=granted.is_free,
+        deletion_due_at=deletion_due_at(state, catalogue),
+    )
