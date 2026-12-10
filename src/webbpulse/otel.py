@@ -482,14 +482,16 @@ class TailSamplingSpanProcessor:
             reimplementation of head ratio sampling, which is only useful for comparison.
         max_spans_per_trace: per-trace buffer ceiling.
         on_overflow: what to do with a trace that exceeds the ceiling. `"export"` keeps it
-            and streams the rest of it straight through; `"drop"` discards it.
+            and queues the rest of it for the next flush; `"drop"` discards it.
         max_buffered_traces: ceiling on the *number* of traces buffered at once, which is the
             other half of the memory bound. See `_evict_oldest`.
         max_trace_age_seconds: how long a trace may sit buffered before it is judged early.
         max_export_batch_size: most spans handed to the exporter in one call. `force_flush`
             exports kept traces in chunks of this size, never one call per trace.
         max_queue_size: most kept spans waiting for export. A span kept while the queue is
-            full is dropped and counted in `dropped_spans`.
+            full is dropped and counted in `dropped_spans`. Traces resolved early, by the
+            per-trace cap or by eviction, join the same queue, so `on_end` never calls the
+            exporter.
         clock: monotonic clock, in seconds, that `force_flush` measures its deadline against.
             `None` reads `time.monotonic`; tests inject a fake one.
 
@@ -591,10 +593,14 @@ class TailSamplingSpanProcessor:
         """Called by `Span.end` before `on_end`. Nothing to mutate before the buffer."""
 
     def on_end(self, span: ReadableSpan) -> None:
-        """Buffer an ended span, or stream it through if its trace already overflowed.
+        """Buffer an ended span, or queue it for export if its trace already overflowed.
 
         Deliberately does not filter on `trace_flags.sampled`: that flag records a head
         decision, and this processor exists to make a later one.
+
+        Never calls the exporter. Whatever this resolves is queued under `_lock` and goes
+        out on the next `force_flush`, so a slow or hung export cannot stall the thread
+        ending a span.
         """
         if self._shutdown:
             return
@@ -603,7 +609,6 @@ class TailSamplingSpanProcessor:
             return
         trace_id = context.trace_id
 
-        stream: list[ReadableSpan] = []
         with self._lock:
             complete = self._close_span_locked(trace_id)
 
@@ -612,7 +617,7 @@ class TailSamplingSpanProcessor:
                     self._overflowed_drop.discard(trace_id)
                 return
             if trace_id in self._overflowed_keep:
-                stream = [span]
+                self._enqueue_locked([span])
                 if complete:
                     self._overflowed_keep.discard(trace_id)
             else:
@@ -622,9 +627,7 @@ class TailSamplingSpanProcessor:
                     buffer.append(span)
                     self._evict_locked()
                 else:
-                    stream = self._resolve_overflow_locked(trace_id, buffer, span)
-
-        self._export(stream)
+                    self._enqueue_locked(self._resolve_overflow_locked(trace_id, buffer, span))
 
     def _close_span_locked(self, trace_id: int) -> bool:
         """Decrement a trace's open-span count. Returns whether it just reached zero.
@@ -644,7 +647,7 @@ class TailSamplingSpanProcessor:
     def _resolve_overflow_locked(
         self, trace_id: int, buffer: list[ReadableSpan], span: ReadableSpan
     ) -> list[ReadableSpan]:
-        """Resolve a trace that hit the per-trace cap. Returns the spans to export."""
+        """Resolve a trace that hit the per-trace cap. Returns the spans to queue for export."""
         del self._buffers[trace_id]
         self._started_at.pop(trace_id, None)
         if self._on_overflow == "drop":
@@ -692,7 +695,13 @@ class TailSamplingSpanProcessor:
             self._evict_one_locked(evictable, reason="count")
 
     def _evict_one_locked(self, trace_id: int, *, reason: str) -> None:
-        """Resolve one trace early and account for it. Called with the lock held."""
+        """Resolve one trace early and account for it. Called with the lock held.
+
+        A kept trace joins the export queue rather than being exported here, because the
+        caller holds `_lock` and an inline export would block every other `on_end` for as
+        long as the exporter takes. The queue being full drops and counts it like any other
+        kept trace.
+        """
         spans = self._buffers.pop(trace_id, None)
         self._started_at.pop(trace_id, None)
         if spans is None:
@@ -710,7 +719,7 @@ class TailSamplingSpanProcessor:
         )
         if self._should_keep(trace_id, spans):
             self.exported_traces += 1
-            self._export(spans)
+            self._enqueue_locked(spans)
         else:
             self.sampled_out_traces += 1
 
@@ -728,7 +737,7 @@ class TailSamplingSpanProcessor:
         Serialising costs nothing in the steady state, where the per-request flush is already
         the only exporter caller, and at shutdown the flush is deadline-bounded anyway.
 
-        Must not be called with `_lock` held, except from `_evict_one_locked`.
+        Must not be called with `_lock` held.
         """
         if not spans:
             return
@@ -844,8 +853,8 @@ class TailSamplingSpanProcessor:
         """Export queued spans one chunk per exporter call until the queue empties or time is up.
 
         The chunk is taken under `_lock` and exported under `_export_lock`, never both at once,
-        because `_evict_one_locked` takes them in the other order. A chunk whose export lock
-        cannot be had before the deadline goes back to the front of the queue.
+        so an export in flight never holds up `on_end`. A chunk whose export lock cannot be had
+        before the deadline goes back to the front of the queue.
 
         Args:
             deadline: the `_now` reading after which no further chunk is started.
