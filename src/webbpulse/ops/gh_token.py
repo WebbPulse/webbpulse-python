@@ -58,13 +58,16 @@ __all__ = [
     "EXIT_USAGE",
     "KEYRING_SERVICE",
     "PROG",
+    "TOKEN_PATTERN",
     "SecretReader",
     "TokenMintError",
     "TokenStore",
     "main",
     "mint_organization_token",
+    "obtain_token",
     "read_app_settings",
     "render_token",
+    "safe_keyring",
 ]
 
 PROG: Final = "webbpulse-gh-token"
@@ -77,7 +80,7 @@ CACHE_MARGIN_SECONDS: Final = 600
 EXIT_OK: Final = 0
 EXIT_FAILURE: Final = 1
 EXIT_USAGE: Final = 2
-_TOKEN_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
+TOKEN_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 class TokenMintError(Exception):
@@ -179,7 +182,7 @@ def render_token(token: InstallationToken, *, exports: bool) -> str:
     Raises:
         TokenMintError: The token holds characters that are not safe to hand to a shell.
     """
-    if not _TOKEN_PATTERN.fullmatch(token.token):
+    if not TOKEN_PATTERN.fullmatch(token.token):
         raise TokenMintError("GitHub answered a token with unexpected characters")
     if not exports:
         return f"{token.token}\n"
@@ -235,7 +238,7 @@ class TokenStore:
             self.keyring.set_password(KEYRING_SERVICE, self.organization, entry)
 
 
-def _safe_keyring() -> KeyringBackend | None:
+def safe_keyring() -> KeyringBackend | None:
     """The OS keyring, or None when it is not installed or would store tokens unsafely.
 
     Returns:
@@ -268,6 +271,51 @@ def _secrets_client(profile: str | None, region: str) -> SecretReader:
         raise TokenMintError(f"{PROG} needs boto3; install webbpulse[gh-token]") from None
     client: SecretReader = boto3.Session(profile_name=profile, region_name=region).client("secretsmanager")
     return client
+
+
+def obtain_token(
+    *,
+    organization: str = DEFAULT_ORGANIZATION,
+    profile: str | None = DEFAULT_PROFILE,
+    region: str = DEFAULT_REGION,
+    secret_id: str = DEFAULT_SECRET_ID,
+    http: httpx.Client | None = None,
+    keyring: KeyringBackend | None = None,
+    clock: Callable[[], float] = time.time,
+) -> InstallationToken:
+    """The organization's installation token, from the keyring while it has time left, else minted.
+
+    A freshly minted token is saved back to the keyring. This is the one path every CLI that
+    needs the App token takes.
+
+    Args:
+        organization: The GitHub organization login the App is installed on.
+        profile: The AWS profile that can read the App secret, or None for the default chain.
+        region: The App secret's AWS region.
+        secret_id: The App secret's name or ARN.
+        http: An `httpx.Client` for GitHub, left open; one is built and closed when omitted.
+        keyring: The keyring to cache in, or None to always mint and keep nothing.
+        clock: The epoch-seconds clock.
+
+    Returns:
+        The installation token and its expiry.
+
+    Raises:
+        TokenMintError: The App secret is missing or malformed, or boto3 is not installed.
+        GitHubError: GitHub refused the JWT, the App is not installed, or the exchange failed.
+        ValueError: The organization is not a valid GitHub login.
+        BotoCoreError: boto3 could not find or refresh credentials for `profile`.
+        ClientError: Secrets Manager refused the read.
+    """
+    store = None if keyring is None else TokenStore(keyring=keyring, organization=organization, clock=clock)
+    token = store.load() if store is not None else None
+    if token is not None:
+        return token
+    settings = read_app_settings(_secrets_client(profile, region), secret_id)
+    token = mint_organization_token(settings, organization, http=http, clock=clock)
+    if store is not None:
+        store.save(token)
+    return token
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -322,15 +370,17 @@ def main(
     except ImportError:
         print(f"{PROG}: needs boto3; install webbpulse[gh-token]", file=err)
         return EXIT_FAILURE
-    keyring = None if args.no_cache else keyring_backend or _safe_keyring()
-    store = None if keyring is None else TokenStore(keyring=keyring, organization=args.organization, clock=clock)
+    keyring = None if args.no_cache else keyring_backend or safe_keyring()
     try:
-        token = store.load() if store is not None else None
-        if token is None:
-            settings = read_app_settings(_secrets_client(args.profile, args.region), args.secret_id)
-            token = mint_organization_token(settings, args.organization, http=http, clock=clock)
-            if store is not None:
-                store.save(token)
+        token = obtain_token(
+            organization=args.organization,
+            profile=args.profile,
+            region=args.region,
+            secret_id=args.secret_id,
+            http=http,
+            keyring=keyring,
+            clock=clock,
+        )
         out.write(render_token(token, exports=args.shell))
     except (TokenMintError, GitHubError, ValueError) as exc:
         print(f"{PROG}: {exc}", file=err)

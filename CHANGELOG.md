@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.138.0
+
+### Added
+
+- `webbpulse-gh` (`webbpulse.ops.gh`, extra `gh-token`) runs `gh` as the WebbPulse Agent GitHub App and fails closed. `GH_TOKEN="$(webbpulse-gh-token)" gh ...` hands `gh` an empty `GH_TOKEN` when the helper fails, and `gh` then falls back to the operator's own login; the wrapper instead obtains the token in-process and only then replaces itself with `gh`, passing every argument through. A missing `gh`, an AWS or Secrets Manager failure, a GitHub refusal, or an empty, expired or unsafe token exits non-zero without starting `gh`. `gh` gets `GH_TOKEN` in its environment, never in argv, with `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN` removed; settings come from `WEBBPULSE_GH_ORGANIZATION`, `WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID` (PLAT-458).
+- `webbpulse.ops.gh_token.obtain_token` is the shared keyring-or-mint path both CLIs call; `TOKEN_PATTERN` and `safe_keyring` are now public. `webbpulse-gh-token` behaves as before (PLAT-458).
+
 ## 0.137.1
 
 ### Fixed
