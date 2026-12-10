@@ -410,7 +410,7 @@ _SEQUENCE_FIELDS: Final[tuple[tuple[str, str], ...]] = (
     ("kinesis", "sequenceNumber"),
 )
 
-_TOP_LEVEL_ID_FIELDS: Final[tuple[str, ...]] = ("messageId", "eventID", "eventId")
+_TOP_LEVEL_ID_FIELDS: Final[tuple[str, ...]] = ("messageId",)
 
 
 def record_id(record: Mapping[str, Any]) -> str:
@@ -420,7 +420,7 @@ def record_id(record: Mapping[str, Any]) -> str:
     `dynamodb.SequenceNumber` of a DynamoDB Streams record, the `kinesis.sequenceNumber` of a
     Kinesis record, and the `messageId` of an SQS one. A stream record also carries an
     `eventID`, but the mapping does not recognise it, and an identifier it cannot match fails
-    and retries the whole batch, so `eventID` is consulted only when none of those is present.
+    and retries the whole batch, so `eventID` is never consulted.
 
     Args:
         record: One record from a stream or queue batch.

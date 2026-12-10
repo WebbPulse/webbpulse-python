@@ -191,9 +191,9 @@ def test_event_names_filter_the_batch() -> None:
         event_names={"REMOVE"},
     )
     batch = _stream_event(
-        {"eventID": "111", "eventName": "INSERT"},
+        {"eventID": "111", "eventName": "INSERT", "dynamodb": {"SequenceNumber": "111"}},
         _remove("222", "u2"),
-        {"eventID": "333", "eventName": "MODIFY"},
+        {"eventID": "333", "eventName": "MODIFY", "dynamodb": {"SequenceNumber": "333"}},
     )
 
     with TestClient(app) as client:
@@ -354,12 +354,12 @@ def test_an_sqs_record_is_identified_by_its_message_id() -> None:
     assert record_id({"eventID": "a", "messageId": "b"}) == "b"
 
 
-def test_event_id_is_the_last_resort() -> None:
-    """A record with no sequence number or message id falls back to its event id."""
-    assert record_id({"eventID": "evt-1"}) == "evt-1"
-    assert record_id({"eventID": "evt-1", "dynamodb": {"Keys": {}}}) == "evt-1"
-    assert record_id({"eventID": "evt-1", "dynamodb": {"SequenceNumber": ""}}) == "evt-1"
-    assert record_id({"eventId": "evt-2"}) == "evt-2"
+def test_event_id_is_never_the_identifier() -> None:
+    """No event source mapping matches `eventID`, so a record with nothing else has no identifier."""
+    assert record_id({"eventID": "evt-1"}) == ""
+    assert record_id({"eventID": "evt-1", "dynamodb": {"Keys": {}}}) == ""
+    assert record_id({"eventID": "evt-1", "dynamodb": {"SequenceNumber": ""}}) == ""
+    assert record_id({"eventId": "evt-2"}) == ""
 
 
 def test_handle_records_reports_a_dynamodb_failure_by_sequence_number() -> None:
