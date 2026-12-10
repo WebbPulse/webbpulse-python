@@ -37,6 +37,7 @@ __all__ = [
     "ROLE_PERMISSIONS",
     "SLUG_PATTERN",
     "SUSPENDED_ORG_PERMISSIONS",
+    "SUSPENSION_CAUSES",
     "AuditSink",
     "ExternalIdConflict",
     "ExternalKind",
@@ -66,6 +67,7 @@ __all__ = [
     "OrgStatus",
     "ShredReceipt",
     "SlugUnavailable",
+    "SuspensionCause",
     "TenancyError",
     "WebhookEventStore",
     "WrappedKek",
@@ -86,6 +88,8 @@ OrgId = NewType("OrgId", str)
 OrgRole = Literal["owner", "admin", "billing", "member", "viewer"]
 
 OrgStatus = Literal["pending", "active", "suspended", "deleting", "deleted"]
+
+SuspensionCause = Literal["abuse", "operator", "billing"]
 
 OrgPermission = Literal[
     "org:read",
@@ -117,6 +121,9 @@ ORG_ROLES: Final[tuple[OrgRole, ...]] = get_args(OrgRole)
 
 ORG_STATUSES: Final[tuple[OrgStatus, ...]] = get_args(OrgStatus)
 """Every org status, in lifecycle order."""
+
+SUSPENSION_CAUSES: Final[tuple[SuspensionCause, ...]] = get_args(SuspensionCause)
+"""Why an org is suspended. Only billing may lift a `billing` suspension; only an operator lifts the rest."""
 
 ORG_PERMISSIONS: Final[tuple[OrgPermission, ...]] = get_args(OrgPermission)
 """Every shared permission. Products narrow within these; they never widen a role."""
@@ -360,6 +367,9 @@ class Org(BaseModel):
         kek_version: The org's current KEK version, recorded once the caller's keyring has
             provisioned it. `None` only before provisioning.
         stripe_customer_id: The Stripe customer, set when one is linked.
+        suspension_cause: Why a suspended org was suspended: `abuse` or `operator` by
+            `webbpulse.abuse.SuspensionService`, `billing` by a lapsed subscription. `None` for
+            an org that is not suspended, and for one suspended before causes were recorded.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -372,6 +382,7 @@ class Org(BaseModel):
     key_mode: KeyMode = "pooled"
     kek_version: int | None = None
     stripe_customer_id: str | None = None
+    suspension_cause: SuspensionCause | None = None
 
     @field_validator("org_id")
     @classmethod

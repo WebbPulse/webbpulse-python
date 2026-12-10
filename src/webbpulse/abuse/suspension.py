@@ -7,8 +7,12 @@ org's `SignalWindow`, records and counts every flag, and suspends on the first v
 asks for it.
 
 Each transition writes only while the org is still in the status it was read in, so a
-concurrent deletion or billing change is never overwritten. A suspend of an org already
-suspended, or an unsuspend of an active one, changes nothing and records nothing.
+concurrent deletion or billing change is never overwritten. A suspension records its cause on
+the org in the same write, `abuse` for a detector and `operator` for an operator, and billing
+never lifts either: only `unsuspend` does, and it clears the cause. Suspending an org billing
+already suspended, or one suspended before causes were recorded, re-stamps its cause so billing
+can no longer lift it. Any other suspend of a suspended org, or an unsuspend of an active one,
+changes nothing and records nothing.
 
 The product's `AuditCatalogue` must include `ABUSE_AUDIT_ACTIONS`.
 """
@@ -23,7 +27,15 @@ from typing import Final, Protocol
 from webbpulse.abuse.core import Detector, SignalWindow, Verdict
 from webbpulse.audit import SYSTEM_ACTOR, AuditAction, AuditActor, AuditEvent, AuditRecorder, AuditTarget
 from webbpulse.metrics import emit, metrics_enabled_from_env
-from webbpulse.tenancy.core import Org, OrgId, OrgNotFound, OrgStatus, TenancyError, parse_org_id
+from webbpulse.tenancy.core import (
+    Org,
+    OrgId,
+    OrgNotFound,
+    OrgStatus,
+    SuspensionCause,
+    TenancyError,
+    parse_org_id,
+)
 
 __all__ = [
     "ABUSE_AUDIT_ACTIONS",
@@ -78,6 +90,7 @@ MAX_REASON_LENGTH: Final = 500
 """The longest reason a suspension or unsuspension accepts."""
 
 _SUSPENDABLE: Final[frozenset[OrgStatus]] = frozenset({"pending", "active"})
+_STICKY_CAUSES: Final[frozenset[SuspensionCause]] = frozenset({"abuse", "operator"})
 
 
 class SuspensionConflict(TenancyError):
@@ -108,13 +121,23 @@ class SuspensionDirectory(Protocol):
         """
         ...
 
-    async def set_status(self, org_id: OrgId, status: OrgStatus, *, expected: OrgStatus | None = None) -> Org:
+    async def set_status(
+        self,
+        org_id: OrgId,
+        status: OrgStatus,
+        *,
+        expected: OrgStatus | None = None,
+        cause: SuspensionCause | None = None,
+    ) -> Org:
         """Move the org to `status`, only while it is still in `expected` when given.
+
+        Moving to any status but `suspended` clears the suspension cause in the same write.
 
         Args:
             org_id: The org.
             status: The new status.
             expected: The status the org must still be in.
+            cause: The suspension cause to record, only with `status` `suspended`.
 
         Raises:
             OrgNotFound: When the org is absent, deleted, or not in `expected`.
@@ -129,7 +152,8 @@ class SuspensionChange:
     Attributes:
         org: The org as it stands afterwards.
         previous_status: The status it was read in.
-        changed: Whether this call moved it; `False` when it was already there.
+        changed: Whether this call moved it or re-stamped its suspension cause; `False` when
+            it was already there.
         reason: The reason given.
         detector: The detector that asked, or `OPERATOR_DETECTOR`.
         audit_event: The audit event recorded, or `None` when nothing changed or the
@@ -169,6 +193,14 @@ def _reason(value: str) -> str:
     if len(reason) > MAX_REASON_LENGTH:
         raise ValueError(f"A reason is at most {MAX_REASON_LENGTH} characters.")
     return reason
+
+
+def _audited(org: Org) -> dict[str, str]:
+    """The org's status, and its suspension cause when one is recorded, as an audit event shows them."""
+    fields: dict[str, str] = {"status": org.status}
+    if org.suspension_cause is not None:
+        fields["suspension_cause"] = org.suspension_cause
+    return fields
 
 
 class SuspensionService:
@@ -237,7 +269,10 @@ class SuspensionService:
         actor: AuditActor = SYSTEM_ACTOR,
         detector: str = OPERATOR_DETECTOR,
     ) -> SuspensionChange:
-        """Suspend a pending or active org.
+        """Suspend a pending or active org, recording `abuse` or `operator` as its cause.
+
+        An org already suspended by billing, or suspended before causes were recorded, keeps
+        its status and has its cause re-stamped, so billing can no longer lift it.
 
         Args:
             org_id: The org.
@@ -261,10 +296,13 @@ class SuspensionService:
             reason=_reason(reason),
             actor=actor,
             detector=detector,
+            cause="operator" if detector == OPERATOR_DETECTOR else "abuse",
         )
 
     async def unsuspend(self, org_id: OrgId, *, reason: str, actor: AuditActor) -> SuspensionChange:
-        """Return a suspended org to `active`, as an operator.
+        """Return a suspended org to `active`, as an operator, clearing its suspension cause.
+
+        This is the only path that lifts an `abuse` or `operator` suspension.
 
         Args:
             org_id: The org.
@@ -287,6 +325,7 @@ class SuspensionService:
             reason=_reason(reason),
             actor=actor,
             detector=OPERATOR_DETECTOR,
+            cause=None,
         )
 
     async def _transition(
@@ -298,8 +337,11 @@ class SuspensionService:
         reason: str,
         actor: AuditActor,
         detector: str,
+        cause: SuspensionCause | None,
     ) -> SuspensionChange:
         """Move the org from one of `allowed` to `target`, guarded on the status read.
+
+        A suspension whose `cause` the org does not already hold as sticky re-stamps it.
 
         Raises:
             OrgNotFound: When the org is absent or deleted.
@@ -308,7 +350,8 @@ class SuspensionService:
         org = await self.directory.get_org(org_id)
         if org is None or org.status == "deleted":
             raise OrgNotFound(f"No live org {org_id}.")
-        if org.status == target:
+        restamp = target == "suspended" and org.status == target and org.suspension_cause not in _STICKY_CAUSES
+        if org.status == target and not restamp:
             return SuspensionChange(
                 org=org,
                 previous_status=org.status,
@@ -317,10 +360,10 @@ class SuspensionService:
                 detector=detector,
                 audit_event=None,
             )
-        if org.status not in allowed:
+        if org.status not in allowed and not restamp:
             raise SuspensionConflict(org_id, org.status, target)
         try:
-            updated = await self.directory.set_status(org_id, target, expected=org.status)
+            updated = await self.directory.set_status(org_id, target, expected=org.status, cause=cause)
         except OrgNotFound:
             current = await self.directory.get_org(org_id)
             if current is None or current.status == "deleted":
@@ -333,9 +376,9 @@ class SuspensionService:
             ORG_SUSPENDED_ACTION if suspending else ORG_UNSUSPENDED_ACTION,
             actor=actor,
             target=AuditTarget(type="org", id=org_id, label=org.slug),
-            payload={"reason": reason, "detector": detector},
-            before={"status": org.status},
-            after={"status": updated.status},
+            payload={"reason": reason, "detector": detector, **({"cause": cause} if cause is not None else {})},
+            before=_audited(org),
+            after=_audited(updated),
         )
         self._emit(ORG_SUSPENDED_METRIC if suspending else ORG_UNSUSPENDED_METRIC, org_id, detector, reason)
         return SuspensionChange(

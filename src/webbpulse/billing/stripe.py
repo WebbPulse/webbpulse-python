@@ -10,7 +10,9 @@ The webhook verifies the signature, claims the event id, re-fetches the subscrip
 Stripe, ignores events older than the state it already wrote and events for another product,
 and is, with `grant_comp`, the only writer of billing state. It also keeps the org's `METERED`
 directory item, which the usage reporter walks, and moves the org between `pending`, `active`
-and `suspended` as its entitlements change.
+and `suspended` as its entitlements change. It lifts only a suspension it made itself, one
+recorded with the `billing` cause or one with no cause recorded: an `abuse` or `operator`
+suspension from `webbpulse.abuse.SuspensionService` stays until an operator unsuspends it.
 
 The service takes no keyring and creates no key of any kind: the org's KEK exists from org
 creation. It creates a Stripe Customer only when an org starts its first Checkout for a paid
@@ -27,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Final, Literal, Protocol
 
@@ -60,8 +62,10 @@ from webbpulse.tenancy.core import (
     OrgContext,
     OrgDirectory,
     OrgId,
+    OrgNotFound,
     OrgRole,
     OrgStatus,
+    SuspensionCause,
     WebhookEventStore,
     parse_org_id,
     require_permission,
@@ -125,6 +129,8 @@ _LIVE_STATUSES: Final[frozenset[SubscriptionStatus]] = frozenset(
 )
 _ENDED_STATUSES: Final[frozenset[SubscriptionStatus]] = frozenset({"canceled", "incomplete_expired"})
 _RECONCILED_ORG_STATUSES: Final[frozenset[OrgStatus]] = frozenset({"pending", "active", "suspended"})
+_BILLING_CAUSE: Final[SuspensionCause] = "billing"
+_RELEASABLE_CAUSES: Final[frozenset[SuspensionCause]] = frozenset({_BILLING_CAUSE})
 _ONE_MICROSECOND: Final = timedelta(microseconds=1)
 
 _log = logging.getLogger(__name__)
@@ -153,10 +159,35 @@ class PriceUnavailable(BillingError):
 
 
 class BillingDirectory(OrgDirectory, Protocol):
-    """The org directory with the `METERED` list the usage reporter walks.
+    """The org directory with the `METERED` list the usage reporter walks and guarded status writes.
 
     `webbpulse.tenancy.store.DynamoOrgDirectory` satisfies it.
     """
+
+    async def set_status(
+        self,
+        org_id: OrgId,
+        status: OrgStatus,
+        *,
+        expected: OrgStatus | None = None,
+        cause: SuspensionCause | None = None,
+        releasable_causes: Collection[SuspensionCause] | None = None,
+    ) -> Org:
+        """Move the org to `status` and its suspension cause with it, in one guarded write.
+
+        Args:
+            org_id: The org.
+            status: The new status.
+            expected: The status the org must still be in.
+            cause: The suspension cause to record, only with `status` `suspended`.
+            releasable_causes: The suspension causes the write may lift; an org with no
+                cause recorded is always releasable.
+
+        Raises:
+            OrgNotFound: When the org is absent, deleted, not in `expected`, or held by a
+                suspension cause outside `releasable_causes`.
+        """
+        ...
 
     async def set_metered(self, org_id: OrgId, *, metered: bool) -> None:
         """Add the org to, or remove it from, the `METERED` list."""
@@ -840,18 +871,28 @@ class BillingService:
         return key is not None and any(key in plan.metered_lookup_keys for plan in self.catalogue.plans)
 
     async def _reconcile_org(self, org_id: OrgId, state: BillingState) -> None:
-        """Activate an org that can work and suspend one whose subscription lapsed."""
+        """Activate an org that can work and suspend one whose subscription lapsed.
+
+        Billing lifts only a suspension with the `billing` cause or none, and every write is
+        guarded on the status and cause read, so an abuse or operator suspension, even one
+        that lands concurrently, is never lifted here. A write that loses that race is
+        skipped: the concurrent change stands.
+        """
         org = await self.directory.get_org(org_id)
         if org is None or org.status not in _RECONCILED_ORG_STATUSES:
             return
         granted = entitlements(state, self.catalogue, now=self._clock())
-        target: OrgStatus | None = None
-        if granted.can_work and org.status != "active":
-            target = "active"
-        elif granted.state == "lapsed" and org.status == "active":
-            target = "suspended"
-        if target is not None:
-            await self.directory.set_status(org_id, target)
+        try:
+            if granted.can_work and org.status != "active":
+                if org.status == "suspended" and org.suspension_cause not in (None, _BILLING_CAUSE):
+                    return
+                await self.directory.set_status(
+                    org_id, "active", expected=org.status, releasable_causes=_RELEASABLE_CAUSES
+                )
+            elif granted.state == "lapsed" and org.status == "active":
+                await self.directory.set_status(org_id, "suspended", expected="active", cause=_BILLING_CAUSE)
+        except OrgNotFound:
+            _log.info("The org changed while billing reconciled it; the change stands.", extra={"org_id": org_id})
 
     async def _record(self, event: StripeEvent, org_id: OrgId, state: BillingState) -> None:
         """Audit a billing state change and send the notice the event calls for."""

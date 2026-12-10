@@ -5,6 +5,21 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.136.2
+
+This release supersedes 0.132.0 to 0.136.1 for billing adopters. Consumers must take 0.136.2 or later before turning billing on: under those versions the next paid invoice or plan sync silently lifts an abuse suspension.
+
+### Fixed
+
+- `BillingService` no longer lifts an abuse or operator suspension. Its reconcile reactivated any pending or suspended org once `entitlements(...).can_work` held, so the next paid-invoice or subscription webhook reversed a suspension `webbpulse.abuse.SuspensionService` had made. It now lifts only a suspension it made itself (cause `billing`) or one with no cause recorded, and both its writes are guarded on the status and cause it read, so an abuse suspension landing concurrently is never overwritten (PLAT-449).
+- `SuspensionService.suspend` on an org billing already suspended, or one suspended before causes were recorded, re-stamps its cause instead of returning unchanged, so billing can no longer lift it. Orgs suspended for abuse under 0.134.0 to 0.136.1 carry no cause and stay liftable by billing until suspended again; re-run the suspension for each (PLAT-449).
+
+### Changed
+
+- `Org.suspension_cause` (`SuspensionCause`: `abuse`, `operator` or `billing`, listed in `SUSPENSION_CAUSES`) records why a suspended org was suspended. It is optional and defaults to `None`, so existing directory items stay readable (PLAT-449).
+- `DynamoOrgDirectory.set_status` takes `cause`, recorded in the same write as a move to `suspended`, and `releasable_causes`, which refuses the write unless the org has no cause or one of those. Any move out of `suspended` clears the cause in the same write. `BillingDirectory` declares this signature (PLAT-449).
+- `SuspensionService` records `abuse` for a detector's suspension and `operator` for an operator's, clears the cause on `unsuspend`, and adds the cause to the audit event's payload and the org's `suspension_cause` to its before and after (PLAT-449).
+
 ## 0.136.1
 
 ### Fixed
