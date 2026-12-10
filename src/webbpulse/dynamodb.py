@@ -32,10 +32,15 @@ if TYPE_CHECKING:  # pragma: no cover
         ProjectionTypeDef,
         ProvisionedThroughputTypeDef,
         UpdateTimeToLiveInputTypeDef,
+        WriteRequestOutputTypeDef,
+        WriteRequestTypeDef,
     )
+
+    type WriteRequest = WriteRequestTypeDef | WriteRequestOutputTypeDef
 
 __all__ = [
     "BATCH_GET_LIMIT",
+    "BATCH_WRITE_LIMIT",
     "DEFAULT_BILLING_MODE",
     "MAX_START_KEY_LENGTH",
     "TABLE_PREFIX_ENV",
@@ -113,11 +118,26 @@ class UnprocessedItems(DynamoError):
     learn that the read or write was incomplete.
     """
 
-    def __init__(self, table: str, count: int, attempts: int) -> None:
-        """Record the table, how many keys or items were left, and how many attempts ran."""
+    def __init__(
+        self,
+        table: str,
+        count: int,
+        attempts: int,
+        unprocessed: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        """Record the table, what was left over, and how many attempts ran.
+
+        Args:
+            table: The physical table name.
+            count: How many keys or items were still unprocessed.
+            attempts: How many attempts ran before the call gave up.
+            unprocessed: The keys or items left over, so a caller can retry or report exactly
+                those. Kept off the message, because a key can be a user id or an email.
+        """
         self.table = table
         self.count = count
         self.attempts = attempts
+        self.unprocessed: tuple[dict[str, Any], ...] = tuple(dict(entry) for entry in unprocessed)
         super().__init__(f"{table}: {count} item(s) still unprocessed after {attempts} attempts")
 
 
@@ -173,6 +193,9 @@ DEFAULT_PAGE_SIZE: Final = 100
 
 BATCH_GET_LIMIT: Final = 100
 """DynamoDB's hard cap on the keys one `BatchGetItem` accepts."""
+
+BATCH_WRITE_LIMIT: Final = 25
+"""DynamoDB's hard cap on the put and delete requests one `BatchWriteItem` accepts."""
 
 TRANSACT_WRITE_LIMIT: Final = 100
 """DynamoDB's hard cap on the actions one `TransactWriteItems` accepts."""
@@ -510,6 +533,15 @@ def _chunks(values: Sequence[Any], size: int) -> Iterator[list[Any]]:
     """Split `values` into consecutive lists of at most `size`."""
     for start in range(0, len(values), size):
         yield list(values[start : start + size])
+
+
+def _write_target(request: WriteRequest) -> dict[str, Any]:
+    """The item of a `PutRequest` or the key of a `DeleteRequest` in a batch write."""
+    put = request.get("PutRequest")
+    if put is not None:
+        return dict(put["Item"])
+    delete = request.get("DeleteRequest")
+    return dict(delete["Key"]) if delete is not None else {}
 
 
 def _apply_condition(action: dict[str, Any], condition: Any) -> None:
@@ -1664,27 +1696,81 @@ class Repository:
         with self._conditional(condition, key):
             self.table.delete_item(**kwargs)
 
-    def put_many(self, items: Sequence[Item]) -> None:
-        """Write many items through a batch writer, which handles retries and chunking.
+    def put_many(self, items: Sequence[Item], *, max_attempts: int = UNPROCESSED_RETRY_ATTEMPTS) -> None:
+        """Write many items in `BatchWriteItem` chunks, retried with backoff, and capped.
 
-        BatchWriteItem has no conditional form, so this is an unconditional upsert.
+        BatchWriteItem has no conditional form, so this is an unconditional upsert. Items
+        DynamoDB leaves unprocessed are retried the way `batch_get` retries keys.
+
+        Args:
+            items: The items to write.
+            max_attempts: How many requests each chunk may take before the call gives up.
+
+        Raises:
+            ValueError: When `max_attempts` is below one.
+            UnprocessedItems: When items were still unprocessed after the last attempt; its
+                `unprocessed` holds those items.
         """
-        with self.table.batch_writer() as batch:
-            for item in items:
-                batch.put_item(Item=encode_numbers(item))
+        self._batch_write([{"PutRequest": {"Item": encode_numbers(item)}} for item in items], max_attempts)
 
-    def delete_many(self, keys: Sequence[Key]) -> int:
-        """Delete many items through a batch writer, returning how many were requested.
+    def delete_many(self, keys: Sequence[Key], *, max_attempts: int = UNPROCESSED_RETRY_ATTEMPTS) -> int:
+        """Delete many items in `BatchWriteItem` chunks, returning how many were requested.
 
         BatchWriteItem has no conditional form and reports nothing about what existed, so the
-        count is the number of keys sent rather than the number of rows that were there.
+        count is the number of keys sent rather than the number of rows that were there. Keys
+        DynamoDB leaves unprocessed are retried the way `batch_get` retries them.
+
+        Args:
+            keys: The primary keys to delete.
+            max_attempts: How many requests each chunk may take before the call gives up.
+
+        Returns:
+            The number of keys sent.
+
+        Raises:
+            ValueError: When `max_attempts` is below one.
+            UnprocessedItems: When keys were still unprocessed after the last attempt; its
+                `unprocessed` holds those keys.
         """
-        if not keys:
-            return 0
-        with self.table.batch_writer() as batch:
-            for key in keys:
-                batch.delete_item(Key=dict(key))
+        self._batch_write([{"DeleteRequest": {"Key": dict(key)}} for key in keys], max_attempts)
         return len(keys)
+
+    def _batch_write(self, requests: Sequence[WriteRequest], max_attempts: int) -> None:
+        """Send `BatchWriteItem` requests in chunks, retrying unprocessed ones up to a cap.
+
+        `BatchWriteItem` may answer with some requests under `UnprocessedItems` rather than
+        failing, which is DynamoDB shedding load. Those are resent with exponential backoff,
+        and after `max_attempts` the call raises rather than looping: under sustained
+        throttling the same requests can come back forever, so an uncapped loop is a hang.
+
+        Args:
+            requests: `PutRequest` or `DeleteRequest` entries for this table.
+            max_attempts: How many requests each chunk may take before the call gives up.
+
+        Raises:
+            ValueError: When `max_attempts` is below one.
+            UnprocessedItems: When requests were still unprocessed after the last attempt.
+        """
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
+        if not requests:
+            return
+
+        import time
+
+        client = _resource(self._region_name, self._endpoint_url).meta.client
+        for chunk in _chunks(requests, BATCH_WRITE_LIMIT):
+            pending: Sequence[WriteRequest] = chunk
+            for attempt in range(max_attempts):
+                response = client.batch_write_item(RequestItems={self.table_name: pending})
+                pending = list(response.get("UnprocessedItems", {}).get(self.table_name, []))
+                if not pending:
+                    break
+                if attempt == max_attempts - 1:
+                    raise UnprocessedItems(
+                        self.table_name, len(pending), max_attempts, [_write_target(entry) for entry in pending]
+                    )
+                time.sleep(UNPROCESSED_RETRY_BASE_DELAY * (2**attempt))
 
     def scan(
         self,
@@ -1819,7 +1905,7 @@ class Repository:
                 if not pending:
                     break
                 if attempt == max_attempts - 1:
-                    raise UnprocessedItems(self.table_name, len(pending), max_attempts)
+                    raise UnprocessedItems(self.table_name, len(pending), max_attempts, pending)
                 time.sleep(UNPROCESSED_RETRY_BASE_DELAY * (2**attempt))
                 request = dict(unprocessed)
         return found

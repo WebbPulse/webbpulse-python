@@ -15,6 +15,7 @@ from boto3.dynamodb.conditions import Attr
 
 from webbpulse.dynamodb import (
     BATCH_GET_LIMIT,
+    BATCH_WRITE_LIMIT,
     TRANSACT_WRITE_LIMIT,
     UNPROCESSED_RETRY_ATTEMPTS,
     Repository,
@@ -136,7 +137,7 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return slept
 
 
-def stub_client(monkeypatch: pytest.MonkeyPatch, repo: Repository, stub: UnprocessedStub) -> None:
+def stub_client(monkeypatch: pytest.MonkeyPatch, repo: Repository, stub: UnprocessedStub | WriteStub) -> None:
     """Point the repository's batch calls at `stub` instead of the moto client."""
     import webbpulse.dynamodb as module
 
@@ -161,6 +162,7 @@ def test_batch_get_raises_rather_than_looping_when_keys_stay_unprocessed(
     assert caught.value.count == 2
     assert caught.value.attempts == UNPROCESSED_RETRY_ATTEMPTS
     assert caught.value.table == widgets.table_name
+    assert caught.value.unprocessed == ({"pk": "w-0000"}, {"pk": "w-0001"})
     assert len(stub.calls) == UNPROCESSED_RETRY_ATTEMPTS
 
 
@@ -212,6 +214,102 @@ def test_a_retry_asks_only_for_the_keys_still_outstanding(
 
     widgets.batch_get([{"pk": "w-0000"}])
     assert stub.calls[1][widgets.table_name]["Keys"] == [{"pk": "w-0000"}]
+
+
+class WriteStub:
+    """A `batch_write_item` that leaves every request it was given unprocessed.
+
+    Stands in for a table shedding writes: DynamoDB answers 200 with `UnprocessedItems`
+    rather than raising, and can keep doing so indefinitely. After
+    `responses_before_success` refusals, if set, it accepts and records what it wrote.
+    """
+
+    def __init__(self, table_name: str, *, responses_before_success: int | None = None) -> None:
+        """Record the table and, optionally, how many refusals precede a success."""
+        self.table_name = table_name
+        self.responses_before_success = responses_before_success
+        self.calls: list[list[dict[str, Any]]] = []
+        self.written: list[dict[str, Any]] = []
+
+    def batch_write_item(self, *, RequestItems: dict[str, Any]) -> dict[str, Any]:
+        """Answer with every request still unprocessed, until the configured attempt."""
+        requests: list[dict[str, Any]] = RequestItems[self.table_name]
+        self.calls.append(requests)
+        if self.responses_before_success is not None and len(self.calls) > self.responses_before_success:
+            self.written.extend(requests)
+            return {"UnprocessedItems": {}}
+        return {"UnprocessedItems": {self.table_name: requests}}
+
+
+def test_put_many_raises_rather_than_looping_when_items_stay_unprocessed(
+    widgets: Widgets, monkeypatch: pytest.MonkeyPatch, no_sleep: list[float]
+) -> None:
+    """Items unprocessed on every attempt raise at the cap and name the leftovers."""
+    stub = WriteStub(widgets.table_name)
+    stub_client(monkeypatch, widgets, stub)
+
+    with pytest.raises(UnprocessedItems) as caught:
+        widgets.put_many([{"pk": "w-0000", "n": 0}, {"pk": "w-0001", "n": 1}])
+
+    assert caught.value.count == 2
+    assert caught.value.attempts == UNPROCESSED_RETRY_ATTEMPTS
+    assert caught.value.table == widgets.table_name
+    assert caught.value.unprocessed == ({"pk": "w-0000", "n": 0}, {"pk": "w-0001", "n": 1})
+    assert len(stub.calls) == UNPROCESSED_RETRY_ATTEMPTS
+    assert no_sleep == [0.05, 0.1, 0.2, 0.4]
+
+
+def test_delete_many_raises_rather_than_looping_when_keys_stay_unprocessed(
+    widgets: Widgets, monkeypatch: pytest.MonkeyPatch, no_sleep: list[float]
+) -> None:
+    """Deletes unprocessed on every attempt raise at a configurable cap, naming the keys."""
+    stub = WriteStub(widgets.table_name)
+    stub_client(monkeypatch, widgets, stub)
+
+    with pytest.raises(UnprocessedItems) as caught:
+        widgets.delete_many([{"pk": "w-0000"}], max_attempts=2)
+
+    assert caught.value.attempts == 2
+    assert caught.value.unprocessed == ({"pk": "w-0000"},)
+    assert len(stub.calls) == 2
+
+
+def test_put_many_retries_unprocessed_items_until_they_drain(
+    widgets: Widgets, monkeypatch: pytest.MonkeyPatch, no_sleep: list[float]
+) -> None:
+    """A table that sheds writes twice and then accepts them gets every item written."""
+    stub = WriteStub(widgets.table_name, responses_before_success=2)
+    stub_client(monkeypatch, widgets, stub)
+
+    widgets.put_many([{"pk": "w-0000"}, {"pk": "w-0001"}])
+
+    assert stub.written == [{"PutRequest": {"Item": {"pk": "w-0000"}}}, {"PutRequest": {"Item": {"pk": "w-0001"}}}]
+    assert len(stub.calls) == 3
+    assert no_sleep == [0.05, 0.1]
+
+
+def test_put_many_writes_every_item_past_the_batch_write_limit(widgets: Widgets) -> None:
+    """Writes are chunked at `BATCH_WRITE_LIMIT`, so a longer list lands whole."""
+    total = BATCH_WRITE_LIMIT * 2 + 3
+    seed(widgets, total)
+    assert len(widgets.batch_get([{"pk": f"w-{index:04d}"} for index in range(total)])) == total
+
+
+def test_delete_many_removes_every_key_past_the_batch_write_limit(widgets: Widgets) -> None:
+    """Deletes are chunked too, and the answer is the number of keys sent."""
+    total = BATCH_WRITE_LIMIT + 5
+    seed(widgets, total)
+    keys = [{"pk": f"w-{index:04d}"} for index in range(total)]
+
+    assert widgets.delete_many(keys) == total
+    assert widgets.batch_get(keys) == []
+
+
+@pytest.mark.parametrize("call", ["put_many", "delete_many"])
+def test_batch_writes_reject_a_cap_below_one(widgets: Widgets, call: str) -> None:
+    """A cap of zero would send nothing and report success, so it is refused."""
+    with pytest.raises(ValueError, match="at least 1"):
+        getattr(widgets, call)([{"pk": "w-0000"}], max_attempts=0)
 
 
 def test_iter_scan_yields_every_item_across_pages(widgets: Widgets) -> None:
