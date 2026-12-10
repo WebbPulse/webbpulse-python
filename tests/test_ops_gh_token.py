@@ -484,6 +484,37 @@ def test_render_token_refuses_characters_unsafe_for_a_shell() -> None:
         render_token(InstallationToken(token="ghs_x; rm -rf /", expires_at=NOW), exports=True)
 
 
+@pytest.mark.parametrize("token", ["ghs_abc123", "ghs_" + "A1b2-C3.d4_" * 35])
+def test_render_token_accepts_current_installation_token_formats(token: str) -> None:
+    """Both the legacy short form and the long dotted, dashed form GitHub now issues render."""
+    assert render_token(InstallationToken(token=token, expires_at=NOW), exports=False) == f"{token}\n"
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "ghs_x y",
+        "ghs_x\ty",
+        "ghs_x$(id)",
+        "ghs_x`id`",
+        "ghs_x'y",
+        'ghs_x"y',
+        "ghs_x\ny",
+        "ghs_x\n",
+        "ghs_x;id",
+        "ghs_x|id",
+        "ghs_x&id",
+        "ghs_x<y",
+        "ghs_x>y",
+        "ghs_x\\y",
+    ],
+)
+def test_render_token_refuses_each_shell_metacharacter(token: str) -> None:
+    """Whitespace, substitution and quoting characters are still refused."""
+    with pytest.raises(TokenMintError):
+        render_token(InstallationToken(token=token, expires_at=NOW), exports=True)
+
+
 def test_installation_token_repr_hides_the_token() -> None:
     """The token never appears in the repr."""
     assert "ghs_secret" not in repr(InstallationToken(token="ghs_secret", expires_at=NOW))

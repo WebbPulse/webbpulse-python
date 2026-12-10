@@ -77,7 +77,7 @@ CACHE_MARGIN_SECONDS: Final = 600
 EXIT_OK: Final = 0
 EXIT_FAILURE: Final = 1
 EXIT_USAGE: Final = 2
-_TOKEN_PATTERN: Final = re.compile(r"^[A-Za-z0-9_]+$")
+_TOKEN_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 class TokenMintError(Exception):

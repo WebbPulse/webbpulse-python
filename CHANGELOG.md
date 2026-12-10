@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.137.1
+
+### Fixed
+
+- `webbpulse-gh-token` accepts GitHub's current installation token format, which carries `.` and `-` and runs to several hundred characters; 0.137.0 refused every real token with "unexpected characters". Both characters are inert in a shell, so the `export` line stays safe (SEC-13).
+
 ## 0.137.0
 
 ### Added
