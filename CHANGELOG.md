@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.129.0
+
+### Added
+
+- `webbpulse.status_page` is the generator Lambda for the `status-page` module in terraform-aws-platform-modules, with its handler at `webbpulse.status_page.handler.handler`. One handler regenerates the page on a CloudWatch alarm state change or the scheduled `{"status_page": "refresh"}` input, and serves incident listing, opening and updates over an AWS_IAM Function URL. Install it with the `status-page` extra (PLAT-360).
+- Every `vX.Y.Z` release now carries `status_page_generator.zip`, a reproducible arm64 python3.13 Lambda zip of that handler, and `status_page_generator.zip.sha256` in `sha256sum` format. The release notes give the base64 `source_code_hash` for Terraform. Fetch it from `https://github.com/WebbPulse/webbpulse-python/releases/download/vX.Y.Z/status_page_generator.zip` (PLAT-422).
+
 ## 0.128.1
 
 ### Security
