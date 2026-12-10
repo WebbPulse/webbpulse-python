@@ -8,6 +8,14 @@ A key is a delegation, never a promotion: the scopes it carries are the scopes i
 held at mint time, and a request must intersect them with the minter's live membership
 through `effective_scopes` before authorizing anything. The stored scope set is a ceiling,
 and a key whose owner has lost a role keeps a claim it can no longer spend.
+
+Two plaintext shapes exist, named by `KeyFormat`: the prefixed bearer token every caller gets
+by default, and a bare 32-character hex key for protocols that fix the key's shape, such as a
+Sentry DSN's public key. Both hash, store and verify identically.
+
+The HTTP surface a product mounts to let a tenant create, list, rotate and revoke its keys is
+`webbpulse.identity.api_key_routes.router`. An ingest path with no signed-in principal resolves
+a presented key with `resolve`.
 """
 
 from __future__ import annotations
@@ -15,12 +23,15 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+import re
 import secrets
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 
 from webbpulse.dynamodb import IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
@@ -40,6 +51,8 @@ __all__ = [
     "API_KEY_TABLE",
     "API_KEY_TENANT_INDEX",
     "API_KEY_USER_INDEX",
+    "DEFAULT_FORMATS",
+    "HEX32_DISPLAY_LENGTH",
     "KEY_BYTES",
     "KIND_USER",
     "PREFIX_DISPLAY_LENGTH",
@@ -49,14 +62,20 @@ __all__ = [
     "DynamoApiKeyStore",
     "FakeApiKeyStore",
     "InMemoryApiKeyStore",
+    "KeyFormat",
     "MintedApiKey",
+    "ResolvedKey",
     "claims_for_key",
+    "display_prefix",
     "effective_scopes",
     "hash_key",
     "is_api_key",
+    "is_key_shaped",
+    "key_format_of",
     "mint",
     "new_key",
     "new_key_id",
+    "resolve",
     "revoke",
     "revoke_by_id",
     "verify",
@@ -97,6 +116,19 @@ Twelve characters covers `wpk_` plus eight of the secret. That leaves well over 
 unknown, so the displayed prefix narrows a guess by nothing that matters.
 """
 
+HEX32_BYTES: Final = 16
+"""128 bits of CSPRNG entropy in a `KeyFormat.HEX32` key, the size a Sentry DSN public key has."""
+
+HEX32_DISPLAY_LENGTH: Final = 4
+"""How much of a `KeyFormat.HEX32` key is kept in the clear.
+
+Four characters rather than `PREFIX_DISPLAY_LENGTH`, because a hex key has no fixed literal to
+spend the first characters on: twelve would reveal 48 of its 128 bits, and four reveal 16.
+"""
+
+_HEX32_PATTERN: Final = re.compile(r"[0-9a-f]{32}")
+_HEX32_DISPLAY_PATTERN: Final = re.compile(r"[0-9a-f]{4}")
+
 TENANT_CLAIM: Final = "tenant_id"
 """The claim carrying the tenant a key acts inside, matching what the gateway emits."""
 
@@ -115,6 +147,28 @@ matters because it survives its minter leaving, but nothing here depends on that
 """
 
 
+class KeyFormat(StrEnum):
+    """The shape of a plaintext key.
+
+    Attributes:
+        PREFIXED: `API_KEY_PREFIX` followed by 256 base64url bits. The default, and the only
+            shape a bearer credential is recognised by.
+        HEX32: Exactly 32 lowercase hex characters carrying 128 bits, for a protocol that fixes
+            the key's shape, such as a Sentry DSN public key.
+    """
+
+    PREFIXED = "prefixed"
+    HEX32 = "hex32"
+
+
+DEFAULT_FORMATS: Final[frozenset[KeyFormat]] = frozenset({KeyFormat.PREFIXED})
+"""The formats `verify` and `resolve` accept unless a caller names others.
+
+Prefixed only, so a bearer-auth path such as SCIM never accepts a bare hex key: that shape
+exists for a protocol that fixes it, and only a caller serving that protocol opts in.
+"""
+
+
 def new_key_id() -> str:
     """A fresh key id: a revoke handle that is not the secret and not its hash.
 
@@ -124,13 +178,22 @@ def new_key_id() -> str:
     return uuid.uuid4().hex
 
 
-def new_key() -> str:
-    """A fresh plaintext key: `API_KEY_PREFIX` followed by 256 base64url bits.
+def new_key(key_format: KeyFormat = KeyFormat.PREFIXED) -> str:
+    """A fresh plaintext key in `key_format`.
 
-    `secrets.token_urlsafe` rather than `uuid4`, for the same reason `storage.new_token`
-    gives: a uuid's 122 bits and fixed version characters are a poor shape for a value whose
-    only job is to be unguessable.
+    `secrets` rather than `uuid4`, for the same reason `storage.new_token` gives: a uuid's 122
+    bits and fixed version characters are a poor shape for a value whose only job is to be
+    unguessable.
+
+    Args:
+        key_format: The shape to mint. `KeyFormat.PREFIXED` is `API_KEY_PREFIX` followed by 256
+            base64url bits; `KeyFormat.HEX32` is 32 lowercase hex characters.
+
+    Returns:
+        The plaintext key.
     """
+    if key_format is KeyFormat.HEX32:
+        return secrets.token_hex(HEX32_BYTES)
     return f"{API_KEY_PREFIX}{secrets.token_urlsafe(KEY_BYTES)}"
 
 
@@ -153,8 +216,60 @@ def is_api_key(candidate: str) -> bool:
     return candidate.startswith(API_KEY_PREFIX)
 
 
+def is_key_shaped(candidate: str) -> bool:
+    """Whether a presented value has the shape of a plaintext key in any `KeyFormat`.
+
+    The test `verify` applies before hashing. Unlike `is_api_key` it accepts a bare hex key, so
+    it is not the test for routing a bearer value between a key and a JWT.
+
+    Args:
+        candidate: The presented value.
+
+    Returns:
+        True for a prefixed key or exactly 32 lowercase hex characters.
+    """
+    return _shape_of(candidate) is not None
+
+
+def _shape_of(candidate: str) -> KeyFormat | None:
+    """The `KeyFormat` a presented plaintext has, or `None` when it has neither shape."""
+    if is_api_key(candidate):
+        return KeyFormat.PREFIXED
+    if _HEX32_PATTERN.fullmatch(candidate) is not None:
+        return KeyFormat.HEX32
+    return None
+
+
+def key_format_of(plaintext_or_prefix: str) -> KeyFormat:
+    """The `KeyFormat` a plaintext key, or the display prefix stored for one, was minted in.
+
+    Args:
+        plaintext_or_prefix: A plaintext key or a record's `prefix`.
+
+    Returns:
+        `KeyFormat.HEX32` for a 32-character hex key or a 4-character hex display prefix, and
+        `KeyFormat.PREFIXED` for anything else, an empty prefix from an old row included.
+    """
+    if (
+        _HEX32_PATTERN.fullmatch(plaintext_or_prefix) is not None
+        or _HEX32_DISPLAY_PATTERN.fullmatch(plaintext_or_prefix) is not None
+    ):
+        return KeyFormat.HEX32
+    return KeyFormat.PREFIXED
+
+
 def display_prefix(plaintext: str) -> str:
-    """The clear-text fragment stored for display, truncated to `PREFIX_DISPLAY_LENGTH`."""
+    """The clear-text fragment stored for display.
+
+    Args:
+        plaintext: The plaintext key.
+
+    Returns:
+        The first `PREFIX_DISPLAY_LENGTH` characters of a prefixed key, or the first
+        `HEX32_DISPLAY_LENGTH` of a hex key.
+    """
+    if key_format_of(plaintext) is KeyFormat.HEX32:
+        return plaintext[:HEX32_DISPLAY_LENGTH]
     return plaintext[:PREFIX_DISPLAY_LENGTH]
 
 
@@ -187,6 +302,14 @@ class ApiKeyRecord:
     loaded from a row written before this field existed has no id: `revoke_handle` is what a
     caller reads to get a handle either way.
 
+    `owner_id` binds a key below its tenant, to a project or similar, and is empty for a key
+    that belongs to the tenant as a whole. The management router never lets a caller reach a
+    key whose owner differs from the one its path names.
+
+    `rotated_to` and `superseded_at` mark a key that rotation has replaced: the id of its
+    replacement and when. A superseded key may still be usable through its grace period, but
+    it is never rotated again, so a repeated or concurrent rotation cannot multiply live keys.
+
     `kind`, `created_by` and `metadata` are the product's own dimensions, none of which this
     package interprets. `metadata` round-trips through the store untouched, so a product does
     not grow a second table beside this one to hold two extra fields.
@@ -206,6 +329,14 @@ class ApiKeyRecord:
     kind: str = KIND_USER
     created_by: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    owner_id: str = ""
+    rotated_to: str = ""
+    superseded_at: str = ""
+
+    @property
+    def key_format(self) -> KeyFormat:
+        """The `KeyFormat` this key was minted in, read from its display prefix."""
+        return key_format_of(self.prefix)
 
     @property
     def revoke_handle(self) -> str:
@@ -222,6 +353,11 @@ class ApiKeyRecord:
     def is_revoked(self) -> bool:
         """Whether this key has been revoked."""
         return bool(self.revoked_at)
+
+    @property
+    def is_superseded(self) -> bool:
+        """Whether rotation has already replaced this key."""
+        return bool(self.superseded_at)
 
     def is_expired(self, *, now: datetime | None = None) -> bool:
         """Whether this key's expiry has passed. A zero `expires_at` never expires."""
@@ -245,6 +381,27 @@ class MintedApiKey:
 
     plaintext: str
     record: ApiKeyRecord
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedKey:
+    """What a usable key authorizes, as `resolve` returns it to an ingest path.
+
+    Attributes:
+        tenant_id: The tenant the key acts inside.
+        owner_id: The owner below the tenant the key is bound to, or empty.
+        key_id: The key's revoke handle, for logging which key was used.
+        scopes: The scopes the key was minted with.
+        user_id: The subject the key acts as.
+        kind: The product's label for the key.
+    """
+
+    tenant_id: str
+    owner_id: str
+    key_id: str
+    scopes: tuple[str, ...]
+    user_id: str
+    kind: str
 
 
 class ApiKeyStore(ABC):
@@ -336,6 +493,41 @@ class ApiKeyStore(ABC):
         """
         return len(self.list_for_tenant(tenant_id))
 
+    def supersede(
+        self,
+        key_hash: str,
+        *,
+        rotated_to: str,
+        expires_at: int | None,
+        superseded_at: str | None = None,
+    ) -> ApiKeyRecord | None:
+        """Mark a live key replaced by rotation, returning the record as it was, or `None`.
+
+        The old key keeps working until `expires_at`, the rotation grace period, or is revoked
+        at once when `expires_at` is `None`. Either way it records `rotated_to` and
+        `superseded_at`, and the write is refused for a key that is unknown, revoked or already
+        superseded, so of two rotations racing on one key exactly one wins.
+
+        Concrete rather than abstract so a store written before this method existed keeps
+        satisfying the protocol. The default reads the row and writes it back through `put`,
+        which is not atomic; `InMemoryApiKeyStore` holds a lock across the two and
+        `DynamoApiKeyStore` overrides it with a conditional update.
+
+        Args:
+            key_hash: The key's stored hash.
+            rotated_to: The replacement's key id.
+            expires_at: The end of the grace period as a Unix timestamp, or `None` to revoke now.
+            superseded_at: When, defaulting to now.
+
+        Returns:
+            The record before the change, or `None` when nothing was changed.
+        """
+        existing = self.get(key_hash)
+        if existing is None or existing.is_revoked or existing.is_superseded:
+            return None
+        self.put(_superseded(existing, rotated_to=rotated_to, expires_at=expires_at, superseded_at=superseded_at))
+        return existing
+
     def revoke_all_for_tenant(self, tenant_id: str, *, revoked_at: str | None = None) -> int:
         """Revoke every live key of one tenant, returning how many were revoked.
 
@@ -353,12 +545,51 @@ class ApiKeyStore(ABC):
         return revoked
 
 
+def _superseded(
+    record: ApiKeyRecord,
+    *,
+    rotated_to: str,
+    expires_at: int | None,
+    superseded_at: str | None,
+) -> ApiKeyRecord:
+    """`record` as `ApiKeyStore.supersede` leaves it."""
+    stamp = superseded_at or now_iso()
+    if expires_at is None:
+        return dataclasses.replace(record, rotated_to=rotated_to, superseded_at=stamp, revoked_at=stamp)
+    return dataclasses.replace(record, rotated_to=rotated_to, superseded_at=stamp, expires_at=expires_at)
+
+
 class InMemoryApiKeyStore(ApiKeyStore):
     """Dict-backed `ApiKeyStore`, keyed as the table is."""
 
     def __init__(self) -> None:
         """Start with an empty backing dict."""
         self._items: dict[str, ApiKeyRecord] = {}
+        self._lock = threading.Lock()
+
+    def supersede(
+        self,
+        key_hash: str,
+        *,
+        rotated_to: str,
+        expires_at: int | None,
+        superseded_at: str | None = None,
+    ) -> ApiKeyRecord | None:
+        """`ApiKeyStore.supersede`, atomic under a lock as the table's conditional update is.
+
+        Args:
+            key_hash: The key's stored hash.
+            rotated_to: The replacement's key id.
+            expires_at: The end of the grace period as a Unix timestamp, or `None` to revoke now.
+            superseded_at: When, defaulting to now.
+
+        Returns:
+            The record before the change, or `None` when nothing was changed.
+        """
+        with self._lock:
+            return super().supersede(
+                key_hash, rotated_to=rotated_to, expires_at=expires_at, superseded_at=superseded_at
+            )
 
     def get(self, key_hash: str) -> ApiKeyRecord | None:
         """The record, revoked and expired ones included. The caller checks `is_usable`."""
@@ -439,6 +670,9 @@ def _record_to_item(record: ApiKeyRecord) -> dict[str, Any]:
         "kind": record.kind,
         "created_by": record.created_by or "",
         "metadata": dict(record.metadata),
+        "owner_id": record.owner_id,
+        "rotated_to": record.rotated_to,
+        "superseded_at": record.superseded_at,
     }
 
 
@@ -470,6 +704,9 @@ def _record_from_item(item: Mapping[str, Any]) -> ApiKeyRecord:
         kind=str(item.get("kind", "") or KIND_USER),
         created_by=created_by or None,
         metadata=metadata,
+        owner_id=str(item.get("owner_id", "") or ""),
+        rotated_to=str(item.get("rotated_to", "") or ""),
+        superseded_at=str(item.get("superseded_at", "") or ""),
     )
 
 
@@ -539,6 +776,56 @@ class DynamoApiKeyStore(ApiKeyStore):
             )
         except (ClientError, ReadOnlyTable) as exc:
             _log.debug("Could not stamp last_used_at on an API key: %s", exc)
+
+    def supersede(
+        self,
+        key_hash: str,
+        *,
+        rotated_to: str,
+        expires_at: int | None,
+        superseded_at: str | None = None,
+    ) -> ApiKeyRecord | None:
+        """Atomically mark a live key replaced by rotation, returning it as it was, or `None`.
+
+        One conditional update: the key must exist, be unrevoked and not already superseded,
+        so of two rotations racing on one key exactly one write lands.
+
+        Args:
+            key_hash: The key's stored hash.
+            rotated_to: The replacement's key id.
+            expires_at: The end of the grace period as a Unix timestamp, or `None` to revoke now.
+            superseded_at: When, defaulting to now.
+
+        Returns:
+            The record before the change, or `None` when the key is unknown, revoked or
+            already superseded.
+        """
+        from boto3.dynamodb.conditions import Attr
+
+        from webbpulse.dynamodb import ConditionFailed
+
+        stamp = superseded_at or now_iso()
+        values: dict[str, Any] = {":rotated_to": rotated_to, ":stamp": stamp}
+        if expires_at is None:
+            expression = "SET rotated_to = :rotated_to, superseded_at = :stamp, revoked_at = :stamp"
+        else:
+            expression = "SET rotated_to = :rotated_to, superseded_at = :stamp, expires_at = :expires_at"
+            values[":expires_at"] = expires_at
+        try:
+            old = self._repo.update(
+                {"key_hash": key_hash},
+                update_expression=expression,
+                expression_values=values,
+                condition=(
+                    Attr("key_hash").exists()
+                    & (Attr("revoked_at").not_exists() | Attr("revoked_at").eq(""))
+                    & (Attr("superseded_at").not_exists() | Attr("superseded_at").eq(""))
+                ),
+                return_values="ALL_OLD",
+            )
+        except ConditionFailed:
+            return None
+        return _record_from_item(old) if old else None
 
     def delete_all_for_user(self, user_id: str) -> int:
         """Delete every key a user holds, enumerating through the GSI and batching the deletes."""
@@ -630,6 +917,8 @@ def mint(
     created_by: str | None = None,
     metadata: Mapping[str, Any] | None = None,
     key_id: str | None = None,
+    key_format: KeyFormat = KeyFormat.PREFIXED,
+    owner_id: str = "",
 ) -> MintedApiKey:
     """Mint a key, returning the plaintext once alongside the record that was stored.
 
@@ -657,11 +946,14 @@ def mint(
         metadata: Product fields the store round-trips untouched.
         key_id: The revoke handle, defaulting to a fresh one. Pass one only to adopt an id a
             caller already allocated, such as one written in the same transaction.
+        key_format: The plaintext's shape, defaulting to `KeyFormat.PREFIXED`.
+        owner_id: The owner below the tenant this key is bound to, such as a project. Empty
+            binds it to the tenant as a whole.
 
     Returns:
         The plaintext and the stored record, together, once.
     """
-    plaintext = new_key()
+    plaintext = new_key(key_format)
     expiry = int(expires_at.timestamp()) if isinstance(expires_at, datetime) else int(expires_at or 0)
     record = ApiKeyRecord(
         key_hash=hash_key(plaintext),
@@ -676,6 +968,7 @@ def mint(
         kind=kind,
         created_by=created_by,
         metadata=dict(metadata or {}),
+        owner_id=owner_id,
     )
     if store is not None:
         store.put(record)
@@ -688,6 +981,7 @@ def verify(
     *,
     now: datetime | None = None,
     touch: bool = True,
+    formats: frozenset[KeyFormat] = DEFAULT_FORMATS,
 ) -> ApiKeyRecord | None:
     """Resolve a presented plaintext to its usable record, or `None`.
 
@@ -698,8 +992,12 @@ def verify(
     The stored hash is compared with `constant_time_equals` even though the lookup already
     matched on it, so the comparison never becomes a timing oracle if the store is later
     reimplemented over something that matches loosely.
+
+    `formats` names the `KeyFormat`s this caller accepts, `DEFAULT_FORMATS` (prefixed only)
+    unless it opts in to more, so a bare hex key never authenticates a path that did not ask
+    for one.
     """
-    if not is_api_key(plaintext):
+    if _shape_of(plaintext) not in formats:
         return None
     key_hash = hash_key(plaintext)
     record = store.get(key_hash)
@@ -719,6 +1017,7 @@ def verify_for_tenant(
     *,
     now: datetime | None = None,
     touch: bool = True,
+    formats: frozenset[KeyFormat] = DEFAULT_FORMATS,
 ) -> ApiKeyRecord | None:
     """Resolve a presented plaintext against one tenant, or `None`.
 
@@ -737,12 +1036,54 @@ def verify_for_tenant(
     """
     if not tenant_id:
         return None
-    record = verify(plaintext, store, now=now, touch=False)
+    record = verify(plaintext, store, now=now, touch=False, formats=formats)
     if record is None or not constant_time_equals(record.tenant_id, tenant_id):
         return None
     if touch:
         store.touch(record.key_hash)
     return record
+
+
+def resolve(
+    raw_key: str,
+    store: ApiKeyStore,
+    *,
+    now: datetime | None = None,
+    touch: bool = False,
+    formats: frozenset[KeyFormat] = DEFAULT_FORMATS,
+) -> ResolvedKey | None:
+    """Resolve a presented key in an accepted `KeyFormat` to what it authorizes, or `None`.
+
+    The lookup for an ingest path, where a key arrives with no signed-in principal: one point
+    read on the key's hash. Revoked, expired, unknown and malformed keys all resolve to `None`.
+
+    Nothing here caches, so a revocation or an expiry is effective on the very next call. A
+    caller that wraps this in a cache owns that cache's TTL, and a revoked key keeps resolving
+    from the cache until its entry expires.
+
+    Args:
+        raw_key: The presented plaintext.
+        store: The key store.
+        now: The time to check expiry against, defaulting to now. A seam for tests.
+        touch: Whether to stamp `last_used_at`. Off by default, because an ingest hot path
+            should not pay a write per event.
+        formats: The `KeyFormat`s this caller accepts. Prefixed only unless it opts in, so an
+            ingest path taking hex keys passes `frozenset({KeyFormat.HEX32})` or both.
+
+    Returns:
+        The resolved key, or `None`.
+    """
+    record = verify(raw_key, store, now=now, touch=touch, formats=formats)
+    if record is None:
+        return None
+    return ResolvedKey(
+        tenant_id=record.tenant_id,
+        owner_id=record.owner_id,
+        key_id=record.revoke_handle,
+        scopes=record.scopes,
+        user_id=record.user_id,
+        kind=record.kind,
+    )
 
 
 def revoke(plaintext_or_hash: str, store: ApiKeyStore, *, revoked_at: str | None = None) -> ApiKeyRecord | None:
@@ -752,7 +1093,7 @@ def revoke(plaintext_or_hash: str, store: ApiKeyStore, *, revoked_at: str | None
     the hash the list rendered, and a service rotating its own key has only the plaintext.
     Returns the record as it was, or `None` when there was nothing live to revoke.
     """
-    key_hash = hash_key(plaintext_or_hash) if is_api_key(plaintext_or_hash) else plaintext_or_hash
+    key_hash = hash_key(plaintext_or_hash) if is_key_shaped(plaintext_or_hash) else plaintext_or_hash
     return store.revoke(key_hash, revoked_at=revoked_at)
 
 
