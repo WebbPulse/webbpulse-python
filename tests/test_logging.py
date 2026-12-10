@@ -172,6 +172,40 @@ def test_botocore_is_held_at_warning() -> None:
     assert logging.getLogger("botocore").level == logging.WARNING
 
 
+@pytest.mark.parametrize("name", ["httpx", "httpcore"])
+def test_http_client_loggers_are_held_at_warning(name: str) -> None:
+    """httpx and httpcore at INFO or DEBUG log each request URL, and URLs can carry tokens."""
+    logging.getLogger(name).setLevel(logging.NOTSET)
+    configure_logging(level="DEBUG", force=True)
+    assert logging.getLogger(name).level == logging.WARNING
+
+
+def test_an_httpx_request_does_not_log_its_url() -> None:
+    """A webhook URL carries its secret, so a request must not put the URL in any record."""
+    import httpx
+
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.NOTSET)
+    configure_logging(level="DEBUG", force=True)
+    sink = io.StringIO()
+    capture = logging.StreamHandler(sink)
+    logging.getLogger().addHandler(capture)
+    token = "T00000000-B00000000-s3cr3t-webhook-token"
+    url = f"https://hooks.example.test/services/{token}"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Answer every request with an empty 200 without touching the network."""
+        return httpx.Response(200, request=request)
+
+    try:
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+            assert client.post(url, json={"text": "hi"}).status_code == 200
+    finally:
+        logging.getLogger().removeHandler(capture)
+
+    assert token not in sink.getvalue()
+
+
 def test_configured_logging_emits_parseable_json(capsys: pytest.CaptureFixture[str]) -> None:
     """A configured logger emits JSON carrying the level, message, extras and service."""
     configure_logging(level="INFO", service="posts", environment="staging", force=True)
