@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.133.0
+
+### Added
+
+- `webbpulse.billing.metering` adds usage metering. `UsageAggregator` batches usage in process and flushes one `UsageBatch` per org and meter, which `DynamoUsageCounter.add` writes as one non-transactional `UpdateItem ADD` on the org's hourly counter, idempotent on the batch id. Only `ledgered` `Meter`s, the TF and OMNI meters that cost money, also keep one ledger line per `UsageEvent` through `record`. Counters, gauges and ledger lines all carry a 400-day TTL (PLAT-247).
+- `DynamoUsageCounter.record` writes a ledgered event's ledger line and its counter increment in one transaction, conditioned on the line not existing, so the hourly counter's `batch_ids` set never grows per event. A retry returns False and counts nothing, and a `TransactionConflict` is re-raised for the caller to retry. This is metering's only transactional write (PLAT-440).
+- `report_usage_handler` sends each org's closed hours of billed `sum` meters to Stripe Billing Meters through `StripeMeterEventGateway`, re-covering the last three hours so a missed run is caught up. `report_gauges_handler` sends `last` gauges daily, and `reconcile_usage_handler` compares the counters with Stripe's meter event summaries and reports `Drift`. Each walks only the `METERED` directory list, skips zero deltas and records progress per org, so free and comp orgs are never read and a rerun sends only what is missing (PLAT-247).
+- `quota_status`, `require_quota` and `reserve_quota` enforce plan limits: a `hard` limit raises `QuotaExceeded` (402), a `queue` limit raises `ConcurrencyLimited` (429), and `overage` never refuses. `METERING_EXCEPTION_MAP` maps both for `webbpulse.http`. `DynamoUsageCounter.reserve` and `settle` give a hard per-org cap that overshoots by at most one call. Every `QuotaStatus` carries `is_free`. `webbpulse.billing` re-exports the metering names without needing any extra (PLAT-247).
+
 ## 0.132.0
 
 ### Added
