@@ -7,7 +7,18 @@ Enable it from a product's `e2e/conftest.py`:
 and collect the generic suite from `e2e/test_shared.py` by importing its groups and the
 parametrisation hook:
 
-    from webbpulse.e2e.suite import TestCoverage, TestReachability, pytest_generate_tests
+    from webbpulse.e2e.suite import (
+        TestAccessLogHealth,
+        TestBrowser,
+        TestCoverage,
+        TestFrontend,
+        TestHygiene,
+        TestIdentity,
+        TestReachability,
+        TestRouteCoverage,
+        TestRouteCut,
+        pytest_generate_tests,
+    )
 
 The suite's session fixtures come from `webbpulse.e2e.suite_fixtures`, which this plugin
 registers through `pytest_plugins`.

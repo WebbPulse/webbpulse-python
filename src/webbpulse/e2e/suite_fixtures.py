@@ -30,6 +30,7 @@ __all__ = [
     "probe_every_route",
     "route_coverage",
     "route_probes",
+    "slashed_routes",
     "uncovered_routes",
 ]
 
@@ -72,6 +73,16 @@ def probe_every_route(
     all of them pays that lag once rather than once per route. A probe that raises is kept
     against its route rather than abandoning the sweep, so one route's exhausted budget
     costs one case and not the whole group.
+
+    Args:
+        routes: The live routes to probe.
+        route_keys: Every live route key, to detect a route a more specific key shadows.
+        client: The anonymous client the probes are sent with.
+
+    Returns:
+        Each route key's `RouteProbe`: a skip reason for a shadowed route, the error for a
+        probe that raised, and otherwise the response's status, request id, served route key
+        and error code.
     """
     probes: dict[str, RouteProbe] = {}
     for route in routes:
@@ -127,6 +138,24 @@ def uncovered_routes(request: pytest.FixtureRequest, e2e_env: Any) -> Mapping[tu
     Normalised to uppercase methods here so a product may spell them either way.
     """
     declared = request.config.hook.pytest_e2e_uncovered_routes(env=e2e_env)
+    return runwide.normalise_allowlist(declared)
+
+
+@pytest.fixture(scope="session")
+def slashed_routes(request: pytest.FixtureRequest, e2e_env: Any) -> Mapping[tuple[str, str], str]:
+    """The operations the product declares must keep their trailing slash, with reasons.
+
+    Normalised to uppercase methods the same way as `uncovered_routes`, so a product may
+    spell them either way.
+
+    Args:
+        request: The fixture request, whose config carries the product's hook.
+        e2e_env: The environment under test, passed to the hook.
+
+    Returns:
+        A mapping of `(METHOD, path)` to the reason the slash is fixed, empty for none.
+    """
+    declared = request.config.hook.pytest_e2e_slashed_routes(env=e2e_env)
     return runwide.normalise_allowlist(declared)
 
 

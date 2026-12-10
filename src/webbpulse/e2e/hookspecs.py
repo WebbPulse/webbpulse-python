@@ -21,6 +21,7 @@ __all__ = [
     "pytest_e2e_journeys",
     "pytest_e2e_login_form",
     "pytest_e2e_routes",
+    "pytest_e2e_slashed_routes",
     "pytest_e2e_uncovered_routes",
 ]
 
@@ -84,6 +85,24 @@ def pytest_e2e_uncovered_routes(env: Any) -> Any:
 
     Only the allowlist is the product's: the matching, the staleness check and the empty
     reason check are the plugin's, so a product supplies the exceptions and nothing else.
+    """
+
+
+@pytest.hookspec(firstresult=True)
+def pytest_e2e_slashed_routes(env: Any) -> Any:
+    """Return the operations whose path must end in a slash, or None for none.
+
+    A mapping keyed exactly like `pytest_e2e_uncovered_routes`, of `(method, path)` to the
+    reason the slash cannot be dropped, where the path is the operation as the OpenAPI
+    document spells it, trailing slash included. For a wire protocol that fixes the path,
+    such as the envelope route unmodified Sentry SDKs post to.
+
+    A declared operation is excused from the trailing slash check and is probed under its
+    slashed path, so coverage credits it without an uncovered-routes entry. Every other
+    gateway assertion still applies: the slashed request falls through to the catch-all, so
+    an operation declared here that needs authorizer claims still fails the authorizer case.
+    An entry with an empty reason, or one naming an operation the document does not serve or
+    whose path does not end in a slash, fails as stale rather than excusing nothing quietly.
     """
 
 

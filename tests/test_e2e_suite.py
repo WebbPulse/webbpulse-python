@@ -157,6 +157,14 @@ class TestIdentityProbeFromOperations:
         assert probe.path == "/api/users/me"
         assert probe.route_key == "ANY /api/users/{proxy+}"
 
+    def test_a_slashed_operation_is_never_a_probe_target(self) -> None:
+        """A slashed path only reaches the catch-all with no claims, so a safer GET loses to a DELETE."""
+        routes = [gated("ANY /api/{proxy+}")]
+        operations = [operation("GET", "/api/{project_id}/envelope/"), operation("DELETE", "/api/builds/{build_id}")]
+        probe = _first_identity_probe(routes, GATE_IDS, operations)
+        assert probe.method == "DELETE"
+        assert probe.path.startswith("/api/builds/")
+
     def test_a_public_operation_is_not_a_probe_target(self) -> None:
         """An operation declaring no security requirement answers 200 to any token."""
         routes = [gated("ANY /api/public")]
