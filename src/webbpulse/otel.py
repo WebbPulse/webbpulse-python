@@ -184,6 +184,7 @@ _EXPORT_TIMEOUT_MILLIS: int = _DEFAULT_FLUSH_TIMEOUT_MILLIS
 _FLUSH_WRAPPED_ATTR: Final = "_webbpulse_flush_wrapped"
 
 _SHUTDOWN_WRAPPED_ATTR: Final = "_webbpulse_shutdown_flush_wrapped"
+_FLUSH_SCOPE_KEY: Final = "webbpulse.telemetry_flush"
 
 _SHUTTING_DOWN = threading.Event()
 
@@ -1630,7 +1631,13 @@ class TelemetryFlushMiddleware:
     It has to sit outside the OpenTelemetry server span middleware so the server span has
     ended by the time it flushes. `instrument_fastapi` and `install_telemetry_flush` put it
     there; `app.add_middleware` would land inside the span, which leaves each request's trace
-    buffered until the next flush.
+    buffered until the next flush. An application that is not instrumented that way gets its
+    server span from FastAPI's own telemetry instead, which opens outside the middleware stack
+    altogether, so `webbpulse.lambda_entry.run_uvicorn` also wraps the whole application.
+
+    Nested instances flush once: the outermost marks the request's scope, and any instance
+    inside it passes the request straight through, since only the outermost runs after every
+    span of the request has ended.
     """
 
     def __init__(self, app: Any, timeout_millis: int | None = None, *, enabled: bool | None = None) -> None:
@@ -1690,9 +1697,10 @@ class TelemetryFlushMiddleware:
             receive: The ASGI receive channel.
             send: The ASGI send channel.
         """
-        if not self.enabled or scope.get("type") != "http":
+        if not self.enabled or scope.get("type") != "http" or scope.get(_FLUSH_SCOPE_KEY):
             await self.app(scope, receive, send)
             return
+        scope[_FLUSH_SCOPE_KEY] = True
 
         held: list[Any] = []
 
@@ -1726,6 +1734,11 @@ def install_telemetry_flush(
     `instrument_fastapi` already does this on Lambda when tracing is enabled. Call this for
     an app that is not instrumented that way, such as one exporting only metrics. Safe to call
     more than once, and alongside `instrument_fastapi`; only the first call wraps the app.
+
+    This wraps the middleware stack, which FastAPI's own server span encloses, so an
+    uninstrumented app's request trace is still open when this flush runs.
+    `webbpulse.lambda_entry.run_uvicorn` wraps the whole application on Lambda, which covers
+    that case, and this flush then stands aside for it.
 
     Args:
         app: The FastAPI application.
