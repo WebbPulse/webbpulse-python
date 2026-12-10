@@ -307,6 +307,17 @@ GH_TOKEN="$(webbpulse-gh-token)" gh pr checks 123 --watch
 eval "$(webbpulse-gh-token --shell)"   # also exports GH_TOKEN_EXPIRES_AT
 ```
 
+Install and upgrade with one command. It pins the version, authenticates to CodeArtifact
+through the `keyrings.codeartifact` keyring backend, and needs no other flags. A bare `uv tool
+upgrade webbpulse` does not authenticate: the tool receipt keeps the index URL but drops both
+the keyring provider and the `aws@` username (PLAT-468).
+
+```bash
+uv tool install --force --keyring-provider subprocess \
+  --index-url https://aws@webbpulse-432410731887.d.codeartifact.us-west-2.amazonaws.com/pypi/python/simple/ \
+  "webbpulse[gh-token,tf]==<version>"
+```
+
 It reads the App id and private key from the Management account's
 `webbpulse-platform/agent-github-app` secret with the `WebbPulse-Management/AgentToolkit` SSO
 profile (`--profile`, `--secret-id`, `--region`), signs an RS256 App JWT, finds the App's
