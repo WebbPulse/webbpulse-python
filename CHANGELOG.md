@@ -10,6 +10,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `retry_transaction` runs a transaction and retries it with doubling backoff while it is cancelled only by contention or throttling (`TransactionCanceled.retryable`), up to `TRANSACTION_RETRY_ATTEMPTS`. A failed condition or a real fault is raised at once, as is contention that outlasts the retries (PLAT-428).
+- Staging e2e now checks route auth against the gate's identity route keys (from `E2E_IDENTITY_ROUTE_KEYS` or the deployed gate package) instead of skipping (PLAT-432).
 
 ### Changed
 
