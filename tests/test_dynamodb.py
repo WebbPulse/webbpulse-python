@@ -711,6 +711,7 @@ def test_remove_attributes_honours_return_values(items_repo: Repository) -> None
 _READ_METHODS: frozenset[str] = frozenset(
     {
         "batch_get",
+        "count",
         "get",
         "get_many",
         "iter_query",
