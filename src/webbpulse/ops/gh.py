@@ -18,6 +18,14 @@ and exits `EXIT_FAILURE` without starting `gh`. On success `gh` runs with `GH_TO
 environment, never in its arguments, after every token variable `gh` reads (`GH_TOKEN`,
 `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) is removed, so no ambient
 credential can outrank it. Because the process becomes `gh`, `gh`'s exit code is the exit code.
+
+The wrapper refuses, before it obtains a token, every `gh` command that could hand the token
+to something that prints it (PLAT-463): `auth token`, `auth status` with `-t` or
+`--show-token`, `alias`, `extension` and `copilot`, and any first command word that is not one of
+`gh`'s own top-level commands, since that word would run a user alias or an extension with the
+token in its environment. `auth git-credential` still passes through, because git runs it as
+its credential helper. `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to harmless programs
+so a pager, editor or browser setting cannot run a command that prints the environment.
 """
 
 from __future__ import annotations
@@ -49,8 +57,10 @@ if TYPE_CHECKING:
     from webbpulse.device_login import KeyringBackend
 
 __all__ = [
+    "BUILTIN_COMMANDS",
     "GH_EXECUTABLE",
     "ORGANIZATION_VARIABLE",
+    "PINNED_PROGRAMS",
     "PROFILE_VARIABLE",
     "PROG",
     "REGION_VARIABLE",
@@ -60,6 +70,7 @@ __all__ = [
     "PathFinder",
     "child_environment",
     "main",
+    "refusal",
     "require_usable_token",
 ]
 
@@ -70,6 +81,62 @@ ORGANIZATION_VARIABLE: Final = "WEBBPULSE_GH_ORGANIZATION"
 PROFILE_VARIABLE: Final = "WEBBPULSE_GH_PROFILE"
 REGION_VARIABLE: Final = "WEBBPULSE_GH_REGION"
 SECRET_ID_VARIABLE: Final = "WEBBPULSE_GH_SECRET_ID"
+PINNED_PROGRAMS: Final[Mapping[str, str]] = {"GH_PAGER": "cat", "GH_EDITOR": "false", "GH_BROWSER": "echo"}
+REFUSED_COMMANDS: Final[Mapping[str, str]] = {
+    "alias": "aliases run commands with the App token in their environment",
+    "extension": "extensions run with the App token in their environment",
+    "ext": "extensions run with the App token in their environment",
+    "copilot": "it runs a downloaded program with the App token in its environment",
+}
+BUILTIN_COMMANDS: Final = frozenset(
+    {
+        "accessibility",
+        "actions",
+        "agent-task",
+        "api",
+        "attestation",
+        "auth",
+        "browse",
+        "cache",
+        "co",
+        "codespace",
+        "completion",
+        "config",
+        "discussion",
+        "environment",
+        "exit-codes",
+        "formatting",
+        "gist",
+        "gpg-key",
+        "help",
+        "issue",
+        "label",
+        "licenses",
+        "mintty",
+        "org",
+        "pr",
+        "preview",
+        "project",
+        "reference",
+        "release",
+        "repo",
+        "ruleset",
+        "run",
+        "search",
+        "secret",
+        "skill",
+        "ssh-key",
+        "status",
+        "telemetry",
+        "variable",
+        "version",
+        "workflow",
+    }
+)
+BARE_FLAGS: Final = frozenset({"--help", "-h", "--version"})
+SHOW_TOKEN_FLAG: Final = "--show-token"
+SHORT_SHOW_TOKEN: Final = "t"
+SHORT_FLAGS_TAKING_VALUES: Final = frozenset("h")
 
 
 class Executor(Protocol):
@@ -134,11 +201,72 @@ def child_environment(environ: Mapping[str, str], token: str) -> dict[str, str]:
         token: The installation token.
 
     Returns:
-        A copy of `environ` without `STRIPPED_VARIABLES` and with `GH_TOKEN` set to `token`.
+        A copy of `environ` without `STRIPPED_VARIABLES`, with `PINNED_PROGRAMS` set and with
+        `GH_TOKEN` set to `token`.
     """
     child = {name: value for name, value in environ.items() if name not in STRIPPED_VARIABLES}
+    child.update(PINNED_PROGRAMS)
     child["GH_TOKEN"] = token
     return child
+
+
+def _shows_token(flag: str) -> bool:
+    """Whether one `auth status` argument asks `gh` to print the token.
+
+    Args:
+        flag: The argument as typed.
+
+    Returns:
+        True for `--show-token`, `--show-token=<anything>`, and a short-flag bundle such as
+        `-t` or `-at` that sets `t` before any flag that takes a value.
+    """
+    if flag == SHOW_TOKEN_FLAG or flag.startswith(f"{SHOW_TOKEN_FLAG}="):
+        return True
+    if not flag.startswith("-") or flag.startswith("--"):
+        return False
+    for letter in flag[1:]:
+        if letter == SHORT_SHOW_TOKEN:
+            return True
+        if letter in SHORT_FLAGS_TAKING_VALUES:
+            return False
+    return False
+
+
+def refusal(args: Sequence[str]) -> str | None:
+    """Explain why `gh` must not run with `args`, or return None when it may.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        The reason for `auth token` and `auth status` with `-t` or `--show-token`, which print
+        the token; for `alias`, `extension`, `ext` and `copilot`; and for a first command word
+        that is not in `BUILTIN_COMMANDS`, including none before `--` or only flags other than
+        `BARE_FLAGS`. None for everything else, `auth git-credential` included.
+    """
+    words = list(args)
+    ended = "--" in words
+    if ended:
+        words = words[: words.index("--")]
+    positions = [index for index, word in enumerate(words) if not word.startswith("-")]
+    if not positions:
+        if not ended and all(word in BARE_FLAGS for word in words):
+            return None
+        return "refusing gh without a built-in command word: only --help and --version may stand alone"
+    command = words[positions[0]]
+    if command in REFUSED_COMMANDS:
+        return f"refusing gh {command}: {REFUSED_COMMANDS[command]}"
+    if command not in BUILTIN_COMMANDS:
+        return f"refusing gh {command}: not a gh built-in command, so it would run an alias or extension"
+    if command != "auth":
+        return None
+    rest = words[positions[0] + 1 :]
+    subcommand = next((word for word in rest if not word.startswith("-")), None)
+    if subcommand == "token":
+        return "refusing gh auth token: it prints the App token"
+    if subcommand == "status" and any(_shows_token(word) for word in rest):
+        return "refusing gh auth status --show-token: it prints the App token"
+    return None
 
 
 def _setting(environ: Mapping[str, str], name: str, default: str) -> str:
@@ -185,6 +313,10 @@ def main(
     args = list(sys.argv[1:] if argv is None else argv)
     env: Mapping[str, str] = os.environ if environ is None else environ
     err: IO[str] = stderr if stderr is not None else sys.stderr
+    reason = refusal(args)
+    if reason is not None:
+        print(f"{PROG}: {reason}; not running {GH_EXECUTABLE}", file=err)
+        return EXIT_FAILURE
     gh = which(GH_EXECUTABLE)
     if gh is None:
         print(f"{PROG}: {GH_EXECUTABLE} is not on PATH; install the GitHub CLI", file=err)

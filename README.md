@@ -324,7 +324,12 @@ unexpired token. Every argument goes to `gh`; settings come from `WEBBPULSE_GH_O
 `WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`. `gh` gets the token
 as `GH_TOKEN` after `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
 `GITHUB_ENTERPRISE_TOKEN` are removed, and its exit code is the
-wrapper's. Any failure exits `1` without starting `gh`.
+wrapper's. Any failure exits `1` without starting `gh`. Commands that could print the token are
+refused with exit `1` before any token is obtained (PLAT-463): `auth token`, `auth status
+-t`/`--show-token`, `alias`, `extension`/`ext`, `copilot`, and any first word that is not a `gh`
+built-in, which would run a user alias or extension with the token in its environment.
+`GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to `cat`, `false` and `echo`. `auth
+git-credential` still works as git's credential helper.
 
 ```bash
 webbpulse-gh pr checks 123 --watch

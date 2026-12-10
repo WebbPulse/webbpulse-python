@@ -27,7 +27,7 @@ from moto import mock_aws
 from pytest import MonkeyPatch
 
 import webbpulse.ops.gh_token as gh_token
-from webbpulse.ops.gh import PROFILE_VARIABLE, main
+from webbpulse.ops.gh import PINNED_PROGRAMS, PROFILE_VARIABLE, main, refusal
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
     DEFAULT_PROFILE,
@@ -399,17 +399,17 @@ def test_execs_gh_with_the_args_and_the_token_in_the_environment(run: Wrapper, e
     [(file, argv, env)] = execute.calls
     assert file == GH_PATH
     assert argv == [GH_PATH, "pr", "checks", "123", "--watch"]
-    assert env == {"PATH": "/opt/bin", "HOME": "/home/agent", "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert env == {"PATH": "/opt/bin", "HOME": "/home/agent", **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
 
 
 def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) -> None:
     """`--help`, `--profile` and friends belong to `gh`, not the wrapper."""
     _store_secret()
 
-    run("--help", "--profile", "x", "--no-cache")
+    run("pr", "--help", "--profile", "x", "--no-cache")
 
     [(_, argv, _)] = execute.calls
-    assert argv == [GH_PATH, "--help", "--profile", "x", "--no-cache"]
+    assert argv == [GH_PATH, "pr", "--help", "--profile", "x", "--no-cache"]
 
 
 def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: Wrapper, execute: Exec) -> None:
@@ -433,7 +433,7 @@ def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: 
     run("api", "user", environ=parent)
 
     [(_, _, env)] = execute.calls
-    assert env == {**passthrough, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert env == {**passthrough, **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
     assert env["PATH"] == "/usr/local/bin:/usr/bin:/bin"
     assert parent == snapshot
 
@@ -470,8 +470,8 @@ def test_a_minted_token_is_cached_for_the_next_call(run: Wrapper, github: GitHub
     """Two runs inside the hour mint once."""
     _store_secret()
 
-    run("a")
-    run("b")
+    run("api", "user")
+    run("pr", "list")
 
     assert github.minted == 1
     assert [env["GH_TOKEN"] for _, _, env in execute.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}1"]
@@ -766,3 +766,131 @@ def test_an_unimportable_configured_keyring_still_fails_closed_on_a_mint_failure
 def test_a_platform_without_a_pinned_keychain_has_no_cache() -> None:
     """An unknown platform gets no keyring rather than the configured default."""
     assert gh_token.safe_keyring("plan9") is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("auth", "token"),
+        ("auth", "token", "--hostname", "github.com"),
+        ("auth", "--help", "token"),
+        ("auth", "status", "-t"),
+        ("auth", "status", "--show-token"),
+        ("auth", "status", "--show-token=x"),
+        ("auth", "status", "--show-token=false"),
+        ("auth", "status", "-a", "-t"),
+        ("auth", "status", "-at"),
+        ("auth", "status", "--hostname", "github.com", "-t"),
+        ("auth", "status", "-h", "github.com", "--show-token"),
+    ],
+)
+def test_commands_that_print_the_token_are_refused_before_minting(
+    run: Wrapper, github: GitHub, execute: Exec, argv: tuple[str, ...]
+) -> None:
+    """`auth token` and `auth status --show-token` fail closed, without a token or `gh`."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result.code == EXIT_FAILURE
+    assert "refusing gh auth" in result.stderr
+    assert "not running gh" in result.stderr
+    assert execute.calls == []
+    assert github.minted == 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("auth", "git-credential", "get"),
+        ("auth", "status"),
+        ("auth", "status", "-a"),
+        ("auth", "status", "-h", "t"),
+        ("auth", "status", "-ht"),
+        ("auth", "setup-git"),
+        ("issue", "create", "--title", "auth", "--body", "token"),
+        ("api", "repos/o/r", "--", "auth", "token"),
+        ("pr", "view", "1", "--", "-t"),
+    ],
+)
+def test_other_commands_pass_through(run: Wrapper, execute: Exec, argv: tuple[str, ...]) -> None:
+    """`auth git-credential`, plain `auth status` and unrelated commands still exec `gh`."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    [(_, passed, _)] = execute.calls
+    assert passed[1:] == list(argv)
+
+
+def test_refusal_ignores_words_after_the_end_of_options() -> None:
+    """Arguments after a command's `--` are operands, never `auth` subcommands or flags."""
+    assert refusal(["auth", "status", "--", "--show-token"]) is None
+    assert refusal(["auth", "token", "--"]) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--", "t"], ["--", "auth", "token"], ["--"], ["--help", "--", "t"], ["--repo"], ["-x", "--version"]],
+)
+def test_refusal_fails_closed_without_a_command_word(argv: list[str]) -> None:
+    """`--` before any command word, or flags other than help and version alone, are refused."""
+    assert refusal(argv) is not None
+
+
+@pytest.mark.parametrize("argv", [[], ["--help"], ["-h"], ["--version"], ["--help", "--version"]])
+def test_refusal_allows_bare_help_and_version(argv: list[str]) -> None:
+    """With no command word, only `--help`, `-h` and `--version` reach `gh`."""
+    assert refusal(argv) is None
+
+
+@pytest.mark.parametrize(
+    ("argv", "reason"),
+    [
+        (("alias", "set", "--shell", "t", "printenv GH_TOKEN"), "refusing gh alias"),
+        (("alias", "list"), "refusing gh alias"),
+        (("extension", "install", "owner/gh-x"), "refusing gh extension"),
+        (("extension", "exec", "x"), "refusing gh extension"),
+        (("ext", "list"), "refusing gh ext"),
+        (("copilot",), "refusing gh copilot"),
+        (("t",), "not a gh built-in command"),
+        (("x", "pr", "list"), "not a gh built-in command"),
+        (("--repo", "o/r", "printenv"), "not a gh built-in command"),
+    ],
+)
+def test_aliases_extensions_and_unknown_commands_are_refused_before_minting(
+    run: Wrapper, github: GitHub, execute: Exec, argv: tuple[str, ...], reason: str
+) -> None:
+    """A command word that could run an alias or extension with the token fails closed."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result.code == EXIT_FAILURE
+    assert reason in result.stderr
+    assert execute.calls == []
+    assert github.minted == 0
+
+
+@pytest.mark.parametrize("argv", [("--version",), ("--help",), ("co", "12"), ("help", "environment")])
+def test_built_ins_and_bare_flags_pass_through(run: Wrapper, execute: Exec, argv: tuple[str, ...]) -> None:
+    """`gh`'s own commands and a bare `--help` or `--version` still exec `gh`."""
+    _store_secret()
+
+    assert run(*argv) == Result(code=EXIT_OK, stderr="")
+    assert len(execute.calls) == 1
+
+
+def test_pager_editor_and_browser_settings_are_pinned(run: Wrapper, execute: Exec) -> None:
+    """A caller's `GH_PAGER`, `GH_EDITOR` or `GH_BROWSER` cannot pick the program `gh` runs."""
+    _store_secret()
+
+    run("pr", "list", environ={"GH_PAGER": "env", "GH_EDITOR": "printenv", "GH_BROWSER": "env"})
+
+    [(_, _, env)] = execute.calls
+    assert {name: env[name] for name in PINNED_PROGRAMS} == {
+        "GH_PAGER": "cat",
+        "GH_EDITOR": "false",
+        "GH_BROWSER": "echo",
+    }
