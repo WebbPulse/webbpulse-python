@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.138.4
+
+### Fixed
+
+- A Lambda Web Adapter pass-through app built with `instrument=False`, such as a stream or queue worker, now exports each batch's trace before its response returns. On Lambda, `run_uvicorn` serves an application object inside `TelemetryFlushMiddleware`, so the flush runs after FastAPI's own server span ends; previously every batch's trace was evicted by age (`eviction_reason=age`, `open_spans=0`). A nested middleware, such as the one `instrument_fastapi` installs, passes the request through, so each request is still flushed once. Import strings and off-Lambda runs are unchanged (PLAT-281).
+
 ## 0.138.3
 
 ### Changed
