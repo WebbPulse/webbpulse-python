@@ -536,7 +536,8 @@ def serve(archive: bytes) -> Any:
 
 def no_download(url: str) -> bytes:
     """A download callable for paths that must never fetch anything."""
-    raise AssertionError(f"unexpected download of {url}")
+    msg = f"unexpected download of {url}"
+    raise AssertionError(msg)
 
 
 class TestAuthorizerFunctionArn:
@@ -640,7 +641,8 @@ class TestGateIdentityRouteKeys:
 
         def no_client() -> Any:
             """Fail if the Lambda path is taken."""
-            raise AssertionError("the Lambda client must not be built when the variable is set")
+            msg = "the Lambda client must not be built when the variable is set"
+            raise AssertionError(msg)
 
         found = gate_identity_route_keys(
             {IDENTITY_ROUTE_KEYS_VARIABLE: '["POST /v1/alerts"]'}, [INVOKING_GATE], no_client, no_download
@@ -663,7 +665,8 @@ class TestGateIdentityRouteKeys:
 
         def no_client() -> Any:
             """Fail if the Lambda path is taken."""
-            raise AssertionError("no Lambda client is needed without a gate")
+            msg = "no Lambda client is needed without a gate"
+            raise AssertionError(msg)
 
         found = gate_identity_route_keys({}, [IDENTITY], no_client, no_download)
         assert found.keys is None

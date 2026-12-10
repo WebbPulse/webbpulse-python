@@ -1002,7 +1002,8 @@ class TestRefreshGuard:
 
         def guard(consent: ConsentRecord) -> bool:
             """Fail as a product store outage would."""
-            raise RuntimeError("policy store unavailable")
+            msg = "policy store unavailable"
+            raise RuntimeError(msg)
 
         service, _, refresh_tokens = _service_with_refresh(fake_kms, guard)
         body = _grant(service)
@@ -1098,7 +1099,8 @@ class CookieHooks(Hooks):
         from webbpulse.identity import AuthenticationRefused
 
         if user["id"] in self.refused:
-            raise AuthenticationRefused("disabled")
+            msg = "disabled"
+            raise AuthenticationRefused(msg)
 
 
 class Browser:

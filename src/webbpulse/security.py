@@ -120,12 +120,14 @@ def expand_key(prk: bytes, info: bytes, length: int) -> bytes:
             the point past which the block counter wraps and the output silently repeats.
     """
     if length < 0:
-        raise ValueError(f"A derived key cannot be {length} bytes long.")
+        msg = f"A derived key cannot be {length} bytes long."
+        raise ValueError(msg)
     if length > 255 * HASH_LENGTH:
-        raise ValueError(
+        msg = (
             f"HKDF over SHA-256 cannot produce more than {255 * HASH_LENGTH} bytes, and {length} "
             "was asked for. Derive a shorter key, or derive several under different info."
         )
+        raise ValueError(msg)
     output = bytearray()
     block = b""
     counter = 1
@@ -188,7 +190,8 @@ def hash_password(password: str, *, rounds: int | None = None) -> str:
     attribute takes effect. Raises `TypeError` when `password` is not a string.
     """
     if not isinstance(password, str):
-        raise TypeError("password must be a string")
+        msg = "password must be a string"
+        raise TypeError(msg)
     import bcrypt
 
     cost = DEFAULT_ROUNDS if rounds is None else rounds
@@ -285,9 +288,11 @@ def decode_token(
             )
         )
     except jwt.ExpiredSignatureError as exc:
-        raise ExpiredToken("The token has expired.") from exc
+        msg = "The token has expired."
+        raise ExpiredToken(msg) from exc
     except jwt.PyJWTError as exc:
-        raise InvalidToken("The token is not valid.") from exc
+        msg = "The token is not valid."
+        raise InvalidToken(msg) from exc
 
 
 def bearer_claims(
@@ -325,7 +330,8 @@ def bearer_claims(
         """Decode the bearer token, or refuse the request when `auto_error` is set."""
         if credentials is None:
             if auto_error:
-                raise _unauthorised("Not authenticated.", "NOT_AUTHENTICATED")
+                msg = "Not authenticated."
+                raise _unauthorised(msg, "NOT_AUTHENTICATED")
             return None
         try:
             return decode_token(
@@ -339,11 +345,13 @@ def bearer_claims(
             )
         except ExpiredToken:
             if auto_error:
-                raise _unauthorised("The token has expired.", "TOKEN_EXPIRED") from None
+                msg = "The token has expired."
+                raise _unauthorised(msg, "TOKEN_EXPIRED") from None
             return None
         except InvalidToken:
             if auto_error:
-                raise _unauthorised("Could not validate credentials.", "INVALID_TOKEN") from None
+                msg = "Could not validate credentials."
+                raise _unauthorised(msg, "INVALID_TOKEN") from None
             return None
 
     return dependency

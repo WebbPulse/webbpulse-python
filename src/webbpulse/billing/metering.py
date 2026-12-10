@@ -220,14 +220,16 @@ class Meter(BaseModel):
     def _check_name(cls, value: str) -> str:
         """Hold `name` to `<product>.<meter>`."""
         if not _METER.fullmatch(value):
-            raise ValueError("A meter is named <product>.<meter>, lowercase.")
+            msg = "A meter is named <product>.<meter>, lowercase."
+            raise ValueError(msg)
         return value
 
     @model_validator(mode="after")
     def _check_ledger(self) -> Self:
         """Only a `sum` meter keeps ledger lines."""
         if self.ledgered and self.aggregation != "sum":
-            raise ValueError("Only a sum meter can be ledgered.")
+            msg = "Only a sum meter can be ledgered."
+            raise ValueError(msg)
         return self
 
 
@@ -246,7 +248,8 @@ def meter_index(meters: Iterable[Meter]) -> Mapping[str, Meter]:
     index: dict[str, Meter] = {}
     for meter in meters:
         if meter.name in index:
-            raise ValueError(f"Meter {meter.name} is declared twice.")
+            msg = f"Meter {meter.name} is declared twice."
+            raise ValueError(msg)
         index[meter.name] = meter
     return index
 
@@ -568,7 +571,8 @@ class StripeMeterEventGateway:
             self._meter_ids[meter.event_name] = meter.id
         found = self._meter_ids.get(event_name)
         if found is None:
-            raise UnknownMeter(f"No Stripe meter has event_name {event_name!r}.")
+            msg = f"No Stripe meter has event_name {event_name!r}."
+            raise UnknownMeter(msg)
         return found
 
     def meter_event_total(self, *, event_name: str, customer_id: str, start: datetime, end: datetime) -> int:
@@ -654,14 +658,16 @@ class DynamoUsageCounter:
         """
         meter = self.meters.get(name)
         if meter is None:
-            raise UnknownMeter(f"Unknown meter {name!r}.")
+            msg = f"Unknown meter {name!r}."
+            raise UnknownMeter(msg)
         return meter
 
     def _sum_meter(self, name: str) -> Meter:
         """The `sum` meter called `name`, refusing a gauge."""
         meter = self.meter(name)
         if meter.aggregation != "sum":
-            raise MeteringError(f"{name} is a gauge; use set_gauge.")
+            msg = f"{name} is a gauge; use set_gauge."
+            raise MeteringError(msg)
         return meter
 
     @staticmethod
@@ -751,7 +757,8 @@ class DynamoUsageCounter:
 
         meter = self._sum_meter(event.meter)
         if not meter.ledgered:
-            raise MeteringError(f"{meter.name} is not ledgered; aggregate it with UsageAggregator.")
+            msg = f"{meter.name} is not ledgered; aggregate it with UsageAggregator."
+            raise MeteringError(msg)
         now = self._clock()
         window = window_start(now)
         item: Item = {
@@ -802,7 +809,8 @@ class DynamoUsageCounter:
             MeteringError: When the meter is a `sum` meter.
         """
         if self.meter(meter).aggregation != "last":
-            raise MeteringError(f"{meter} is a sum meter; count it with add or record.")
+            msg = f"{meter} is a sum meter; count it with add or record."
+            raise MeteringError(msg)
         now = self._clock()
         item: Item = {
             **self._gauge_key(parse_org_id(org_id), meter, usage_period(now)),
@@ -986,7 +994,8 @@ class DynamoUsageCounter:
         from boto3.dynamodb.conditions import Attr
 
         if amount < 0 or ttl_seconds <= 0:
-            raise ValueError("A reservation needs a non-negative amount and a positive TTL.")
+            msg = "A reservation needs a non-negative amount and a positive TTL."
+            raise ValueError(msg)
         self._sum_meter(meter)
         org_id = ctx.org_id
         now = self._clock()
@@ -1070,7 +1079,8 @@ class DynamoUsageCounter:
         from boto3.dynamodb.conditions import Attr
 
         if actual < 0:
-            raise ValueError("Actual usage cannot be negative.")
+            msg = "Actual usage cannot be negative."
+            raise ValueError(msg)
         key = {_PK: self._reserve_pk(reservation.org_id, reservation.meter), _SK: reservation.reservation_id}
         try:
             row = await asyncio.to_thread(
@@ -1139,9 +1149,11 @@ class UsageAggregator:
             ValueError: When `source` is empty or `max_window_seconds` is not positive.
         """
         if not self.source:
-            raise ValueError("An aggregator needs a source.")
+            msg = "An aggregator needs a source."
+            raise ValueError(msg)
         if self.max_window_seconds <= 0:
-            raise ValueError("max_window_seconds must be positive.")
+            msg = "max_window_seconds must be positive."
+            raise ValueError(msg)
 
     def add(self, org_id: OrgId, meter: str, value: int = 1) -> None:
         """Count usage in process.
@@ -1155,7 +1167,8 @@ class UsageAggregator:
             ValueError: When `value` is negative.
         """
         if value < 0:
-            raise ValueError("Usage cannot be negative.")
+            msg = "Usage cannot be negative."
+            raise ValueError(msg)
         key = (parse_org_id(org_id), meter)
         total, count = self._sums.get(key, (0, 0))
         self._sums[key] = (total + value, count + 1)
@@ -1317,7 +1330,8 @@ def _event_time(event: Mapping[str, object], name: str) -> datetime | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ValueError(f"{name} must be an ISO string.")
+        msg = f"{name} must be an ISO string."
+        raise ValueError(msg)  # noqa: TRY004
     if len(value) == 10:
         return datetime.combine(date.fromisoformat(value), datetime.min.time(), tzinfo=UTC)
     return _parse_iso(value)
@@ -1337,6 +1351,26 @@ async def _customer_id(directory: UsageDirectory, org_id: OrgId) -> str | None:
     if stored is None:
         return None
     return BillingState.from_item(stored).stripe_customer_id
+
+
+async def _require_customer_id(directory: UsageDirectory, org_id: OrgId) -> str:
+    """The org's Stripe customer, which reconciliation cannot do without.
+
+    Args:
+        directory: The usage directory holding the org's billing state.
+        org_id: The org to look up.
+
+    Returns:
+        The org's Stripe customer id.
+
+    Raises:
+        MeteringError: When the org has no Stripe customer.
+    """
+    customer = await _customer_id(directory, org_id)
+    if customer is None:
+        msg = "no Stripe customer"
+        raise MeteringError(msg)
+    return customer
 
 
 async def _report_window(
@@ -1431,9 +1465,11 @@ async def report_usage_handler(
         windows = [current - timedelta(hours=back) for back in range(runtime.lookback_hours, 0, -1)]
     for window in windows:
         if window >= current:
-            raise ValueError(f"Window {_hour_iso(window)} is still open.")
+            msg = f"Window {_hour_iso(window)} is still open."
+            raise ValueError(msg)
         if now - window > MAX_REPORT_AGE:
-            raise ValueError(f"Window {_hour_iso(window)} is older than the Stripe identifier window allows.")
+            msg = f"Window {_hour_iso(window)} is older than the Stripe identifier window allows."
+            raise ValueError(msg)
     orgs = await runtime.directory.metered_org_ids()
     summary = ReportSummary(windows=[_hour_iso(window) for window in windows])
     for window in windows:
@@ -1530,9 +1566,7 @@ async def reconcile_usage_handler(
         for raw_org_id, sent in sorted(reported.items()):
             org_id = parse_org_id(raw_org_id)
             try:
-                customer = await _customer_id(runtime.directory, org_id)
-                if customer is None:
-                    raise MeteringError("no Stripe customer")
+                customer = await _require_customer_id(runtime.directory, org_id)
                 counted = 0
                 for hour in hours:
                     counted += await runtime.counter.window_total(org_id, meter.name, hour)

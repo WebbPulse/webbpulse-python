@@ -232,10 +232,11 @@ def _context_source(
         """Return the context an earlier `org_context_dependency` stored on the request."""
         ctx = getattr(request.state, ORG_CONTEXT_STATE, None)
         if not isinstance(ctx, OrgContext):
-            raise RuntimeError(
+            msg = (
                 "No OrgContext on this request: declare org_context_dependency before this "
                 "dependency, or pass it as context_dependency."
             )
+            raise RuntimeError(msg)  # noqa: TRY004
         return ctx
 
     return from_state
@@ -312,9 +313,11 @@ def scoped_session_dependency(
             `max_cached_orgs` is not positive.
     """
     if not 0 <= refresh_margin_seconds < duration_seconds:
-        raise ValueError("refresh_margin_seconds must be non-negative and less than duration_seconds.")
+        msg = "refresh_margin_seconds must be non-negative and less than duration_seconds."
+        raise ValueError(msg)
     if max_cached_orgs < 1:
-        raise ValueError("max_cached_orgs must be positive.")
+        msg = "max_cached_orgs must be positive."
+        raise ValueError(msg)
     source = _context_source(context_dependency)
     cache: OrderedDict[str, tuple[Mapping[str, Any], datetime]] = OrderedDict()
     margin = timedelta(seconds=refresh_margin_seconds)

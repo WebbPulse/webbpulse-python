@@ -123,10 +123,12 @@ def parse_attr_path(text: str) -> AttrPath:
     if text.lower().startswith("urn:"):
         urn, _, rest = text.rpartition(":")
         if not urn or not rest:
-            raise ScimError.invalid_filter(f"Invalid attribute path: {text}")
+            msg = f"Invalid attribute path: {text}"
+            raise ScimError.invalid_filter(msg)
     attribute, _, sub = rest.partition(".")
     if not _ATTR_NAME.fullmatch(attribute) or (sub and not _ATTR_NAME.fullmatch(sub)):
-        raise ScimError.invalid_filter(f"Invalid attribute path: {text}")
+        msg = f"Invalid attribute path: {text}"
+        raise ScimError.invalid_filter(msg)
     return AttrPath(urn=urn, attribute=attribute, sub=sub)
 
 
@@ -142,7 +144,8 @@ class _Parser:
                 break
             match = _TOKEN.match(text, position)
             if match is None or match.end() == position:
-                raise ScimError.invalid_filter(f"Unexpected character at position {position}.")
+                msg = f"Unexpected character at position {position}."
+                raise ScimError.invalid_filter(msg)
             kind = match.lastgroup or ""
             self._tokens.append((kind, match.group(kind)))
             position = match.end()
@@ -157,7 +160,8 @@ class _Parser:
         """Consume the next token, refusing a filter that ends early."""
         token = self._peek()
         if token is None:
-            raise ScimError.invalid_filter("The filter ended unexpectedly.")
+            msg = "The filter ended unexpectedly."
+            raise ScimError.invalid_filter(msg)
         self._index += 1
         return token
 
@@ -165,7 +169,8 @@ class _Parser:
         """Consume a bracket, refusing anything else."""
         kind, text = self._next()
         if kind != "paren" or text != value:
-            raise ScimError.invalid_filter(f"Expected '{value}'.")
+            msg = f"Expected '{value}'."
+            raise ScimError.invalid_filter(msg)
 
     def _keyword(self, *words: str) -> str | None:
         """Consume and return the next token when it is one of these keywords."""
@@ -179,7 +184,8 @@ class _Parser:
         """The whole filter, refusing trailing tokens."""
         node = self._or()
         if self._peek() is not None:
-            raise ScimError.invalid_filter("Unexpected text after the filter.")
+            msg = "Unexpected text after the filter."
+            raise ScimError.invalid_filter(msg)
         return node
 
     def _or(self) -> FilterNode:
@@ -200,7 +206,8 @@ class _Parser:
         """`not (...)`, a parenthesised filter, a value path or an attribute expression."""
         self._depth += 1
         if self._depth > MAX_FILTER_DEPTH:
-            raise ScimError.invalid_filter("The filter is nested too deeply.")
+            msg = "The filter is nested too deeply."
+            raise ScimError.invalid_filter(msg)
         try:
             if self._keyword("not"):
                 self._expect("(")
@@ -221,7 +228,8 @@ class _Parser:
         """`attr pr`, `attr op value`, or `attr[filter]`."""
         kind, text = self._next()
         if kind != "word":
-            raise ScimError.invalid_filter("Expected an attribute name.")
+            msg = "Expected an attribute name."
+            raise ScimError.invalid_filter(msg)
         path = parse_attr_path(text)
         if self._peek() == ("paren", "["):
             self._index += 1
@@ -231,12 +239,14 @@ class _Parser:
         op_kind, op = self._next()
         op = op.lower()
         if op_kind != "word" or (op != "pr" and op not in COMPARE_OPERATORS):
-            raise ScimError.invalid_filter(f"Unknown operator: {op}")
+            msg = f"Unknown operator: {op}"
+            raise ScimError.invalid_filter(msg)
         if op == "pr":
             return Compare(path, "pr")
         value = self._value()
         if op in _ORDERING and (value is None or isinstance(value, bool)):
-            raise ScimError.invalid_filter(f"'{op}' cannot compare a boolean or null.")
+            msg = f"'{op}' cannot compare a boolean or null."
+            raise ScimError.invalid_filter(msg)
         return Compare(path, op, value)
 
     def _value(self) -> Any:
@@ -246,7 +256,8 @@ class _Parser:
             try:
                 return json.loads(text)
             except ValueError as exc:
-                raise ScimError.invalid_filter("Invalid string literal.") from exc
+                msg = "Invalid string literal."
+                raise ScimError.invalid_filter(msg) from exc
         if kind == "word":
             lowered = text.lower()
             if lowered in {"true", "false"}:
@@ -255,7 +266,8 @@ class _Parser:
                 return None
             if _NUMBER.fullmatch(text):
                 return float(text) if any(char in text for char in ".eE") else int(text)
-        raise ScimError.invalid_filter(f"Invalid comparison value: {text}")
+        msg = f"Invalid comparison value: {text}"
+        raise ScimError.invalid_filter(msg)
 
 
 def _child(container: Mapping[str, Any], name: str) -> Any:
@@ -441,9 +453,11 @@ class ScimFilter:
 def parse_filter(text: str) -> ScimFilter:
     """Parse a filter, raising `ScimError` 400 `invalidFilter` on any syntax error."""
     if not text.strip():
-        raise ScimError.invalid_filter("The filter is empty.")
+        msg = "The filter is empty."
+        raise ScimError.invalid_filter(msg)
     if len(text) > MAX_FILTER_LENGTH:
-        raise ScimError.invalid_filter("The filter is too long.")
+        msg = "The filter is too long."
+        raise ScimError.invalid_filter(msg)
     return ScimFilter(text=text, root=_Parser(text).parse())
 
 
@@ -469,7 +483,8 @@ def parse_patch_path(text: str, resource_type: ScimResourceType) -> PatchPath:
     """
     raw = text.strip()
     if not raw:
-        raise ScimError.invalid_path("The PATCH path is empty.")
+        msg = "The PATCH path is empty."
+        raise ScimError.invalid_path(msg)
     urn = ""
     rest = raw
     if raw.lower().startswith("urn:"):
@@ -482,26 +497,31 @@ def parse_patch_path(text: str, resource_type: ScimResourceType) -> PatchPath:
                 rest = raw[len(schema.id) + 1 :]
                 break
         else:
-            raise ScimError.invalid_path(f"Unknown schema in PATCH path: {raw}")
+            msg = f"Unknown schema in PATCH path: {raw}"
+            raise ScimError.invalid_path(msg)
     value_filter: ScimFilter | None = None
     sub = ""
     if "[" in rest:
         attribute, _, remainder = rest.partition("[")
         inner, closed, after = remainder.rpartition("]")
         if not closed:
-            raise ScimError.invalid_path(f"Unclosed filter in PATCH path: {raw}")
+            msg = f"Unclosed filter in PATCH path: {raw}"
+            raise ScimError.invalid_path(msg)
         try:
             value_filter = parse_filter(inner)
         except ScimError as exc:
-            raise ScimError.invalid_path(f"Invalid filter in PATCH path: {exc.detail}") from exc
+            msg = f"Invalid filter in PATCH path: {exc.detail}"
+            raise ScimError.invalid_path(msg) from exc
         if after:
             if not after.startswith("."):
-                raise ScimError.invalid_path(f"Invalid PATCH path: {raw}")
+                msg = f"Invalid PATCH path: {raw}"
+                raise ScimError.invalid_path(msg)
             sub = after[1:]
     else:
         attribute, _, sub = rest.partition(".")
     if not _ATTR_NAME.fullmatch(attribute) or (sub and not _ATTR_NAME.fullmatch(sub)):
-        raise ScimError.invalid_path(f"Invalid PATCH path: {raw}")
+        msg = f"Invalid PATCH path: {raw}"
+        raise ScimError.invalid_path(msg)
     if urn.lower() == resource_type.schema.id.lower():
         urn = ""
     return PatchPath(urn=urn, attribute=attribute, value_filter=value_filter, sub=sub)

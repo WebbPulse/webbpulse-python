@@ -180,7 +180,8 @@ class DomainRegistry(Mapping[str, Domain]):
         resolved: dict[str, Domain] = {}
         for domain in rows:
             if domain.name in resolved:
-                raise ValueError(f"Duplicate domain name {domain.name!r} in the registry.")
+                msg = f"Duplicate domain name {domain.name!r} in the registry."
+                raise ValueError(msg)
             resolved[domain.name] = domain
         self._domains = resolved
 
@@ -236,7 +237,8 @@ def resolve_domains(
             resolved.append(item)
             continue
         if registry is None:
-            raise LookupError(f"Cannot resolve the domain name {item!r} without a registry.")
+            msg = f"Cannot resolve the domain name {item!r} without a registry."
+            raise LookupError(msg)
         resolved.append(registry[item])
     return resolved
 
@@ -329,10 +331,11 @@ def check_secrets(
     if resolved_strict:
         checker = require if require is not None else getattr(settings, "require_secrets", None)
         if checker is None:
-            raise LookupError(
+            msg = (
                 "check_secrets was asked to require "
                 f"{', '.join(wanted)} but neither `require` nor `settings.require_secrets` is available."
             )
+            raise LookupError(msg)
         checker(*wanted)
         return wanted
 
@@ -485,7 +488,8 @@ def build_domain_app(
 
     resolved = resolve_domains(domains, registry)
     if not resolved:
-        raise ValueError("build_domain_app needs at least one domain.")
+        msg = "build_domain_app needs at least one domain."
+        raise ValueError(msg)
 
     single = resolved[0] if len(resolved) == 1 else None
     create_app_kwargs.setdefault("title", title if title is not None else (single.app_title if single else "WebbPulse"))

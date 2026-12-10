@@ -219,7 +219,8 @@ def test_check_fails_open_on_a_non_botocore_error(
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Raise a non-botocore error in place of the DynamoDB call."""
-        raise RuntimeError("anything at all")
+        msg = "anything at all"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(limiter, "update", explode)
 
@@ -539,7 +540,8 @@ def test_clear_swallows_and_logs_a_backend_failure(
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Raise in place of the DynamoDB delete."""
-        raise RuntimeError("table gone")
+        msg = "table gone"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(limiter, "delete", explode)
 
@@ -612,7 +614,8 @@ def test_first_request_anchor_fails_open(
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Raise in place of the DynamoDB update."""
-        raise RuntimeError("no table")
+        msg = "no table"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(login_limiter, "update", explode)
 
@@ -639,7 +642,8 @@ def test_first_request_anchor_fails_open_when_the_replacing_put_fails(
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Raise in place of the replacing put."""
-        raise RuntimeError("put refused")
+        msg = "put refused"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(login_limiter, "update", refuse)
     monkeypatch.setattr(login_limiter, "put", explode)
@@ -1008,7 +1012,8 @@ def test_middleware_serves_a_request_matching_no_class(rate_limit_table: Any, te
 
 def _explode(*args: Any, **kwargs: Any) -> Any:
     """Raise in place of a DynamoDB call."""
-    raise RuntimeError("table gone")
+    msg = "table gone"
+    raise RuntimeError(msg)
 
 
 def _capture_emits(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
@@ -1124,7 +1129,8 @@ def test_a_failing_emitter_does_not_break_fail_open_on_check(
 
     def broken(**kwargs: Any) -> None:
         """Raise in place of the metric emission."""
-        raise ValueError("emitter down")
+        msg = "emitter down"
+        raise ValueError(msg)
 
     monkeypatch.setattr(ratelimit, "emit", broken)
     monkeypatch.setattr(limiter, "update", _explode)
@@ -1144,7 +1150,8 @@ def test_a_failing_emitter_does_not_break_a_failed_clear(
 
     def broken(**kwargs: Any) -> None:
         """Raise in place of the metric emission."""
-        raise ValueError("emitter down")
+        msg = "emitter down"
+        raise ValueError(msg)
 
     monkeypatch.setattr(ratelimit, "emit", broken)
     monkeypatch.setattr(limiter, "delete", _explode)

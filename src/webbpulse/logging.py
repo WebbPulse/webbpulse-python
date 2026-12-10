@@ -128,7 +128,8 @@ def _safe_make_record(
     """Build the record through the delegate, then attach `extra` without collisions."""
     delegate = _delegate_make_record
     if delegate is None:
-        raise RuntimeError("the safe makeRecord override ran before it was installed")
+        reason = "the safe makeRecord override ran before it was installed"
+        raise RuntimeError(reason)
     record = delegate(self, name, level, fn, lno, msg, args, exc_info, func, None, sinfo)
     if extra is not None:
         for key in extra:
@@ -269,7 +270,8 @@ def _resolve_formatter(
         return JsonFormatter(service=service, environment=environment)
     if spec == "text":
         return TextFormatter()
-    raise ValueError(f"formatter must be 'json', 'text' or a logging.Formatter, got {spec!r}")
+    msg = f"formatter must be 'json', 'text' or a logging.Formatter, got {spec!r}"
+    raise ValueError(msg)
 
 
 def configure_logging(

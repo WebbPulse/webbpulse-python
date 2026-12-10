@@ -84,7 +84,8 @@ class MultiKeyFakeKms:
         """Record the call and return a `kms:GetPublicKey` response, or raise if failing."""
         self.get_public_key_calls.append(KeyId)
         if KeyId in self._failing:
-            raise RuntimeError(f"NotFoundException: key {KeyId} does not exist")
+            msg = f"NotFoundException: key {KeyId} does not exist"
+            raise RuntimeError(msg)
         return {
             "KeyId": KeyId,
             "PublicKey": self._der(KeyId),
@@ -621,7 +622,8 @@ def test_may_authenticate_refuses_by_raising() -> None:
         def may_authenticate(self, user: Any) -> None:
             """Raise `AuthenticationRefused` when the user is disabled."""
             if user.get("disabled"):
-                raise AuthenticationRefused("Invalid email or password.")
+                msg = "Invalid email or password."
+                raise AuthenticationRefused(msg)
 
     hooks = ProductHooks()
     hooks.may_authenticate({"disabled": False})

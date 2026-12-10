@@ -814,7 +814,8 @@ class _StrictLocator:
     def is_visible(self) -> bool:
         """Whether the element is visible, raising on a multiple match that was not narrowed."""
         if self._matches > 1 and not self._narrowed:
-            raise RuntimeError('strict mode violation: locator resolved to 2 elements. Use ".first" to narrow it.')
+            msg = 'strict mode violation: locator resolved to 2 elements. Use ".first" to narrow it.'
+            raise RuntimeError(msg)
         return self._visible
 
     def count(self) -> int:

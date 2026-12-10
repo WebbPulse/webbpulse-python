@@ -335,12 +335,13 @@ def _product_openapi_document(config: pytest.Config) -> Mapping[str, Any]:
             document = builder()
             if isinstance(document, Mapping):
                 return document
-    raise pytest.UsageError(
+    msg = (
         "The product's e2e/conftest.py must define a module level `e2e_openapi_document()` "
         "returning its app's OpenAPI document, alongside the `openapi_document` fixture. "
         "Collection needs the document before any fixture runs, to parametrise the coverage "
         "and reachability cases. See the webbpulse-python e2e Standupless document."
     )
+    raise pytest.UsageError(msg)
 
 
 class TestRouteCut:
@@ -1024,10 +1025,11 @@ def _next_unburned_step(totp: Any, last_used_step: int) -> int:
     deadline = time.monotonic() + totp.TIME_STEP_SECONDS * (totp.VERIFICATION_WINDOW + 2)
     while target > totp.current_step() + totp.VERIFICATION_WINDOW:
         if time.monotonic() > deadline:
-            raise AssertionError(
+            msg = (
                 f"waited past a full verification window for time step {target} to come into "
                 "range and it never did, so the clock this case reads is not advancing."
             )
+            raise AssertionError(msg)
         time.sleep(1)
     return target
 
@@ -1577,7 +1579,8 @@ def _run_step(page: Any, step: Any, env: Any, created: list[Any], where: str) ->
     elif isinstance(step, Record):
         created.append(expand(step.resource, env.run_id) if isinstance(step.resource, str) else step.resource)
     else:
-        raise BrowserFailure(f"{where} is {type(step).__name__}, which is not a journey step")
+        msg = f"{where} is {type(step).__name__}, which is not a journey step"
+        raise BrowserFailure(msg)
 
 
 def _expect_visible(page: Any, locator: str, timeout: int, where: str) -> None:
@@ -1585,7 +1588,8 @@ def _expect_visible(page: Any, locator: str, timeout: int, where: str) -> None:
     try:
         page.wait_for_selector(locator, state="visible", timeout=timeout)
     except Exception as error:
-        raise BrowserFailure(f"{where}: {locator} never became visible ({type(error).__name__})") from None
+        msg = f"{where}: {locator} never became visible ({type(error).__name__})"
+        raise BrowserFailure(msg) from None
 
 
 def _expect_text(page: Any, step: Any, env: Any, timeout: int, where: str) -> None:
@@ -1601,7 +1605,8 @@ def _expect_text(page: Any, step: Any, env: Any, timeout: int, where: str) -> No
     try:
         page.wait_for_selector(step.locator, state="visible", timeout=timeout)
     except Exception as error:
-        raise BrowserFailure(f"{where}: {step.locator} never became visible ({type(error).__name__})") from None
+        msg = f"{where}: {step.locator} never became visible ({type(error).__name__})"
+        raise BrowserFailure(msg) from None
 
     actual = ""
     waited = 0
@@ -1614,7 +1619,8 @@ def _expect_text(page: Any, step: Any, env: Any, timeout: int, where: str) -> No
             break
         page.wait_for_timeout(STEP_POLL_MS)
         waited += STEP_POLL_MS
-    raise BrowserFailure(f"{where}: {step.locator} reads {actual[:200]!r}, which does not contain {wanted!r}")
+    msg = f"{where}: {step.locator} reads {actual[:200]!r}, which does not contain {wanted!r}"
+    raise BrowserFailure(msg)
 
 
 def _expect_url(page: Any, step: Any, env: Any, timeout: int, where: str) -> None:
@@ -1626,7 +1632,8 @@ def _expect_url(page: Any, step: Any, env: Any, timeout: int, where: str) -> Non
             return
         page.wait_for_timeout(STEP_POLL_MS)
         waited += STEP_POLL_MS
-    raise BrowserFailure(f"{where}: the URL settled on {page.url}, which does not match {pattern!r}")
+    msg = f"{where}: the URL settled on {page.url}, which does not match {pattern!r}"
+    raise BrowserFailure(msg)
 
 
 def _settle(page: Any, path: str, env: Any, expected: str = "") -> str:
@@ -1662,11 +1669,12 @@ def _settle(page: Any, path: str, env: Any, expected: str = "") -> str:
         if expected and current.startswith(expected):
             return current
         if len(seen) > MAX_NAVIGATIONS:
-            raise BrowserFailure(
+            msg = (
                 f"visiting {path} never settled: the app navigated more than {MAX_NAVIGATIONS} "
                 f"times, through {' -> '.join(seen)}. That is a redirect loop between two "
                 "guards, not a slow page."
             )
+            raise BrowserFailure(msg)
     return seen[-1]
 
 

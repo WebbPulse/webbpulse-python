@@ -259,9 +259,11 @@ class PooledKeyProvider(OrgKeyProvider):
             ValueError: When `product` or `cmk_arn` is empty, or a number is not positive.
         """
         if not product or not cmk_arn:
-            raise ValueError("PooledKeyProvider needs a non-empty product and shared CMK ARN.")
+            msg = "PooledKeyProvider needs a non-empty product and shared CMK ARN."
+            raise ValueError(msg)
         if pitr_days <= 0 or cache_ttl_seconds <= 0 or cache_max_entries <= 0:
-            raise ValueError("pitr_days, cache_ttl_seconds and cache_max_entries must be positive.")
+            msg = "pitr_days, cache_ttl_seconds and cache_max_entries must be positive."
+            raise ValueError(msg)
         self._kms = kms
         self._store = store
         self._product = product
@@ -334,7 +336,8 @@ class PooledKeyProvider(OrgKeyProvider):
             generation = self._cache.generation
             latest = await self._store.get(org_id)
             if latest is None:
-                raise OrgKeyMissing(f"Org {org_id} has no KEK.")
+                msg = f"Org {org_id} has no KEK."
+                raise OrgKeyMissing(msg)
             ref = self._remember(latest, generation)
             plaintext = self._cache.key(org_id, latest.version)
             if plaintext is None:
@@ -363,7 +366,8 @@ class PooledKeyProvider(OrgKeyProvider):
         try:
             _, version = parse_kek_key_id(kid)
         except InvalidEnvelope as exc:
-            raise EnvelopeOpenFailed("sealed value does not name a KEK") from exc
+            msg = "sealed value does not name a KEK"
+            raise EnvelopeOpenFailed(msg) from exc
         return await self._plaintext(org_id, version)
 
     async def rotate(self, org_id: OrgId) -> KekRef:
@@ -460,13 +464,15 @@ class PooledKeyProvider(OrgKeyProvider):
         )
         wrapped = response.get("CiphertextBlob")
         if not isinstance(wrapped, bytes) or not wrapped:
-            raise ValueError("KMS GenerateDataKeyWithoutPlaintext returned no CiphertextBlob.")
+            msg = "KMS GenerateDataKeyWithoutPlaintext returned no CiphertextBlob."
+            raise ValueError(msg)
         kek = WrappedKek(org_id=org_id, version=version, wrapped=wrapped, cmk_arn=self._cmk_arn, created_at=self._now())
         if await self._store.put_new(kek):
             return self._remember(kek, generation)
         winner = await self._store.get(org_id, version)
         if winner is None:
-            raise OrgKeyMissing(f"Org {org_id} lost a KEK write race and the winning version is gone.")
+            msg = f"Org {org_id} lost a KEK write race and the winning version is gone."
+            raise OrgKeyMissing(msg)
         return self._remember(winner, generation)
 
     async def _plaintext(self, org_id: OrgId, version: int) -> bytes:
@@ -490,9 +496,11 @@ class PooledKeyProvider(OrgKeyProvider):
         try:
             stored = await self._store.get(org_id, version)
         except ValueError as exc:
-            raise EnvelopeOpenFailed(f"KEK version {version} is out of the key store's range") from exc
+            msg = f"KEK version {version} is out of the key store's range"
+            raise EnvelopeOpenFailed(msg) from exc
         if stored is None:
-            raise EnvelopeOpenFailed(f"KEK version {version} of the org does not exist")
+            msg = f"KEK version {version} of the org does not exist"
+            raise EnvelopeOpenFailed(msg)
         return self._unwrap(stored, generation)
 
     def _unwrap(self, kek: WrappedKek, generation: int) -> bytes:
@@ -520,11 +528,13 @@ class PooledKeyProvider(OrgKeyProvider):
         except Exception as exc:
             code = _kms_error_code(exc)
             if code in KMS_OPEN_FAILURE_CODES:
-                raise EnvelopeOpenFailed(f"KMS refused the org's KEK: {code}") from exc
+                msg = f"KMS refused the org's KEK: {code}"
+                raise EnvelopeOpenFailed(msg) from exc
             raise
         plaintext = response.get("Plaintext")
         if not isinstance(plaintext, bytes) or len(plaintext) != DATA_KEY_BYTES:
-            raise EnvelopeOpenFailed("KMS Decrypt did not return a 32-byte KEK")
+            msg = "KMS Decrypt did not return a 32-byte KEK"
+            raise EnvelopeOpenFailed(msg)
         self._cache.put_key(kek.org_id, kek.version, plaintext, generation=generation)
         return plaintext
 
@@ -577,7 +587,8 @@ class TenantKeyring:
             ValueError: When `product` or `s3_cmk_arn` is empty.
         """
         if not product or not s3_cmk_arn:
-            raise ValueError("TenantKeyring needs a non-empty product and S3 CMK ARN.")
+            msg = "TenantKeyring needs a non-empty product and S3 CMK ARN."
+            raise ValueError(msg)
         self._provider = provider
         self._product = product
         self._s3_cmk_arn = s3_cmk_arn
@@ -692,7 +703,8 @@ class TenantKeyring:
             ShreddableObjectError: When `shreddable` is true.
         """
         if shreddable:
-            raise ShreddableObjectError("A shreddable object must be sealed with seal_object, not SSE-KMS.")
+            msg = "A shreddable object must be sealed with seal_object, not SSE-KMS."
+            raise ShreddableObjectError(msg)
         return {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": self._s3_cmk_arn, "BucketKeyEnabled": True}
 
     async def rotate_now(self, org_id: OrgId) -> KekRef:

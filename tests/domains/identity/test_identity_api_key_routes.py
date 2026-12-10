@@ -289,7 +289,8 @@ def test_a_failing_before_hook_aborts_the_change(store: InMemoryApiKeyStore) -> 
 def test_a_failing_after_hook_still_returns_the_plaintext(store: InMemoryApiKeyStore) -> None:
     async def broken(event: ApiKeyEvent, /) -> None:
         del event
-        raise RuntimeError("audit sink down")
+        msg = "audit sink down"
+        raise RuntimeError(msg)
 
     response = create(build(store, on_change=broken))
     assert response.status_code == 201

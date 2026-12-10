@@ -70,22 +70,26 @@ def _router() -> APIRouter:
     @router.get("/boom-unhandled")
     async def boom_unhandled() -> None:
         """Raise an unhandled exception."""
-        raise RuntimeError("a leaked stack trace would be bad")
+        msg = "a leaked stack trace would be bad"
+        raise RuntimeError(msg)
 
     @router.get("/missing")
     async def missing() -> None:
         """Raise the package's item not found error."""
-        raise ItemNotFound("test-users", {"id": "abc"})
+        msg = "test-users"
+        raise ItemNotFound(msg, {"id": "abc"})
 
     @router.get("/duplicate")
     async def duplicate() -> None:
         """Raise the package's condition failed error."""
-        raise ConditionFailed("test-users", "attribute_not_exists(id)", {"id": "abc"})
+        msg = "test-users"
+        raise ConditionFailed(msg, "attribute_not_exists(id)", {"id": "abc"})
 
     @router.get("/unprocessed")
     async def unprocessed() -> None:
         """Raise a batch that still had items outstanding after the retry cap."""
-        raise UnprocessedItems("test-users", 7, 4)
+        msg = "test-users"
+        raise UnprocessedItems(msg, 7, 4)
 
     @router.get("/canceled-conditional")
     async def canceled_conditional() -> None:
@@ -375,12 +379,14 @@ class TestDynamoDbErrorHandlers:
         @app.get("/missing")
         async def missing() -> None:
             """Raise the package's item not found error."""
-            raise ItemNotFound("t")
+            msg = "t"
+            raise ItemNotFound(msg)
 
         @app.get("/duplicate")
         async def duplicate() -> None:
             """Raise the package's condition failed error."""
-            raise ConditionFailed("t")
+            msg = "t"
+            raise ConditionFailed(msg)
 
         client = TestClient(app, raise_server_exceptions=False)
         assert client.get("/missing").json()["message"] == "Resource not found"
@@ -398,7 +404,8 @@ class TestDynamoDbErrorHandlers:
         @app.get("/work")
         async def work() -> None:
             """Raise the subclass."""
-            raise PostNotFound("posts")
+            msg = "posts"
+            raise PostNotFound(msg)
 
         assert TestClient(app, raise_server_exceptions=False).get("/work").status_code == 404
 
@@ -725,7 +732,8 @@ def _mapped_client(status: int) -> TestClient:
     @router.get("/work")
     async def work() -> None:
         """Raise the mapped exception."""
-        raise _Rejected("an internal detail")
+        msg = "an internal detail"
+        raise _Rejected(msg)
 
     app = create_app([router], error_envelope="detailed", exception_map={_Rejected: status})
     return TestClient(app, raise_server_exceptions=False)

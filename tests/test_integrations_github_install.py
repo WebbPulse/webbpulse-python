@@ -117,10 +117,12 @@ class FakeGitHub:
         """
         self.reads.append(str(installation_id))
         if self.unavailable:
-            raise GitHubUnavailable("down", method="GET", path="/app/installations")
+            msg = "down"
+            raise GitHubUnavailable(msg, method="GET", path="/app/installations")
         found = self.installations.get(int(installation_id))
         if found is None:
-            raise GitHubNotFound("missing", method="GET", path="/app/installations", status_code=404)
+            msg = "missing"
+            raise GitHubNotFound(msg, method="GET", path="/app/installations", status_code=404)
         return found
 
 

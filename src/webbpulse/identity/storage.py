@@ -386,7 +386,8 @@ class RefreshTokenStore(ABC):
         The base raises `NotImplementedError`, as an implementation that cannot enumerate a
         user's families does for `revoke_all_for_user`.
         """
-        raise NotImplementedError("This store cannot enumerate a user's refresh families by device.")
+        msg = "This store cannot enumerate a user's refresh families by device."
+        raise NotImplementedError(msg)
 
     def latest_by_family_for_user(self, user_id: str) -> list[RefreshTokenRecord]:
         """The newest generation of every family a user holds, expired and revoked ones included.
@@ -396,7 +397,8 @@ class RefreshTokenStore(ABC):
         out what is no longer live. The base raises `NotImplementedError`, as a store that
         cannot enumerate a user's families does for `revoke_all_for_user`.
         """
-        raise NotImplementedError("This store cannot enumerate a user's refresh families.")
+        msg = "This store cannot enumerate a user's refresh families."
+        raise NotImplementedError(msg)
 
     def set_family_auth_time(self, family_id: str, auth_time: int) -> int:
         """Record a step-up on every generation of a family. Returns how many rows changed.
@@ -406,7 +408,8 @@ class RefreshTokenStore(ABC):
         `NotImplementedError`, which `SessionService.record_reauthentication` reports as
         nothing recorded.
         """
-        raise NotImplementedError("This store cannot update a refresh family's auth_time.")
+        msg = "This store cannot update a refresh family's auth_time."
+        raise NotImplementedError(msg)
 
     def family_amr(self, family_id: str) -> tuple[str, ...]:
         """The sign-in `amr` a family was started with, empty when none was recorded.
@@ -414,7 +417,8 @@ class RefreshTokenStore(ABC):
         Every generation carries the same `amr`, so any row of the family answers. The base
         raises `NotImplementedError`, which `SessionService.family_amr` reports as empty.
         """
-        raise NotImplementedError("This store cannot read a refresh family by its id.")
+        msg = "This store cannot read a refresh family by its id."
+        raise NotImplementedError(msg)
 
     @abstractmethod
     def delete_all_for_user(self, user_id: str) -> int:
@@ -681,11 +685,12 @@ class IdentityStores:
 def _require[StoreT](store: StoreT | None, name: str) -> StoreT:
     """The store, or a `ValueError` naming the one that was not configured."""
     if store is None:
-        raise ValueError(
+        msg = (
             f"IdentityStores.{name} is not configured, and a flow needed it. Pass a "
             f"Dynamo{name.title().replace('_', '')}Store in production, or the InMemory "
             "equivalent in a test."
         )
+        raise ValueError(msg)
     return store
 
 
@@ -961,7 +966,8 @@ class InMemoryPasskeyStore(PasskeyStore):
         """Write a new passkey, refusing a credential id already registered to anyone."""
         key = (record.user_id, record.credential_id)
         if key in self._items:
-            raise KeyError(f"passkey {record.credential_id[:12]} is already registered")
+            msg = f"passkey {record.credential_id[:12]} is already registered"
+            raise KeyError(msg)
         self._items[key] = dataclasses.replace(record, created_at=record.created_at or now_iso())
 
     def record_use(self, user_id: str, credential_id: str, *, sign_count: int, used_at: str) -> None:
@@ -1217,11 +1223,12 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         from boto3.dynamodb.conditions import Key
 
         if not self._user_index:
-            raise NotImplementedError(
+            msg = (
                 "revoke_all_for_user needs a user index on `refresh-tokens`, and this store "
                 f"was built with none. Set {REFRESH_USER_INDEX_ENV} to the index name, or "
                 "pass the caller's family ids so each is revoked with revoke_family."
             )
+            raise NotImplementedError(msg)
 
         return self._revoke(
             item
@@ -1239,10 +1246,11 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         from boto3.dynamodb.conditions import Key
 
         if not self._user_index:
-            raise NotImplementedError(
+            msg = (
                 "latest_by_family_for_user needs a user index on `refresh-tokens`, and this store "
                 f"was built with none. Set {REFRESH_USER_INDEX_ENV} to the index name."
             )
+            raise NotImplementedError(msg)
 
         family_ids: list[str] = []
         for item in self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index):
@@ -1276,10 +1284,11 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         from boto3.dynamodb.conditions import Key
 
         if not self._user_index:
-            raise NotImplementedError(
+            msg = (
                 "revoke_all_for_device needs a user index on `refresh-tokens`, and this store "
                 f"was built with none. Set {REFRESH_USER_INDEX_ENV} to the index name."
             )
+            raise NotImplementedError(msg)
 
         first_hash_by_family: dict[str, str] = {}
         for item in self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index):
@@ -1302,10 +1311,11 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         from boto3.dynamodb.conditions import Key
 
         if not self._user_index:
-            raise NotImplementedError(
+            msg = (
                 "delete_all_for_user needs a user index on `refresh-tokens`, and this store "
                 f"was built with none. Set {REFRESH_USER_INDEX_ENV} to the index name."
             )
+            raise NotImplementedError(msg)
 
         keys = [
             {"token_hash": str(item["token_hash"])}
@@ -1390,12 +1400,13 @@ class DynamoIdentityTokenStore(IdentityTokenStore):
 
     def revoke_for_user(self, user_id: str, purpose: IdentityTokenPurpose) -> int:
         """Invalidate outstanding links of a purpose for a user, as issuing a new one does."""
-        raise NotImplementedError(
+        msg = (
             "revoke_for_user needs a user index on `identity-tokens`, which the table does "
             "not carry: the hot path is the token hash and outstanding links expire on "
             "their own within an hour or a day. M3 decides whether the index is worth it "
             "when it implements the reset flow."
         )
+        raise NotImplementedError(msg)
 
     def delete_all_for_user(self, user_id: str) -> int:
         """Not available: `identity-tokens` carries no user index, and its TTL is the purge.
@@ -1409,10 +1420,11 @@ class DynamoIdentityTokenStore(IdentityTokenStore):
         Raises:
             PurgeCoveredByTtl: Always, which `purge_user` records in `ttl_covered`.
         """
-        raise PurgeCoveredByTtl(
+        msg = (
             "`identity-tokens` carries no user index. Every row is a short-lived single-use "
             "link with a TTL, so a purged user's outstanding links expire without one."
         )
+        raise PurgeCoveredByTtl(msg)
 
 
 class DynamoTotpFactorStore(TotpFactorStore):
@@ -1609,7 +1621,8 @@ class DynamoPasskeyStore(PasskeyStore):
                 condition=Attr("credential_id").not_exists(),
             )
         except ConditionFailed as exc:
-            raise KeyError(f"passkey {record.credential_id[:12]} is already registered") from exc
+            msg = f"passkey {record.credential_id[:12]} is already registered"
+            raise KeyError(msg) from exc
 
     def record_use(self, user_id: str, credential_id: str, *, sign_count: int, used_at: str) -> None:
         """Advance the signature counter and the last-used stamp after a good assertion."""
@@ -1711,10 +1724,11 @@ class DynamoWebAuthnChallengeStore(WebAuthnChallengeStore):
         Raises:
             PurgeCoveredByTtl: Always, which `purge_user` records in `ttl_covered`.
         """
-        raise PurgeCoveredByTtl(
+        msg = (
             "`webauthn-challenges` carries no user index. Every row expires within five "
             "minutes, so a purged user's outstanding challenges go without one."
         )
+        raise PurgeCoveredByTtl(msg)
 
 
 def _credential_from_item(item: Mapping[str, Any]) -> CredentialRecord:
@@ -1758,7 +1772,8 @@ def _identity_token_from_item(item: Mapping[str, Any]) -> IdentityTokenRecord:
     """Build an `IdentityTokenRecord` from a DynamoDB item, rejecting an unknown purpose."""
     purpose = str(item.get("purpose", ""))
     if purpose not in {"verify_email", "reset_password", "mfa_ticket", "desktop_handoff", "change_email"}:
-        raise ValueError(f"Unknown identity token purpose {purpose!r} on token {str(item.get('token_hash', ''))[:8]}.")
+        msg = f"Unknown identity token purpose {purpose!r} on token {str(item.get('token_hash', ''))[:8]}."
+        raise ValueError(msg)
     return IdentityTokenRecord(
         token_hash=str(item["token_hash"]),
         purpose=cast("IdentityTokenPurpose", purpose),
@@ -1808,9 +1823,8 @@ def _webauthn_challenge_from_item(item: Mapping[str, Any]) -> WebAuthnChallengeR
     """Build a `WebAuthnChallengeRecord` from a DynamoDB item, rejecting an unknown purpose."""
     purpose = str(item.get("purpose", ""))
     if purpose not in {"register", "login", "step_up"}:
-        raise ValueError(
-            f"Unknown WebAuthn challenge purpose {purpose!r} on challenge {str(item.get('challenge_id', ''))[:8]}."
-        )
+        msg = f"Unknown WebAuthn challenge purpose {purpose!r} on challenge {str(item.get('challenge_id', ''))[:8]}."
+        raise ValueError(msg)
     return WebAuthnChallengeRecord(
         challenge_id=str(item["challenge_id"]),
         challenge=str(item.get("challenge", "")),
@@ -1944,4 +1958,5 @@ def __getattr__(name: str) -> Any:
         tables = _build_tables()
         globals()["TABLES"] = tables
         return tables
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

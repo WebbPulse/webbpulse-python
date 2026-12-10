@@ -189,9 +189,11 @@ def _reason(value: str) -> str:
     """
     reason = value.strip()
     if not reason:
-        raise ValueError("A suspension or unsuspension needs a reason.")
+        msg = "A suspension or unsuspension needs a reason."
+        raise ValueError(msg)
     if len(reason) > MAX_REASON_LENGTH:
-        raise ValueError(f"A reason is at most {MAX_REASON_LENGTH} characters.")
+        msg = f"A reason is at most {MAX_REASON_LENGTH} characters."
+        raise ValueError(msg)
     return reason
 
 
@@ -228,7 +230,8 @@ class SuspensionService:
         """
         missing = sorted(action for action in ABUSE_AUDIT_ACTIONS if action not in audit.catalogue)
         if missing:
-            raise ValueError(f"The audit catalogue lacks {', '.join(missing)}; merge in ABUSE_AUDIT_ACTIONS.")
+            msg = f"The audit catalogue lacks {', '.join(missing)}; merge in ABUSE_AUDIT_ACTIONS."
+            raise ValueError(msg)
         self.directory = directory
         self.audit = audit
         self.metrics_namespace = metrics_namespace
@@ -349,7 +352,8 @@ class SuspensionService:
         """
         org = await self.directory.get_org(org_id)
         if org is None or org.status == "deleted":
-            raise OrgNotFound(f"No live org {org_id}.")
+            msg = f"No live org {org_id}."
+            raise OrgNotFound(msg)
         restamp = target == "suspended" and org.status == target and org.suspension_cause not in _STICKY_CAUSES
         if org.status == target and not restamp:
             return SuspensionChange(

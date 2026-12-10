@@ -96,11 +96,12 @@ class TokenService:
             if jwk is not None:
                 keys.append(jwk)
         if not keys:
-            raise RuntimeError(
+            msg = (
                 "No signing key produced a JWK. Every key in IDENTITY_SIGNING_KEY_ARNS "
                 "failed kms:GetPublicKey, so serving an empty JWKS would deny every "
                 "authorized request until the gateway's cache expired."
             )
+            raise RuntimeError(msg)
         return build_jwks(keys)
 
     def _jwk_for(self, key_id: str) -> dict[str, str] | None:
@@ -142,7 +143,8 @@ class TokenService:
         issued_at = int(time.time()) if now is None else now
         lifetime = self._settings.access_token_ttl if ttl is None else ttl
         if not timedelta(0) < lifetime <= MAX_ACCESS_TOKEN_TTL:
-            raise ValueError(f"An access token lifetime must be positive and at most {MAX_ACCESS_TOKEN_TTL}.")
+            msg = f"An access token lifetime must be positive and at most {MAX_ACCESS_TOKEN_TTL}."
+            raise ValueError(msg)
         ttl_seconds = int(lifetime.total_seconds())
 
         payload: dict[str, Any] = {}
@@ -208,9 +210,11 @@ class TokenService:
         """
         claims = self.verify_access_token(token, audience=self.mfa_audience, now=now)
         if claims.get("typ") != MFA_TICKET_TYPE:
-            raise InvalidToken(f"expected typ {MFA_TICKET_TYPE!r}, got {claims.get('typ')!r}")
+            msg = f"expected typ {MFA_TICKET_TYPE!r}, got {claims.get('typ')!r}"
+            raise InvalidToken(msg)
         if not claims.get("jti"):
-            raise InvalidToken("mfa ticket carries no jti")
+            msg = "mfa ticket carries no jti"
+            raise InvalidToken(msg)
         return claims
 
     def verify_access_token(
@@ -230,17 +234,21 @@ class TokenService:
         try:
             header = jwt.get_unverified_header(token)
         except Exception as exc:
-            raise InvalidToken(f"malformed token header: {exc}") from exc
+            msg = f"malformed token header: {exc}"
+            raise InvalidToken(msg) from exc
 
         kid = header.get("kid")
         if not kid:
-            raise InvalidToken("token header carries no kid")
+            msg = "token header carries no kid"
+            raise InvalidToken(msg)
         if header.get("alg") != JWS_ALGORITHM:
-            raise InvalidToken(f"unexpected alg {header.get('alg')!r}")
+            msg = f"unexpected alg {header.get('alg')!r}"
+            raise InvalidToken(msg)
 
         jwk = self._jwk_by_kid(kid)
         if jwk is None:
-            raise InvalidToken(f"unknown kid {kid!r}")
+            msg = f"unknown kid {kid!r}"
+            raise InvalidToken(msg)
 
         expected_audience = audience if audience is not None else self._settings.audience
         leeway = self._settings.clock_skew_leeway.total_seconds()
@@ -259,7 +267,8 @@ class TokenService:
             raise InvalidToken(str(exc)) from exc
 
         if now is not None and now >= int(claims["exp"]) + leeway:
-            raise InvalidToken("token has expired")
+            msg = "token has expired"
+            raise InvalidToken(msg)
         return claims
 
     def _jwk_by_kid(self, kid: str) -> dict[str, str] | None:

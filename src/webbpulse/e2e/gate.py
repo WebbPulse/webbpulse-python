@@ -82,7 +82,8 @@ def sign_gate_policy(private_key_pem: str, domain: str, expires: int) -> tuple[s
 
     key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
     if not isinstance(key, rsa.RSAPrivateKey):
-        raise TypeError("the gate signing key is not an RSA private key, which CloudFront signed cookies require")
+        msg = "the gate signing key is not an RSA private key, which CloudFront signed cookies require"
+        raise TypeError(msg)
     policy = gate_policy(domain, expires).encode("utf-8")
     signature = key.sign(policy, padding.PKCS1v15(), hashes.SHA1())
     return cloudfront_safe_base64(policy), cloudfront_safe_base64(signature)
@@ -158,10 +159,11 @@ def mint_gate_cookies(
     a message.
     """
     if environment.strip().lower() == "production" and not production_gated:
-        raise RuntimeError(
+        msg = (
             "mint_gate_cookies refuses production. Production has no web gate, so there is "
             "no session to mint and no signing key that should be readable there."
         )
+        raise RuntimeError(msg)
     response = ssm_client.get_parameter(Name=parameter_name, WithDecryption=True)
     pem = str(response["Parameter"]["Value"])
     expires = int(time.time() if now is None else now) + int(session_seconds)

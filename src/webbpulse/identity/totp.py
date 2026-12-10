@@ -58,7 +58,8 @@ def _decode_seed(seed: str) -> bytes:
     try:
         return base64.b32decode(cleaned + padding, casefold=True)
     except Exception as exc:
-        raise ValueError(f"seed is not valid base32: {exc}") from exc
+        msg = f"seed is not valid base32: {exc}"
+        raise ValueError(msg) from exc
 
 
 def current_step(*, now: int | None = None) -> int:

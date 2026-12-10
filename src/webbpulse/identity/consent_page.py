@@ -85,7 +85,8 @@ class ConsentPalette:
         for item in fields(self):
             value = getattr(self, item.name)
             if not isinstance(value, str) or not _COLOR.match(value.strip()):
-                raise ValueError(f"ConsentPalette.{item.name} must be a CSS colour, got {value!r}.")
+                msg = f"ConsentPalette.{item.name} must be a CSS colour, got {value!r}."
+                raise ValueError(msg)
 
 
 LIGHT_PALETTE: Final = ConsentPalette(
@@ -136,9 +137,11 @@ class FontFace:
     def __post_init__(self) -> None:
         """Refuse a weight outside CSS's range, an unknown format or an unusable source."""
         if not 1 <= self.weight <= 1000:
-            raise ValueError(f"FontFace.weight must be between 1 and 1000, got {self.weight}.")
+            msg = f"FontFace.weight must be between 1 and 1000, got {self.weight}."
+            raise ValueError(msg)
         if self.format not in {"woff2", "woff", "truetype", "opentype"}:
-            raise ValueError(f"FontFace.format must be woff2, woff, truetype or opentype, got {self.format!r}.")
+            msg = f"FontFace.format must be woff2, woff, truetype or opentype, got {self.format!r}."
+            raise ValueError(msg)
         _asset_source(self.src, data_pattern=_DATA_FONT, what="FontFace.src")
 
     @classmethod
@@ -203,9 +206,11 @@ class ConsentTheme:
     def __post_init__(self) -> None:
         """Refuse an unknown scheme, an unsafe font family or a logo the page cannot load."""
         if self.color_scheme not in {"light", "dark", "system"}:
-            raise ValueError(f"ConsentTheme.color_scheme must be light, dark or system, got {self.color_scheme!r}.")
+            msg = f"ConsentTheme.color_scheme must be light, dark or system, got {self.color_scheme!r}."
+            raise ValueError(msg)
         if not _FONT_FAMILY.match(self.font_family):
-            raise ValueError("ConsentTheme.font_family may hold only names, quotes, commas and spaces.")
+            msg = "ConsentTheme.font_family may hold only names, quotes, commas and spaces."
+            raise ValueError(msg)
         for name in ("logo_url", "logo_dark_url"):
             value = getattr(self, name)
             if value:
@@ -334,13 +339,16 @@ def _asset_source(url: str, *, data_pattern: re.Pattern[str], what: str) -> str:
     """
     if url.startswith("data:"):
         if not data_pattern.match(url):
-            raise ValueError(f"{what} is not a data URI of an accepted type.")
+            msg = f"{what} is not a data URI of an accepted type."
+            raise ValueError(msg)
         return "data:"
     if not _HTTPS_URL.match(url):
-        raise ValueError(f"{what} must be an absolute https URL of URL-safe characters or a data URI, got {url!r}.")
+        msg = f"{what} must be an absolute https URL of URL-safe characters or a data URI, got {url!r}."
+        raise ValueError(msg)
     parsed = urlsplit(url)
     if parsed.scheme != "https" or not parsed.netloc or "@" in parsed.netloc or not _HOST.match(parsed.netloc):
-        raise ValueError(f"{what} must be an absolute https URL or a data URI, got {url!r}.")
+        msg = f"{what} must be an absolute https URL or a data URI, got {url!r}."
+        raise ValueError(msg)
     return f"https://{parsed.netloc.lower()}"
 
 

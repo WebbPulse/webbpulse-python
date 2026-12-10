@@ -89,9 +89,11 @@ class Signal:
             ValueError: When `kind` is blank or `occurred_at` has no timezone.
         """
         if not self.kind.strip():
-            raise ValueError("A signal needs a kind.")
+            msg = "A signal needs a kind."
+            raise ValueError(msg)
         if self.occurred_at.tzinfo is None:
-            raise ValueError("A signal's occurred_at must be timezone-aware.")
+            msg = "A signal's occurred_at must be timezone-aware."
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,12 +118,15 @@ class SignalWindow:
                 outside `[start, end)`.
         """
         if self.start.tzinfo is None or self.end.tzinfo is None:
-            raise ValueError("A signal window's bounds must be timezone-aware.")
+            msg = "A signal window's bounds must be timezone-aware."
+            raise ValueError(msg)
         if self.end <= self.start:
-            raise ValueError("A signal window must end after it starts.")
+            msg = "A signal window must end after it starts."
+            raise ValueError(msg)
         for signal in self.signals:
             if not self.start <= signal.occurred_at < self.end:
-                raise ValueError("Every signal must fall inside its window.")
+                msg = "Every signal must fall inside its window."
+                raise ValueError(msg)
 
     @property
     def seconds(self) -> int:
@@ -161,9 +166,11 @@ class Verdict:
             ValueError: When `detector` is blank, or `action` is not `allow` and `reason` is blank.
         """
         if not self.detector.strip():
-            raise ValueError("A verdict needs its detector's name.")
+            msg = "A verdict needs its detector's name."
+            raise ValueError(msg)
         if self.action != "allow" and not self.reason.strip():
-            raise ValueError("A flag or suspension verdict needs a reason.")
+            msg = "A flag or suspension verdict needs a reason."
+            raise ValueError(msg)
 
     @classmethod
     def allow(cls, detector: str) -> Verdict:
@@ -258,9 +265,11 @@ class SignupVelocityDetector:
             ValueError: When `limit` or `window_seconds` is below 1, or `action` is `allow`.
         """
         if limit < 1 or window_seconds < 1:
-            raise ValueError("A sign-up velocity limit and window must both be at least 1.")
+            msg = "A sign-up velocity limit and window must both be at least 1."
+            raise ValueError(msg)
         if action == "allow":
-            raise ValueError("A detector that trips must flag or suspend.")
+            msg = "A detector that trips must flag or suspend."
+            raise ValueError(msg)
         self.counter = counter
         self.key: SignupKey = key
         self.limit = limit
@@ -325,9 +334,11 @@ class WebhookFloodDetector:
             ValueError: When `limit` is below 1 or `action` is `allow`.
         """
         if limit < 1:
-            raise ValueError("A webhook flood limit must be at least 1.")
+            msg = "A webhook flood limit must be at least 1."
+            raise ValueError(msg)
         if action == "allow":
-            raise ValueError("A detector that trips must flag or suspend.")
+            msg = "A detector that trips must flag or suspend."
+            raise ValueError(msg)
         self.limit = limit
         self.action: VerdictAction = action
         self._name = name

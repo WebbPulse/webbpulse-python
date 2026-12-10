@@ -211,20 +211,22 @@ def build_identity_router(
 
     if tokens is None:
         if kms_client is None:
-            raise ValueError(
+            msg = (
                 "build_identity_router needs either a TokenService as `tokens` or a KMS "
                 "client as `kms_client` to build one from."
             )
+            raise ValueError(msg)
         from webbpulse.identity.service import TokenService as _TokenService
 
         tokens = _TokenService(settings, kms_client)
 
     resolved_stores = stores if stores is not None else IdentityStores()
     if settings.device_grant_enabled and (device_grant_stores is None or hooks is None):
-        raise ValueError(
+        msg = (
             "device_grant_enabled is on but build_identity_router was given no "
             "`device_grant_stores` or no hooks. The device grant needs both to issue tokens."
         )
+        raise ValueError(msg)
     device_stores = device_grant_stores if settings.device_grant_enabled else None
     if device_stores is not None and (resolved_stores.device_grants is None or resolved_stores.device_codes is None):
         import dataclasses
@@ -236,10 +238,11 @@ def build_identity_router(
         )
 
     if sso is not None and (hooks is None or resolved_stores.credentials is None):
-        raise ValueError(
+        msg = (
             "build_identity_router was given `sso` but no hooks or no credential store. "
             "Single sign-on issues sessions through the flows, which need both."
         )
+        raise ValueError(msg)
 
     prefix = identity_prefix(settings)
 
@@ -379,12 +382,13 @@ def _mount_oauth_server(
     from webbpulse.identity.oauth_server import build_oauth_server_router
 
     if oauth_server_stores is None:
-        raise ValueError(
+        msg = (
             "mcp_oauth_enabled is on but build_identity_router was given no "
             "`oauth_server_stores`. The authorization server needs its client, code and "
             "consent stores, and mounting the discovery documents without them would "
             "advertise endpoints that answer 404."
         )
+        raise ValueError(msg)
 
     flows = _resolver_flows(
         settings, hooks, stores, tokens, attempts=attempts, email_sender=email_sender, kms_client=kms_client
@@ -1313,7 +1317,8 @@ def _mount_mfa(
         """The verified subject of the request, or a `LoginRejected` when there is none."""
         subject = _subject_from_request(request, tokens)
         if not subject:
-            raise LoginRejected("Sign in first.", error_code="NOT_AUTHENTICATED", status_code=401)
+            msg = "Sign in first."
+            raise LoginRejected(msg, error_code="NOT_AUTHENTICATED", status_code=401)
         return subject
 
     @router.post(

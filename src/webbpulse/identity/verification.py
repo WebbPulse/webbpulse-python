@@ -207,26 +207,34 @@ class LinkService:
         """
         moment = now or datetime.now(UTC)
         if not presented:
-            raise ConfirmationFailed("empty")
+            msg = "empty"
+            raise ConfirmationFailed(msg)
 
         token_hash = hash_token(presented)
         existing = self._store.get(token_hash)
         if existing is None:
-            raise ConfirmationFailed("unknown")
+            msg = "unknown"
+            raise ConfirmationFailed(msg)
         if existing.purpose != purpose:
-            raise ConfirmationFailed("wrong_purpose")
+            msg = "wrong_purpose"
+            raise ConfirmationFailed(msg)
         if existing.consumed_at:
-            raise ConfirmationFailed("already_consumed")
+            msg = "already_consumed"
+            raise ConfirmationFailed(msg)
         if is_expired(existing.expires_at, now=moment):
-            raise ConfirmationFailed("expired")
+            msg = "expired"
+            raise ConfirmationFailed(msg)
 
         consumed = self._store.consume(token_hash, consumed_at=now_iso())
         if consumed is None:
-            raise ConfirmationFailed("consumed_concurrently")
+            msg = "consumed_concurrently"
+            raise ConfirmationFailed(msg)
         if consumed.purpose != purpose:  # pragma: no cover
-            raise ConfirmationFailed("wrong_purpose")
+            msg = "wrong_purpose"
+            raise ConfirmationFailed(msg)
         if is_expired(consumed.expires_at, now=moment):  # pragma: no cover
-            raise ConfirmationFailed("expired")
+            msg = "expired"
+            raise ConfirmationFailed(msg)
 
         _log.info(
             "Identity link confirmed.",

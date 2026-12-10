@@ -345,7 +345,8 @@ def test_a_failing_live_scopes_callable_fails_closed() -> None:
 
     def live(record: ApiKeyRecord) -> list[str]:
         """Fail the way a database outage would."""
-        raise RuntimeError("membership unavailable")
+        msg = "membership unavailable"
+        raise RuntimeError(msg)
 
     response = _app(store=store, live_scopes=live).get(
         "/issues", headers={"Authorization": f"Bearer {minted.plaintext}"}

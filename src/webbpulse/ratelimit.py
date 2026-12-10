@@ -173,7 +173,8 @@ def classify(method: str, path: str, classes: Sequence[LimitClass]) -> LimitClas
     for limit_class in classes:
         if limit_class.matches(method, path):
             return limit_class
-    raise LookupError(f"No LimitClass matches {method} {path}; end the sequence with a catch-all class.")
+    msg = f"No LimitClass matches {method} {path}; end the sequence with a catch-all class."
+    raise LookupError(msg)
 
 
 def rate_limit_headers(decision: RateLimitDecision, *, policy_name: str | None = None) -> dict[str, str]:
@@ -549,9 +550,11 @@ class Quota:
     def __post_init__(self) -> None:
         """Refuse a cap that is not a positive integer."""
         if self.per_minute < 1:
-            raise ValueError("Quota.per_minute must be at least 1.")
+            msg = "Quota.per_minute must be at least 1."
+            raise ValueError(msg)
         if self.per_day is not None and self.per_day < 1:
-            raise ValueError("Quota.per_day must be at least 1 when set.")
+            msg = "Quota.per_day must be at least 1 when set."
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,9 +644,11 @@ class TieredLimits:
     def __post_init__(self) -> None:
         """Refuse a default plan that is not in `plans` and a non-positive lease setting."""
         if self.default_plan not in self.plans:
-            raise ValueError(f"TieredLimits.default_plan {self.default_plan!r} is not in plans.")
+            msg = f"TieredLimits.default_plan {self.default_plan!r} is not in plans."
+            raise ValueError(msg)
         if self.max_lease < 1 or self.lease_divisor < 1:
-            raise ValueError("TieredLimits.max_lease and lease_divisor must be at least 1.")
+            msg = "TieredLimits.max_lease and lease_divisor must be at least 1."
+            raise ValueError(msg)
 
     def limits_for(self, plan: str) -> tuple[str, PlanLimits]:
         """The plan name actually applied and its limits, falling back to the default."""
@@ -912,7 +917,8 @@ class TieredRateLimiter(RateLimiter):
             except ConditionFailed:
                 continue
             return attributes or {}
-        raise RuntimeError(f"Rate limit counter {pk} stayed contended for {_TIER_WRITE_ATTEMPTS} attempts.")
+        msg = f"Rate limit counter {pk} stayed contended for {_TIER_WRITE_ATTEMPTS} attempts."
+        raise RuntimeError(msg)
 
     def _allowed(
         self,
@@ -1041,7 +1047,8 @@ def rate_limit_middleware(
     from starlette.responses import Response as StarletteResponse
 
     if not classes:
-        raise ValueError("rate_limit_middleware needs at least one LimitClass.")
+        msg = "rate_limit_middleware needs at least one LimitClass."
+        raise ValueError(msg)
 
     resolved_renderer = renderer if renderer is not None else default_renderer
     built: dict[str, RateLimiter] = (

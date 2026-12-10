@@ -94,7 +94,8 @@ class FakeKms:
         try:
             plaintext = AESGCM(self.master).decrypt(CiphertextBlob[:12], CiphertextBlob[12:], aad)
         except Exception as exc:
-            raise KmsRefused("InvalidCiphertextException") from exc
+            msg = "InvalidCiphertextException"
+            raise KmsRefused(msg) from exc
         return {"Plaintext": plaintext, "KeyId": KeyId}
 
     def rotate_key_on_demand(self, *, KeyId: str) -> Mapping[str, object]:
@@ -105,22 +106,26 @@ class FakeKms:
     def create_key(self, **kwargs: object) -> Mapping[str, object]:
         """Refuse: the provider never creates keys."""
         self.calls.append("create_key")
-        raise AssertionError("create_key")
+        msg = "create_key"
+        raise AssertionError(msg)
 
     def create_alias(self, **kwargs: object) -> Mapping[str, object]:
         """Refuse: the provider never creates aliases."""
         self.calls.append("create_alias")
-        raise AssertionError("create_alias")
+        msg = "create_alias"
+        raise AssertionError(msg)
 
     def delete_alias(self, **kwargs: object) -> Mapping[str, object]:
         """Refuse: the provider never deletes aliases."""
         self.calls.append("delete_alias")
-        raise AssertionError("delete_alias")
+        msg = "delete_alias"
+        raise AssertionError(msg)
 
     def schedule_key_deletion(self, **kwargs: object) -> Mapping[str, object]:
         """Refuse: the provider never deletes keys."""
         self.calls.append("schedule_key_deletion")
-        raise AssertionError("schedule_key_deletion")
+        msg = "schedule_key_deletion"
+        raise AssertionError(msg)
 
     def count(self, call: str) -> int:
         """How many times `call` was made."""
@@ -469,7 +474,8 @@ class NarrowStore(MemoryKekStore):
     async def get(self, org_id: OrgId, version: int | None = None) -> WrappedKek | None:
         """Refuse an out-of-range version as the real store does."""
         if version is not None and version > 5:
-            raise ValueError(f"A KEK version is between 1 and 5, got {version}.")
+            msg = f"A KEK version is between 1 and 5, got {version}."
+            raise ValueError(msg)
         return await super().get(org_id, version)
 
 
@@ -539,7 +545,8 @@ def test_a_transient_kms_error_propagates(rig: Rig, monkeypatch: pytest.MonkeyPa
 
     def throttled(**kwargs: object) -> Mapping[str, object]:
         """Fail as KMS does under load."""
-        raise KmsRefused("ThrottlingException")
+        msg = "ThrottlingException"
+        raise KmsRefused(msg)
 
     monkeypatch.setattr(fresh.kms, "decrypt", throttled)
     with pytest.raises(KmsRefused):

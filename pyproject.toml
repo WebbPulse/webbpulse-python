@@ -101,6 +101,8 @@ select = [
   "SIM",
   "TID",
   "RUF",
+  "EM",
+  "TRY",
 ]
 ignore = [
   "B008",

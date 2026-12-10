@@ -78,12 +78,14 @@ class ExplodingBoto3:
         @staticmethod
         def Session(**kwargs: Any) -> Any:
             """Refuse, naming the contract that was broken."""
-            raise AssertionError(f"a boto3 session was constructed on the local path with {sorted(kwargs)}")
+            msg = f"a boto3 session was constructed on the local path with {sorted(kwargs)}"
+            raise AssertionError(msg)
 
     @staticmethod
     def client(*args: Any, **kwargs: Any) -> Any:
         """Refuse, naming the contract that was broken."""
-        raise AssertionError(f"a boto3 client was constructed on the local path: {args}")
+        msg = f"a boto3 client was constructed on the local path: {args}"
+        raise AssertionError(msg)
 
 
 class Recorder:
@@ -98,7 +100,8 @@ class Recorder:
         """Record the fixture asked for and hand it back, or fail when there is none."""
         self.asked.append(name)
         if name not in self.values:
-            raise AssertionError(f"the local path asked for the {name} fixture, which it must not need")
+            msg = f"the local path asked for the {name} fixture, which it must not need"
+            raise AssertionError(msg)
         return self.values[name]
 
 

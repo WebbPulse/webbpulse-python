@@ -69,37 +69,45 @@ def parse_patch_request(body: Any) -> list[PatchOperation]:
     The `schemas` member is not required, because some clients leave it out.
     """
     if not isinstance(body, Mapping):
-        raise ScimError.invalid_syntax("A PATCH body must be an object.")
+        msg = "A PATCH body must be an object."
+        raise ScimError.invalid_syntax(msg)
     schemas = body.get("schemas")
     if schemas is not None and (
         not isinstance(schemas, list) or not any(str(item).lower() == PATCH_OP_SCHEMA.lower() for item in schemas)
     ):
-        raise ScimError.invalid_syntax(f"A PATCH body's schemas must include {PATCH_OP_SCHEMA}.")
+        msg = f"A PATCH body's schemas must include {PATCH_OP_SCHEMA}."
+        raise ScimError.invalid_syntax(msg)
     key = _key(body, "Operations")
     raw = body.get(key) if key else None
     if not isinstance(raw, list) or not raw:
-        raise ScimError.invalid_syntax("A PATCH body needs a non-empty 'Operations' list.")
+        msg = "A PATCH body needs a non-empty 'Operations' list."
+        raise ScimError.invalid_syntax(msg)
     if len(raw) > MAX_PATCH_OPERATIONS:
         raise ScimError(413, "Too many PATCH operations.", scim_type="tooMany")
     operations: list[PatchOperation] = []
     for item in raw:
         if not isinstance(item, Mapping):
-            raise ScimError.invalid_syntax("Each PATCH operation must be an object.")
+            msg = "Each PATCH operation must be an object."
+            raise ScimError.invalid_syntax(msg)
         op_key = _key(item, "op")
         op = str(item.get(op_key, "") if op_key else "").strip().lower()
         if op not in {"add", "replace", "remove"}:
-            raise ScimError.invalid_syntax(f"Unknown PATCH op: {op or '(none)'}")
+            msg = f"Unknown PATCH op: {op or '(none)'}"
+            raise ScimError.invalid_syntax(msg)
         path_key = _key(item, "path")
         path = item.get(path_key) if path_key else None
         if path is not None and not isinstance(path, str):
-            raise ScimError.invalid_path("A PATCH path must be a string.")
+            msg = "A PATCH path must be a string."
+            raise ScimError.invalid_path(msg)
         value_key = _key(item, "value")
         has_value = value_key is not None
         value = item.get(value_key) if value_key else None
         if op in {"add", "replace"} and not has_value:
-            raise ScimError.invalid_syntax(f"A PATCH '{op}' needs a value.")
+            msg = f"A PATCH '{op}' needs a value."
+            raise ScimError.invalid_syntax(msg)
         if op == "remove" and not path:
-            raise ScimError.no_target("A PATCH 'remove' needs a path.")
+            msg = "A PATCH 'remove' needs a path."
+            raise ScimError.no_target(msg)
         operations.append(PatchOperation(op=cast(PatchOp, op), path=path or "", value=value, has_value=has_value))
     return operations
 
@@ -140,7 +148,8 @@ class _Patcher:
         """Apply one operation, path-less ones key by key."""
         if not operation.path:
             if not isinstance(operation.value, Mapping):
-                raise ScimError.invalid_value("A PATCH without a path needs an object value.")
+                msg = "A PATCH without a path needs an object value."
+                raise ScimError.invalid_value(msg)
             for key, value in operation.value.items():
                 if key.lower() == "schemas":
                     continue
@@ -190,12 +199,14 @@ class _Patcher:
         if definition.mutability == "readOnly":
             if lenient:
                 return
-            raise ScimError.mutability(f"'{definition.name}' is read-only.")
+            msg = f"'{definition.name}' is read-only."
+            raise ScimError.mutability(msg)
         if op == "remove":
             self._remove(path, definition, value)
         else:
             if value is _MISSING:
-                raise ScimError.invalid_syntax(f"A PATCH '{op}' needs a value.")
+                msg = f"A PATCH '{op}' needs a value."
+                raise ScimError.invalid_syntax(msg)
             self._set(op, path, definition, value)
 
     def _apply_extension(self, op: PatchOp, urn: str, value: Any) -> None:
@@ -206,14 +217,16 @@ class _Patcher:
                 del self.doc[key]
             return
         if not isinstance(value, Mapping):
-            raise ScimError.invalid_value(f"'{urn}' must be an object.")
+            msg = f"'{urn}' must be an object."
+            raise ScimError.invalid_value(msg)
         for inner_key, inner_value in value.items():
             self._apply_path(op, f"{urn}:{inner_key}", inner_value, lenient=True)
 
     def _remove(self, path: PatchPath, definition: ScimAttribute, value: Any) -> None:
         """Remove an attribute, a sub-attribute, or the elements a filter or value list selects."""
         if definition.required and not path.sub and path.value_filter is None:
-            raise ScimError.mutability(f"'{definition.name}' is required and cannot be removed.")
+            msg = f"'{definition.name}' is required and cannot be removed."
+            raise ScimError.mutability(msg)
         container = self._container(path.urn, create=False)
         if container is None:
             return
@@ -312,7 +325,8 @@ class _Patcher:
         if not matched:
             pairs = _eq_pairs(path.value_filter.root)
             if pairs is None or not definition.multi_valued:
-                raise ScimError.no_target(f"No '{definition.name}' element matches the PATCH filter.")
+                msg = f"No '{definition.name}' element matches the PATCH filter."
+                raise ScimError.no_target(msg)
             seed: dict[str, Any] = {}
             for name, literal in pairs.items():
                 sub_definition = definition.sub(name)
@@ -330,7 +344,8 @@ class _Patcher:
                 item[_key(item, sub_definition.name) or sub_definition.name] = normalised
             return
         if not isinstance(value, Mapping):
-            raise ScimError.invalid_value(f"'{definition.name}' elements must be objects.")
+            msg = f"'{definition.name}' elements must be objects."
+            raise ScimError.invalid_value(msg)
         element = ScimAttribute(definition.name, type="complex", sub_attributes=definition.sub_attributes)
         merged = normalise_value(element, value)
         for item in matched:

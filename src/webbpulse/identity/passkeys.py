@@ -79,7 +79,8 @@ def b64url_decode(value: str) -> bytes:
     try:
         return base64.urlsafe_b64decode(value + padding)
     except (ValueError, TypeError) as exc:
-        raise ValueError(f"not valid base64url: {value[:12]}") from exc
+        msg = f"not valid base64url: {value[:12]}"
+        raise ValueError(msg) from exc
 
 
 class PasskeyRejected(Exception):
@@ -148,11 +149,12 @@ class PasskeyService:
         one and a settings-level requirement would burden every other deployment.
         """
         if not self._settings.rp_id:
-            raise ValueError(
+            msg = (
                 "IDENTITY_RP_ID is not set, and a WebAuthn ceremony cannot be bound without "
                 "it. Set it to the registrable domain, which is what the credential is "
                 "hashed against and is immutable for that credential's life."
             )
+            raise ValueError(msg)
         return self._settings.rp_id
 
     @property
@@ -164,12 +166,13 @@ class PasskeyService:
         """
         origins = [origin.strip() for origin in self._settings.webauthn_origins if origin.strip()]
         if not origins:
-            raise ValueError(
+            msg = (
                 "IDENTITY_WEBAUTHN_ORIGINS is empty, and the origin check is what makes a "
                 "passkey phishing resistant. Set it to the exact origins the frontend is "
                 "served from, scheme and port included, for example "
                 '["https://carmodpicker.com"].'
             )
+            raise ValueError(msg)
         return origins
 
     def begin_registration(
@@ -264,8 +267,9 @@ class PasskeyService:
         store = self._stores.require_passkeys()
         owner = store.find_by_credential_id(credential_id)
         if owner is not None:
+            msg = "That passkey is already registered."
             raise PasskeyRejected(
-                "That passkey is already registered.",
+                msg,
                 error_code="PASSKEY_ALREADY_REGISTERED",
                 status_code=409,
             )
@@ -286,8 +290,9 @@ class PasskeyService:
         try:
             store.put(stored)
         except KeyError as exc:
+            msg = "That passkey is already registered."
             raise PasskeyRejected(
-                "That passkey is already registered.",
+                msg,
                 error_code="PASSKEY_ALREADY_REGISTERED",
                 status_code=409,
             ) from exc
@@ -424,8 +429,9 @@ class PasskeyService:
 
         existing = self._stores.require_passkeys().list_for_user(user_id)
         if not existing:
+            msg = "No passkey is registered on this account."
             raise PasskeyRejected(
-                "No passkey is registered on this account.",
+                msg,
                 error_code="PASSKEY_NONE_REGISTERED",
                 status_code=404,
             )
@@ -569,17 +575,20 @@ class PasskeyService:
         """
         cleaned = _clean_name(name)
         if not cleaned:
+            msg = "A passkey needs a name."
             raise PasskeyRejected(
-                "A passkey needs a name.",
+                msg,
                 error_code="PASSKEY_NAME_REQUIRED",
                 status_code=422,
             )
         store = self._stores.require_passkeys()
         if not store.rename(user_id, credential_id, name=cleaned):
-            raise PasskeyRejected("No such passkey.", error_code="PASSKEY_NOT_FOUND", status_code=404)
+            msg = "No such passkey."
+            raise PasskeyRejected(msg, error_code="PASSKEY_NOT_FOUND", status_code=404)
         updated = store.get(user_id, credential_id)
         if updated is None:  # pragma: no cover
-            raise PasskeyRejected("No such passkey.", error_code="PASSKEY_NOT_FOUND", status_code=404)
+            msg = "No such passkey."
+            raise PasskeyRejected(msg, error_code="PASSKEY_NOT_FOUND", status_code=404)
         return updated
 
     def delete_passkey(self, user_id: str, credential_id: str, *, has_password: bool) -> None:
@@ -591,10 +600,12 @@ class PasskeyService:
         store = self._stores.require_passkeys()
         existing = store.list_for_user(user_id)
         if not any(record.credential_id == credential_id for record in existing):
-            raise PasskeyRejected("No such passkey.", error_code="PASSKEY_NOT_FOUND", status_code=404)
+            msg = "No such passkey."
+            raise PasskeyRejected(msg, error_code="PASSKEY_NOT_FOUND", status_code=404)
         if len(existing) == 1 and not has_password:
+            msg = "This is your only way to sign in. Set a password before removing it."
             raise PasskeyRejected(
-                "This is your only way to sign in. Set a password before removing it.",
+                msg,
                 error_code="LAST_CREDENTIAL",
                 status_code=409,
             )
@@ -637,8 +648,9 @@ class PasskeyService:
                 "passkey challenge refused",
                 extra={"event": "passkey.challenge.refused", "purpose": expected_purpose},
             )
+            msg = "That passkey attempt has expired. Start again."
             raise PasskeyRejected(
-                "That passkey attempt has expired. Start again.",
+                msg,
                 error_code="PASSKEY_CHALLENGE_INVALID",
             )
         return record

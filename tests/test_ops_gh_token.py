@@ -134,7 +134,8 @@ class BrokenKeyring(FakeKeyring):
         Raises:
             RuntimeError: Always.
         """
-        raise RuntimeError("locked")
+        msg = "locked"
+        raise RuntimeError(msg)
 
     def set_password(self, service_name: str, username: str, password: str) -> None:
         """Fail.
@@ -147,7 +148,8 @@ class BrokenKeyring(FakeKeyring):
         Raises:
             RuntimeError: Always.
         """
-        raise RuntimeError("locked")
+        msg = "locked"
+        raise RuntimeError(msg)
 
 
 @dataclass

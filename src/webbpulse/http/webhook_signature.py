@@ -89,9 +89,11 @@ class GitHubSignatureMiddleware:
                 positive.
         """
         if not path.startswith("/"):
-            raise ValueError(f"The guarded path must start with '/', got {path!r}.")
+            msg = f"The guarded path must start with '/', got {path!r}."
+            raise ValueError(msg)
         if max_body_bytes <= 0:
-            raise ValueError("max_body_bytes must be positive.")
+            msg = "max_body_bytes must be positive."
+            raise ValueError(msg)
         self.app = app
         self.path = path.rstrip("/") or "/"
         self.secret = secret

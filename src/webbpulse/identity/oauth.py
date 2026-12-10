@@ -1039,8 +1039,9 @@ class OAuthService:
         """The config for an enabled provider, refusing an unknown or disabled one."""
         config = PROVIDERS.get(provider)
         if config is None or provider not in self.enabled_providers():
+            msg = "That sign-in provider is not available."
             raise OAuthRejected(
-                "That sign-in provider is not available.",
+                msg,
                 error_code="OAUTH_PROVIDER_UNKNOWN",
                 status_code=404,
             )
@@ -1073,7 +1074,8 @@ class OAuthService:
         config = self._provider(provider)
         self._client_secret(provider)
         if mode == "link" and not user_id:
-            raise OAuthRejected("Sign in first.", error_code="NOT_AUTHENTICATED", status_code=401)
+            msg = "Sign in first."
+            raise OAuthRejected(msg, error_code="NOT_AUTHENTICATED", status_code=401)
 
         resolved_redirect = self._resolve_redirect_uri(redirect_uri)
         resolved_return = self._resolve_return_to(return_to)
@@ -1133,8 +1135,9 @@ class OAuthService:
             return allowed[0] if allowed else default
         if requested in allowed or (not allowed and requested == default):
             return requested
+        msg = "That redirect URI is not allowed."
         raise OAuthRejected(
-            "That redirect URI is not allowed.",
+            msg,
             error_code="OAUTH_REDIRECT_NOT_ALLOWED",
             status_code=400,
         )
@@ -1164,19 +1167,22 @@ class OAuthService:
         optional and only cross-checked when given. Every failure answers identically.
         """
         if not state:
+            msg = "That sign-in attempt is no longer valid. Start again."
             raise OAuthRejected(
-                "That sign-in attempt is no longer valid. Start again.",
+                msg,
                 error_code="OAUTH_STATE_INVALID",
             )
         record = self._states.consume(state)
         if record is None:
+            msg = "That sign-in attempt is no longer valid. Start again."
             raise OAuthRejected(
-                "That sign-in attempt is no longer valid. Start again.",
+                msg,
                 error_code="OAUTH_STATE_INVALID",
             )
         if provider and not constant_time_equals(record.provider, provider):
+            msg = "That sign-in attempt is no longer valid. Start again."
             raise OAuthRejected(
-                "That sign-in attempt is no longer valid. Start again.",
+                msg,
                 error_code="OAUTH_STATE_INVALID",
             )
         return record
@@ -1224,8 +1230,9 @@ class OAuthService:
         """Trade the authorization code for the provider's whole token response body."""
         config = self._provider(provider)
         if not code:
+            msg = "The sign-in provider returned no authorization code."
             raise OAuthRejected(
-                "The sign-in provider returned no authorization code.",
+                msg,
                 error_code="OAUTH_CODE_MISSING",
             )
         data: dict[str, str] = {
@@ -1250,8 +1257,9 @@ class OAuthService:
                     "error": str(body.get("error", ""))[:64],
                 },
             )
+            msg = "That sign-in could not be completed. Try again."
             raise OAuthRejected(
-                "That sign-in could not be completed. Try again.",
+                msg,
                 error_code="OAUTH_EXCHANGE_FAILED",
             )
         return body
@@ -1268,8 +1276,9 @@ class OAuthService:
         keys = published_provider_keys(self._http, config)
         key = provider_key_for(keys, str(header.get("kid", ""))) if keys is not None else None
         if key is None:
+            msg = "That sign-in could not be completed. Try again."
             raise OAuthRejected(
-                "That sign-in could not be completed. Try again.",
+                msg,
                 error_code="OAUTH_ID_TOKEN_INVALID",
             )
         return key
@@ -1303,8 +1312,9 @@ class OAuthService:
                     "reason": type(exc).__name__,
                 },
             )
+            msg = "That sign-in could not be completed. Try again."
             raise OAuthRejected(
-                "That sign-in could not be completed. Try again.",
+                msg,
                 error_code="OAUTH_ID_TOKEN_INVALID",
             ) from exc
 
@@ -1314,8 +1324,9 @@ class OAuthService:
                 "OAuth ID token nonce mismatch.",
                 extra={"event": "oauth.nonce_mismatch", "provider": config.name},
             )
+            msg = "That sign-in could not be completed. Try again."
             raise OAuthRejected(
-                "That sign-in could not be completed. Try again.",
+                msg,
                 error_code="OAUTH_NONCE_MISMATCH",
             )
 
@@ -1340,15 +1351,17 @@ class OAuthService:
         }
         profile = self._http.get_json(config.userinfo_url, headers=headers)
         if not profile.ok or not isinstance(profile.json_body, dict):
+            msg = "That sign-in could not be completed. Try again."
             raise OAuthRejected(
-                "That sign-in could not be completed. Try again.",
+                msg,
                 error_code="OAUTH_USERINFO_FAILED",
             )
         body = profile.json_body
         subject = str(body.get("id", ""))
         if not subject:
+            msg = "That sign-in could not be completed. Try again."
             raise OAuthRejected(
-                "That sign-in could not be completed. Try again.",
+                msg,
                 error_code="OAUTH_USERINFO_FAILED",
             )
 
@@ -1405,8 +1418,9 @@ class OAuthService:
             if user is None:
                 self._tokens.revoke(existing)
                 self._links.delete(identity.account_key)
+                msg = "That account is no longer available."
                 raise OAuthRejected(
-                    "That account is no longer available.",
+                    msg,
                     error_code="OAUTH_ACCOUNT_MISSING",
                     status_code=401,
                 )
@@ -1414,9 +1428,12 @@ class OAuthService:
             return user, "linked"
 
         if not identity.email:
-            raise OAuthRejected(
+            msg = (
                 "That sign-in provider did not share an email address. Add one to your "
-                "provider account, or sign in with a password.",
+                "provider account, or sign in with a password."
+            )
+            raise OAuthRejected(
+                msg,
                 error_code="OAUTH_EMAIL_MISSING",
             )
 
@@ -1425,8 +1442,9 @@ class OAuthService:
             self._require_auto_link_allowed(identity, matched)
             record = self._new_link(identity, _user_id(matched))
             if not self._links.claim(record):
+                msg = "That provider account is already linked."
                 raise OAuthRejected(
-                    "That provider account is already linked.",
+                    msg,
                     error_code="OAUTH_ALREADY_LINKED",
                     status_code=409,
                 )
@@ -1461,9 +1479,12 @@ class OAuthService:
                 "local_verified": local_verified,
             },
         )
-        raise OAuthRejected(
+        msg = (
             "An account already exists for that email address. Sign in with your password "
-            "first, then link this provider from your account settings.",
+            "first, then link this provider from your account settings."
+        )
+        raise OAuthRejected(
+            msg,
             error_code="OAUTH_EMAIL_UNVERIFIED",
             status_code=409,
         )
@@ -1475,8 +1496,9 @@ class OAuthService:
         `email_verified` through from the provider rather than forcing it true.
         """
         if not self._settings.registration_enabled:
+            msg = "This service is not accepting new accounts."
             raise OAuthRejected(
-                "This service is not accepting new accounts.",
+                msg,
                 error_code="REGISTRATION_DISABLED",
                 status_code=403,
             )
@@ -1490,8 +1512,9 @@ class OAuthService:
         user_id = _user_id(user)
         record = self._new_link(identity, user_id)
         if not self._links.claim(record):
+            msg = "That provider account is already linked."
             raise OAuthRejected(
-                "That provider account is already linked.",
+                msg,
                 error_code="OAUTH_ALREADY_LINKED",
                 status_code=409,
             )
@@ -1514,22 +1537,25 @@ class OAuthService:
         already attached is refused with the same message whoever holds it, and never moved.
         """
         if not user_id or self._hooks.load_user_by_id(user_id) is None:
+            msg = "That account is no longer available."
             raise OAuthRejected(
-                "That account is no longer available.",
+                msg,
                 error_code="OAUTH_ACCOUNT_MISSING",
                 status_code=401,
             )
         existing = self._links.get(identity.account_key)
         if existing is not None:
+            msg = "That provider account is already linked."
             raise OAuthRejected(
-                "That provider account is already linked.",
+                msg,
                 error_code="OAUTH_ALREADY_LINKED",
                 status_code=409,
             )
         record = self._new_link(identity, user_id)
         if not self._links.claim(record):
+            msg = "That provider account is already linked."
             raise OAuthRejected(
-                "That provider account is already linked.",
+                msg,
                 error_code="OAUTH_ALREADY_LINKED",
                 status_code=409,
             )
@@ -1561,8 +1587,9 @@ class OAuthService:
             if record.provider == provider or record.provider_subject.startswith(target)
         ]
         if not links:
+            msg = "That provider is not linked to this account."
             raise OAuthRejected(
-                "That provider is not linked to this account.",
+                msg,
                 error_code="OAUTH_NOT_LINKED",
                 status_code=404,
             )
@@ -1570,8 +1597,9 @@ class OAuthService:
         removing = {record.provider_subject for record in links}
         remaining = self._other_sign_in_methods(user_id, removing=removing)
         if not remaining:
+            msg = "That is the only way to sign in to this account. Set a password or add another sign-in method first."
             raise OAuthRejected(
-                "That is the only way to sign in to this account. Set a password or add another sign-in method first.",
+                msg,
                 error_code="OAUTH_LAST_SIGN_IN_METHOD",
                 status_code=409,
             )
@@ -1716,8 +1744,9 @@ def _require_str(body: Mapping[str, Any], key: str, provider: str) -> str:
             "OAuth token response was missing a required field.",
             extra={"event": "oauth.token_incomplete", "provider": provider, "field": key},
         )
+        msg = "That sign-in could not be completed. Try again."
         raise OAuthRejected(
-            "That sign-in could not be completed. Try again.",
+            msg,
             error_code="OAUTH_EXCHANGE_FAILED",
         )
     return value
@@ -1727,8 +1756,9 @@ def _user_id(user: Mapping[str, Any]) -> str:
     """The immutable id from a product's user mapping, as `flows._user_id` reads it."""
     value = user.get("id") or user.get("user_id") or ""
     if not value:
+        msg = "The product's user record has no id, so no token can be minted for it."
         raise OAuthRejected(
-            "The product's user record has no id, so no token can be minted for it.",
+            msg,
             error_code="USER_ID_MISSING",
             status_code=500,
         )

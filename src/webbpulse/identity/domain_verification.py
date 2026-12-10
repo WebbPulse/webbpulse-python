@@ -53,7 +53,8 @@ def normalise_domain(domain: str) -> str:
     try:
         encoded = candidate.encode("idna").decode("ascii")
     except UnicodeError as exc:
-        raise ValueError("That is not a valid domain name.") from exc
+        msg = "That is not a valid domain name."
+        raise ValueError(msg) from exc
     labels = encoded.split(".")
     if (
         len(encoded) > 253
@@ -61,7 +62,8 @@ def normalise_domain(domain: str) -> str:
         or not all(_LABEL_PATTERN.fullmatch(label) for label in labels)
         or labels[-1].isdigit()
     ):
-        raise ValueError("That is not a valid domain name.")
+        msg = "That is not a valid domain name."
+        raise ValueError(msg)
     return encoded
 
 
@@ -69,7 +71,8 @@ def domain_of_email(email: str) -> str:
     """The normalised domain of an email address, or `ValueError` when it has none."""
     _, at, domain = email.strip().rpartition("@")
     if not at:
-        raise ValueError("That is not a valid email address.")
+        msg = "That is not a valid email address."
+        raise ValueError(msg)
     return normalise_domain(domain)
 
 
@@ -95,9 +98,11 @@ def domain_verification_challenge(domain: str, token: str, *, prefix: str) -> Do
     products verifying the same domain never read each other's records.
     """
     if not _PREFIX_PATTERN.fullmatch(prefix):
-        raise ValueError("A verification prefix is lower-case letters, digits and hyphens.")
+        msg = "A verification prefix is lower-case letters, digits and hyphens."
+        raise ValueError(msg)
     if not token:
-        raise ValueError("A verification token is required.")
+        msg = "A verification token is required."
+        raise ValueError(msg)
     normalised = normalise_domain(domain)
     return DomainVerificationChallenge(
         domain=normalised,

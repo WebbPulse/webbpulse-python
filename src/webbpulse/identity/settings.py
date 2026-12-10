@@ -569,7 +569,8 @@ class IdentitySettings(BaseSettings):
             return ""
         normalised = normalise_hex(value)
         if normalised is None:
-            raise ValueError(f"{info.field_name} must be a #rrggbb colour, got {value!r}.")
+            msg = f"{info.field_name} must be a #rrggbb colour, got {value!r}."
+            raise ValueError(msg)
         return normalised
 
     @model_validator(mode="after")
@@ -577,20 +578,23 @@ class IdentitySettings(BaseSettings):
         """Require an absolute http(s) issuer, allowing plaintext only locally."""
         parsed = urlparse(self.issuer)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(
+            msg = (
                 f"issuer must be an absolute http(s) URL, got {self.issuer!r}. API Gateway "
                 "builds the discovery URL by appending "
                 "'/.well-known/openid-configuration' to it."
             )
+            raise ValueError(msg)
         if parsed.scheme == "http" and self.environment.strip().lower() not in (_PLAINTEXT_ISSUER_ENVIRONMENTS):
-            raise ValueError(
+            msg = (
                 f"issuer {self.issuer!r} is plaintext http in environment "
                 f"{self.environment!r}. The JWKS served under this issuer is the trust "
                 "anchor for every token this product issues, and over http it is whatever "
                 "the network says it is."
             )
+            raise ValueError(msg)
         if parsed.query or parsed.fragment:
-            raise ValueError(f"issuer must have no query string or fragment, got {self.issuer!r}.")
+            msg = f"issuer must have no query string or fragment, got {self.issuer!r}."
+            raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
@@ -601,11 +605,12 @@ class IdentitySettings(BaseSettings):
         one editing mistake must not be enough to put it in front of real users.
         """
         if self.signer == "local" and self.environment.strip().lower() in _LOCAL_SIGNER_REFUSED_ENVIRONMENTS:
-            raise ValueError(
+            msg = (
                 f"signer='local' is refused in environment {self.environment!r}. The local "
                 "signer holds its private key in the process and derives it from a seed, so "
                 "anybody holding the seed can mint a token for every user."
             )
+            raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
@@ -626,9 +631,11 @@ class IdentitySettings(BaseSettings):
         try:
             raw = base64.b64decode(self.totp_master_key.encode("ascii"), validate=True)
         except Exception as exc:
-            raise ValueError(f"totp_master_key is not valid base64: {exc}") from exc
+            msg = f"totp_master_key is not valid base64: {exc}"
+            raise ValueError(msg) from exc
         if len(raw) != MASTER_KEY_BYTES:
-            raise ValueError(f"totp_master_key decodes to {len(raw)} bytes, expected {MASTER_KEY_BYTES}.")
+            msg = f"totp_master_key decodes to {len(raw)} bytes, expected {MASTER_KEY_BYTES}."
+            raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
@@ -642,55 +649,66 @@ class IdentitySettings(BaseSettings):
         if not self.mcp_oauth_enabled:
             return self
         if not self.mcp_resource_url:
-            raise ValueError(
+            msg = (
                 "mcp_oauth_enabled is on and mcp_resource_url is empty. Every token this "
                 "server issues is bound to that resource as its audience, and a client must "
                 "name it as the RFC 8707 `resource`, so there is nothing to issue without it."
             )
+            raise ValueError(msg)
         parsed = urlparse(self.mcp_resource_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"mcp_resource_url must be an absolute http(s) URL, got {self.mcp_resource_url!r}.")
+            msg = f"mcp_resource_url must be an absolute http(s) URL, got {self.mcp_resource_url!r}."
+            raise ValueError(msg)
         if parsed.fragment:
-            raise ValueError(
+            msg = (
                 f"mcp_resource_url must have no fragment, got {self.mcp_resource_url!r}. RFC 8707 "
                 "compares the resource indicator as a whole string, and a fragment is never sent."
             )
+            raise ValueError(msg)
         if parsed.scheme == "http" and self.environment.strip().lower() not in _PLAINTEXT_ISSUER_ENVIRONMENTS:
-            raise ValueError(
+            msg = (
                 f"mcp_resource_url {self.mcp_resource_url!r} is plaintext http in environment "
                 f"{self.environment!r}. A bearer token bound to an http resource is read by "
                 "anything on the path between the client and it."
             )
+            raise ValueError(msg)
         if not self.mcp_scopes_supported:
-            raise ValueError(
+            msg = (
                 "mcp_scopes_supported is empty, so `/authorize` could grant nothing and every "
                 "authorization would be refused."
             )
+            raise ValueError(msg)
         for client in self.mcp_clients:
             if not client.get("client_id"):
-                raise ValueError("Every entry in mcp_clients needs a non-empty `client_id`.")
+                msg = "Every entry in mcp_clients needs a non-empty `client_id`."
+                raise ValueError(msg)
             if not client.get("redirect_uris"):
-                raise ValueError(
+                msg = (
                     f"Pre-registered client {client.get('client_id')!r} lists no redirect_uris. A client "
                     "with none can never complete an authorization, because the redirect is matched exactly."
                 )
+                raise ValueError(msg)
         if not self.mcp_tenant_claim:
-            raise ValueError("mcp_tenant_claim must name the claim the consented tenant is written to.")
+            msg = "mcp_tenant_claim must name the claim the consented tenant is written to."
+            raise ValueError(msg)
         if self.mcp_tenant_claim in _REGISTERED_CLAIM_NAMES:
-            raise ValueError(
+            msg = (
                 f"mcp_tenant_claim {self.mcp_tenant_claim!r} is a registered JWT claim, which "
                 "`mint_access_token` drops rather than honours, so the tenant would silently "
                 "vanish from every token this server issues."
             )
+            raise ValueError(msg)
         self._check_mcp_login()
         if self.mcp_authorization_code_ttl <= timedelta(0):
-            raise ValueError("mcp_authorization_code_ttl must be positive.")
+            msg = "mcp_authorization_code_ttl must be positive."
+            raise ValueError(msg)
         if self.mcp_authorization_code_ttl > MAX_AUTHORIZATION_CODE_TTL:
-            raise ValueError(
+            msg = (
                 f"mcp_authorization_code_ttl of {self.mcp_authorization_code_ttl} exceeds the "
                 f"{MAX_AUTHORIZATION_CODE_TTL} cap. A code is redeemed within seconds by a client "
                 "that already holds the verifier, so a long-lived one is only an interception window."
             )
+            raise ValueError(msg)
         return self
 
     @field_validator("desktop_handoff_schemes")
@@ -701,14 +719,17 @@ class IdentitySettings(BaseSettings):
         for entry in value:
             scheme = entry.strip().lower().removesuffix("://").removesuffix(":")
             if not _HANDOFF_SCHEME_PATTERN.fullmatch(scheme):
-                raise ValueError(f"desktop_handoff_schemes entry {entry!r} is not a valid URL scheme.")
+                msg = f"desktop_handoff_schemes entry {entry!r} is not a valid URL scheme."
+                raise ValueError(msg)
             if scheme in _REFUSED_HANDOFF_SCHEMES:
-                raise ValueError(
+                msg = (
                     f"desktop_handoff_schemes entry {scheme!r} is a web or browser scheme. A handoff "
                     "code must go only to an app that registered its own custom scheme."
                 )
+                raise ValueError(msg)
             if scheme in cleaned:
-                raise ValueError(f"desktop_handoff_schemes lists {scheme!r} twice.")
+                msg = f"desktop_handoff_schemes lists {scheme!r} twice."
+                raise ValueError(msg)
             cleaned.append(scheme)
         return cleaned
 
@@ -722,17 +743,19 @@ class IdentitySettings(BaseSettings):
     def _refuse_e2e_user_ids_in_production(self) -> IdentitySettings:
         """Refuse durable e2e user ids in a production environment, so one cannot be configured there."""
         if self.e2e_user_ids and self.environment.strip().lower() in _E2E_USER_IDS_REFUSED_ENVIRONMENTS:
-            raise ValueError(
+            msg = (
                 f"e2e_user_ids is refused in environment {self.environment!r}. Production has no "
                 "e2e users, so is_e2e_user is always false there and the list must be empty."
             )
+            raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
     def _check_desktop_handoff(self) -> IdentitySettings:
         """Refuse a handoff code lifetime that is not positive or outlives its cap."""
         if not timedelta(0) < self.desktop_handoff_code_ttl <= MAX_HANDOFF_CODE_TTL:
-            raise ValueError(f"desktop_handoff_code_ttl must be positive and at most {MAX_HANDOFF_CODE_TTL}.")
+            msg = f"desktop_handoff_code_ttl must be positive and at most {MAX_HANDOFF_CODE_TTL}."
+            raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
@@ -741,66 +764,83 @@ class IdentitySettings(BaseSettings):
         if not self.device_grant_enabled:
             return self
         if not self.device_clients or any(not client_id.strip() for client_id in self.device_clients):
-            raise ValueError("device_grant_enabled is on and device_clients names no client, so no CLI could start.")
+            msg = "device_grant_enabled is on and device_clients names no client, so no CLI could start."
+            raise ValueError(msg)
         if not self.device_scopes_supported:
-            raise ValueError("device_grant_enabled is on and device_scopes_supported is empty.")
+            msg = "device_grant_enabled is on and device_scopes_supported is empty."
+            raise ValueError(msg)
         stray = sorted(set(self.device_explicit_scopes) - set(self.device_scopes_supported))
         if stray:
-            raise ValueError(f"device_explicit_scopes names scopes device_scopes_supported does not: {stray}.")
+            msg = f"device_explicit_scopes names scopes device_scopes_supported does not: {stray}."
+            raise ValueError(msg)
         if not timedelta(0) < self.device_access_token_ttl <= MAX_ACCESS_TOKEN_TTL:
-            raise ValueError(f"device_access_token_ttl must be positive and at most {MAX_ACCESS_TOKEN_TTL}.")
+            msg = f"device_access_token_ttl must be positive and at most {MAX_ACCESS_TOKEN_TTL}."
+            raise ValueError(msg)
         if not timedelta(0) < self.device_session_ttl <= MAX_DEVICE_SESSION_TTL:
-            raise ValueError(f"device_session_ttl must be positive and at most {MAX_DEVICE_SESSION_TTL}.")
+            msg = f"device_session_ttl must be positive and at most {MAX_DEVICE_SESSION_TTL}."
+            raise ValueError(msg)
         if self.device_session_ttl < self.device_access_token_ttl:
-            raise ValueError("device_session_ttl is shorter than device_access_token_ttl.")
+            msg = "device_session_ttl is shorter than device_access_token_ttl."
+            raise ValueError(msg)
         if not timedelta(0) < self.device_code_ttl <= MAX_DEVICE_CODE_TTL:
-            raise ValueError(f"device_code_ttl must be positive and at most {MAX_DEVICE_CODE_TTL}.")
+            msg = f"device_code_ttl must be positive and at most {MAX_DEVICE_CODE_TTL}."
+            raise ValueError(msg)
         if not 1 <= self.device_poll_interval <= 60:
-            raise ValueError("device_poll_interval must be between 1 and 60 seconds.")
+            msg = "device_poll_interval must be between 1 and 60 seconds."
+            raise ValueError(msg)
         if self.device_approval_max_age <= timedelta(0):
-            raise ValueError(
+            msg = (
                 "device_approval_max_age must be positive. Approving a device login is a step-up, "
                 "so there is no setting that turns the recent sign-in check off."
             )
+            raise ValueError(msg)
         self._check_login_url("device_login_url", self.device_login_url, self.device_login_return_param)
         if self.device_token_audience in {self.audience, self.mcp_resource_url, self.mfa_ticket_audience}:
-            raise ValueError(
+            msg = (
                 "device_audience must differ from audience, mcp_resource_url and the MFA ticket "
                 "audience, or a device token would pass as another kind of token."
             )
+            raise ValueError(msg)
         if self.totp_master_key:
             from webbpulse.identity.crypto import MASTER_KEY_BYTES
 
             try:
                 raw = base64.b64decode(self.totp_master_key.encode("ascii"), validate=True)
             except Exception as exc:
-                raise ValueError(f"totp_master_key is not valid base64: {exc}") from exc
+                msg = f"totp_master_key is not valid base64: {exc}"
+                raise ValueError(msg) from exc
             if len(raw) != MASTER_KEY_BYTES:
-                raise ValueError(
+                msg = (
                     f"totp_master_key decodes to {len(raw)} bytes, expected {MASTER_KEY_BYTES}. "
                     "The device grant derives its approval and refresh keys from it."
                 )
+                raise ValueError(msg)
         return self
 
     def _check_login_url(self, name: str, url: str, return_param: str) -> None:
         """Refuse a sign-in redirect target a browser could be sent somewhere unsafe by."""
         if not return_param.strip():
-            raise ValueError(f"The return parameter for {name} must name the query parameter the sign-in page reads.")
+            msg = f"The return parameter for {name} must name the query parameter the sign-in page reads."
+            raise ValueError(msg)
         if not url:
             return
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"{name} must be an absolute http(s) URL, got {url!r}.")
+            msg = f"{name} must be an absolute http(s) URL, got {url!r}."
+            raise ValueError(msg)
         if parsed.fragment:
-            raise ValueError(f"{name} must have no fragment, got {url!r}.")
+            msg = f"{name} must have no fragment, got {url!r}."
+            raise ValueError(msg)
         if parsed.scheme == "http" and self.environment.strip().lower() not in _PLAINTEXT_ISSUER_ENVIRONMENTS:
-            raise ValueError(
+            msg = (
                 f"{name} {url!r} is plaintext http in environment {self.environment!r}. "
                 "The sign-in page it names collects credentials."
             )
+            raise ValueError(msg)
         existing = {key for key, _ in parse_qsl(parsed.query, keep_blank_values=True)}
         if return_param in existing or "prompt" in existing:
-            raise ValueError(f"{name} {url!r} already carries {return_param!r} or 'prompt', which the redirect writes.")
+            msg = f"{name} {url!r} already carries {return_param!r} or 'prompt', which the redirect writes."
+            raise ValueError(msg)
 
     def _check_mcp_login(self) -> None:
         """Refuse a sign-in redirect a browser could be sent somewhere unsafe by.
@@ -810,29 +850,36 @@ class IdentitySettings(BaseSettings):
         must not already use the return parameter the redirect writes.
         """
         if self.mcp_consent_max_age < timedelta(0):
-            raise ValueError("mcp_consent_max_age must be zero, which turns the check off, or positive.")
+            msg = "mcp_consent_max_age must be zero, which turns the check off, or positive."
+            raise ValueError(msg)
         if self.email_change_max_age < timedelta(0):
-            raise ValueError("email_change_max_age must be zero, which turns the check off, or positive.")
+            msg = "email_change_max_age must be zero, which turns the check off, or positive."
+            raise ValueError(msg)
         if not self.mcp_login_return_param.strip():
-            raise ValueError("mcp_login_return_param must name the query parameter the sign-in page reads.")
+            msg = "mcp_login_return_param must name the query parameter the sign-in page reads."
+            raise ValueError(msg)
         if not self.mcp_login_url:
             return
         parsed = urlparse(self.mcp_login_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"mcp_login_url must be an absolute http(s) URL, got {self.mcp_login_url!r}.")
+            msg = f"mcp_login_url must be an absolute http(s) URL, got {self.mcp_login_url!r}."
+            raise ValueError(msg)
         if parsed.fragment:
-            raise ValueError(f"mcp_login_url must have no fragment, got {self.mcp_login_url!r}.")
+            msg = f"mcp_login_url must have no fragment, got {self.mcp_login_url!r}."
+            raise ValueError(msg)
         if parsed.scheme == "http" and self.environment.strip().lower() not in _PLAINTEXT_ISSUER_ENVIRONMENTS:
-            raise ValueError(
+            msg = (
                 f"mcp_login_url {self.mcp_login_url!r} is plaintext http in environment "
                 f"{self.environment!r}. The sign-in page it names collects credentials."
             )
+            raise ValueError(msg)
         existing = {key for key, _ in parse_qsl(parsed.query, keep_blank_values=True)}
         if self.mcp_login_return_param in existing or "prompt" in existing:
-            raise ValueError(
+            msg = (
                 f"mcp_login_url {self.mcp_login_url!r} already carries "
                 f"{self.mcp_login_return_param!r} or 'prompt', which the redirect writes itself."
             )
+            raise ValueError(msg)
 
     @field_validator("signing_key_arns")
     @classmethod
@@ -840,21 +887,24 @@ class IdentitySettings(BaseSettings):
         """Require at least one signing key, capped and free of duplicates."""
         cleaned = [arn.strip() for arn in value if arn.strip()]
         if not cleaned:
-            raise ValueError(
+            msg = (
                 "signing_key_arns must name at least one KMS key. The first entry is the "
                 "active signer; a second is a rotation in progress."
             )
+            raise ValueError(msg)
         if len(cleaned) > MAX_SIGNING_KEYS:
-            raise ValueError(
+            msg = (
                 f"signing_key_arns lists {len(cleaned)} keys, more than the "
                 f"{MAX_SIGNING_KEYS} a rotation needs. Every key in the list is trusted to "
                 "verify a token, so a retired key left here is still a live signer's key."
             )
+            raise ValueError(msg)
         if len(set(cleaned)) != len(cleaned):
-            raise ValueError(
+            msg = (
                 "signing_key_arns contains a duplicate. Two entries for one key serve the "
                 "same `kid` twice in the JWKS, which some verifiers reject."
             )
+            raise ValueError(msg)
         return cleaned
 
     @model_validator(mode="after")
@@ -890,61 +940,71 @@ class IdentitySettings(BaseSettings):
     def _check_cookie(self) -> IdentitySettings:
         """Reject cookie attributes a browser would silently drop the cookie over."""
         if self.cookie_samesite == "none" and not self.cookie_secure:
-            raise ValueError(
+            msg = (
                 "cookie_samesite='none' requires cookie_secure=True. Browsers reject a "
                 "SameSite=None cookie without Secure outright, and the symptom is a login "
                 "that appears to succeed and never persists."
             )
+            raise ValueError(msg)
         if self.cookie_domain:
             domain = self.cookie_domain.strip()
             if domain.startswith("."):
-                raise ValueError(
+                msg = (
                     f"cookie_domain {self.cookie_domain!r} has a leading dot. The leading "
                     "dot form is obsolete and RFC 6265 gives the bare domain the same "
                     "subdomain-including meaning."
                 )
+                raise ValueError(msg)
             if "." not in domain and domain != "localhost":
-                raise ValueError(
+                msg = (
                     f"cookie_domain {self.cookie_domain!r} is a single label. A cookie "
                     "scoped to a public suffix is rejected by every browser."
                 )
+                raise ValueError(msg)
         if not self.cookie_path.startswith("/"):
-            raise ValueError(f"cookie_path must be absolute, got {self.cookie_path!r}.")
+            msg = f"cookie_path must be absolute, got {self.cookie_path!r}."
+            raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
     def _check_oauth_link_window(self) -> IdentitySettings:
         """Refuse a negative link step-up window; zero is the way to turn it off."""
         if self.oauth_link_max_auth_age < timedelta(0):
-            raise ValueError("oauth_link_max_auth_age must be zero, which turns the check off, or positive.")
+            msg = "oauth_link_max_auth_age must be zero, which turns the check off, or positive."
+            raise ValueError(msg)
         return self
 
     @model_validator(mode="after")
     def _check_lifetimes(self) -> IdentitySettings:
         """Keep the access token and emailed links short, and the refresh windows mutually consistent."""
         if self.access_token_ttl <= timedelta(0):
-            raise ValueError("access_token_ttl must be positive.")
+            msg = "access_token_ttl must be positive."
+            raise ValueError(msg)
         if self.access_token_ttl > MAX_ACCESS_TOKEN_TTL:
-            raise ValueError(
+            msg = (
                 f"access_token_ttl of {self.access_token_ttl} exceeds the "
                 f"{MAX_ACCESS_TOKEN_TTL} cap. A logout cannot revoke an already-issued "
                 "access token, and a short lifetime is the whole of the answer to that."
             )
+            raise ValueError(msg)
         if self.refresh_absolute_ttl < self.refresh_token_ttl:
-            raise ValueError(
+            msg = (
                 f"refresh_absolute_ttl ({self.refresh_absolute_ttl}) is shorter than "
                 f"refresh_token_ttl ({self.refresh_token_ttl}), so the rolling window can "
                 "never apply and every session dies at the cap."
             )
+            raise ValueError(msg)
         if self.refresh_reuse_grace < timedelta(0):
-            raise ValueError("refresh_reuse_grace cannot be negative; zero disables the grace.")
+            msg = "refresh_reuse_grace cannot be negative; zero disables the grace."
+            raise ValueError(msg)
         for name in ("email_verification_ttl", "password_reset_ttl", "email_change_ttl"):
             ttl: timedelta = getattr(self, name)
             if not timedelta(0) < ttl <= MAX_EMAIL_TOKEN_TTL:
-                raise ValueError(
+                msg = (
                     f"{name} must be positive and at most {MAX_EMAIL_TOKEN_TTL}. A purged user's "
                     "emailed links are left to expire, so their lifetime bounds how long they outlive the user."
                 )
+                raise ValueError(msg)
         return self
 
     @property

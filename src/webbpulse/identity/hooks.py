@@ -202,15 +202,18 @@ class BaseIdentityHooks:
 
     def load_user_by_id(self, user_id: str) -> Mapping[str, Any] | None:
         """Refuse: the product must implement this hook."""
-        raise self._not_implemented("load_user_by_id")
+        msg = "load_user_by_id"
+        raise self._not_implemented(msg)
 
     def load_user_by_email(self, email: str) -> Mapping[str, Any] | None:
         """Refuse: the product must implement this hook."""
-        raise self._not_implemented("load_user_by_email")
+        msg = "load_user_by_email"
+        raise self._not_implemented(msg)
 
     def may_authenticate(self, user: Mapping[str, Any]) -> None:
         """Refuse: the product must implement this hook."""
-        raise self._not_implemented("may_authenticate")
+        msg = "may_authenticate"
+        raise self._not_implemented(msg)
 
     def claims_for(self, user: Mapping[str, Any]) -> Mapping[str, Any]:
         """No product claims. Correct for a product with no roles, so it is the default."""
@@ -222,11 +225,13 @@ class BaseIdentityHooks:
 
     def create_user(self, *, email: str, attributes: Mapping[str, Any]) -> Mapping[str, Any]:
         """Refuse: the product must implement this hook."""
-        raise self._not_implemented("create_user")
+        msg = "create_user"
+        raise self._not_implemented(msg)
 
     def mark_email_verified(self, user_id: str) -> None:
         """Refuse: the product must implement this hook."""
-        raise self._not_implemented("mark_email_verified")
+        msg = "mark_email_verified"
+        raise self._not_implemented(msg)
 
     def delete_user(self, user_id: str) -> bool:
         """Refuse: a product that enables ephemeral users must implement this hook.
@@ -234,15 +239,18 @@ class BaseIdentityHooks:
         Raises rather than returning False, because a silent no-op would leave every run's
         user behind while reporting a clean teardown.
         """
-        raise self._not_implemented("delete_user")
+        msg = "delete_user"
+        raise self._not_implemented(msg)
 
     def user_repository(self) -> object:
         """Refuse: the product must implement this hook."""
-        raise self._not_implemented("user_repository")
+        msg = "user_repository"
+        raise self._not_implemented(msg)
 
     def change_email(self, user_id: str, email: str) -> None:
         """Refuse: a product that offers email change must implement this hook."""
-        raise self._not_implemented("change_email")
+        msg = "change_email"
+        raise self._not_implemented(msg)
 
     def has_other_sign_in_method(self, user_id: str) -> bool:
         """No methods this package cannot see, the conservative default.

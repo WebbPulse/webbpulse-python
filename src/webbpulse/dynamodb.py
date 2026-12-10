@@ -302,7 +302,8 @@ def ttl_at(moment: datetime) -> int:
     A naive datetime is rejected, since its offset is ambiguous.
     """
     if moment.tzinfo is None:
-        raise ValueError("ttl_at requires an aware datetime; a naive one is ambiguous.")
+        msg = "ttl_at requires an aware datetime; a naive one is ambiguous."
+        raise ValueError(msg)
     return int(moment.timestamp())
 
 
@@ -336,10 +337,12 @@ def new_ulid(moment: datetime | None = None) -> str:
     """
     when = moment if moment is not None else datetime.now(UTC)
     if when.tzinfo is None:
-        raise ValueError("new_ulid requires an aware datetime; a naive one is ambiguous.")
+        msg = "new_ulid requires an aware datetime; a naive one is ambiguous."
+        raise ValueError(msg)
     milliseconds = int(when.timestamp() * 1000)
     if not 0 <= milliseconds < _ULID_MAX_TIMESTAMP:
-        raise ValueError(f"new_ulid takes a moment inside the 48-bit ULID epoch, got {when.isoformat()}.")
+        msg = f"new_ulid takes a moment inside the 48-bit ULID epoch, got {when.isoformat()}."
+        raise ValueError(msg)
     value = (milliseconds << _ULID_RANDOM_BITS) | int.from_bytes(os.urandom(_ULID_RANDOM_BYTES), "big")
     shifts = range((ULID_LENGTH - 1) * 5, -1, -5)
     digits = [_CROCKFORD_BASE32[(value >> shift) & 0x1F] for shift in shifts]
@@ -432,7 +435,8 @@ def _encode_key_value(value: Any) -> dict[str, str]:
     if isinstance(value, str):
         return {"S": value}
     if isinstance(value, bool):
-        raise TypeError("A start key cannot hold a boolean; key attributes are S, N or B.")
+        msg = "A start key cannot hold a boolean; key attributes are S, N or B."
+        raise TypeError(msg)
     if isinstance(value, (int, Decimal)):
         return {"N": str(value)}
     if isinstance(value, (bytes, bytearray)):
@@ -443,7 +447,8 @@ def _encode_key_value(value: Any) -> dict[str, str]:
     if isinstance(value, Binary):
         raw: Any = value.__bytes__()
         return {"B": base64.b64encode(raw).decode("ascii")}
-    raise TypeError(f"A start key cannot hold {type(value).__name__}; key attributes are S, N or B.")
+    msg = f"A start key cannot hold {type(value).__name__}; key attributes are S, N or B."
+    raise TypeError(msg)
 
 
 def _decode_key_value(typed: Any) -> Any:
@@ -552,7 +557,8 @@ def iter_all_pages(call: PageCall, *, max_items: int | None = None, **kwargs: An
         ValueError: When `max_items` is negative.
     """
     if max_items is not None and max_items < 0:
-        raise ValueError(f"max_items cannot be negative, got {max_items}.")
+        msg = f"max_items cannot be negative, got {max_items}."
+        raise ValueError(msg)
     if max_items == 0:
         return
     yielded = 0
@@ -676,7 +682,8 @@ def transact_write(
     if not actions:
         return
     if len(actions) > TRANSACT_WRITE_LIMIT:
-        raise ValueError(f"transact_write accepts at most {TRANSACT_WRITE_LIMIT} actions, got {len(actions)}.")
+        msg = f"transact_write accepts at most {TRANSACT_WRITE_LIMIT} actions, got {len(actions)}."
+        raise ValueError(msg)
 
     from botocore.exceptions import ClientError
 
@@ -715,7 +722,8 @@ def retry_transaction[T](operation: Callable[[], T], *, max_attempts: int = TRAN
             retryable, or was still cancelled by contention on the last attempt.
     """
     if max_attempts < 1:
-        raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
+        msg = f"max_attempts must be at least 1, got {max_attempts}."
+        raise ValueError(msg)
 
     import time
 
@@ -839,7 +847,8 @@ class ProvisionedCapacity:
             ValueError: When either value is below one.
         """
         if self.read_capacity_units < 1 or self.write_capacity_units < 1:
-            raise ValueError("Provisioned capacity units must each be at least 1.")
+            msg = "Provisioned capacity units must each be at least 1."
+            raise ValueError(msg)
 
     def request(self) -> ProvisionedThroughputTypeDef:
         """The `ProvisionedThroughput` entry for this capacity.
@@ -876,9 +885,8 @@ class IndexSpec:
                 projection names some.
         """
         if (self.projection == "INCLUDE") != bool(self.non_key_attributes):
-            raise ValueError(
-                f"Index {self.name!r}: non_key_attributes go with an INCLUDE projection, and only with one."
-            )
+            msg = f"Index {self.name!r}: non_key_attributes go with an INCLUDE projection, and only with one."
+            raise ValueError(msg)
 
     @property
     def key_attributes(self) -> tuple[KeyAttribute, ...]:
@@ -944,15 +952,16 @@ class TableSpec:
                 types, two indexes share a name, or the capacity does not match the billing mode.
         """
         if not self.logical_name:
-            raise ValueError("A TableSpec needs a logical_name.")
+            msg = "A TableSpec needs a logical_name."
+            raise ValueError(msg)
         self.attribute_definitions()
         names = [index.name for index in self.gsis]
         if len(names) != len(set(names)):
-            raise ValueError(f"{self.logical_name}: index names must be unique, got {names}.")
+            msg = f"{self.logical_name}: index names must be unique, got {names}."
+            raise ValueError(msg)
         if (self.billing_mode == "PROVISIONED") != (self.provisioned_capacity is not None):
-            raise ValueError(
-                f"{self.logical_name}: provisioned_capacity goes with PROVISIONED billing, and only with it."
-            )
+            msg = f"{self.logical_name}: provisioned_capacity goes with PROVISIONED billing, and only with it."
+            raise ValueError(msg)
 
     @property
     def key_attribute_names(self) -> tuple[str, ...]:
@@ -976,7 +985,8 @@ class TableSpec:
         for index in self.gsis:
             if index.name == name:
                 return index
-        raise KeyError(f"{self.logical_name} has no index {name!r}")
+        msg = f"{self.logical_name} has no index {name!r}"
+        raise KeyError(msg)
 
     def table_name(self, prefix: str = "") -> str:
         """The physical table name under `prefix`, by the estate's `<prefix>-<logical>` rule.
@@ -1012,10 +1022,11 @@ class TableSpec:
         for attribute in (*table_keys, *index_keys):
             existing = seen.setdefault(attribute.name, attribute)
             if existing.type != attribute.type:
-                raise ValueError(
+                msg = (
                     f"{self.logical_name}: attribute {attribute.name!r} declared as both "
                     f"{existing.type} and {attribute.type}."
                 )
+                raise ValueError(msg)
         return [attribute.definition() for attribute in seen.values()]
 
     def global_secondary_indexes(self) -> list[GlobalSecondaryIndexTypeDef]:
@@ -1250,7 +1261,8 @@ class TableResolver:
             ValueError: When no table is named.
         """
         if not tables:
-            raise ValueError("check_ready needs at least one table to describe.")
+            msg = "check_ready needs at least one table to describe."
+            raise ValueError(msg)
         from botocore.exceptions import BotoCoreError, ClientError
 
         try:
@@ -1300,7 +1312,8 @@ def _set_remove_expression(
     to_remove = list(dict.fromkeys(remove_names or ()))
     overlap = sorted(set(to_set).intersection(to_remove))
     if overlap:
-        raise ValueError(f"Cannot both set and remove {', '.join(overlap)} in one update.")
+        msg = f"Cannot both set and remove {', '.join(overlap)} in one update."
+        raise ValueError(msg)
     if not to_set and not to_remove:
         return None
     names: dict[str, str] = {}
@@ -1351,7 +1364,8 @@ class Repository:
         """
         resolved = logical_name or self.logical_name
         if not resolved:
-            raise ValueError("A Repository needs a logical table name, as a class attribute or an argument.")
+            msg = "A Repository needs a logical table name, as a class attribute or an argument."
+            raise ValueError(msg)
         self.logical_name = resolved
         self.table_name = table_name(resolved, prefix)
         self._region_name = region_name
@@ -1443,7 +1457,8 @@ class Repository:
             ValueError: When `max_items` is negative.
         """
         if max_items is not None and max_items < 0:
-            raise ValueError(f"max_items cannot be negative, got {max_items}.")
+            msg = f"max_items cannot be negative, got {max_items}."
+            raise ValueError(msg)
         if max_items == 0:
             return
         yielded = 0
@@ -1493,7 +1508,8 @@ class Repository:
             ValueError: When `up_to` is less than one.
         """
         if up_to is not None and up_to < 1:
-            raise ValueError("up_to must be at least 1.")
+            msg = "up_to must be at least 1."
+            raise ValueError(msg)
         kwargs: dict[str, Any] = {"KeyConditionExpression": key_condition, "Select": "COUNT"}
         if index_name is not None:
             kwargs["IndexName"] = index_name
@@ -1729,7 +1745,8 @@ class Repository:
         expression = _set_remove_expression(set_values, remove_names)
         if expression is None:
             if condition is not None:
-                raise ValueError("A conditional update_attributes needs something to set or remove.")
+                msg = "A conditional update_attributes needs something to set or remove."
+                raise ValueError(msg)
             return None
         update_expression, names, values = expression
         return self.update(
@@ -1761,7 +1778,8 @@ class Repository:
             ValueError: When `by` is zero.
         """
         if by == 0:
-            raise ValueError("increment needs a non-zero amount; zero would be a no-op that reads as a counter bump.")
+            msg = "increment needs a non-zero amount; zero would be a no-op that reads as a counter bump."
+            raise ValueError(msg)
         attributes = self.update(
             key,
             update_expression="ADD #attribute :by",
@@ -1770,7 +1788,8 @@ class Repository:
             return_values="UPDATED_NEW",
         )
         if attributes is None:
-            raise DynamoError(f"{self.table_name}: update_item returned no attributes for {attribute}")
+            msg = f"{self.table_name}: update_item returned no attributes for {attribute}"
+            raise DynamoError(msg)
         return int(attributes[attribute])
 
     def delete(self, key: Key, *, condition: Any | None = None) -> None:
@@ -1847,7 +1866,8 @@ class Repository:
                 was never sent, so retrying exactly those finishes the write.
         """
         if max_attempts < 1:
-            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
+            msg = f"max_attempts must be at least 1, got {max_attempts}."
+            raise ValueError(msg)
         if not requests:
             return
 
@@ -1892,7 +1912,8 @@ class Repository:
                 DynamoDB rejects.
         """
         if (segment is None) != (total_segments is None):
-            raise ValueError("A parallel scan needs both segment and total_segments, or neither.")
+            msg = "A parallel scan needs both segment and total_segments, or neither."
+            raise ValueError(msg)
 
         kwargs: dict[str, Any] = {}
         if limit is not None:
@@ -1939,7 +1960,8 @@ class Repository:
             ValueError: When `max_items` is negative.
         """
         if max_items is not None and max_items < 0:
-            raise ValueError(f"max_items cannot be negative, got {max_items}.")
+            msg = f"max_items cannot be negative, got {max_items}."
+            raise ValueError(msg)
         if max_items == 0:
             return
         yielded = 0
@@ -1981,7 +2003,8 @@ class Repository:
                 half-written and the caller retries the whole call.
         """
         if max_attempts < 1:
-            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
+            msg = f"max_attempts must be at least 1, got {max_attempts}."
+            raise ValueError(msg)
         if not keys:
             return []
 
@@ -2113,7 +2136,8 @@ class Repository:
         """
         expression = _set_remove_expression(set_values, remove_names)
         if expression is None:
-            raise ValueError("update_attributes_action needs at least one attribute to set or remove.")
+            msg = "update_attributes_action needs at least one attribute to set or remove."
+            raise ValueError(msg)
         update_expression, names, values = expression
         return self.update_action(
             key,
@@ -2239,7 +2263,8 @@ class IdempotencyStore:
             ValueError: When `ttl_seconds` is not positive, which would claim nothing.
         """
         if ttl_seconds <= 0:
-            raise ValueError(f"claim needs a positive ttl_seconds, got {ttl_seconds}.")
+            msg = f"claim needs a positive ttl_seconds, got {ttl_seconds}."
+            raise ValueError(msg)
 
         from boto3.dynamodb.conditions import Attr
 

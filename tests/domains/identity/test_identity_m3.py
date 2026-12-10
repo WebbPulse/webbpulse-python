@@ -220,7 +220,8 @@ class FakeHooks(BaseIdentityHooks):
         """Record the verified id, or raise when the fake is set to fail."""
         self.calls.append("mark_email_verified")
         if self.verify_raises:
-            raise RuntimeError("the product's users table refused the write")
+            msg = "the product's users table refused the write"
+            raise RuntimeError(msg)
         self.verified.append(user_id)
         user = self.users.get(user_id)
         if user is not None:
@@ -320,7 +321,8 @@ def token_from(sender: RecordingEmailSender, address: str = EMAIL) -> str:
         if line.startswith("http"):
             query = parse_qs(urlsplit(line).query)
             return query["token"][0]
-    raise AssertionError("the message body carried no link")
+    msg = "the message body carried no link"
+    raise AssertionError(msg)
 
 
 def test_every_message_carries_both_a_text_and_an_html_part(settings: IdentitySettings) -> None:
@@ -441,7 +443,8 @@ class RaisingSesClient:
 
     def send_email(self, **kwargs: Any) -> Any:
         """Raise a plain `RuntimeError` for every send."""
-        raise RuntimeError("MessageRejected: Email address is not verified.")
+        msg = "MessageRejected: Email address is not verified."
+        raise RuntimeError(msg)
 
 
 class CapturingSesClient:
@@ -945,7 +948,8 @@ def test_a_verified_address_can_then_sign_in_under_a_product_that_requires_it(
             """Refuse the login unless the user's address is verified."""
             self.calls.append("may_authenticate")
             if not user.get("email_verified"):
-                raise AuthenticationRefused("Confirm your email address first.", error_code="EMAIL_NOT_VERIFIED")
+                msg = "Confirm your email address first."
+                raise AuthenticationRefused(msg, error_code="EMAIL_NOT_VERIFIED")
 
     hooks = StrictHooks()
     settings = make_settings(email_verification_required=True)

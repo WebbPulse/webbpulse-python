@@ -320,15 +320,20 @@ def presigned_put(
             URL that S3 rejects or that bounds nothing, so it is refused before signing.
     """
     if not bucket:
-        raise ValueError("presigned_put needs a bucket name.")
+        msg = "presigned_put needs a bucket name."
+        raise ValueError(msg)
     if not key:
-        raise ValueError("presigned_put needs an object key.")
+        msg = "presigned_put needs an object key."
+        raise ValueError(msg)
     if not content_type:
-        raise ValueError("presigned_put needs a content type; an unconstrained upload is not one.")
+        msg = "presigned_put needs a content type; an unconstrained upload is not one."
+        raise ValueError(msg)
     if max_bytes <= 0:
-        raise ValueError(f"presigned_put needs a positive max_bytes, got {max_bytes}.")
+        msg = f"presigned_put needs a positive max_bytes, got {max_bytes}."
+        raise ValueError(msg)
     if not 1 <= expires_in <= MAX_EXPIRES_IN:
-        raise ValueError(f"expires_in must be between 1 and {MAX_EXPIRES_IN} seconds, got {expires_in}.")
+        msg = f"expires_in must be between 1 and {MAX_EXPIRES_IN} seconds, got {expires_in}."
+        raise ValueError(msg)
 
     presigner = client if client is not None else _client(region_name, endpoint_url)
     url = presigner.generate_presigned_url(
@@ -393,15 +398,20 @@ def presigned_get(
             mint a URL that S3 rejects or that names nothing, so it is refused before signing.
     """
     if not bucket:
-        raise ValueError("presigned_get needs a bucket name.")
+        msg = "presigned_get needs a bucket name."
+        raise ValueError(msg)
     if not key:
-        raise ValueError("presigned_get needs an object key.")
+        msg = "presigned_get needs an object key."
+        raise ValueError(msg)
     if response_content_type is not None and not response_content_type:
-        raise ValueError("response_content_type was given as empty; omit it instead.")
+        msg = "response_content_type was given as empty; omit it instead."
+        raise ValueError(msg)
     if response_content_disposition is not None and not response_content_disposition:
-        raise ValueError("response_content_disposition was given as empty; omit it instead.")
+        msg = "response_content_disposition was given as empty; omit it instead."
+        raise ValueError(msg)
     if not 1 <= expires_in <= MAX_EXPIRES_IN:
-        raise ValueError(f"expires_in must be between 1 and {MAX_EXPIRES_IN} seconds, got {expires_in}.")
+        msg = f"expires_in must be between 1 and {MAX_EXPIRES_IN} seconds, got {expires_in}."
+        raise ValueError(msg)
 
     params: dict[str, Any] = {"Bucket": bucket, "Key": key}
     if response_content_type is not None:

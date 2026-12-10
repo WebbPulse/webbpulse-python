@@ -1044,7 +1044,8 @@ def resolve_error_envelope(envelope: ErrorEnvelope | None) -> ErrorRenderer:
         return _render_detailed
     if callable(envelope):
         return envelope
-    raise ValueError(f"error_envelope must be one of {_ENVELOPE_SHAPES} or a callable, got {envelope!r}.")
+    msg = f"error_envelope must be one of {_ENVELOPE_SHAPES} or a callable, got {envelope!r}."
+    raise ValueError(msg)
 
 
 _ENVELOPE_STATUS_DESCRIPTIONS: Final = {
@@ -1323,16 +1324,15 @@ def _normalise_exception_map(
     raw_items: Iterable[tuple[Any, Any]] = exception_map.items()
     for exc_type, value in raw_items:
         if not isinstance(exc_type, type) or not issubclass(exc_type, BaseException):
-            raise TypeError(f"exception_map keys must be exception classes, got {exc_type!r}.")
+            msg = f"exception_map keys must be exception classes, got {exc_type!r}."
+            raise TypeError(msg)
         spec = ErrorSpec(value) if isinstance(value, int) else value
         if not isinstance(spec, ErrorSpec):
-            raise TypeError(
-                f"exception_map values must be an int status or an ErrorSpec, got {value!r} for {exc_type.__name__}."
-            )
+            msg = f"exception_map values must be an int status or an ErrorSpec, got {value!r} for {exc_type.__name__}."
+            raise TypeError(msg)
         if not 100 <= spec.status <= 599:
-            raise ValueError(
-                f"exception_map status for {exc_type.__name__} must be a valid HTTP status, got {spec.status}."
-            )
+            msg = f"exception_map status for {exc_type.__name__} must be a valid HTTP status, got {spec.status}."
+            raise ValueError(msg)
         entries.append((exc_type, spec))
 
     entries.sort(key=lambda item: len(item[0].__mro__), reverse=True)
@@ -1711,7 +1711,8 @@ def create_app(
         else (settings.cors_allow_credentials if settings is not None else True)
     )
     if allow_credentials and "*" in origins:
-        raise ValueError("CORS cannot allow credentials with a wildcard origin. List the exact origins.")
+        msg = "CORS cannot allow credentials with a wildcard origin. List the exact origins."
+        raise ValueError(msg)
 
     allow_headers = list(cors_allow_headers) if cors_allow_headers is not None else list(DEFAULT_CORS_ALLOW_HEADERS)
 
@@ -1786,7 +1787,8 @@ def mount_all(
 
     for path, sub_app in apps.items():
         if not path.startswith("/"):
-            raise ValueError(f"Mount path must start with '/', got {path!r}.")
+            msg = f"Mount path must start with '/', got {path!r}."
+            raise ValueError(msg)
         parent.mount(path.rstrip("/") or "/", sub_app)
     return parent
 
@@ -1840,14 +1842,17 @@ def verify_hmac_signature(
     """
     digestmod = SIGNATURE_ALGORITHMS.get(algorithm.lower())
     if digestmod is None:
-        raise SignatureMismatch("Unsupported signature algorithm.")
+        msg = "Unsupported signature algorithm."
+        raise SignatureMismatch(msg)
     if not header_value:
-        raise SignatureMismatch("The signature header is missing.")
+        msg = "The signature header is missing."
+        raise SignatureMismatch(msg)
 
     presented = header_value.strip()
     if prefix:
         if not presented.startswith(prefix):
-            raise SignatureMismatch("The signature header is not in the expected form.")
+            msg = "The signature header is not in the expected form."
+            raise SignatureMismatch(msg)
         presented = presented[len(prefix) :]
 
     key = secret.encode() if isinstance(secret, str) else secret
@@ -1855,10 +1860,12 @@ def verify_hmac_signature(
     try:
         presented_bytes = bytes.fromhex(presented)
     except ValueError as exc:
-        raise SignatureMismatch("The signature is not hex.") from exc
+        msg = "The signature is not hex."
+        raise SignatureMismatch(msg) from exc
 
     if not hmac.compare_digest(expected, presented_bytes):
-        raise SignatureMismatch("The signature does not match.")
+        msg = "The signature does not match."
+        raise SignatureMismatch(msg)
     return True
 
 
@@ -1893,23 +1900,28 @@ def decode_cursor(cursor: str, key: str | bytes) -> dict[str, Any]:
     try:
         raw = _b64decode(cursor)
     except (ValueError, binascii.Error) as exc:
-        raise InvalidCursor("The cursor is not valid.") from exc
+        msg = "The cursor is not valid."
+        raise InvalidCursor(msg) from exc
 
     if len(raw) < _CURSOR_TAIL or raw[-_CURSOR_TAIL:-_CURSOR_SIGNATURE_BYTES] != b".":
-        raise InvalidCursor("The cursor is not valid.")
+        msg = "The cursor is not valid."
+        raise InvalidCursor(msg)
     payload = raw[:-_CURSOR_TAIL]
     signature = raw[-_CURSOR_SIGNATURE_BYTES:]
 
     expected = hmac.new(_cursor_key(key), payload, hashlib.sha256).digest()[:_CURSOR_SIGNATURE_BYTES]
     if not hmac.compare_digest(expected, signature):
-        raise InvalidCursor("The cursor is not valid.")
+        msg = "The cursor is not valid."
+        raise InvalidCursor(msg)
 
     try:
         state = json.loads(payload)
     except ValueError as exc:
-        raise InvalidCursor("The cursor is not valid.") from exc
+        msg = "The cursor is not valid."
+        raise InvalidCursor(msg) from exc
     if not isinstance(state, dict):
-        raise InvalidCursor("The cursor is not valid.")
+        msg = "The cursor is not valid."
+        raise InvalidCursor(msg)
     return state
 
 
@@ -1917,7 +1929,8 @@ def _cursor_key(key: str | bytes) -> bytes:
     """The signing key as bytes, refusing an empty one rather than signing under nothing."""
     material = key.encode() if isinstance(key, str) else key
     if not material:
-        raise ValueError("A cursor signing key is required.")
+        msg = "A cursor signing key is required."
+        raise ValueError(msg)
     return material
 
 
@@ -2044,9 +2057,11 @@ def cursor_page[ItemT](
     """
     key = items_key.strip()
     if not key:
-        raise ValueError("cursor_page needs an items key; an empty one would render no field name.")
+        msg = "cursor_page needs an items key; an empty one would render no field name."
+        raise ValueError(msg)
     if key == "next_cursor":
-        raise ValueError("cursor_page cannot render items under 'next_cursor'; it is already the cursor field.")
+        msg = "cursor_page cannot render items under 'next_cursor'; it is already the cursor field."
+        raise ValueError(msg)
 
     name = model_name if model_name is not None else f"{item_type.__name__}Page"
     cache_key = (item_type, key, name)

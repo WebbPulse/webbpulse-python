@@ -897,7 +897,8 @@ class _RecordingPage:
     def wait_for_selector(self, selector: str, state: str = "visible", **_: object) -> None:
         self.calls.append(("wait", selector, state))
         if state == "detached" and selector not in self._detached:
-            raise TimeoutError(f"{selector} never detached")
+            msg = f"{selector} never detached"
+            raise TimeoutError(msg)
 
     def waits(self) -> list[tuple[str, str]]:
         """The wait calls only, as selector and state pairs."""

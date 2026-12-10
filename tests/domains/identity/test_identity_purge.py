@@ -126,7 +126,8 @@ class FakeHooks(BaseIdentityHooks):
     def may_authenticate(self, user: Mapping[str, Any]) -> None:
         """Permit every user, and refuse a disabled one."""
         if user.get("disabled"):
-            raise AuthenticationRefused("This account is disabled.", error_code="DISABLED")
+            msg = "This account is disabled."
+            raise AuthenticationRefused(msg, error_code="DISABLED")
 
     def create_user(self, *, email: str, attributes: Mapping[str, Any]) -> Mapping[str, Any]:
         """Create and return a user for this email."""
@@ -334,7 +335,8 @@ def test_purge_user_records_a_table_that_cannot_enumerate_a_user(
 
     def refuse(user_id: str) -> int:
         """Stand in for a table with no user index."""
-        raise NotImplementedError("no user index")
+        msg = "no user index"
+        raise NotImplementedError(msg)
 
     stores.require_identity_tokens().delete_all_for_user = refuse  # type: ignore[method-assign]
 
@@ -353,7 +355,8 @@ def test_purge_user_surfaces_a_real_store_failure(flows: IdentityFlows, stores: 
 
     def explode(user_id: str) -> int:
         """Stand in for a throttled or unreachable table."""
-        raise RuntimeError("ProvisionedThroughputExceededException")
+        msg = "ProvisionedThroughputExceededException"
+        raise RuntimeError(msg)
 
     stores.require_passkeys().delete_all_for_user = explode  # type: ignore[method-assign]
 
@@ -435,7 +438,8 @@ def test_purge_user_surfaces_an_api_key_store_failure(
 
     def explode(user_id: str) -> int:
         """Stand in for a missing grant on the api-keys table."""
-        raise RuntimeError("AccessDeniedException")
+        msg = "AccessDeniedException"
+        raise RuntimeError(msg)
 
     api_keys.delete_all_for_user = explode  # type: ignore[method-assign]
 
@@ -456,7 +460,8 @@ def test_a_failing_api_key_delete_is_reported_to_the_stream(kms: FakeKms, stores
 
     def explode(user_id: str) -> int:
         """Stand in for a throttled api-keys table."""
-        raise RuntimeError("ProvisionedThroughputExceededException")
+        msg = "ProvisionedThroughputExceededException"
+        raise RuntimeError(msg)
 
     api_keys.delete_all_for_user = explode  # type: ignore[method-assign]
     keyed = dataclasses.replace(stores, api_keys=api_keys)
@@ -842,7 +847,8 @@ def test_user_purge_still_warns_for_a_table_missing_its_index(
 
     def refuse(user_id: str) -> int:
         """Stand in for a refresh table provisioned before its user index."""
-        raise NotImplementedError("no user index")
+        msg = "no user index"
+        raise NotImplementedError(msg)
 
     stores.require_refresh_tokens().delete_all_for_user = refuse  # type: ignore[method-assign]
 
@@ -943,7 +949,8 @@ def test_a_failing_record_is_reported_and_the_rest_still_purge(
     def selective(user_id: str) -> int:
         """Fail only for the first user, as a throttled partition would."""
         if user_id == USER_ID:
-            raise RuntimeError("ProvisionedThroughputExceededException")
+            msg = "ProvisionedThroughputExceededException"
+            raise RuntimeError(msg)
         return real_delete(user_id)
 
     stores.require_passkeys().delete_all_for_user = selective  # type: ignore[method-assign]
@@ -1235,7 +1242,8 @@ def test_user_purge_handle_reports_only_the_failing_record(flows: IdentityFlows,
     def selective(user_id: str) -> int:
         """Fail only for the first user."""
         if user_id == USER_ID:
-            raise RuntimeError("ProvisionedThroughputExceededException")
+            msg = "ProvisionedThroughputExceededException"
+            raise RuntimeError(msg)
         return real_delete(user_id)
 
     stores.require_passkeys().delete_all_for_user = selective  # type: ignore[method-assign]
@@ -1254,7 +1262,8 @@ def test_user_purge_purge_record_raises_so_the_caller_can_retry(flows: IdentityF
 
     def broken(user_id: str) -> int:
         """Always fail."""
-        raise RuntimeError("boom")
+        msg = "boom"
+        raise RuntimeError(msg)
 
     stores.require_passkeys().delete_all_for_user = broken  # type: ignore[method-assign]
 

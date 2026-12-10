@@ -56,14 +56,16 @@ class _FanOutMiddleware(BaseHTTPMiddleware):
             try:
                 await anyio.sleep_forever()
             finally:
-                raise ValueError("the sidecar task failed on the way out")
+                msg = "the sidecar task failed on the way out"
+                raise ValueError(msg)
 
         async with anyio.create_task_group() as group:
             group.start_soon(sidecar)
             response = await call_next(request)
             group.cancel_scope.cancel()
             return response
-        raise AssertionError("the task group cannot swallow the sidecar failure")
+        msg = "the task group cannot swallow the sidecar failure"
+        raise AssertionError(msg)
 
 
 class _RaisingMiddleware(BaseHTTPMiddleware):
@@ -88,12 +90,14 @@ class _RaisingMiddleware(BaseHTTPMiddleware):
             try:
                 await anyio.sleep_forever()
             finally:
-                raise ValueError("the sidecar task failed on the way out")
+                msg = "the sidecar task failed on the way out"
+                raise ValueError(msg)
 
         async with anyio.create_task_group() as group:
             group.start_soon(sidecar)
             raise self._error
-        raise AssertionError("the task group cannot swallow the raised error")
+        msg = "the task group cannot swallow the raised error"
+        raise AssertionError(msg)
 
 
 def _http_scope(**overrides: Any) -> dict[str, Any]:
@@ -266,7 +270,8 @@ def test_a_response_that_has_already_started_is_not_given_a_second_response(
         """Start a response, send one chunk, then raise a group."""
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
         await send({"type": "http.response.body", "body": b"first-chunk", "more_body": True})
-        raise ExceptionGroup("late", [RuntimeError("the stream failed after it started")])
+        msg = "late"
+        raise ExceptionGroup(msg, [RuntimeError("the stream failed after it started")])
 
     sent: list[dict[str, Any]] = []
     with (

@@ -160,7 +160,8 @@ def test_the_next_vetted_address_is_tried_when_one_does_not_connect() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         """Refuse the first address, answer on the second."""
         if request.url.host == PUBLIC_ADDRESS:
-            raise httpx.ConnectError("refused", request=request)
+            msg = "refused"
+            raise httpx.ConnectError(msg, request=request)
         return httpx.Response(200, json={})
 
     recorder = Recorder(handler)

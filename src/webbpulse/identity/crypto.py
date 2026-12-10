@@ -225,7 +225,8 @@ def _require_prefix(prefix: str) -> None:
         ValueError: When `prefix` is empty.
     """
     if not prefix:
-        raise ValueError("A sealed value's attribute prefix must not be empty.")
+        msg = "A sealed value's attribute prefix must not be empty."
+        raise ValueError(msg)
 
 
 class TotpCipher(Protocol):
@@ -260,11 +261,12 @@ class SecretMasterKeyCipher:
     def __init__(self, master_key: bytes) -> None:
         """Bind the cipher to one master key, which must be exactly `MASTER_KEY_BYTES`."""
         if len(master_key) != MASTER_KEY_BYTES:
-            raise ValueError(
+            msg = (
                 f"SecretMasterKeyCipher needs a {MASTER_KEY_BYTES} byte master key, got "
                 f"{len(master_key)}. Set IdentitySettings.totp_master_key to the base64 "
                 "mfa_master_key from this environment's app secret."
             )
+            raise ValueError(msg)
         self._master_key = master_key
 
     def _derive(self, salt: bytes, context: Mapping[str, str]) -> bytes:
@@ -296,9 +298,8 @@ class SecretMasterKeyCipher:
         key and fails to authenticate.
         """
         if sealed.scheme != SCHEME_SECRET_HKDF:
-            raise EnvelopeDecryptionFailed(
-                f"stored secret uses scheme {sealed.scheme!r}, which this cipher cannot open"
-            )
+            msg = f"stored secret uses scheme {sealed.scheme!r}, which this cipher cannot open"
+            raise EnvelopeDecryptionFailed(msg)
         info = _context_info(HKDF_INFO, encryption_context(user_id, purpose=purpose))
         return _open_hkdf(self._master_key, info, sealed)
 
@@ -313,12 +314,13 @@ class EnvelopeCipher:
     def __init__(self, key_id: str, client: KmsDataKeyClient) -> None:
         """Bind the cipher to one KMS data key and a client that can call it."""
         if not key_id:
-            raise ValueError(
+            msg = (
                 "EnvelopeCipher needs a KMS key id. Set IdentitySettings.data_key_arn to "
                 "the identity-data key for this environment. It must not be the signing "
                 "key: a key that can both sign tokens and decrypt seeds makes the blast "
                 "radius of either compromise the whole of both."
             )
+            raise ValueError(msg)
         self._key_id = key_id
         self._client = client
 
@@ -367,9 +369,8 @@ class EnvelopeCipher:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         if sealed.scheme != SCHEME_KMS_ENVELOPE:
-            raise EnvelopeDecryptionFailed(
-                f"stored secret uses scheme {sealed.scheme!r}, which this cipher cannot open"
-            )
+            msg = f"stored secret uses scheme {sealed.scheme!r}, which this cipher cannot open"
+            raise EnvelopeDecryptionFailed(msg)
 
         context = encryption_context(user_id, purpose=purpose)
         try:
@@ -377,18 +378,21 @@ class EnvelopeCipher:
             nonce = _unb64(sealed.nonce)
             ciphertext = _unb64(sealed.ciphertext)
         except Exception as exc:
-            raise EnvelopeDecryptionFailed(f"stored envelope is not valid base64: {exc}") from exc
+            msg = f"stored envelope is not valid base64: {exc}"
+            raise EnvelopeDecryptionFailed(msg) from exc
 
         try:
             response = self._client.decrypt(CiphertextBlob=wrapped, EncryptionContext=context)
             data_key = bytes(response["Plaintext"])
         except Exception as exc:
-            raise EnvelopeDecryptionFailed(f"KMS refused the wrapped data key: {exc}") from exc
+            msg = f"KMS refused the wrapped data key: {exc}"
+            raise EnvelopeDecryptionFailed(msg) from exc
 
         try:
             return AESGCM(data_key).decrypt(nonce, ciphertext, None)
         except Exception as exc:
-            raise EnvelopeDecryptionFailed(f"the ciphertext did not authenticate: {exc}") from exc
+            msg = f"the ciphertext did not authenticate: {exc}"
+            raise EnvelopeDecryptionFailed(msg) from exc
 
 
 class LazyCipher:
@@ -655,9 +659,11 @@ class LegacyRawKey:
         try:
             raw = base64.b64decode(master.get_secret_value().encode("ascii"), validate=True)
         except ValueError as exc:
-            raise MasterKeyUnavailable("The master key is not valid base64.") from exc
+            msg = "The master key is not valid base64."
+            raise MasterKeyUnavailable(msg) from exc
         if len(raw) != MASTER_KEY_BYTES:
-            raise MasterKeyUnavailable(f"The master key decodes to {len(raw)} bytes, expected {MASTER_KEY_BYTES}.")
+            msg = f"The master key decodes to {len(raw)} bytes, expected {MASTER_KEY_BYTES}."
+            raise MasterKeyUnavailable(msg)
         return raw
 
     def secret_info(self, context: str) -> bytes:
@@ -701,7 +707,8 @@ class PurposeEnvelope:
         derivations = [write, *read]
         schemes = [derivation.scheme for derivation in derivations]
         if len(set(schemes)) != len(schemes):
-            raise ValueError(f"Each readable derivation needs its own scheme, got {schemes}.")
+            msg = f"Each readable derivation needs its own scheme, got {schemes}."
+            raise ValueError(msg)
         self._master = master
         self._write = write
         self._readable = {derivation.scheme: derivation for derivation in derivations}
@@ -733,7 +740,8 @@ class PurposeEnvelope:
             ValueError: When `info` is empty.
         """
         if not info:
-            raise ValueError("A purpose envelope needs a non-empty purpose.")
+            msg = "A purpose envelope needs a non-empty purpose."
+            raise ValueError(msg)
         return cls(master, write=PurposeKey(f"{prefix}{info}"), read=(legacy,) if legacy is not None else ())
 
     @classmethod
@@ -760,7 +768,8 @@ class PurposeEnvelope:
         """
         master = self._master if isinstance(self._master, SecretStr) else self._master()
         if master is None or not master.get_secret_value():
-            raise MasterKeyUnavailable("No master key is configured for this secret envelope.")
+            msg = "No master key is configured for this secret envelope."
+            raise MasterKeyUnavailable(msg)
         return master
 
     def seal(self, plaintext: bytes, *, context: str) -> SealedSecret:
@@ -804,9 +813,8 @@ class PurposeEnvelope:
         master = self._master_key()
         derivation = self._readable.get(sealed.scheme)
         if derivation is None:
-            raise EnvelopeDecryptionFailed(
-                f"stored secret uses scheme {sealed.scheme!r}, which this envelope cannot open"
-            )
+            msg = f"stored secret uses scheme {sealed.scheme!r}, which this envelope cannot open"
+            raise EnvelopeDecryptionFailed(msg)
         return _open_hkdf(derivation.root_key(master), derivation.secret_info(context), sealed)
 
 
@@ -820,7 +828,8 @@ def _require_context(context: str) -> None:
         ValueError: When `context` is empty.
     """
     if not context:
-        raise ValueError("A sealed secret must be bound to a non-empty context.")
+        msg = "A sealed secret must be bound to a non-empty context."
+        raise ValueError(msg)
 
 
 def _context_info(base: bytes, context: Mapping[str, str]) -> bytes:
@@ -899,15 +908,18 @@ def _open_hkdf(root_key: bytes, info: bytes, sealed: SealedSecret) -> bytes:
         nonce = _unb64(sealed.nonce)
         ciphertext = _unb64(sealed.ciphertext)
     except Exception as exc:
-        raise EnvelopeDecryptionFailed(f"stored secret is not valid base64: {exc}") from exc
+        msg = f"stored secret is not valid base64: {exc}"
+        raise EnvelopeDecryptionFailed(msg) from exc
 
     if len(salt) != HKDF_SALT_BYTES:
-        raise EnvelopeDecryptionFailed(f"stored salt is {len(salt)} bytes, expected {HKDF_SALT_BYTES}")
+        msg = f"stored salt is {len(salt)} bytes, expected {HKDF_SALT_BYTES}"
+        raise EnvelopeDecryptionFailed(msg)
 
     try:
         return AESGCM(_per_secret_key(root_key, salt, info)).decrypt(nonce, ciphertext, None)
     except Exception as exc:
-        raise EnvelopeDecryptionFailed(f"the ciphertext did not authenticate: {exc}") from exc
+        msg = f"the ciphertext did not authenticate: {exc}"
+        raise EnvelopeDecryptionFailed(msg) from exc
 
 
 def _b64(raw: bytes) -> str:

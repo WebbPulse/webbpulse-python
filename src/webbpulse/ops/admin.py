@@ -142,7 +142,8 @@ def resolve_table_name(prefix: str | None, table_name: str | None) -> str:
         return table_name
     clean = (prefix or "").strip().strip("-")
     if not clean:
-        raise UsageError("pass --prefix or --table-name")
+        msg = "pass --prefix or --table-name"
+        raise UsageError(msg)
     return prefixed_table_name(USERS_TABLE, clean)
 
 
@@ -169,10 +170,12 @@ class AdminStore:
     def find(self, *, email: str | None = None, user_id: str | None = None) -> User:
         """Look a user up by id, or by address through the `email_lower` index."""
         if (email is None) == (user_id is None):
-            raise UsageError("pass exactly one of --email and --user-id")
+            msg = "pass exactly one of --email and --user-id"
+            raise UsageError(msg)
         user = self._users.get(user_id) if user_id is not None else self._users.get_by_email(email or "")
         if user is None:
-            raise UserMissingError(f"no user matches that {'id' if user_id is not None else 'email'} in {self.table}")
+            msg = f"no user matches that {'id' if user_id is not None else 'email'} in {self.table}"
+            raise UserMissingError(msg)
         return user
 
     def grant(self, user: User, *, dry_run: bool = False) -> AdminChange:
@@ -230,7 +233,8 @@ class AdminStore:
             )
         except ConditionFailed:
             if self._users.get(user_id) is None:
-                raise UserMissingError(f"the user was deleted from {self.table} before the write") from None
+                msg = f"the user was deleted from {self.table} before the write"
+                raise UserMissingError(msg) from None
             return False
         return True
 
@@ -292,14 +296,17 @@ def build_parser() -> argparse.ArgumentParser:
 def _session(profile: str | None, region: str | None) -> Any:
     """Open a boto3 session on the named profile, refusing the default credential chain."""
     if not profile or not profile.strip():
-        raise UsageError(f"pass --profile; {PROG} never uses default credentials")
+        msg = f"pass --profile; {PROG} never uses default credentials"
+        raise UsageError(msg)
     try:
         import boto3
     except ImportError:
-        raise AdminToolError(f"{PROG} needs boto3; install webbpulse[dynamodb]") from None
+        msg = f"{PROG} needs boto3; install webbpulse[dynamodb]"
+        raise AdminToolError(msg) from None
     session = boto3.Session(profile_name=profile.strip(), region_name=region)
     if not session.region_name:
-        raise UsageError("no AWS region resolved; pass --region or set one on the profile")
+        msg = "no AWS region resolved; pass --region or set one on the profile"
+        raise UsageError(msg)
     return session
 
 

@@ -121,7 +121,8 @@ class FakeHooks(BaseIdentityHooks):
     def may_authenticate(self, user: Mapping[str, Any]) -> None:
         """Permit every user, and refuse a disabled one."""
         if user.get("disabled"):
-            raise AuthenticationRefused("This account is disabled.", error_code="DISABLED")
+            msg = "This account is disabled."
+            raise AuthenticationRefused(msg, error_code="DISABLED")
 
     def create_user(self, *, email: str, attributes: Mapping[str, Any]) -> Mapping[str, Any]:
         """Create and return a user for this email."""

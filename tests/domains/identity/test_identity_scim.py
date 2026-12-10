@@ -172,7 +172,8 @@ class ExplodingHooks(MemoryHooks):
 
     def get_user(self, tenant_id: str, user_id: str) -> ScimUser | None:
         """Fail."""
-        raise RuntimeError("database unavailable")
+        msg = "database unavailable"
+        raise RuntimeError(msg)
 
 
 @pytest.fixture

@@ -286,7 +286,8 @@ def test_max_items_zero_sends_no_request(
 
     def refuse(**kwargs: Any) -> dict[str, Any]:
         """Fail the test if any request is sent."""
-        raise AssertionError(f"unexpected request {kwargs}")
+        msg = f"unexpected request {kwargs}"
+        raise AssertionError(msg)
 
     monkeypatch.setattr(threads.table, "query", refuse)
     monkeypatch.setattr(threads.table, "scan", refuse)

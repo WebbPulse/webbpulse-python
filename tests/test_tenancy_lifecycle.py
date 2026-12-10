@@ -239,7 +239,8 @@ def test_a_failed_purge_is_logged_not_raised(world: World, caplog: pytest.LogCap
 
     async def purge(org_id: OrgId) -> None:
         """Fail as a throttled batch delete would."""
-        raise RuntimeError("secret-looking detail")
+        msg = "secret-looking detail"
+        raise RuntimeError(msg)
 
     caplog.set_level(logging.WARNING)
     receipt = run(

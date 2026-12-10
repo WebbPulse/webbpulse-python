@@ -166,7 +166,8 @@ class StripeSettings(BaseModel):
     def _check_api_key(cls, value: SecretStr) -> SecretStr:
         """Refuse anything that is not a secret or restricted key; a publishable key is never enough."""
         if not value.get_secret_value().startswith(_API_KEY_PREFIXES):
-            raise ValueError("STRIPE_API_KEY is not a secret (sk_) or restricted (rk_) key")
+            msg = "STRIPE_API_KEY is not a secret (sk_) or restricted (rk_) key"
+            raise ValueError(msg)
         return value
 
     @field_validator("webhook_secret", mode="before")
@@ -180,7 +181,8 @@ class StripeSettings(BaseModel):
     def _check_webhook_secret(cls, value: SecretStr | None) -> SecretStr | None:
         """Refuse a signing secret that is not a `whsec_` value."""
         if value is not None and not value.get_secret_value().startswith(_WEBHOOK_SECRET_PREFIX):
-            raise ValueError("STRIPE_WEBHOOK_SECRET is not a webhook signing secret (whsec_)")
+            msg = "STRIPE_WEBHOOK_SECRET is not a webhook signing secret (whsec_)"
+            raise ValueError(msg)
         return value
 
     @field_validator("api_version", mode="before")
@@ -222,12 +224,14 @@ def load_stripe_settings(
     merged.update(_present(os.environ if environ is None else environ))
     missing = [key for key in _REQUIRED_KEYS if key not in merged]
     if missing:
-        raise StripeNotConfigured(f"the Stripe configuration is missing {', '.join(missing)}")
+        msg = f"the Stripe configuration is missing {', '.join(missing)}"
+        raise StripeNotConfigured(msg)
     try:
         return StripeSettings.model_validate(merged)
     except ValidationError as exc:
         names = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
-        raise StripeNotConfigured(f"the Stripe configuration has invalid {', '.join(names)}") from None
+        msg = f"the Stripe configuration has invalid {', '.join(names)}"
+        raise StripeNotConfigured(msg) from None
 
 
 def stripe_client(settings: StripeSettings, *, http_client: stripe.HTTPClient | None = None) -> stripe.StripeClient:
@@ -269,13 +273,17 @@ def verify_webhook_event(
         ValueError: When `tolerance` is not positive.
     """
     if not isinstance(payload, bytes | bytearray):
-        raise TypeError("payload must be the raw request body as bytes")
+        msg = "payload must be the raw request body as bytes"
+        raise TypeError(msg)
     if tolerance <= 0:
-        raise ValueError(f"tolerance must be positive, got {tolerance}")
+        msg = f"tolerance must be positive, got {tolerance}"
+        raise ValueError(msg)
     if settings.webhook_secret is None:
-        raise StripeNotConfigured("the Stripe configuration is missing STRIPE_WEBHOOK_SECRET")
+        msg = "the Stripe configuration is missing STRIPE_WEBHOOK_SECRET"
+        raise StripeNotConfigured(msg)
     if not signature_header:
-        raise StripeSignatureError("the webhook delivery carries no Stripe-Signature header")
+        msg = "the webhook delivery carries no Stripe-Signature header"
+        raise StripeSignatureError(msg)
     import stripe
 
     bound = client if client is not None else stripe_client(settings)
@@ -287,9 +295,11 @@ def verify_webhook_event(
             tolerance,
         )
     except stripe.SignatureVerificationError:
-        raise StripeSignatureError("the webhook signature did not verify") from None
+        msg = "the webhook signature did not verify"
+        raise StripeSignatureError(msg) from None
     except ValueError:
-        raise StripeSignatureError("the webhook body is not a Stripe event") from None
+        msg = "the webhook body is not a Stripe event"
+        raise StripeSignatureError(msg) from None
 
 
 class _Identified(Protocol):
@@ -304,7 +314,8 @@ class _Identified(Protocol):
 def event_claim_key(event_id: str) -> str:
     """The idempotency key a Stripe event id is claimed under."""
     if not event_id:
-        raise ValueError("a Stripe event needs an id to be claimed")
+        msg = "a Stripe event needs an id to be claimed"
+        raise ValueError(msg)
     return f"{EVENT_CLAIM_PREFIX}{event_id}"
 
 
@@ -355,9 +366,11 @@ class StripeEvent:
         data = payload.get("data")
         data_object = data.get("object") if isinstance(data, Mapping) else None
         if not isinstance(event_id, str) or not event_id or not isinstance(event_type, str) or not event_type:
-            raise StripeSignatureError("the webhook body is not a Stripe event")
+            msg = "the webhook body is not a Stripe event"
+            raise StripeSignatureError(msg)
         if not isinstance(data_object, Mapping):
-            raise StripeSignatureError("the webhook body is not a Stripe event")
+            msg = "the webhook body is not a Stripe event"
+            raise StripeSignatureError(msg)
         created = payload.get("created")
         api_version = payload.get("api_version")
         return cls(
@@ -405,9 +418,11 @@ class StripeEvent:
 def _check_owner(owner_key: str, owner_id: str) -> None:
     """Refuse an owner key or id that could not be a metadata key or break a search query."""
     if not _OWNER_KEY.fullmatch(owner_key):
-        raise ValueError("owner_key must be 1 to 40 letters, digits or underscores")
+        msg = "owner_key must be 1 to 40 letters, digits or underscores"
+        raise ValueError(msg)
     if not _OWNER_ID.fullmatch(owner_id):
-        raise ValueError("owner_id must be 1 to 200 letters, digits, '_', '.', ':' or '-'")
+        msg = "owner_id must be 1 to 200 letters, digits, '_', '.', ':' or '-'"
+        raise ValueError(msg)
 
 
 def customer_idempotency_key(owner_key: str, owner_id: str) -> str:
@@ -447,9 +462,11 @@ class CheckoutLineItem:
             ValueError: When `price_id` is empty or `quantity` is below 1.
         """
         if not self.price_id:
-            raise ValueError("a Checkout line item needs a price id")
+            msg = "a Checkout line item needs a price id"
+            raise ValueError(msg)
         if self.quantity is not None and self.quantity < 1:
-            raise ValueError("quantity must be at least 1")
+            msg = "quantity must be at least 1"
+            raise ValueError(msg)
 
 
 def checkout_line_items(
@@ -478,15 +495,19 @@ def checkout_line_items(
             `quantity` is below 1.
     """
     if price_id is not None and line_items is not None:
-        raise ValueError("pass either price_id or line_items, not both")
+        msg = "pass either price_id or line_items, not both"
+        raise ValueError(msg)
     if line_items is None:
         if price_id is None:
-            raise ValueError("pass either price_id or line_items")
+            msg = "pass either price_id or line_items"
+            raise ValueError(msg)
         return (CheckoutLineItem(price_id=price_id, quantity=quantity),)
     if quantity != 1:
-        raise ValueError("set quantity on each CheckoutLineItem, not alongside line_items")
+        msg = "set quantity on each CheckoutLineItem, not alongside line_items"
+        raise ValueError(msg)
     if not line_items:
-        raise ValueError("line_items must name at least one price")
+        msg = "line_items must name at least one price"
+        raise ValueError(msg)
     return tuple(line_items)
 
 
@@ -684,7 +705,8 @@ class StripeGateway:
         existing = self.find_customer_ids(owner_key, owner_id)
         if existing:
             return existing[0]
-        raise StripeCustomerConflict(f"Stripe refused the idempotent customer create for {owner_key}")
+        msg = f"Stripe refused the idempotent customer create for {owner_key}"
+        raise StripeCustomerConflict(msg)
 
     def create_checkout_session(
         self,
@@ -736,7 +758,8 @@ class StripeGateway:
         subscription_data: SessionCreateParamsSubscriptionData = {"metadata": tags}
         if trial_period_days is not None:
             if trial_period_days < 1:
-                raise ValueError("trial_period_days must be at least 1")
+                msg = "trial_period_days must be at least 1"
+                raise ValueError(msg)
             subscription_data["trial_period_days"] = trial_period_days
         params: SessionCreateParams = {
             "mode": "subscription",
@@ -752,7 +775,8 @@ class StripeGateway:
             params["payment_method_collection"] = payment_method_collection
         session = self.client.v1.checkout.sessions.create(params=params)
         if not session.url:
-            raise stripe.StripeError("Checkout Session has no URL")
+            msg = "Checkout Session has no URL"
+            raise stripe.StripeError(msg)
         return session.url
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
@@ -769,7 +793,8 @@ class StripeGateway:
     def set_quantity(self, subscription_id: str, item_id: str, quantity: int) -> dict[str, Any]:
         """Set a subscription item's seat quantity, prorated, and return the subscription."""
         if quantity < 1:
-            raise ValueError("quantity must be at least 1")
+            msg = "quantity must be at least 1"
+            raise ValueError(msg)
         updated = self.client.v1.subscriptions.update(
             subscription_id,
             params={"items": [{"id": item_id, "quantity": quantity}], "proration_behavior": "create_prorations"},

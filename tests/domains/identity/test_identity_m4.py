@@ -145,9 +145,11 @@ class FakeKms:
         try:
             encoded, context = CiphertextBlob.split(b"|", 1)
         except ValueError as exc:
-            raise RuntimeError("InvalidCiphertextException") from exc
+            msg = "InvalidCiphertextException"
+            raise RuntimeError(msg) from exc
         if context != _context_bytes(EncryptionContext):
-            raise RuntimeError("InvalidCiphertextException")
+            msg = "InvalidCiphertextException"
+            raise RuntimeError(msg)
         return {"KeyId": DATA_KEY, "Plaintext": base64.b64decode(encoded)}
 
 

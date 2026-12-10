@@ -289,21 +289,22 @@ def parse_identity_route_keys(raw: str) -> frozenset[str]:
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as error:
-            raise ValueError(
-                f"{IDENTITY_ROUTE_KEYS_VARIABLE} starts with '[' but is not valid JSON: {error}"
-            ) from error
+            msg = f"{IDENTITY_ROUTE_KEYS_VARIABLE} starts with '[' but is not valid JSON: {error}"
+            raise ValueError(msg) from error
         if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
-            raise ValueError(f"{IDENTITY_ROUTE_KEYS_VARIABLE} must be a JSON array of route key strings")
+            msg = f"{IDENTITY_ROUTE_KEYS_VARIABLE} must be a JSON array of route key strings"
+            raise ValueError(msg)
         candidates: list[str] = [str(item) for item in parsed]
     else:
         candidates = text.replace("\n", ",").split(",")
     keys = frozenset(" ".join(candidate.split()) for candidate in candidates if candidate.strip())
     malformed = sorted(key for key in keys if not route_key_is_expressible(key))
     if malformed:
-        raise ValueError(
+        msg = (
             f"{IDENTITY_ROUTE_KEYS_VARIABLE} names {', '.join(repr(key) for key in malformed)}, which "
             "is not a route key of the form 'METHOD /path'"
         )
+        raise ValueError(msg)
     return keys
 
 
@@ -328,19 +329,23 @@ def identity_route_keys_from_package(archive: bytes) -> frozenset[str]:
         with zipfile.ZipFile(io.BytesIO(archive)) as package:
             payload = package.read(GATE_IDENTITY_CONFIG_FILE)
     except zipfile.BadZipFile as error:
-        raise ValueError(f"the gate authorizer's deployment package is not a zip: {error}") from error
+        msg = f"the gate authorizer's deployment package is not a zip: {error}"
+        raise ValueError(msg) from error
     except KeyError as error:
-        raise ValueError(
+        msg = (
             f"the gate authorizer's deployment package carries no {GATE_IDENTITY_CONFIG_FILE}, so it "
             "predates per-route identity enforcement"
-        ) from error
+        )
+        raise ValueError(msg) from error
     try:
         config = json.loads(payload)
     except json.JSONDecodeError as error:
-        raise ValueError(f"{GATE_IDENTITY_CONFIG_FILE} is not valid JSON: {error}") from error
+        msg = f"{GATE_IDENTITY_CONFIG_FILE} is not valid JSON: {error}"
+        raise ValueError(msg) from error
     route_keys = config.get("route_keys", []) if isinstance(config, dict) else None
     if not isinstance(route_keys, list) or not all(isinstance(key, str) for key in route_keys):
-        raise ValueError(f"{GATE_IDENTITY_CONFIG_FILE} has no route_keys array of strings")
+        msg = f"{GATE_IDENTITY_CONFIG_FILE} has no route_keys array of strings"
+        raise ValueError(msg)
     return frozenset(str(key).strip() for key in route_keys if str(key).strip())
 
 
@@ -368,7 +373,8 @@ def fetch_gate_identity_route_keys(
     code = response.get("Code", {})
     location = code.get("Location", "") if isinstance(code, dict) else ""
     if not location:
-        raise ValueError(f"lambda get-function returned no Code.Location for {function_arn}")
+        msg = f"lambda get-function returned no Code.Location for {function_arn}"
+        raise ValueError(msg)
     return identity_route_keys_from_package(download(str(location)))
 
 

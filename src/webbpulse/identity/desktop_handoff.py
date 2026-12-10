@@ -123,21 +123,25 @@ class DesktopHandoffService:
         before anything is written.
         """
         if not user_id:
-            raise HandoffRejected("Sign in first.", error_code="NOT_AUTHENTICATED", status_code=401)
+            msg = "Sign in first."
+            raise HandoffRejected(msg, error_code="NOT_AUTHENTICATED", status_code=401)
         normalised = normalise_scheme(scheme)
         if not self.allows(normalised):
+            msg = "This app is not allowed to receive a sign-in handoff."
             raise HandoffRejected(
-                "This app is not allowed to receive a sign-in handoff.",
+                msg,
                 error_code="HANDOFF_SCHEME_NOT_ALLOWED",
             )
         if code_challenge_method != HANDOFF_CHALLENGE_METHOD:
+            msg = "code_challenge_method must be S256."
             raise HandoffRejected(
-                "code_challenge_method must be S256.",
+                msg,
                 error_code="HANDOFF_INVALID_REQUEST",
             )
         if not _CHALLENGE_PATTERN.fullmatch(code_challenge):
+            msg = "code_challenge must be the base64url SHA-256 of a PKCE verifier."
             raise HandoffRejected(
-                "code_challenge must be the base64url SHA-256 of a PKCE verifier.",
+                msg,
                 error_code="HANDOFF_INVALID_REQUEST",
             )
         ttl_seconds = int(self._settings.desktop_handoff_code_ttl.total_seconds())

@@ -134,9 +134,11 @@ class FakeKms:
         try:
             encoded, context = CiphertextBlob.split(b"|", 1)
         except ValueError as exc:
-            raise RuntimeError("InvalidCiphertextException") from exc
+            msg = "InvalidCiphertextException"
+            raise RuntimeError(msg) from exc
         if context != _context_bytes(EncryptionContext):
-            raise RuntimeError("InvalidCiphertextException")
+            msg = "InvalidCiphertextException"
+            raise RuntimeError(msg)
         return {"KeyId": DATA_KEY, "Plaintext": base64.b64decode(encoded)}
 
 
@@ -3128,7 +3130,8 @@ def test_a_failed_session_revocation_keeps_the_link_for_the_redelivery(
 
     def fail(user_id: str) -> None:
         """Stand in for a session store that is down."""
-        raise RuntimeError("secret detail")
+        msg = "secret detail"
+        raise RuntimeError(msg)
 
     notifications = AppleNotifications(
         make_settings(**_apple_settings()),
@@ -3286,7 +3289,8 @@ def test_a_raising_hook_answers_503_and_applies_nothing(
 
     def explode(event: ProviderAccountEvent) -> None:
         """Stand in for a product whose handler failed."""
-        raise RuntimeError("product failure")
+        msg = "product failure"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(hooks, "on_provider_account_event", explode)
     record = _seed_apple_link(link_stores)
@@ -3428,7 +3432,8 @@ def test_a_network_failure_on_revoke_does_not_raise(
 
     def unreachable(request: httpx.Request) -> httpx.Response:
         """Fail the way a blocked egress path does."""
-        raise httpx.ConnectError("no route")
+        msg = "no route"
+        raise httpx.ConnectError(msg)
 
     broken = HttpxClient(client=httpx.Client(transport=httpx.MockTransport(unreachable)))
     tokens = _provider_tokens(stores, provider, apple_key, client=broken)

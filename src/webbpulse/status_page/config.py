@@ -108,7 +108,8 @@ class StatusPageConfig(BaseModel):
         keys = [component.key for component in self.components]
         duplicates = sorted({key for key in keys if keys.count(key) > 1})
         if duplicates:
-            raise ValueError(f"STATUS_PAGE_COMPONENTS repeats the keys {duplicates}.")
+            msg = f"STATUS_PAGE_COMPONENTS repeats the keys {duplicates}."
+            raise ValueError(msg)
         return self
 
     @property

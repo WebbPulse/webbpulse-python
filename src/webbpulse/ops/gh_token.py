@@ -125,22 +125,27 @@ def read_app_settings(secrets: SecretReader, secret_id: str) -> GitHubAppSetting
         response = secrets.get_secret_value(SecretId=secret_id)
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
-            raise TokenMintError(f"{secret_id} is missing or holds no value yet") from None
+            msg = f"{secret_id} is missing or holds no value yet"
+            raise TokenMintError(msg) from None
         raise
     raw = response.get("SecretString") if isinstance(response, dict) else None
     if not isinstance(raw, str) or not raw.strip():
-        raise TokenMintError(f"{secret_id} is missing or holds no value yet")
+        msg = f"{secret_id} is missing or holds no value yet"
+        raise TokenMintError(msg)
     try:
         data: object = json.loads(raw)
     except json.JSONDecodeError:
-        raise TokenMintError(f"{secret_id} is not a JSON object") from None
+        msg = f"{secret_id} is not a JSON object"
+        raise TokenMintError(msg) from None
     if not isinstance(data, dict):
-        raise TokenMintError(f"{secret_id} is not a JSON object")
+        msg = f"{secret_id} is not a JSON object"
+        raise TokenMintError(msg)
     try:
         return GitHubAppSettings.model_validate(data)
     except ValidationError as exc:
         names = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
-        raise TokenMintError(f"{secret_id} has missing or invalid {', '.join(names)}") from None
+        msg = f"{secret_id} has missing or invalid {', '.join(names)}"
+        raise TokenMintError(msg) from None
 
 
 def mint_organization_token(
@@ -185,7 +190,8 @@ def render_token(token: InstallationToken, *, exports: bool) -> str:
         TokenMintError: The token holds characters that are not safe to hand to a shell.
     """
     if not TOKEN_PATTERN.fullmatch(token.token):
-        raise TokenMintError("GitHub answered a token with unexpected characters")
+        msg = "GitHub answered a token with unexpected characters"
+        raise TokenMintError(msg)
     if not exports:
         return f"{token.token}\n"
     lines = [f"export GH_TOKEN={token.token}"]
@@ -296,7 +302,8 @@ def _secrets_client(profile: str | None, region: str) -> SecretReader:
     try:
         import boto3
     except ImportError:
-        raise TokenMintError(f"{PROG} needs boto3; install webbpulse[gh-token]") from None
+        msg = f"{PROG} needs boto3; install webbpulse[gh-token]"
+        raise TokenMintError(msg) from None
     client: SecretReader = boto3.Session(profile_name=profile, region_name=region).client("secretsmanager")
     return client
 

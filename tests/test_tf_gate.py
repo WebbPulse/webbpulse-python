@@ -61,7 +61,8 @@ def test_environment_wins_without_reading_ssm(aws: Any) -> None:
     """A set `WP_TF_GATE` is used as is, even when SSM holds another value."""
 
     def refuse() -> Any:
-        raise AssertionError("SSM was read")
+        msg = "SSM was read"
+        raise AssertionError(msg)
 
     assert resolve_gate(STAGING, {"WP_TF_GATE": " from-env "}, session_factory=refuse) == "from-env"
 

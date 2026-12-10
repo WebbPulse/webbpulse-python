@@ -84,11 +84,13 @@ class EmailCapLimits:
         for name in ("per_recipient", "per_tenant", "daily"):
             value = getattr(self, name)
             if value is not None and value < 1:
-                raise ValueError(f"EmailCapLimits.{name} must be at least 1 or None, got {value}.")
+                msg = f"EmailCapLimits.{name} must be at least 1 or None, got {value}."
+                raise ValueError(msg)
         for name in ("per_recipient_window_seconds", "per_tenant_window_seconds"):
             value = getattr(self, name)
             if value < 1:
-                raise ValueError(f"EmailCapLimits.{name} must be at least 1, got {value}.")
+                msg = f"EmailCapLimits.{name} must be at least 1, got {value}."
+                raise ValueError(msg)
 
     @property
     def enabled(self) -> bool:
@@ -114,10 +116,11 @@ class EmailCapPolicy:
             standard = getattr(self.standard, name)
             transactional = getattr(self.transactional, name)
             if standard is not None and transactional is not None and transactional < standard:
-                raise ValueError(
+                msg = (
                     f"EmailCapPolicy.transactional.{name} ({transactional}) is below the standard "
                     f"limit ({standard}). Transactional mail needs the higher allowance, or None."
                 )
+                raise ValueError(msg)
 
     def limits_for(self, category: EmailCategory) -> EmailCapLimits:
         """The limits for one category."""

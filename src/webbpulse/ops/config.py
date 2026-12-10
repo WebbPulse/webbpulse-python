@@ -135,9 +135,11 @@ def resolve_target(prefix: str | None, secret_id: str | None = None, parameter_n
 def validate_key(key: str) -> str:
     """Refuse an empty key or one with surrounding whitespace, and return it unchanged."""
     if not key or not key.strip():
-        raise UsageError("refusing an empty key")
+        msg = "refusing an empty key"
+        raise UsageError(msg)
     if key != key.strip():
-        raise UsageError(f"refusing key {key!r}: it has leading or trailing whitespace")
+        msg = f"refusing key {key!r}: it has leading or trailing whitespace"
+        raise UsageError(msg)
     return key
 
 
@@ -166,11 +168,11 @@ def decode_object(raw: str, where: str) -> JsonObject:
     try:
         value = json.loads(raw)
     except json.JSONDecodeError:
-        raise NotJsonObjectError(f"{where} does not hold valid JSON; repair it before using {PROG}") from None
+        msg = f"{where} does not hold valid JSON; repair it before using {PROG}"
+        raise NotJsonObjectError(msg) from None
     if not isinstance(value, dict):
-        raise NotJsonObjectError(
-            f"{where} holds JSON {type(value).__name__}, not an object; repair it before using {PROG}"
-        )
+        msg = f"{where} holds JSON {type(value).__name__}, not an object; repair it before using {PROG}"
+        raise NotJsonObjectError(msg)
     return value
 
 
@@ -208,9 +210,8 @@ def _merge(
         if current_version() != version:
             continue
         return WriteResult(changed=True, version=write(updated))
-    raise ConcurrentChangeError(
-        f"{where} changed between read and write on each of {retries + 1} attempts; nothing written, try again"
-    )
+    msg = f"{where} changed between read and write on each of {retries + 1} attempts; nothing written, try again"
+    raise ConcurrentChangeError(msg)
 
 
 def _with_key(key: str, value: Any) -> Mutation:
@@ -266,7 +267,8 @@ class SecretStore:
         except ClientError as exc:
             raise _translate(exc, self.where) from None
         if "DeletedDate" in described:
-            raise ResourceMissingError(f"{self.where} is scheduled for deletion; restore it or apply terraform")
+            msg = f"{self.where} is scheduled for deletion; restore it or apply terraform"
+            raise ResourceMissingError(msg)
         for version_id, stages in described.get("VersionIdsToStages", {}).items():
             if CURRENT_STAGE in stages:
                 return version_id
@@ -284,7 +286,8 @@ class SecretStore:
             raise _translate(exc, self.where) from None
         raw = response.get("SecretString")
         if raw is None:
-            raise NotJsonObjectError(f"{self.where} holds a binary value, not a JSON object")
+            msg = f"{self.where} holds a binary value, not a JSON object"
+            raise NotJsonObjectError(msg)
         return response["VersionId"], decode_object(raw, self.where)
 
     def _write(self, value: JsonObject, base: str | None) -> str | None:
@@ -311,9 +314,8 @@ class SecretStore:
             self._release_pending(version)
             if _error_code(exc) in _LOST_SWAP_CODES:
                 return None
-            raise ConfigToolError(
-                f"{_translate(exc, self.where)}; the new version was not confirmed as current"
-            ) from None
+            msg = f"{_translate(exc, self.where)}; the new version was not confirmed as current"
+            raise ConfigToolError(msg) from None
         self._release_pending(version)
         return version
 
@@ -348,7 +350,8 @@ class SecretStore:
     def set_many(self, values: dict[str, str]) -> WriteResult:
         """Merge several keys into the secret as one new version, keeping every other key."""
         if not values:
-            raise UsageError("set_many needs at least one key")
+            msg = "set_many needs at least one key"
+            raise UsageError(msg)
         return self._update(_with_keys({validate_key(k): v for k, v in values.items()}))
 
     def unset(self, key: str) -> WriteResult:
@@ -367,10 +370,11 @@ class SecretStore:
             written = self._write(updated, version)
             if written is not None:
                 return WriteResult(changed=True, version=written)
-        raise ConcurrentChangeError(
+        msg = (
             f"{self.where} changed between read and write on each of {self._retries + 1} attempts; "
             "AWSCURRENT did not move, so nothing written took effect; try again"
         )
+        raise ConcurrentChangeError(msg)
 
 
 class ConfigStore:
@@ -397,7 +401,8 @@ class ConfigStore:
             raise _translate(exc, self.where) from None
         parameter = response["Parameter"]
         if parameter.get("Type") != "String":
-            raise NotJsonObjectError(f"{self.where} is a {parameter.get('Type')}, not a String parameter")
+            msg = f"{self.where} is a {parameter.get('Type')}, not a String parameter"
+            raise NotJsonObjectError(msg)
         return str(parameter["Version"]), decode_object(parameter.get("Value", ""), self.where)
 
     def current_version(self) -> str | None:
@@ -470,7 +475,8 @@ def read_secret_value(
     if stdin.isatty():
         value = prompt(f"Value for {key}: ")
         if prompt(f"Confirm {key}: ") != value:
-            raise UsageError("the two values did not match; nothing written")
+            msg = "the two values did not match; nothing written"
+            raise UsageError(msg)
     else:
         value = stdin.read()
         if value.endswith("\r\n"):
@@ -478,7 +484,8 @@ def read_secret_value(
         elif value.endswith("\n"):
             value = value[:-1]
     if value == "":
-        raise UsageError(f"refusing an empty value; use `{PROG} secret unset {key}` to remove a key")
+        msg = f"refusing an empty value; use `{PROG} secret unset {key}` to remove a key"
+        raise UsageError(msg)
     return value
 
 
@@ -541,13 +548,15 @@ def _session(profile: str | None, region: str | None) -> Any:
     try:
         import boto3
     except ImportError:
-        raise ConfigToolError(f"{PROG} needs boto3; install webbpulse[dynamodb]") from None
+        msg = f"{PROG} needs boto3; install webbpulse[dynamodb]"
+        raise ConfigToolError(msg) from None
     session = boto3.Session(profile_name=profile, region_name=region)
     if not session.region_name:
-        raise UsageError(
+        msg = (
             "no AWS region resolved; pass --region, set region on the profile, or set AWS_DEFAULT_REGION "
             "(boto3 does not read AWS_REGION)"
         )
+        raise UsageError(msg)
     return session
 
 
@@ -596,7 +605,8 @@ def _run_config(args: argparse.Namespace, session: Any, parameter_name: str, std
             return
         key = validate_key(args.key)
         if key not in current:
-            raise KeyAbsentError(f"{key} is not in {where}")
+            msg = f"{key} is not in {where}"
+            raise KeyAbsentError(msg)
         print(render_config_value(current[key]), file=stdout)
         return
     key = validate_key(args.key)
@@ -633,11 +643,13 @@ def main(
     try:
         if args.kind == "secret":
             if target.secret_id is None:
-                raise UsageError("pass --prefix or --secret-id")
+                msg = "pass --prefix or --secret-id"
+                raise UsageError(msg)
             _run_secret(args, _session(args.profile, args.region), target.secret_id, stdin, stdout, stderr, prompt)
         else:
             if target.parameter_name is None:
-                raise UsageError("pass --prefix or --parameter-name")
+                msg = "pass --prefix or --parameter-name"
+                raise UsageError(msg)
             _run_config(args, _session(args.profile, args.region), target.parameter_name, stdout, stderr)
     except ConfigToolError as exc:
         print(f"{PROG}: {exc}", file=stderr)

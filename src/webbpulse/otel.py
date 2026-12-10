@@ -311,7 +311,8 @@ def resolve_sample_ratio(explicit: float | None = None) -> float:
     """
     if explicit is not None:
         if not 0.0 <= explicit <= 1.0:
-            raise ValueError(f"sample_ratio must be between 0.0 and 1.0, got {explicit!r}")
+            msg = f"sample_ratio must be between 0.0 and 1.0, got {explicit!r}"
+            raise ValueError(msg)
         return explicit
 
     candidates: list[tuple[str, str]] = []
@@ -344,7 +345,8 @@ def resolve_shutdown_flush_timeout(explicit: int | None = None) -> int:
     """
     if explicit is not None:
         if explicit < 1:
-            raise ValueError(f"shutdown_flush_timeout_millis must be at least 1, got {explicit!r}")
+            msg = f"shutdown_flush_timeout_millis must be at least 1, got {explicit!r}"
+            raise ValueError(msg)
         return min(explicit, _MAX_SHUTDOWN_FLUSH_TIMEOUT_MILLIS)
 
     if raw := os.environ.get(SHUTDOWN_FLUSH_TIMEOUT_ENV, "").strip():
@@ -516,22 +518,29 @@ class TailSamplingSpanProcessor:
     ) -> None:
         """Validate the sampling and buffering limits and set up the per-trace buffers."""
         if not 0.0 <= sample_ratio <= 1.0:
-            raise ValueError(f"sample_ratio must be between 0.0 and 1.0, got {sample_ratio!r}")
+            msg = f"sample_ratio must be between 0.0 and 1.0, got {sample_ratio!r}"
+            raise ValueError(msg)
         if max_spans_per_trace < 1:
-            raise ValueError(f"max_spans_per_trace must be at least 1, got {max_spans_per_trace!r}")
+            msg = f"max_spans_per_trace must be at least 1, got {max_spans_per_trace!r}"
+            raise ValueError(msg)
         if on_overflow not in ("export", "drop"):
-            raise ValueError(f"on_overflow must be 'export' or 'drop', got {on_overflow!r}")
+            msg = f"on_overflow must be 'export' or 'drop', got {on_overflow!r}"
+            raise ValueError(msg)
         if max_buffered_traces < 1:
-            raise ValueError(f"max_buffered_traces must be at least 1, got {max_buffered_traces!r}")
+            msg = f"max_buffered_traces must be at least 1, got {max_buffered_traces!r}"
+            raise ValueError(msg)
         if max_trace_age_seconds <= 0:
-            raise ValueError(f"max_trace_age_seconds must be positive, got {max_trace_age_seconds!r}")
+            msg = f"max_trace_age_seconds must be positive, got {max_trace_age_seconds!r}"
+            raise ValueError(msg)
         if max_export_batch_size < 1:
-            raise ValueError(f"max_export_batch_size must be at least 1, got {max_export_batch_size!r}")
+            msg = f"max_export_batch_size must be at least 1, got {max_export_batch_size!r}"
+            raise ValueError(msg)
         if max_queue_size < max_export_batch_size:
-            raise ValueError(
+            msg = (
                 f"max_queue_size must be at least max_export_batch_size ({max_export_batch_size}), "
                 f"got {max_queue_size!r}"
             )
+            raise ValueError(msg)
 
         self._exporter = exporter
         self._sample_ratio = sample_ratio

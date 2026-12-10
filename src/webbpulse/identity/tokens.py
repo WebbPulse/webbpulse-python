@@ -128,9 +128,8 @@ class KmsSigner:
         response = self._client.get_public_key(KeyId=self._key_id)
         der = response["PublicKey"]
         if not isinstance(der, bytes):  # pragma: no cover
-            raise TypeError(
-                "kms:GetPublicKey returned a non-bytes PublicKey; expected the DER SubjectPublicKeyInfo as bytes."
-            )
+            msg = "kms:GetPublicKey returned a non-bytes PublicKey; expected the DER SubjectPublicKeyInfo as bytes."
+            raise TypeError(msg)
         return der
 
     def sign(self, signing_input: bytes) -> bytes:
@@ -144,7 +143,8 @@ class KmsSigner:
         )
         signature = response["Signature"]
         if not isinstance(signature, bytes):  # pragma: no cover
-            raise TypeError("kms:Sign returned a non-bytes Signature; expected the raw PKCS #1 signature as bytes.")
+            msg = "kms:Sign returned a non-bytes Signature; expected the raw PKCS #1 signature as bytes."
+            raise TypeError(msg)
         return signature
 
     def encode(self, claims: Mapping[str, Any]) -> str:
@@ -186,11 +186,12 @@ def public_jwk_from_kms(client: KmsClient, key_id: str) -> dict[str, str]:
     response = client.get_public_key(KeyId=key_id)
     spec = response.get("KeySpec")
     if spec is not None and spec != KMS_KEY_SPEC:
-        raise ValueError(
+        msg = (
             f"Signing key {key_id} has KeySpec {spec!r}, but the identity standard "
             f"requires {KMS_KEY_SPEC!r}: the HTTP API JWT authorizer supports only "
             "RSA-based algorithms."
         )
+        raise ValueError(msg)
     der = response["PublicKey"]
     modulus, exponent = _rsa_numbers_from_spki(der)
     return {
@@ -214,11 +215,12 @@ def _rsa_numbers_from_spki(der: bytes) -> tuple[int, int]:
 
     key = load_der_public_key(der)
     if not isinstance(key, RSAPublicKey):
-        raise ValueError(
+        msg = (
             "kms:GetPublicKey returned a non-RSA public key. The identity standard "
             "requires RSA_2048, because the HTTP API JWT authorizer supports only "
             "RSA-based algorithms."
         )
+        raise ValueError(msg)  # noqa: TRY004
     numbers = key.public_numbers()
     return numbers.n, numbers.e
 
@@ -267,14 +269,14 @@ def mint_test_token(
     is always `"access"`, so this can never be presented as a ticket or a reset link.
     """
     if not enabled:
-        raise TokenMintingDisabled(
+        msg = (
             "mint_test_token is disabled. It mints a signed access token without "
             "authenticating anybody and must be enabled explicitly, per environment."
         )
+        raise TokenMintingDisabled(msg)
     if environment.lower() in _REFUSED_ENVIRONMENTS:
-        raise TokenMintingDisabled(
-            f"mint_test_token is refused in environment {environment!r}, whatever the enable flag says."
-        )
+        msg = f"mint_test_token is refused in environment {environment!r}, whatever the enable flag says."
+        raise TokenMintingDisabled(msg)
     issued_at = int(time.time()) if now is None else now
     claims: dict[str, Any] = {
         "typ": "access",
@@ -305,7 +307,8 @@ def identity_router(
     from fastapi import APIRouter
 
     if not callable(jwks):
-        raise TypeError("jwks must be a zero-argument callable returning a list of JWKs.")
+        msg = "jwks must be a zero-argument callable returning a list of JWKs."
+        raise TypeError(msg)
 
     router = APIRouter(tags=["identity"])
     discovery = build_discovery_document(issuer)

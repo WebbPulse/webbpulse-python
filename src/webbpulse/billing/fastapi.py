@@ -71,7 +71,8 @@ def _https(value: str) -> str:
         ValueError: When `value` does not start with `https://`.
     """
     if not value.startswith("https://"):
-        raise ValueError("billing redirect URLs must be https")
+        msg = "billing redirect URLs must be https"
+        raise ValueError(msg)
     return value
 
 

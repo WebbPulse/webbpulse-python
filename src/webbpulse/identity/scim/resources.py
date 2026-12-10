@@ -60,7 +60,8 @@ def coerce_boolean(value: Any, *, attribute: str = "value") -> bool:
             return True
         if lowered in _FALSE:
             return False
-    raise ScimError.invalid_value(f"'{attribute}' must be a boolean.")
+    msg = f"'{attribute}' must be a boolean."
+    raise ScimError.invalid_value(msg)
 
 
 def normalise_value(definition: ScimAttribute, value: Any) -> Any:
@@ -79,12 +80,14 @@ def _normalise_single(definition: ScimAttribute, value: Any) -> Any:
         return coerce_boolean(value, attribute=definition.name)
     if definition.type != "complex":
         if isinstance(value, Mapping | list):
-            raise ScimError.invalid_value(f"'{definition.name}' must be a single value.")
+            msg = f"'{definition.name}' must be a single value."
+            raise ScimError.invalid_value(msg)
         return value
     if not isinstance(value, Mapping):
         if definition.sub("value") is not None and isinstance(value, str | int | float):
             return {"value": value}
-        raise ScimError.invalid_value(f"'{definition.name}' must be an object.")
+        msg = f"'{definition.name}' must be an object."
+        raise ScimError.invalid_value(msg)
     result: dict[str, Any] = {}
     for key, inner in value.items():
         sub = definition.sub(key)
@@ -110,7 +113,8 @@ def normalise_resource(body: Mapping[str, Any], resource_type: ScimResourceType)
         if lowered == "externalid":
             if value is not None:
                 if not isinstance(value, str):
-                    raise ScimError.invalid_value("'externalId' must be a string.")
+                    msg = "'externalId' must be a string."
+                    raise ScimError.invalid_value(msg)
                 result["externalId"] = value
             continue
         if lowered in {"id", "meta"}:
@@ -118,7 +122,8 @@ def normalise_resource(body: Mapping[str, Any], resource_type: ScimResourceType)
         extension = resource_type.extension(key)
         if extension is not None:
             if not isinstance(value, Mapping):
-                raise ScimError.invalid_value(f"'{extension.id}' must be an object.")
+                msg = f"'{extension.id}' must be an object."
+                raise ScimError.invalid_value(msg)
             inner: dict[str, Any] = {}
             for inner_key, inner_value in value.items():
                 definition = extension.attribute(inner_key)
@@ -311,7 +316,8 @@ class ScimUser:
         data = dict(body) if normalised else normalise_resource(body, USER_RESOURCE_TYPE)
         user_name = data.pop("userName", None)
         if not isinstance(user_name, str) or not user_name.strip():
-            raise ScimError.invalid_value("'userName' is required.")
+            msg = "'userName' is required."
+            raise ScimError.invalid_value(msg)
         external_id = _text(data.pop("externalId", ""))
         active = coerce_boolean(data.pop("active", True), attribute="active")
         display_name = _text(data.pop("displayName", ""))
@@ -366,13 +372,16 @@ class ScimMember:
         elif isinstance(value, Mapping):
             raw = value
         else:
-            raise ScimError.invalid_value("A member must be an object with a 'value'.")
+            msg = "A member must be an object with a 'value'."
+            raise ScimError.invalid_value(msg)
         member_id = _text(raw.get("value")).strip()
         if not member_id:
-            raise ScimError.invalid_value("A member must carry a 'value'.")
+            msg = "A member must carry a 'value'."
+            raise ScimError.invalid_value(msg)
         kind = _text(raw.get("type")) or MEMBER_TYPE_USER
         if kind.lower() not in {MEMBER_TYPE_USER.lower(), MEMBER_TYPE_GROUP.lower()}:
-            raise ScimError.invalid_value("A member's 'type' must be 'User' or 'Group'.")
+            msg = "A member's 'type' must be 'User' or 'Group'."
+            raise ScimError.invalid_value(msg)
         canonical = MEMBER_TYPE_GROUP if kind.lower() == MEMBER_TYPE_GROUP.lower() else MEMBER_TYPE_USER
         return cls(value=member_id, display=_text(raw.get("display")), type=canonical)
 
@@ -431,7 +440,8 @@ class ScimGroup:
         data = dict(body) if normalised else normalise_resource(body, GROUP_RESOURCE_TYPE)
         display_name = data.pop("displayName", None)
         if not isinstance(display_name, str) or not display_name.strip():
-            raise ScimError.invalid_value("'displayName' is required.")
+            msg = "'displayName' is required."
+            raise ScimError.invalid_value(msg)
         external_id = _text(data.pop("externalId", ""))
         raw_members = data.pop("members", None) or []
         members = unique_members(ScimMember.from_value(item) for item in raw_members)

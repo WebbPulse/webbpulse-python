@@ -119,7 +119,8 @@ def _aware(moment: datetime) -> datetime:
         ValueError: When `moment` is naive.
     """
     if moment.tzinfo is None:
-        raise ValueError("A naive datetime is ambiguous; pass an aware one.")
+        msg = "A naive datetime is ambiguous; pass an aware one."
+        raise ValueError(msg)
     return moment.astimezone(UTC)
 
 
@@ -147,7 +148,8 @@ class Limit(BaseModel):
     def _check_meter(cls, value: str) -> str:
         """Hold `meter` to `<product>.<meter>`."""
         if not _METER.fullmatch(value):
-            raise ValueError("A meter is named <product>.<meter>, lowercase.")
+            msg = "A meter is named <product>.<meter>, lowercase."
+            raise ValueError(msg)
         return value
 
     def effective(self, quantity: int) -> int:
@@ -197,7 +199,8 @@ class Plan(BaseModel):
     def _check_product(cls, value: str) -> str:
         """Hold `product` to lowercase letters and digits."""
         if not _PRODUCT.fullmatch(value):
-            raise ValueError("A product key is lowercase letters and digits.")
+            msg = "A product key is lowercase letters and digits."
+            raise ValueError(msg)
         return value
 
     @model_validator(mode="after")
@@ -205,12 +208,15 @@ class Plan(BaseModel):
         """Hold the lookup keys to `<product>_<plan>_<interval>` and the limits to one per meter."""
         for key in (self.lookup_key, *self.metered_lookup_keys):
             if not _LOOKUP_KEY.fullmatch(key) or not key.startswith(f"{self.product}_"):
-                raise ValueError(f"Lookup key {key!r} is not <product>_<plan>_<interval> for {self.product}.")
+                msg = f"Lookup key {key!r} is not <product>_<plan>_<interval> for {self.product}."
+                raise ValueError(msg)
         meters = [limit.meter for limit in self.limits]
         if len(meters) != len(set(meters)):
-            raise ValueError("A plan sets at most one limit per meter.")
+            msg = "A plan sets at most one limit per meter."
+            raise ValueError(msg)
         if self.is_free and self.metered_lookup_keys:
-            raise ValueError("A free plan has no Stripe prices.")
+            msg = "A free plan has no Stripe prices."
+            raise ValueError(msg)
         return self
 
     def limit(self, meter: str) -> Limit | None:
@@ -248,14 +254,18 @@ class PlanCatalogue(BaseModel):
         """Hold every plan to this product, the lookup keys to unique, and `free_plan` to a free plan."""
         keys = [plan.lookup_key for plan in self.plans]
         if len(keys) != len(set(keys)):
-            raise ValueError("Plan lookup keys must be unique.")
+            msg = "Plan lookup keys must be unique."
+            raise ValueError(msg)
         if any(plan.product != self.product for plan in self.plans):
-            raise ValueError(f"Every plan must belong to {self.product}.")
+            msg = f"Every plan must belong to {self.product}."
+            raise ValueError(msg)
         free = [plan.lookup_key for plan in self.plans if plan.is_free]
         if self.free_plan is not None and self.free_plan not in free:
-            raise ValueError("free_plan must name a plan marked is_free.")
+            msg = "free_plan must name a plan marked is_free."
+            raise ValueError(msg)
         if len(free) > 1 or (free and self.free_plan is None):
-            raise ValueError("A catalogue has at most one free plan, named by free_plan.")
+            msg = "A catalogue has at most one free plan, named by free_plan."
+            raise ValueError(msg)
         return self
 
     def plan(self, lookup_key: str) -> Plan:
@@ -273,7 +283,8 @@ class PlanCatalogue(BaseModel):
         for plan in self.plans:
             if plan.lookup_key == lookup_key:
                 return plan
-        raise UnknownPlan(f"No {self.product} plan {lookup_key!r}.")
+        msg = f"No {self.product} plan {lookup_key!r}."
+        raise UnknownPlan(msg)
 
     def find(self, lookup_key: str | None) -> Plan | None:
         """The plan with `lookup_key`, or None when it is None or unknown.

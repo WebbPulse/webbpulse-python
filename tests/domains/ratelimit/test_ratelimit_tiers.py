@@ -282,7 +282,8 @@ def test_check_key_fails_open(
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Raise in place of a DynamoDB call."""
-        raise RuntimeError("table gone")
+        msg = "table gone"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(limiter, "update", explode)
 
@@ -494,7 +495,8 @@ def test_a_failing_resolver_falls_back_to_ip(
 
     def resolve(request: Request) -> RateLimitSubject | None:
         """Fail on every request."""
-        raise RuntimeError("membership lookup failed")
+        msg = "membership lookup failed"
+        raise RuntimeError(msg)
 
     tiers = _tiers(resolver=resolve)
     client = test_client(_app(tiers, tiered_limiter=_limiter(tiers)))

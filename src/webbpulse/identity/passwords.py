@@ -45,7 +45,8 @@ def normalise_password(password: str) -> str:
     applied before both hashing and verification or stored hashes stop verifying.
     """
     if not isinstance(password, str):
-        raise TypeError("password must be a string")
+        msg = "password must be a string"
+        raise TypeError(msg)
     return unicodedata.normalize("NFKC", password)
 
 
@@ -57,27 +58,32 @@ def check_password(password: str, *, breach_check: bool = False) -> str:
     `breach_check` is on, so a product cannot believe it has a control it does not have.
     """
     if breach_check:
-        raise NotImplementedError(
+        msg = (
             "password_breach_check is a flag only. Section 5.2 records the 2026-09-09 "
             "decision that the breach corpus check is off by default and not adopted, and "
             "no milestone through M2 implements it. Raising rather than ignoring the flag, "
             "so a product cannot believe it has a control it does not have."
         )
+        raise NotImplementedError(msg)
 
     normalised = normalise_password(password)
 
     if len(normalised) < MIN_PASSWORD_CHARACTERS:
+        msg = f"Password must be at least {MIN_PASSWORD_CHARACTERS} characters."
         raise PasswordRejected(
-            f"Password must be at least {MIN_PASSWORD_CHARACTERS} characters.",
+            msg,
             error_code="PASSWORD_TOO_SHORT",
         )
 
     encoded = len(normalised.encode("utf-8"))
     if encoded > MAX_PASSWORD_BYTES:
-        raise PasswordRejected(
+        msg = (
             f"Password must be at most {MAX_PASSWORD_BYTES} bytes when encoded as UTF-8, "
             f"and this one is {encoded}. Accented characters and emoji cost more than one "
-            "byte each, so a password can be short and still be too long.",
+            "byte each, so a password can be short and still be too long."
+        )
+        raise PasswordRejected(
+            msg,
             error_code="PASSWORD_TOO_LONG",
         )
 

@@ -301,7 +301,8 @@ def test_a_failing_loader_is_retried_rather_than_cached() -> None:
         """Fail the first time, then succeed."""
         calls.append(1)
         if len(calls) == 1:
-            raise RuntimeError("throttled")
+            msg = "throttled"
+            raise RuntimeError(msg)
         return {"google": GOOGLE_SECRET}
 
     lazy = LazySecrets(flaky)

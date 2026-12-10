@@ -125,7 +125,8 @@ class EmailMessage:
         for name, value in self.headers.items():
             _check_header(name, value)
         if not isinstance(self.reply_to, tuple):
-            raise TypeError("EmailMessage.reply_to must be a tuple of addresses, not a single string.")
+            msg = "EmailMessage.reply_to must be a tuple of addresses, not a single string."
+            raise TypeError(msg)
         for address in self.reply_to:
             _check_reply_to(address)
 
@@ -140,21 +141,27 @@ def _check_reply_to(address: str) -> None:
         ValueError: When the address is blank or contains a CR or LF.
     """
     if not address.strip():
-        raise ValueError("An email reply-to address must not be empty.")
+        msg = "An email reply-to address must not be empty."
+        raise ValueError(msg)
     if any(ch in address for ch in "\r\n"):
-        raise ValueError("An email reply-to address must not contain a CR or LF.")
+        msg = "An email reply-to address must not contain a CR or LF."
+        raise ValueError(msg)
 
 
 def _check_header(name: str, value: str) -> None:
     """Raise `ValueError` when one custom header is reserved, malformed or carries CR or LF."""
     if not name.strip():
-        raise ValueError("An email header needs a non-empty name.")
+        msg = "An email header needs a non-empty name."
+        raise ValueError(msg)
     if any(ch in name for ch in "\r\n:"):
-        raise ValueError(f"Email header name {name!r} must not contain a colon, CR or LF.")
+        msg = f"Email header name {name!r} must not contain a colon, CR or LF."
+        raise ValueError(msg)
     if any(ch in value for ch in "\r\n"):
-        raise ValueError(f"Email header {name!r} has a CR or LF in its value.")
+        msg = f"Email header {name!r} has a CR or LF in its value."
+        raise ValueError(msg)
     if name.strip().lower() in RESERVED_HEADER_NAMES:
-        raise ValueError(f"Email header {name!r} is reserved and is set by the sender.")
+        msg = f"Email header {name!r} is reserved and is set by the sender."
+        raise ValueError(msg)
 
 
 class EmailSender(ABC):
@@ -223,10 +230,11 @@ class SesV2EmailSender(EmailSender):
     ) -> None:
         """Bind the sender to a client, a verified from address and an optional config set."""
         if not from_address:
-            raise ValueError(
+            msg = (
                 "SesV2EmailSender needs a from_address. It is `IdentitySettings.email_from`, "
                 "and SES refuses a send from an unverified or empty identity."
             )
+            raise ValueError(msg)
         self._client = client
         self._from = from_address
         self._configuration_set = configuration_set or None
@@ -269,7 +277,8 @@ class SesV2EmailSender(EmailSender):
         try:
             response = self._client.send_email(**request)
         except Exception as exc:
-            raise EmailSendFailed(f"SES refused the message ({_error_code(exc)}).") from exc
+            msg = f"SES refused the message ({_error_code(exc)})."
+            raise EmailSendFailed(msg) from exc
 
         message_id = str(response.get("MessageId", "")) if isinstance(response, dict) else ""
         _log.info(
@@ -388,7 +397,8 @@ class RecordingEmailSender(EmailSender):
     def send(self, message: EmailMessage) -> str:
         """Record the message and return a synthetic id, or raise when configured to fail."""
         if self.fail:
-            raise EmailSendFailed("RecordingEmailSender is configured to fail.")
+            msg = "RecordingEmailSender is configured to fail."
+            raise EmailSendFailed(msg)
         self.sent.append(message)
         return f"recorded-{len(self.sent)}"
 
@@ -472,7 +482,8 @@ class RecipientGate(EmailSender):
             extra={"event": "email.recipient_blocked", "purpose": message.tags.get("purpose", "unknown")},
         )
         if self.raise_on_block:
-            raise RecipientNotAllowed("The recipient is not on this environment's allow-list.")
+            msg = "The recipient is not on this environment's allow-list."
+            raise RecipientNotAllowed(msg)
         return ""
 
 

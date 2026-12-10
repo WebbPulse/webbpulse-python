@@ -109,7 +109,8 @@ def is_recently_authenticated(
         ValueError: When `max_age` is not a positive integer.
     """
     if type(max_age) is not int or max_age <= 0:
-        raise ValueError("max_age must be a positive integer.")
+        msg = "max_age must be a positive integer."
+        raise ValueError(msg)
     if auth_time <= 0:
         return False
     moment = time.time() if now is None else now

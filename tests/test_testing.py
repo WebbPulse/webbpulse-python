@@ -232,7 +232,8 @@ def test_the_client_fixture_renders_error_envelopes_rather_than_raising(
     @app.get("/boom")
     async def boom() -> None:
         """Raise so the app's 500 handler runs."""
-        raise RuntimeError("deliberate")
+        msg = "deliberate"
+        raise RuntimeError(msg)
 
     response = test_client(app).get("/boom")
     assert response.status_code == 500

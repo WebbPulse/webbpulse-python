@@ -86,8 +86,9 @@ def open_oidc_client_secret(cipher: TotpCipher, *, connection_id: str, sealed: S
             "An SSO client secret could not be opened.",
             extra={"event": "sso.secret_unreadable", "connection_id": connection_id, "reason": type(exc).__name__},
         )
+        msg = "That single sign-on connection is not available."
         raise SsoRejected(
-            "That single sign-on connection is not available.",
+            msg,
             error_code="SSO_CONNECTION_UNAVAILABLE",
             status_code=503,
         ) from exc
@@ -255,8 +256,9 @@ class OidcSsoClient:
                 "SSO discovery failed.",
                 extra={"event": "sso.discovery_failed", "status": response.status_code},
             )
+            msg = "That single sign-on connection is not available."
             raise SsoRejected(
-                "That single sign-on connection is not available.",
+                msg,
                 error_code="SSO_DISCOVERY_FAILED",
                 status_code=502,
             )
@@ -331,18 +333,22 @@ class OidcSsoClient:
         metadata = self.metadata(config)
         if issuer:
             if not constant_time_equals(issuer.rstrip("/"), metadata.issuer.rstrip("/")):
-                raise _invalid("SSO_ISSUER_MISMATCH", connection, "iss parameter mismatch")
+                msg = "SSO_ISSUER_MISMATCH"
+                raise _invalid(msg, connection, "iss parameter mismatch")
         elif metadata.authorization_response_iss_parameter_supported:
-            raise _invalid("SSO_ISSUER_MISMATCH", connection, "iss parameter missing")
+            msg = "SSO_ISSUER_MISMATCH"
+            raise _invalid(msg, connection, "iss parameter missing")
         if not code:
-            raise SsoRejected("The identity provider returned no authorization code.", error_code="SSO_CODE_MISSING")
+            msg = "The identity provider returned no authorization code."
+            raise SsoRejected(msg, error_code="SSO_CODE_MISSING")
 
         token_body = self._exchange(
             connection, metadata, code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
         )
         id_token = token_body.get("id_token")
         if not isinstance(id_token, str) or not id_token:
-            raise _invalid("SSO_EXCHANGE_FAILED", connection, "no id_token")
+            msg = "SSO_EXCHANGE_FAILED"
+            raise _invalid(msg, connection, "no id_token")
         claims = self._verify_id_token(connection, metadata, id_token, nonce=nonce)
 
         email = str(claims.get("email", "") or "").strip().lower()
@@ -405,7 +411,8 @@ class OidcSsoClient:
                     "error": str(body.get("error", ""))[:64],
                 },
             )
-            raise SsoRejected("That sign-in could not be completed. Try again.", error_code="SSO_EXCHANGE_FAILED")
+            msg = "That sign-in could not be completed. Try again."
+            raise SsoRejected(msg, error_code="SSO_EXCHANGE_FAILED")
         return body
 
     def _verify_id_token(
@@ -426,10 +433,7 @@ class OidcSsoClient:
         config = _oidc_config(connection)
         try:
             header = jwt.get_unverified_header(id_token)
-            algorithm = str(header.get("alg", ""))
-            allowed = set(SUPPORTED_ID_TOKEN_ALGORITHMS) & set(metadata.id_token_signing_alg_values_supported)
-            if algorithm not in allowed:
-                raise ValueError("unsupported algorithm")
+            algorithm = _allowed_algorithm(header, metadata)
             key = self._signing_key(metadata, str(header.get("kid", "")), algorithm)
             claims = jwt.decode(
                 id_token,
@@ -443,15 +447,19 @@ class OidcSsoClient:
         except SsoRejected:
             raise
         except Exception as exc:
-            raise _invalid("SSO_ID_TOKEN_INVALID", connection, type(exc).__name__) from exc
+            msg = "SSO_ID_TOKEN_INVALID"
+            raise _invalid(msg, connection, type(exc).__name__) from exc
 
         audience = claims.get("aud")
         if isinstance(audience, list) and len(audience) > 1 and claims.get("azp") != config.client_id:
-            raise _invalid("SSO_ID_TOKEN_INVALID", connection, "azp mismatch")
+            msg = "SSO_ID_TOKEN_INVALID"
+            raise _invalid(msg, connection, "azp mismatch")
         if not str(claims.get("sub", "")):
-            raise _invalid("SSO_ID_TOKEN_INVALID", connection, "empty sub")
+            msg = "SSO_ID_TOKEN_INVALID"
+            raise _invalid(msg, connection, "empty sub")
         if not constant_time_equals(str(claims.get("nonce", "")), nonce):
-            raise _invalid("SSO_NONCE_MISMATCH", connection, "nonce mismatch")
+            msg = "SSO_NONCE_MISMATCH"
+            raise _invalid(msg, connection, "nonce mismatch")
         return claims
 
     def _signing_key(self, metadata: OidcProviderMetadata, kid: str, algorithm: str) -> Any:
@@ -466,15 +474,18 @@ class OidcSsoClient:
         response = self._http.get_json(metadata.jwks_uri, headers={"accept": "application/json"})
         keys = response.json_body.get("keys") if response.ok and isinstance(response.json_body, dict) else None
         if not isinstance(keys, list):
-            raise ValueError("unreadable jwks")
+            msg = "unreadable jwks"
+            raise ValueError(msg)  # noqa: TRY004
         candidates = [entry for entry in keys if isinstance(entry, dict) and entry.get("use", "sig") == "sig"]
         if kid:
             candidates = [entry for entry in candidates if str(entry.get("kid", "")) == kid]
         if len(candidates) != 1:
-            raise ValueError("no unique signing key")
+            msg = "no unique signing key"
+            raise ValueError(msg)
         entry = candidates[0]
         if entry.get("alg") and str(entry["alg"]) != algorithm:
-            raise ValueError("key algorithm mismatch")
+            msg = "key algorithm mismatch"
+            raise ValueError(msg)
         return jwt.PyJWK.from_dict(dict(entry), algorithm=algorithm).key
 
     def _userinfo(
@@ -505,11 +516,33 @@ class OidcSsoClient:
         )
 
 
+def _allowed_algorithm(header: Mapping[str, Any], metadata: OidcProviderMetadata) -> str:
+    """The ID token's `alg`, when both this package and the provider accept it.
+
+    Args:
+        header: The ID token's unverified JOSE header.
+        metadata: The provider's discovery metadata.
+
+    Returns:
+        The algorithm to verify the signature with.
+
+    Raises:
+        ValueError: When the algorithm is not asymmetric or the provider does not advertise it.
+    """
+    algorithm = str(header.get("alg", ""))
+    allowed = set(SUPPORTED_ID_TOKEN_ALGORITHMS) & set(metadata.id_token_signing_alg_values_supported)
+    if algorithm not in allowed:
+        msg = "unsupported algorithm"
+        raise ValueError(msg)
+    return algorithm
+
+
 def _oidc_config(connection: SsoConnection) -> OidcConnectionConfig:
     """The connection's OIDC settings, refusing a connection that has none."""
     if connection.oidc is None:
+        msg = "That single sign-on connection is not available."
         raise SsoRejected(
-            "That single sign-on connection is not available.",
+            msg,
             error_code="SSO_PROTOCOL_UNSUPPORTED",
             status_code=501,
         )
@@ -520,8 +553,9 @@ def _required_url(body: Mapping[str, Any], key: str) -> str:
     """A required endpoint from a discovery document, refusing when it is absent."""
     value = body.get(key)
     if not isinstance(value, str) or not value:
+        msg = "That single sign-on connection is not available."
         raise SsoRejected(
-            "That single sign-on connection is not available.",
+            msg,
             error_code="SSO_DISCOVERY_FAILED",
             status_code=502,
         )

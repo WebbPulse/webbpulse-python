@@ -278,7 +278,8 @@ class GitHubAppSettings(BaseModel):
         try:
             load_pem_private_key(value.get_secret_value().encode(), password=None)
         except (ValueError, TypeError):
-            raise ValueError("GITHUB_PRIVATE_KEY is not an unencrypted PEM private key") from None
+            msg = "GITHUB_PRIVATE_KEY is not an unencrypted PEM private key"
+            raise ValueError(msg) from None
         return value
 
 
@@ -314,12 +315,14 @@ def load_github_app_settings(
     merged.update(_present(os.environ if environ is None else environ))
     missing = [key for key in _REQUIRED_KEYS if key not in merged]
     if missing:
-        raise GitHubNotConfigured(f"the GitHub App configuration is missing {', '.join(missing)}")
+        msg = f"the GitHub App configuration is missing {', '.join(missing)}"
+        raise GitHubNotConfigured(msg)
     try:
         return GitHubAppSettings.model_validate(merged)
     except ValidationError as exc:
         names = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
-        raise GitHubNotConfigured(f"the GitHub App configuration has invalid {', '.join(names)}") from None
+        msg = f"the GitHub App configuration has invalid {', '.join(names)}"
+        raise GitHubNotConfigured(msg) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,28 +547,32 @@ def _identifier(value: int | str, what: str) -> str:
     """A positive integer id rendered for a URL path, refusing anything else."""
     number = int(value)
     if number <= 0:
-        raise ValueError(f"{what} must be a positive integer")
+        msg = f"{what} must be a positive integer"
+        raise ValueError(msg)
     return str(number)
 
 
 def _repository(value: str) -> str:
     """An `owner/name` repository, refusing anything that could escape its path segment."""
     if not _REPOSITORY_PATTERN.fullmatch(value) or ".." in value:
-        raise ValueError("repository must be 'owner/name'")
+        msg = "repository must be 'owner/name'"
+        raise ValueError(msg)
     return value
 
 
 def _sha(value: str) -> str:
     """A hex commit sha, refusing anything else."""
     if not _SHA_PATTERN.fullmatch(value):
-        raise ValueError("sha must be a hex commit sha")
+        msg = "sha must be a hex commit sha"
+        raise ValueError(msg)
     return value
 
 
 def _ref(value: str) -> str:
     """A branch, tag or sha, refusing what git forbids in a ref or could escape its path."""
     if not value or _REF_REFUSED.search(value):
-        raise ValueError("ref must be a branch, tag or commit sha")
+        msg = "ref must be a branch, tag or commit sha"
+        raise ValueError(msg)
     return value
 
 
@@ -686,11 +693,14 @@ class GitHubAppClient:
     ) -> None:
         """Hold the App id, the private key PEM and an optional pinned installation."""
         if not str(app_id).strip():
-            raise ValueError("app_id is required")
+            msg = "app_id is required"
+            raise ValueError(msg)
         if not private_key.strip():
-            raise ValueError("private_key is required")
+            msg = "private_key is required"
+            raise ValueError(msg)
         if read_attempts < 1:
-            raise ValueError("read_attempts must be at least 1")
+            msg = "read_attempts must be at least 1"
+            raise ValueError(msg)
         self._app_id = str(app_id).strip()
         self._private_key = private_key
         self._installation_id = None if installation_id is None else _identifier(installation_id, "installation_id")
@@ -752,7 +762,8 @@ class GitHubAppClient:
         try:
             return jwt.encode(claims, self._private_key, algorithm="RS256")
         except (ValueError, TypeError, jwt.PyJWTError):
-            raise GitHubError("the App private key could not sign the App JWT") from None
+            msg = "the App private key could not sign the App JWT"
+            raise GitHubError(msg) from None
 
     def installation_token(self, installation_id: int | str) -> str:
         """An installation access token, from the cache while it has time left, else minted."""
@@ -771,7 +782,8 @@ class GitHubAppClient:
             body = self._call("POST", f"/app/installations/{key}/access_tokens", token=self.app_jwt())
             token = str(body.get("token", "")) if isinstance(body, dict) else ""
             if not token:
-                raise GitHubError("the installation token exchange answered no token")
+                msg = "the installation token exchange answered no token"
+                raise GitHubError(msg)
             expires_at = _expiry(body.get("expires_at"))
             if expires_at is None:
                 self._tokens.pop(key, None)
@@ -785,11 +797,13 @@ class GitHubAppClient:
         Raises `GitHubNotFound` when the App is not installed on the organization.
         """
         if not _ORGANIZATION_PATTERN.fullmatch(organization):
-            raise ValueError("organization must be a GitHub login")
+            msg = "organization must be a GitHub login"
+            raise ValueError(msg)
         body = self._call("GET", f"/orgs/{organization}/installation", token=self.app_jwt())
         found = body.get("id") if isinstance(body, dict) else None
         if not isinstance(found, int) or found <= 0:
-            raise GitHubError("the organization installation read answered no id")
+            msg = "the organization installation read answered no id"
+            raise GitHubError(msg)
         return found
 
     def repository_installation(self, repository: str) -> int:
@@ -803,7 +817,8 @@ class GitHubAppClient:
         body = self._call("GET", f"/repos/{name}/installation", token=self.app_jwt())
         found = body.get("id") if isinstance(body, dict) else None
         if not isinstance(found, int) or found <= 0:
-            raise GitHubError("the repository installation read answered no id")
+            msg = "the repository installation read answered no id"
+            raise GitHubError(msg)
         with self._lock:
             self._installations[cache_key] = str(found)
         return found
@@ -819,15 +834,17 @@ class GitHubAppClient:
         try:
             body = self._call("GET", path, token=self.app_jwt())
         except GitHubNotFound as exc:
+            msg = f"installation {key} is not an installation of this App"
             raise GitHubNotFound(
-                f"installation {key} is not an installation of this App",
+                msg,
                 method=exc.method,
                 path=exc.path,
                 status_code=exc.status_code,
                 github_message=exc.github_message,
             ) from None
         if not isinstance(body, dict):
-            raise GitHubError("the installation read answered no object", method="GET", path=path)
+            msg = "the installation read answered no object"
+            raise GitHubError(msg, method="GET", path=path)
         account = body.get("account")
         account = account if isinstance(account, dict) else {}
         permissions = body.get("permissions")
@@ -878,7 +895,8 @@ class GitHubAppClient:
     ) -> CheckRun:
         """Create a check run on `head_sha`. A completed one needs a conclusion."""
         if status == "completed" and conclusion is None:
-            raise ValueError("a completed check run needs a conclusion")
+            msg = "a completed check run needs a conclusion"
+            raise ValueError(msg)
         payload: dict[str, Any] = {"name": name, "head_sha": head_sha, "status": status}
         payload.update(_check_run_fields(conclusion, output, details_url, external_id))
         body = self._repository_call(repository, installation_id, "POST", "/check-runs", json=payload)
@@ -1165,7 +1183,8 @@ class GitHubAppClient:
         `key` names the list inside an object answer, such as `check_runs`.
         """
         if max_pages < 1:
-            raise ValueError("max_pages must be at least 1")
+            msg = "max_pages must be at least 1"
+            raise ValueError(msg)
         items: list[dict[str, Any]] = []
         for page in range(1, max_pages + 1):
             query = {**(params or {}), "per_page": _PAGE_SIZE, "page": page}
@@ -1189,7 +1208,8 @@ class GitHubAppClient:
     ) -> Download:
         """Fetch `/repos/{repository}{suffix}` into `target`, following one redirect to `hosts`, retried."""
         if max_bytes < 1:
-            raise ValueError("max_bytes must be at least 1")
+            msg = "max_bytes must be at least 1"
+            raise ValueError(msg)
         name = _repository(repository)
         path = f"/repos/{name}{suffix}"
 
@@ -1218,10 +1238,12 @@ class GitHubAppClient:
                     raise _refused(response, "GET", path, self._clock())
                 location = response.headers.get("location", "")
         except httpx.HTTPError as exc:
-            raise GitHubUnavailable(f"GET {path} did not answer", method="GET", path=path) from exc
+            msg = f"GET {path} did not answer"
+            raise GitHubUnavailable(msg, method="GET", path=path) from exc
         parts = urlsplit(location)
         if parts.scheme != "https" or parts.hostname not in hosts:
-            raise GitHubError(f"GET {path} redirected to an unexpected host", method="GET", path=path)
+            msg = f"GET {path} redirected to an unexpected host"
+            raise GitHubError(msg, method="GET", path=path)
         try:
             with self._client.stream("GET", location, follow_redirects=False) as download:
                 if download.status_code != 200:
@@ -1229,7 +1251,8 @@ class GitHubAppClient:
                     raise _refused(download, "GET", path, self._clock())
                 return _save(download, target, max_bytes, path)
         except httpx.HTTPError as exc:
-            raise GitHubUnavailable(f"GET {path} download did not answer", method="GET", path=path) from exc
+            msg = f"GET {path} download did not answer"
+            raise GitHubUnavailable(msg, method="GET", path=path) from exc
 
     def _installation_for(self, name: str, installation_id: int | str | None) -> tuple[str, str | None]:
         """The installation a call on `name` runs as, and the lookup key when it was looked up."""
@@ -1337,7 +1360,8 @@ def _send(
             "GitHub did not answer.",
             extra={"event": "integrations.github.unavailable", "method": method, "path": path},
         )
-        raise GitHubUnavailable(f"{method} {path} did not answer", method=method, path=path) from exc
+        msg = f"{method} {path} did not answer"
+        raise GitHubUnavailable(msg, method=method, path=path) from exc
     if not 200 <= response.status_code < 300:
         raise _refused(response, method, path, now())
     if not response.content:
@@ -1367,9 +1391,8 @@ def _save(response: httpx.Response, target: Path, max_bytes: int, path: str) -> 
         for chunk in response.iter_bytes(_DOWNLOAD_CHUNK_BYTES):
             size += len(chunk)
             if size > max_bytes:
-                raise GitHubDownloadTooLarge(
-                    f"GET {path} is larger than {max_bytes} bytes", method="GET", path=path, status_code=200
-                )
+                msg = f"GET {path} is larger than {max_bytes} bytes"
+                raise GitHubDownloadTooLarge(msg, method="GET", path=path, status_code=200)
             digest.update(chunk)
             handle.write(chunk)
     return Download(size=size, sha256=digest.hexdigest())
@@ -1388,7 +1411,8 @@ def convert_manifest_code(
     that creates one. The code expires an hour after GitHub issues it and works once.
     """
     if not _MANIFEST_CODE_PATTERN.fullmatch(code):
-        raise ValueError("code must be the manifest flow's code")
+        msg = "code must be the manifest flow's code"
+        raise ValueError(msg)
     http = client if client is not None else httpx.Client(timeout=timeout, follow_redirects=False)
     path = f"/app-manifests/{code}/conversions"
     try:
@@ -1400,9 +1424,8 @@ def convert_manifest_code(
     app_id = mapping.get("id")
     pem = mapping.get("pem")
     if not isinstance(app_id, int) or not isinstance(pem, str) or not pem:
-        raise GitHubError(
-            "the manifest conversion answered no App", method="POST", path="/app-manifests/.../conversions"
-        )
+        msg = "the manifest conversion answered no App"
+        raise GitHubError(msg, method="POST", path="/app-manifests/.../conversions")
     owner = mapping.get("owner")
     webhook_secret = mapping.get("webhook_secret")
     return AppManifestConversion(

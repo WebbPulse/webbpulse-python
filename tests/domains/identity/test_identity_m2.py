@@ -190,7 +190,8 @@ class FakeHooks(BaseIdentityHooks):
         if self.refuse:
             raise AuthenticationRefused(self.refuse, error_code="ACCOUNT_DISABLED")
         if user.get("disabled"):
-            raise AuthenticationRefused("This account is disabled.", error_code="DISABLED")
+            msg = "This account is disabled."
+            raise AuthenticationRefused(msg, error_code="DISABLED")
 
     def claims_for(self, user: Mapping[str, Any]) -> Mapping[str, Any]:
         """Return the user's roles as the product claims."""
@@ -1221,9 +1222,8 @@ class NoUserIndexRefreshTokenStore(InMemoryRefreshTokenStore):
 
     def revoke_all_for_user(self, user_id: str, *, except_family_id: str = "") -> int:
         """Raise the way `DynamoRefreshTokenStore` does, having no user index."""
-        raise NotImplementedError(
-            "revoke_all_for_user needs the caller's family ids: `refresh-tokens` carries no user index"
-        )
+        msg = "revoke_all_for_user needs the caller's family ids: `refresh-tokens` carries no user index"
+        raise NotImplementedError(msg)
 
 
 @pytest.fixture
@@ -1818,7 +1818,8 @@ class _NoUserIndexRefreshTokenStore(InMemoryRefreshTokenStore):
 
     def revoke_all_for_user(self, user_id: str, *, except_family_id: str = "") -> int:
         """Refuse the scan, as the deployed DynamoDB store does."""
-        raise NotImplementedError("revoke_all_for_user needs the caller's family ids")
+        msg = "revoke_all_for_user needs the caller's family ids"
+        raise NotImplementedError(msg)
 
 
 @pytest.fixture
@@ -2213,7 +2214,8 @@ def _login_route_dependencies(router: Any) -> list[Any]:
     for route in router.routes:
         if route.path.endswith("/login") and "POST" in route.methods:
             return list(route.dependencies)
-    raise AssertionError("no login route mounted")
+    msg = "no login route mounted"
+    raise AssertionError(msg)
 
 
 class TestLimitsFollowTheEnvironmentConvention:

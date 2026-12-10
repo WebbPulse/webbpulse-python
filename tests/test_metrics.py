@@ -299,7 +299,8 @@ def test_a_stream_failure_is_logged_and_swallowed(
 
         def write(self, s: str) -> int:
             """Raise as a closed stream would."""
-            raise OSError("stream is closed")
+            msg = "stream is closed"
+            raise OSError(msg)
 
     emitter = MetricsEmitter(namespace="WebbPulse/Test", stream=_BrokenStream())
     emitter.put("Ingested", 1, "Count")
@@ -316,7 +317,8 @@ def test_a_failed_flush_still_clears_the_values() -> None:
 
         def write(self, s: str) -> int:
             """Raise as a closed stream would."""
-            raise OSError("stream is closed")
+            msg = "stream is closed"
+            raise OSError(msg)
 
     emitter = MetricsEmitter(namespace="WebbPulse/Test", stream=_BrokenStream())
     emitter.put("Ingested", 1, "Count")
@@ -368,7 +370,8 @@ def test_the_context_manager_flushes_what_it_had_when_the_body_raises() -> None:
         MetricsEmitter(namespace="WebbPulse/Test", stream=stream) as emitter,
     ):
         emitter.put("Ingested", 1, "Count")
-        raise RuntimeError("boom")
+        msg = "boom"
+        raise RuntimeError(msg)
     (payload,) = _lines(stream)
     assert payload["Ingested"] == 1.0
 
@@ -500,7 +503,8 @@ def test_timed_records_the_duration_even_when_the_block_raises() -> None:
     """A raising block still records its duration."""
     emitter, stream = _emitter()
     with pytest.raises(RuntimeError), timed(emitter, "Elapsed"):
-        raise RuntimeError("boom")
+        msg = "boom"
+        raise RuntimeError(msg)
     emitter.flush()
     (payload,) = _lines(stream)
     assert payload["Elapsed"] >= 0.0

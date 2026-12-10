@@ -41,11 +41,13 @@ def _file_token(path: Path, host: str) -> str | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise CredentialsError(f"could not read {path}: {exc.strerror}") from exc
+        msg = f"could not read {path}: {exc.strerror}"
+        raise CredentialsError(msg) from exc
     try:
         document = json.loads(text)
     except ValueError as exc:
-        raise CredentialsError(f"{path} is not valid JSON") from exc
+        msg = f"{path} is not valid JSON"
+        raise CredentialsError(msg) from exc
     entries = document.get("credentials") if isinstance(document, dict) else None
     entry = entries.get(host) if isinstance(entries, dict) else None
     token = entry.get("token") if isinstance(entry, dict) else None
@@ -83,7 +85,8 @@ def resolve_token(
     token = _file_token(path, host)
     if token:
         return token
-    raise CredentialsError(f"no token for {host}; run `wp-tf login`, `terraform login {host}` or set {TOKEN_ENV}")
+    msg = f"no token for {host}; run `wp-tf login`, `terraform login {host}` or set {TOKEN_ENV}"
+    raise CredentialsError(msg)
 
 
 __all__ = [

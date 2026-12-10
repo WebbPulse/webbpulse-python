@@ -233,7 +233,8 @@ class TestAdminMintToken:
 
         def failing_mint(**kwargs: Any) -> str:
             """Fail the way a denied KMS call does."""
-            raise RuntimeError("AccessDeniedException on Sign")
+            msg = "AccessDeniedException on Sign"
+            raise RuntimeError(msg)
 
         monkeypatch.setattr("webbpulse.e2e.mint", failing_mint)
         request = RecordingRequest()
@@ -248,7 +249,8 @@ class TestAdminMintToken:
 
         def failing_mint(**kwargs: Any) -> str:
             """Fail with a message that must not be mistaken for a reason to log a token."""
-            raise RuntimeError("boom")
+            msg = "boom"
+            raise RuntimeError(msg)
 
         monkeypatch.setattr("webbpulse.e2e.mint", failing_mint)
         request = RecordingRequest()

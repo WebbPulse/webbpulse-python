@@ -357,18 +357,21 @@ def validate_redirect_uri(value: str) -> str:
     """
     parsed = urlsplit(value)
     if parsed.fragment:
+        msg = "invalid_redirect_uri"
         raise OAuthServerError(
-            "invalid_redirect_uri",
+            msg,
             "A redirect URI must carry no fragment.",
         )
     if not parsed.hostname:
-        raise OAuthServerError("invalid_redirect_uri", "A redirect URI must be absolute and name a host.")
+        msg = "invalid_redirect_uri"
+        raise OAuthServerError(msg, "A redirect URI must be absolute and name a host.")
     if parsed.scheme == "https":
         return value
     if parsed.scheme == "http" and _is_loopback(parsed):
         return value
+    msg = "invalid_redirect_uri"
     raise OAuthServerError(
-        "invalid_redirect_uri",
+        msg,
         "A redirect URI must use https, or http on a 127.0.0.1, ::1 or localhost loopback address.",
     )
 
@@ -463,16 +466,19 @@ class OAuthServerService:
         moment = int(time.time()) if now is None else now
         method = str(request.get("token_endpoint_auth_method", "none"))
         if method != "none":
+            msg = "invalid_client_metadata"
             raise OAuthServerError(
-                "invalid_client_metadata",
+                msg,
                 "This server registers public clients only, so token_endpoint_auth_method must be 'none'.",
             )
         raw_uris = request.get("redirect_uris")
         if not isinstance(raw_uris, (list, tuple)) or not raw_uris:
-            raise OAuthServerError("invalid_redirect_uri", "At least one redirect_uri is required.")
+            msg = "invalid_redirect_uri"
+            raise OAuthServerError(msg, "At least one redirect_uri is required.")
         if len(raw_uris) > MAX_REDIRECT_URIS:
+            msg = "invalid_redirect_uri"
             raise OAuthServerError(
-                "invalid_redirect_uri",
+                msg,
                 f"At most {MAX_REDIRECT_URIS} redirect URIs may be registered.",
             )
         redirect_uris = tuple(validate_redirect_uri(str(value)) for value in raw_uris)
@@ -480,14 +486,16 @@ class OAuthServerService:
         grant_types = request.get("grant_types") or list(GRANT_TYPES_SUPPORTED)
         unsupported = set(str(value) for value in grant_types) - set(GRANT_TYPES_SUPPORTED)
         if unsupported:
+            msg = "invalid_client_metadata"
             raise OAuthServerError(
-                "invalid_client_metadata",
+                msg,
                 f"Unsupported grant types: {', '.join(sorted(unsupported))}.",
             )
         response_types = request.get("response_types") or list(RESPONSE_TYPES_SUPPORTED)
         if set(str(value) for value in response_types) - set(RESPONSE_TYPES_SUPPORTED):
+            msg = "invalid_client_metadata"
             raise OAuthServerError(
-                "invalid_client_metadata",
+                msg,
                 "The only supported response_type is 'code'; the implicit grant is not offered.",
             )
 
@@ -526,8 +534,9 @@ class OAuthServerService:
         supported = set(self._settings.mcp_scopes_supported)
         unknown = [scope for scope in requested if scope not in supported]
         if unknown:
+            msg = "invalid_scope"
             raise OAuthServerError(
-                "invalid_scope",
+                msg,
                 f"Unsupported scope: {', '.join(sorted(unknown))}.",
             )
         return tuple(requested)
@@ -541,41 +550,50 @@ class OAuthServerService:
         """
         client_id = params.get("client_id", "")
         if not client_id:
-            raise OAuthServerError("invalid_request", "client_id is required.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "client_id is required.")
         client = self._stores.clients.get(client_id)
         if client is None:
-            raise OAuthServerError("invalid_client", "Unknown client_id.", status=401)
+            msg = "invalid_client"
+            raise OAuthServerError(msg, "Unknown client_id.", status=401)
 
         redirect_uri = params.get("redirect_uri", "")
         if not redirect_uri:
-            raise OAuthServerError("invalid_request", "redirect_uri is required.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "redirect_uri is required.")
         if not client.allows(redirect_uri):
+            msg = "invalid_request"
             raise OAuthServerError(
-                "invalid_request",
+                msg,
                 "redirect_uri does not exactly match one registered for this client.",
             )
 
         if params.get("response_type", "") != "code":
-            raise OAuthServerError("unsupported_response_type", "The only supported response_type is 'code'.")
+            msg = "unsupported_response_type"
+            raise OAuthServerError(msg, "The only supported response_type is 'code'.")
 
         method = params.get("code_challenge_method", "")
         challenge = params.get("code_challenge", "")
         if not challenge:
-            raise OAuthServerError("invalid_request", "code_challenge is required; this server requires PKCE.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "code_challenge is required; this server requires PKCE.")
         if method not in CODE_CHALLENGE_METHODS:
+            msg = "invalid_request"
             raise OAuthServerError(
-                "invalid_request",
+                msg,
                 "code_challenge_method must be 'S256'; 'plain' is not a proof of possession.",
             )
 
         resource = params.get("resource", "")
         if not resource:
+            msg = "invalid_target"
             raise OAuthServerError(
-                "invalid_target",
+                msg,
                 "resource is required, so the token this produces is bound to one audience.",
             )
         if resource.rstrip("/") != self._settings.mcp_resource_url.rstrip("/"):
-            raise OAuthServerError("invalid_target", "resource does not name a resource this server protects.")
+            msg = "invalid_target"
+            raise OAuthServerError(msg, "resource does not name a resource this server protects.")
 
         scopes = self._validate_scopes(params.get("scope", "").split())
         return AuthorizationRequest(
@@ -702,35 +720,44 @@ class OAuthServerService:
         moment = int(time.time()) if now is None else now
         code = params.get("code", "")
         if not code:
-            raise OAuthServerError("invalid_request", "code is required.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "code is required.")
 
         record = self._stores.codes.consume(hash_token(code))
         if record is None:
-            raise OAuthServerError("invalid_grant", "The authorization code is unknown, expired or already used.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The authorization code is unknown, expired or already used.")
         if record.expires_at <= moment:
-            raise OAuthServerError("invalid_grant", "The authorization code is unknown, expired or already used.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The authorization code is unknown, expired or already used.")
 
         client_id = params.get("client_id", "")
         if not constant_time_equals(client_id, record.client_id):
-            raise OAuthServerError("invalid_grant", "This code was not issued to this client.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "This code was not issued to this client.")
 
         redirect_uri = params.get("redirect_uri", "")
         if not constant_time_equals(redirect_uri, record.redirect_uri):
-            raise OAuthServerError("invalid_grant", "redirect_uri does not match the one this code was issued for.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "redirect_uri does not match the one this code was issued for.")
 
         verifier = params.get("code_verifier", "")
         if not verifier:
-            raise OAuthServerError("invalid_request", "code_verifier is required; this server requires PKCE.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "code_verifier is required; this server requires PKCE.")
         if not constant_time_equals(pkce_challenge(verifier), record.code_challenge):
-            raise OAuthServerError("invalid_grant", "The code_verifier does not match the code_challenge.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The code_verifier does not match the code_challenge.")
 
         resource = params.get("resource", "")
         if resource and resource.rstrip("/") != record.resource.rstrip("/"):
-            raise OAuthServerError("invalid_target", "resource does not match the one this code was issued for.")
+            msg = "invalid_target"
+            raise OAuthServerError(msg, "resource does not match the one this code was issued for.")
 
         client = self._stores.clients.get(record.client_id)
         if client is None:
-            raise OAuthServerError("invalid_client", "The client this code was issued to no longer exists.", status=401)
+            msg = "invalid_client"
+            raise OAuthServerError(msg, "The client this code was issued to no longer exists.", status=401)
         if not client.first_party:
             self._stores.clients.touch(
                 client.client_id,
@@ -810,10 +837,12 @@ class OAuthServerService:
         moment = int(time.time()) if now is None else now
         token = params.get("refresh_token", "")
         if not token:
-            raise OAuthServerError("invalid_request", "refresh_token is required.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "refresh_token is required.")
         if self._flows is None:
+            msg = "unsupported_grant_type"
             raise OAuthServerError(
-                "unsupported_grant_type",
+                msg,
                 "This deployment mounts no refresh token store, so refresh_token is not offered.",
             )
         requested = params.get("scope", "").split()
@@ -821,20 +850,25 @@ class OAuthServerService:
             self._validate_scopes(requested)
         resource = params.get("resource", "") or self._settings.mcp_resource_url
         if resource.rstrip("/") != self._settings.mcp_resource_url.rstrip("/"):
-            raise OAuthServerError("invalid_target", "resource does not name a resource this server protects.")
+            msg = "invalid_target"
+            raise OAuthServerError(msg, "resource does not name a resource this server protects.")
         if requested and not self._refresh_could_cover(token, params.get("client_id", ""), tuple(requested)):
-            raise OAuthServerError("invalid_scope", _BEYOND_CONSENT)
+            msg = "invalid_scope"
+            raise OAuthServerError(msg, _BEYOND_CONSENT)
         if not self._refresh_allowed(token, params.get("client_id", "")):
-            raise OAuthServerError("invalid_grant", _REFUSED_BY_GUARD)
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, _REFUSED_BY_GUARD)
 
         outcome = self._flows.sessions.rotate(token, ip=ip, user_agent=user_agent)
         if outcome.issued is None:
-            raise OAuthServerError("invalid_grant", "The refresh token is unknown, expired, spent or revoked.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The refresh token is unknown, expired, spent or revoked.")
 
         consent = self._consent_for_refresh(outcome.user_id, params.get("client_id", ""), outcome.issued.device)
         if consent is None or not self._stores.consents.mark_used(consent.consent_id, _iso(moment)):
             self._flows.sessions.revoke_family(outcome.family_id)
-            raise OAuthServerError("invalid_grant", "The authorization behind this refresh token has been revoked.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The authorization behind this refresh token has been revoked.")
         scopes = self._refresh_scopes(consent, tuple(requested))
         tenant = consent.tenant_id
         access = self._tokens.mint_access_token(
@@ -893,7 +927,8 @@ class OAuthServerService:
         """
         if requested:
             if not consent.covers(requested):
-                raise OAuthServerError("invalid_scope", _BEYOND_CONSENT)
+                msg = "invalid_scope"
+                raise OAuthServerError(msg, _BEYOND_CONSENT)
             return requested
         supported = set(self._settings.mcp_scopes_supported)
         return tuple(scope for scope in consent.scopes if scope in supported)
@@ -1258,16 +1293,18 @@ def build_oauth_server_router(
         grant_type = params.get("grant_type", "")
         ip = client_ip(request)
         user_agent = request.headers.get("user-agent", "")
-        try:
-            if grant_type == "authorization_code":
-                body = service.exchange_code(params, ip=ip, user_agent=user_agent)
-            elif grant_type == "refresh_token":
-                body = service.refresh(params, ip=ip, user_agent=user_agent)
-            else:
-                raise OAuthServerError(
+        if grant_type not in ("authorization_code", "refresh_token"):
+            return error_response(
+                OAuthServerError(
                     "unsupported_grant_type",
                     "grant_type must be 'authorization_code' or 'refresh_token'.",
                 )
+            )
+        try:
+            if grant_type == "authorization_code":
+                body = service.exchange_code(params, ip=ip, user_agent=user_agent)
+            else:
+                body = service.refresh(params, ip=ip, user_agent=user_agent)
         except OAuthServerError as exc:
             return error_response(exc)
         return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})

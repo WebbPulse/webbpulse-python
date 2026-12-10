@@ -877,7 +877,8 @@ class TestLiveness:
         class Broken:
             def get(self, grant_id: str) -> None:
                 """Always fail."""
-                raise RuntimeError("down")
+                msg = "down"
+                raise RuntimeError(msg)
 
         assert not device_grant_is_live(Broken(), {"sub": USER, "grant": "device", "sid": "g"})
 

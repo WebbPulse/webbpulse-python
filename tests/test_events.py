@@ -153,7 +153,8 @@ def test_a_raising_record_is_the_only_one_reported() -> None:
     def handle(record: Mapping[str, Any]) -> None:
         """Fail the second record and record the others."""
         if record_id(record) == "222":
-            raise RuntimeError("the write failed")
+            msg = "the write failed"
+            raise RuntimeError(msg)
         handled.append(record_id(record))
 
     app = stream_consumer_app(handle, title="Votes consumer")
@@ -172,7 +173,8 @@ def test_an_sqs_record_is_reported_under_its_message_id() -> None:
 
     def handle(record: Mapping[str, Any]) -> None:
         """Fail every record."""
-        raise RuntimeError("the write failed")
+        msg = "the write failed"
+        raise RuntimeError(msg)
 
     app = stream_consumer_app(handle, title="Price alerts consumer")
 
@@ -368,7 +370,8 @@ def test_handle_records_reports_a_dynamodb_failure_by_sequence_number() -> None:
     def handle(record: Mapping[str, Any]) -> None:
         """Fail the record for `u2`."""
         if record["dynamodb"]["Keys"]["id"]["S"] == "u2":
-            raise RuntimeError("throttled")
+            msg = "throttled"
+            raise RuntimeError(msg)
 
     result = handle_records(_stream_event(_remove("111", "u1"), _remove("222", "u2")), handle)
 
@@ -381,7 +384,8 @@ def test_handle_records_reports_a_kinesis_failure_by_sequence_number() -> None:
     def handle(record: Mapping[str, Any]) -> None:
         """Fail the record for partition `b`."""
         if record["kinesis"]["partitionKey"] == "b":
-            raise RuntimeError("throttled")
+            msg = "throttled"
+            raise RuntimeError(msg)
 
     result = handle_records({"Records": [_kinesis("100", "a"), _kinesis("200", "b")]}, handle)
 
@@ -394,7 +398,8 @@ def test_handle_records_reports_an_sqs_failure_by_message_id() -> None:
     def handle(record: Mapping[str, Any]) -> None:
         """Fail `msg-2`."""
         if record["messageId"] == "msg-2":
-            raise RuntimeError("throttled")
+            msg = "throttled"
+            raise RuntimeError(msg)
 
     result = handle_records({"Records": [_sqs("msg-1"), _sqs("msg-2") | {"eventID": "evt-2"}]}, handle)
 
@@ -425,7 +430,8 @@ def test_handle_records_runs_without_fastapi_and_reports_only_the_raising_record
     def handle(record: Mapping[str, Any]) -> None:
         """Fail one record, as a throttled write would."""
         if record_id(record) == "999":
-            raise RuntimeError("throttled")
+            msg = "throttled"
+            raise RuntimeError(msg)
         seen.append(record_id(record))
 
     result = handle_records(_stream_event(_remove("111", "u1"), _remove("999", "u2"), _remove("333", "u3")), handle)
