@@ -285,8 +285,10 @@ def configure_logging(
 
     Idempotent unless `force` is set, and it replaces existing handlers so Lambda's own
     handler cannot emit every record a second time. An `extra` key that collides with a
-    `LogRecord` attribute is kept as `extra_<key>` rather than raising. Raises `ValueError`
-    for a bad `formatter`.
+    `LogRecord` attribute is kept as `extra_<key>` rather than raising. The botocore,
+    urllib3, httpx and httpcore loggers are held at WARNING, because their INFO and DEBUG
+    records carry request URLs and credentials, and a webhook URL is itself a secret. Raises
+    `ValueError` for a bad `formatter`.
     """
     global _CONFIGURED
     _install_safe_extra()
@@ -309,8 +311,8 @@ def configure_logging(
         uvicorn_logger.handlers.clear()
         uvicorn_logger.propagate = True
 
-    logging.getLogger("botocore").setLevel(logging.WARNING)
-    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    for name in ("botocore", "urllib3", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     _CONFIGURED = True
 
