@@ -56,14 +56,17 @@ from .ephemeral import (
 from .gate import GateCookies
 from .gateway import (
     Authorizer,
+    IdentityRouteKeys,
     Operation,
     Route,
+    download_package,
     fetch_authorizers,
     fetch_routes,
     gate_authorizer_ids,
     operations_from_openapi,
     routes_from_openapi,
 )
+from .gateway import gate_identity_route_keys as gate_identity_route_keys_from
 from .identity import IdentitySession, StepUpFailed, login, mint, step_up
 from .journeys import (
     Click,
@@ -924,6 +927,34 @@ def gate_authorizers(gateway_authorizers: Sequence[Authorizer]) -> frozenset[str
     has to name it.
     """
     return gate_authorizer_ids(gateway_authorizers)
+
+
+@pytest.fixture(scope="session")
+def gate_identity_route_keys(
+    e2e_env: E2EEnvironment,
+    gateway_authorizers: Sequence[Authorizer],
+    request: pytest.FixtureRequest,
+) -> IdentityRouteKeys:
+    """The route keys on which the staging access gate enforces an identity token.
+
+    Read from `E2E_IDENTITY_ROUTE_KEYS` when it names any, as a JSON array of route keys or
+    a comma or newline separated list of them, each `METHOD /path`. Otherwise read from the
+    gate authorizer's deployed package through the e2e role, which needs
+    `lambda:GetFunction` on the authorizer function. Production and a local stack have no
+    gate and build no AWS client here. A malformed variable fails the run rather than
+    quietly skipping the cases that depend on it.
+    """
+    if e2e_env.is_local:
+        return IdentityRouteKeys(None, "a local stack has no access gate")
+    try:
+        return gate_identity_route_keys_from(
+            os.environ,
+            gateway_authorizers,
+            lambda: request.getfixturevalue("boto3_session").client("lambda"),
+            download_package,
+        )
+    except ValueError as error:
+        pytest.fail(str(error))
 
 
 @pytest.fixture(scope="session")
