@@ -10,3 +10,9 @@ rule = "floor"
 path = "pyproject.toml"
 ticket = "PLAT-353"
 expires = 2027-03-09
+
+[[allow]]
+rule = "floor"
+path = "src/webbpulse/presets/*"
+ticket = "PLAT-470"
+expires = 2027-03-09
