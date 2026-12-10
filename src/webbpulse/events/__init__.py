@@ -405,13 +405,36 @@ def event_records(event: Any) -> list[Mapping[str, Any]]:
     return [record for record in records if isinstance(record, Mapping)]
 
 
-def record_id(record: Mapping[str, Any]) -> str:
-    """The identifier a failed record is reported under.
+_SEQUENCE_FIELDS: Final[tuple[tuple[str, str], ...]] = (
+    ("dynamodb", "SequenceNumber"),
+    ("kinesis", "sequenceNumber"),
+)
 
-    `eventID` for a DynamoDB Streams or Kinesis record, `messageId` for an SQS one, which
-    is what each source's event source mapping matches against `batchItemFailures`.
+_TOP_LEVEL_ID_FIELDS: Final[tuple[str, ...]] = ("messageId",)
+
+
+def record_id(record: Mapping[str, Any]) -> str:
+    """The identifier a failed record is reported under in `batchItemFailures`.
+
+    Each event source mapping matches `itemIdentifier` against its own field: the
+    `dynamodb.SequenceNumber` of a DynamoDB Streams record, the `kinesis.sequenceNumber` of a
+    Kinesis record, and the `messageId` of an SQS one. A stream record also carries an
+    `eventID`, but the mapping does not recognise it, and an identifier it cannot match fails
+    and retries the whole batch, so `eventID` is never consulted.
+
+    Args:
+        record: One record from a stream or queue batch.
+
+    Returns:
+        The identifier, or an empty string when the record carries none.
     """
-    for key in ("eventID", "messageId", "eventId"):
+    for section_key, field_key in _SEQUENCE_FIELDS:
+        section = record.get(section_key)
+        if isinstance(section, Mapping):
+            value = section.get(field_key)
+            if isinstance(value, str) and value:
+                return value
+    for key in _TOP_LEVEL_ID_FIELDS:
         value = record.get(key)
         if isinstance(value, str) and value:
             return value
