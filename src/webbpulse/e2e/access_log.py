@@ -14,6 +14,11 @@ lookup reads the whole delivery window in one unfiltered scan and serves every i
 one cache. One group of 147 routes then pays one delivery lag rather than 147 of them. A
 rescan is throttled to one per poll interval across all callers, so a run of misses costs
 one CloudWatch read rather than one each.
+
+FilterLogEvents has a low per-account request quota that every concurrent run in the
+account shares, so a throttled read is expected rather than exceptional. The client is built
+with adaptive retries, every read backs off on a throttle within a bounded budget before it
+gives up, and the per-id reads of one sweep are paced rather than fired back to back.
 """
 
 from __future__ import annotations
@@ -22,13 +27,19 @@ import json
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from botocore.config import Config
 
 __all__ = [
     "DEFAULT_SETTLE_SECONDS",
     "AccessLogEntry",
     "AccessLogLookup",
+    "FilterLogEventsClient",
     "log_field",
+    "logs_client",
+    "logs_client_config",
     "parse_entry",
 ]
 
@@ -40,6 +51,65 @@ DEFAULT_SETTLE_SECONDS = 20.0
 LOOKBACK_MILLISECONDS = 120_000
 WINDOW_MARGIN_MILLISECONDS = 10_000
 SCAN_PAGE_LIMIT = 10_000
+CLIENT_MAX_ATTEMPTS = 10
+DEFAULT_THROTTLE_RETRIES = 6
+DEFAULT_THROTTLE_BACKOFF_SECONDS = 1.0
+THROTTLE_BACKOFF_CAP_SECONDS = 20.0
+DEFAULT_READ_PACE_SECONDS = 0.25
+THROTTLING_ERROR_CODES = frozenset(
+    {"ThrottlingException", "Throttling", "TooManyRequestsException", "RequestLimitExceeded"}
+)
+
+
+class FilterLogEventsClient(Protocol):
+    """The one CloudWatch Logs call the lookup makes."""
+
+    def filter_log_events(self, **kwargs: Any) -> Mapping[str, Any]:
+        """One page of `FilterLogEvents`."""
+        ...
+
+
+def logs_client_config() -> Config:
+    """The botocore client configuration every access log lookup's client is built with.
+
+    Adaptive retries rate-limit the client itself once CloudWatch starts throttling, and the
+    higher attempt ceiling rides out a burst that the default of three attempts gave up on.
+
+    Returns:
+        A botocore `Config` with adaptive retries and `CLIENT_MAX_ATTEMPTS` attempts.
+    """
+    from botocore.config import Config
+
+    return Config(retries={"mode": "adaptive", "max_attempts": CLIENT_MAX_ATTEMPTS})
+
+
+def logs_client(session: Any) -> FilterLogEventsClient:
+    """A CloudWatch Logs client from `session`, configured for the shared FilterLogEvents quota.
+
+    Args:
+        session: A boto3 `Session` to build the client from.
+
+    Returns:
+        The `logs` client, built with `logs_client_config()`.
+    """
+    client: FilterLogEventsClient = session.client("logs", config=logs_client_config())
+    return client
+
+
+def _is_throttling(error: Exception) -> bool:
+    """Whether `error` is a botocore client error CloudWatch raised for a throttled request.
+
+    Args:
+        error: The exception a `filter_log_events` call raised.
+
+    Returns:
+        True when the error code is one of `THROTTLING_ERROR_CODES`.
+    """
+    from botocore.exceptions import ClientError
+
+    if not isinstance(error, ClientError):
+        return False
+    return str(error.response.get("Error", {}).get("Code", "")) in THROTTLING_ERROR_CODES
 
 
 @dataclass(frozen=True)
@@ -146,12 +216,15 @@ class AccessLogLookup:
 
     def __init__(
         self,
-        client: Any,
+        client: FilterLogEventsClient,
         log_group: str,
         *,
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         poll_seconds: float = DEFAULT_POLL_SECONDS,
         settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+        throttle_retries: int = DEFAULT_THROTTLE_RETRIES,
+        throttle_backoff_seconds: float = DEFAULT_THROTTLE_BACKOFF_SECONDS,
+        read_pace_seconds: float = DEFAULT_READ_PACE_SECONDS,
         sleeper: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         now_ms: Callable[[], int] = lambda: int(time.time() * 1000),
@@ -161,8 +234,16 @@ class AccessLogLookup:
         `settle_seconds` is how long a miss is treated as delivery lag. Past it a scan that
         still does not carry the id is taken as evidence the entry is not coming, and the
         lookup gives up rather than spending the rest of `wait_seconds`.
+
+        `throttle_retries` is how many times one read is retried after CloudWatch throttles
+        it, sleeping `throttle_backoff_seconds` doubled on each retry and capped at
+        `THROTTLE_BACKOFF_CAP_SECONDS`. `read_pace_seconds` is the pause between two per-id
+        reads of one sweep, so a run of them stays under the shared request quota.
         """
         self._client = client
+        self._throttle_retries = throttle_retries
+        self._throttle_backoff_seconds = throttle_backoff_seconds
+        self._read_pace_seconds = read_pace_seconds
         self._log_group = log_group
         self._wait_seconds = wait_seconds
         self._poll_seconds = poll_seconds
@@ -222,12 +303,35 @@ class AccessLogLookup:
             }
             if token:
                 kwargs["nextToken"] = token
-            response = self._client.filter_log_events(**kwargs)
+            response = self._filter_log_events(kwargs)
             self._absorb(response.get("events", []))
             token = response.get("nextToken")
             if not token:
                 break
         return len(self._cache)
+
+    def _filter_log_events(self, kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
+        """One `filter_log_events` page, retried with a bounded backoff while CloudWatch throttles it.
+
+        Args:
+            kwargs: The `FilterLogEvents` request parameters.
+
+        Returns:
+            The response page.
+
+        Raises:
+            botocore.exceptions.ClientError: The throttle outlasted `throttle_retries`, or the
+                read failed for any other reason, which is never retried here.
+        """
+        attempt = 0
+        while True:
+            try:
+                return self._client.filter_log_events(**kwargs)
+            except Exception as error:
+                if attempt >= self._throttle_retries or not _is_throttling(error):
+                    raise
+            self._sleep(min(self._throttle_backoff_seconds * 2**attempt, THROTTLE_BACKOFF_CAP_SECONDS))
+            attempt += 1
 
     def _absorb(self, events: Any) -> None:
         """Cache every event in one page that parses as an access log entry."""
@@ -254,7 +358,7 @@ class AccessLogLookup:
             }
             if token:
                 kwargs["nextToken"] = token
-            response = self._client.filter_log_events(**kwargs)
+            response = self._filter_log_events(kwargs)
             self._absorb(response.get("events", []))
             token = response.get("nextToken")
             if not token:
@@ -322,7 +426,8 @@ class AccessLogLookup:
         entries and does not hold while it carries none of them. A run whose entries never land
         still comes back empty once the budget is spent, and the caller fails on that.
 
-        An id the scans did not cache gets the per-id filtered read, as before.
+        An id the scans did not cache gets the per-id filtered read, as before, with
+        `read_pace_seconds` between one such read and the next.
         """
         ids = [request_id for request_id in request_ids if request_id]
         if not ids:
@@ -330,9 +435,15 @@ class AccessLogLookup:
         self.scan_window(force=True)
         if not any(request_id in self._cache for request_id in ids):
             self._await_any(ids)
-        entries = []
+        entries: list[AccessLogEntry] = []
+        paced = False
         for request_id in ids:
-            entry = self._cache.get(request_id) or self.read_one(request_id)
+            entry = self._cache.get(request_id)
+            if entry is None:
+                if paced:
+                    self._sleep(self._read_pace_seconds)
+                paced = True
+                entry = self.read_one(request_id)
             if entry is not None:
                 entries.append(entry)
         return tuple(entries)
