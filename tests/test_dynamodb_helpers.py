@@ -137,7 +137,9 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return slept
 
 
-def stub_client(monkeypatch: pytest.MonkeyPatch, repo: Repository, stub: UnprocessedStub | WriteStub) -> None:
+def stub_client(
+    monkeypatch: pytest.MonkeyPatch, repo: Repository, stub: UnprocessedStub | WriteStub | CancellingStub
+) -> None:
     """Point the repository's batch calls at `stub` instead of the moto client."""
     import webbpulse.dynamodb as module
 
@@ -472,3 +474,79 @@ def test_a_non_cancellation_client_error_is_not_swallowed(widgets: Widgets) -> N
     with pytest.raises(ClientError) as caught:
         transact_write([{"Put": {"TableName": "no-such-table", "Item": {"pk": "x"}}}])
     assert not isinstance(caught.value, TransactionCanceled)
+
+
+class CancellingStub:
+    """A `transact_write_items` that DynamoDB cancels with the configured reasons.
+
+    Moto cannot produce contention, so this stands in for a transaction that collided with
+    another request on the same item.
+    """
+
+    def __init__(self, codes: list[str]) -> None:
+        """Record the per-item cancellation codes every call is refused with."""
+        self.codes = codes
+
+    def transact_write_items(self, **kwargs: Any) -> dict[str, Any]:
+        """Refuse the transaction the way the service does, as a `ClientError`."""
+        from botocore.exceptions import ClientError
+
+        raise ClientError(
+            {
+                "Error": {"Code": "TransactionCanceledException", "Message": "Transaction cancelled"},
+                "CancellationReasons": [{"Code": code} for code in self.codes],
+            },
+            "TransactWriteItems",
+        )
+
+
+def test_contention_surfaces_as_a_retryable_transaction_conflict(
+    widgets: Widgets, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transaction that lost to a concurrent writer is contention, not a failed condition."""
+    stub_client(monkeypatch, widgets, CancellingStub(["None", "TransactionConflict"]))
+    with pytest.raises(TransactionCanceled) as caught:
+        transact_write([widgets.put_action({"pk": "a"}), widgets.put_action({"pk": "b"})])
+
+    assert caught.value.transaction_conflict
+    assert caught.value.retryable
+    assert not caught.value.conditional_check_failed
+
+
+@pytest.mark.parametrize(
+    ("reasons", "expected"),
+    [
+        ([{"Code": "TransactionConflict"}], True),
+        ([{"Code": "None"}, {"Code": "TransactionConflict"}], True),
+        ([{"Code": "ConditionalCheckFailed"}, {"Code": "TransactionConflict"}], True),
+        ([{"Code": "ThrottlingError"}], False),
+        ([{"Code": "ConditionalCheckFailed"}], False),
+        ([], False),
+        (None, False),
+    ],
+)
+def test_transaction_conflict_is_read_from_every_reason(reasons: list[dict[str, str]] | None, expected: bool) -> None:
+    """Any one item cancelled by a concurrent request marks the transaction as conflicted."""
+    assert TransactionCanceled(reasons).transaction_conflict is expected
+
+
+@pytest.mark.parametrize(
+    ("reasons", "expected"),
+    [
+        ([{"Code": "TransactionConflict"}], True),
+        ([{"Code": "ThrottlingError"}], True),
+        ([{"Code": "ProvisionedThroughputExceeded"}], True),
+        ([{"Code": "None"}, {"Code": "TransactionConflict"}], True),
+        ([{"Message": "no code"}, {"Code": "ThrottlingError"}], True),
+        ([{"Code": "TransactionConflict"}, {"Code": "ThrottlingError"}], True),
+        ([{"Code": "ConditionalCheckFailed"}, {"Code": "TransactionConflict"}], False),
+        ([{"Code": "ValidationError"}, {"Code": "TransactionConflict"}], False),
+        ([{"Code": "ItemCollectionSizeLimitExceeded"}], False),
+        ([{"Code": "None"}], False),
+        ([], False),
+        (None, False),
+    ],
+)
+def test_retryable_means_only_contention_or_throttling(reasons: list[dict[str, str]] | None, expected: bool) -> None:
+    """A retry can only help when every fault is transient and no condition was refused."""
+    assert TransactionCanceled(reasons).retryable is expected

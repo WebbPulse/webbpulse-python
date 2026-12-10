@@ -172,8 +172,16 @@ class InvalidStartKey(DynamoError, ValueError):
 class TransactionCanceled(DynamoError):
     """A transactional write was cancelled, carrying DynamoDB's per-item reasons.
 
-    Inspect `conditional_check_failed` rather than assuming: a cancellation caused by a failed
-    condition is a caller-visible conflict, and every other cause is a real fault.
+    A cancellation has three kinds of cause, and the properties tell them apart from the
+    reasons rather than by assumption:
+
+    - `conditional_check_failed`: a condition refused an item. The caller lost a race on
+      state, and retrying the same transaction will fail the same way.
+    - `retryable`: contention or throttling only, such as another transaction holding one of
+      the items (`transaction_conflict`). The same transaction can succeed on a retry with
+      backoff.
+    - Anything else, such as a `ValidationError` or `ItemCollectionSizeLimitExceeded`, is a
+      real fault.
     """
 
     def __init__(self, reasons: Sequence[Mapping[str, Any]] | None = None) -> None:
@@ -185,6 +193,27 @@ class TransactionCanceled(DynamoError):
     def conditional_check_failed(self) -> bool:
         """True when any item was cancelled by a failed conditional check."""
         return any(reason.get("Code") == "ConditionalCheckFailed" for reason in self.reasons)
+
+    @property
+    def transaction_conflict(self) -> bool:
+        """True when any item was cancelled because another request was operating on it."""
+        return any(reason.get("Code") == "TransactionConflict" for reason in self.reasons)
+
+    @property
+    def retryable(self) -> bool:
+        """True when retrying the same transaction with backoff can succeed.
+
+        That holds when at least one reason is transient contention (`TransactionConflict`,
+        `ThrottlingError` or `ProvisionedThroughputExceeded`) and every other reason is
+        `None`, the code DynamoDB gives an item that was not at fault, or absent. A failed
+        condition anywhere makes it false, since the retry would fail the same check, as does
+        any other code, and so does an empty reason list, which carries no evidence of
+        contention.
+        """
+        codes = [reason.get("Code") for reason in self.reasons]
+        if not any(code in _RETRYABLE_CANCELLATION_CODES for code in codes):
+            return False
+        return all(code in _RETRYABLE_CANCELLATION_CODES or code in (None, "None") for code in codes)
 
 
 TABLE_PREFIX_ENV: Final = "DYNAMODB_TABLE_PREFIX"
@@ -232,6 +261,10 @@ _CONDITIONAL_CHECK_FAILED: Final = "ConditionalCheckFailed"
 _CONDITIONAL_CHECK_FAILED_EXCEPTION: Final = "ConditionalCheckFailedException"
 
 _TRANSACTION_CANCELED: Final = "TransactionCanceledException"
+
+_RETRYABLE_CANCELLATION_CODES: Final = frozenset(
+    {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
+)
 
 MAX_START_KEY_LENGTH: Final = 4096
 """The longest token `decode_start_key` reads, so a hostile cursor costs bounded work."""
@@ -623,8 +656,9 @@ def transact_write(
         ValueError: When more actions are given than DynamoDB accepts. Raised before the
             call, since the service would reject the whole transaction anyway.
         TransactionCanceled: When DynamoDB cancelled the transaction, carrying the
-            per-action reasons. Check `conditional_check_failed` to tell an ordinary lost
-            race from a real fault.
+            per-action reasons. Check `conditional_check_failed` for a lost race on state
+            and `retryable` for contention or throttling that a retry with backoff can
+            clear; anything else is a real fault.
     """
     if not actions:
         return
