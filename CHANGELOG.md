@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.128.0
+
+### Added
+
+- The e2e suite takes a `pytest_e2e_slashed_routes(env)` hook: a mapping of `(method, path)` to a reason, normalised like `pytest_e2e_uncovered_routes`, that exempts a declared trailing-slash operation from the slash check. `TestCoverage::test_slashed_route_declarations_are_live` fails an entry with no reason, one the document does not serve, or one without a trailing slash. Declared slashed operations are probed under their slashed path, credited to coverage, and kept out of the identity probe (PLAT-384).
+- `webbpulse.e2e.suite_fixtures` holds the suite fixtures, `RouteProbe` and `probe_every_route`, and the e2e plugin registers it, so a product's `test_shared.py` needs only the `Test*` classes and `pytest_generate_tests`. `webbpulse.e2e.suite` still exports every name (PLAT-345).
+- `webbpulse.identity.api_key_routes.router(...)` serves tenant API-key create, list, rotate and revoke over the shared `api-keys` table (PLAT-325).
+- Tenancy has pooled per-org KEK encryption: `PooledKeyProvider`, `ensure_org_key`, and crypto-shred by deleting an org's KEK items (PLAT-243).
+
+### Changed
+
+- The minor-patch dependency group is bumped, with pytest held at 9.1.1 (PLAT-330).
+
 ## 0.127.0
 
 ### Added
