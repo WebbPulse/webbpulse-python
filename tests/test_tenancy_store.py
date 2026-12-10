@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from webbpulse.dynamodb import InvalidStartKey, Repository, create_tables
+from webbpulse.dynamodb import ConditionFailed, InvalidStartKey, Repository, create_tables
 from webbpulse.tenancy.core import (
     EXTERNAL_KINDS,
     ExternalIdConflict,
@@ -176,6 +176,42 @@ def test_put_refuses_key_attributes_and_foreign_index_partitions(stores: Stores)
         run(stores.data.put(ctx, "WIDGET", "w", {"gsi1pk": f"{org_b.org_id}#BY_NAME"}))
     with pytest.raises(ValueError):
         run(stores.data.put(ctx, "WIDGET", "w", {"gsi1pk": 7}))
+
+
+def test_put_with_a_typed_condition_writes_only_the_version_read(stores: Stores) -> None:
+    """A versioned write lands when the stored version matches and raises on a stale one."""
+    from boto3.dynamodb.conditions import Attr
+
+    ctx = context(make_org(stores, "alpha"))
+    run(stores.data.put(ctx, "FLAG", "f1", {"version": 1}, condition=Attr("pk").not_exists()))
+    run(stores.data.put(ctx, "FLAG", "f1", {"version": 2}, condition=Attr("version").eq(1)))
+    with pytest.raises(ConditionFailed):
+        run(stores.data.put(ctx, "FLAG", "f1", {"version": 3}, condition=Attr("version").eq(1)))
+    item = run(stores.data.get(ctx, "FLAG", "f1"))
+    assert item is not None
+    assert item["version"] == 2
+
+
+def test_put_with_a_typed_condition_never_matches_another_orgs_item(stores: Stores) -> None:
+    """A condition tests only the item at the caller's own key, never one under another org."""
+    from boto3.dynamodb.conditions import Attr
+
+    org_a, org_b = make_org(stores, "alpha"), make_org(stores, "bravo")
+    run(stores.data.put(context(org_a), "FLAG", "f1", {"version": 1}))
+    with pytest.raises(ConditionFailed):
+        run(stores.data.put(context(org_b), "FLAG", "f1", {"version": 2}, condition=Attr("version").eq(1)))
+    item = run(stores.data.get(context(org_a), "FLAG", "f1"))
+    assert item is not None
+    assert item["version"] == 1
+    assert run(stores.data.get(context(org_b), "FLAG", "f1")) is None
+
+
+def test_put_still_accepts_a_string_condition(stores: Stores) -> None:
+    """A placeholder-free expression string keeps working as a create guard."""
+    ctx = context(make_org(stores, "alpha"))
+    run(stores.data.put(ctx, "FLAG", "f1", {"version": 1}, condition="attribute_not_exists(pk)"))
+    with pytest.raises(ConditionFailed):
+        run(stores.data.put(ctx, "FLAG", "f1", {"version": 2}, condition="attribute_not_exists(pk)"))
 
 
 def test_query_validates_index_and_limit(stores: Stores) -> None:

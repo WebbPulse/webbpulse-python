@@ -9,12 +9,13 @@ assertion rewriting, so a product conftest may import from either before it list
 """
 
 import sys
+from typing import Final
 
 from webbpulse._version import __version__
 
 __all__ = ["__version__"]
 
-_ASSERT_REWRITE_MODULES = ("webbpulse.e2e", "webbpulse.testing")
+_ASSERT_REWRITE_MODULES: Final[tuple[str, ...]] = ("webbpulse.e2e", "webbpulse.testing")
 
 
 def _register_assert_rewrite() -> None:
@@ -25,6 +26,9 @@ def _register_assert_rewrite() -> None:
     line is read. The parent package is always imported first, so registering here comes
     early enough. pytest is imported only if it is already loaded, so a Lambda importing
     the package pays nothing.
+
+    Rewriting relies on pytest's import hook, so a wrapper script that imports webbpulse
+    after pytest but before `pytest.main()` builds its config loses the rewrite.
     """
     if "pytest" not in sys.modules:
         return

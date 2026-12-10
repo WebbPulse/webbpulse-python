@@ -69,6 +69,7 @@ __all__ = [
     "TenancyError",
     "WebhookEventStore",
     "WrappedKek",
+    "WriteCondition",
     "assert_not_last_owner",
     "can_in_org",
     "new_org_id",
@@ -521,6 +522,17 @@ class OrgPage[T]:
     cursor: str | None
 
 
+class WriteCondition(Protocol):
+    """A typed DynamoDB write condition, such as boto3's `Attr("version").eq(3)`.
+
+    Any boto3 `ConditionBase` satisfies it, so the core names the shape without importing boto3.
+    """
+
+    def get_expression(self) -> Mapping[str, object]:
+        """The condition's format, operator and values, as boto3 renders it into an expression."""
+        ...
+
+
 class OrgScopedTable(Protocol):
     """Org-scoped storage. Every call takes the `OrgContext`; keys come from `partition_key()`."""
 
@@ -549,9 +561,9 @@ class OrgScopedTable(Protocol):
         sk: str,
         item: Mapping[str, object],
         *parts: str,
-        condition: str | None = None,
+        condition: WriteCondition | str | None = None,
     ) -> None:
-        """Write one item in the caller's org."""
+        """Write one item in the caller's org, only when `condition` holds if one is given."""
         ...
 
     async def delete(self, ctx: OrgContext, entity: str, sk: str, *parts: str) -> None:

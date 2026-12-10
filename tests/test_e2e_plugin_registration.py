@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from typing import Final
 
 import pytest
 
 pytest_plugins = ["pytester"]
 
-LOCAL: Mapping[str, str] = {
+LOCAL: Final[Mapping[str, str]] = {
     "E2E_ENVIRONMENT": "local",
     "E2E_API_BASE_URL": "http://127.0.0.1:8000",
     "E2E_WEB_BASE_URL": "http://127.0.0.1:4173",
@@ -33,7 +34,7 @@ LOCAL: Mapping[str, str] = {
     "E2E_READ_ONLY": "true",
 }
 
-PRODUCT_CONFTEST = """
+PRODUCT_CONFTEST: Final[str] = """
 import os
 
 from webbpulse.e2e import E2EEnvironment, ExpectVisible, Goto, Journey, RouteSpec
@@ -58,7 +59,7 @@ def e2e_openapi_document():
     return DOCUMENT
 """
 
-GROUPS_ONLY = """
+GROUPS_ONLY: Final[str] = """
 from webbpulse.e2e.suite import (
     TestAccessLogHealth,
     TestBrowser,
@@ -73,22 +74,45 @@ from webbpulse.e2e.suite import (
 )
 """
 
-STAR_IMPORT = """
+STAR_IMPORT: Final[str] = """
 from webbpulse.e2e.suite import *  # noqa: F403
 """
 
-SUITE_FIXTURES = ("expected_unavailable", "route_probes", "route_coverage", "uncovered_routes")
+SUITE_FIXTURES: Final[tuple[str, ...]] = (
+    "expected_unavailable",
+    "route_probes",
+    "route_coverage",
+    "slashed_routes",
+    "uncovered_routes",
+)
 
-PLANNED_LOCALLY = ("expected_unavailable", "route_coverage", "uncovered_routes")
+PLANNED_LOCALLY: Final[tuple[str, ...]] = (
+    "expected_unavailable",
+    "route_coverage",
+    "slashed_routes",
+    "uncovered_routes",
+)
 
 
 def _conftest() -> str:
-    """The product conftest, with the local environment block filled in."""
+    """The product conftest, with the local environment block filled in.
+
+    Returns:
+        The conftest source a product would write, pinned to the local environment.
+    """
     return PRODUCT_CONFTEST.replace("{environment}", repr(dict(LOCAL)))
 
 
 def _plan(pytester: pytest.Pytester, test_module: str) -> pytest.RunResult:
-    """Plan a run of one product test module under the product conftest, executing nothing."""
+    """Plan a run of one product test module under the product conftest, executing nothing.
+
+    Args:
+        pytester: The pytester fixture the planned session runs in.
+        test_module: The source of the product's `test_shared.py`.
+
+    Returns:
+        The finished `--setup-plan` run, for its outcome and output.
+    """
     pytester.makeconftest(_conftest())
     pytester.makepyfile(test_shared=test_module)
     return pytester.runpytest_inprocess("-p", "no:cacheprovider", "--setup-plan")
@@ -131,7 +155,7 @@ class TestSuiteFixtures:
             assert name in suite.__all__
 
 
-ASSERTING_CASES = """
+ASSERTING_CASES: Final[str] = """
 from types import SimpleNamespace
 
 import webbpulse.e2e
@@ -158,7 +182,14 @@ class TestAssertionRewriting:
     """Tests that a consumer conftest importing from `webbpulse.e2e` keeps rewriting on."""
 
     def _run(self, pytester: pytest.Pytester) -> pytest.RunResult:
-        """Run the asserting cases in a fresh interpreter under the product conftest."""
+        """Run the asserting cases in a fresh interpreter under the product conftest.
+
+        Args:
+            pytester: The pytester fixture the subprocess session runs in.
+
+        Returns:
+            The finished verbose run, for its outcome and output.
+        """
         pytester.makeconftest(_conftest())
         pytester.makepyfile(test_rewrite=ASSERTING_CASES)
         return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-v")
