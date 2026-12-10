@@ -405,7 +405,7 @@ def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) 
 
 
 def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: Wrapper, execute: Exec) -> None:
-    """No token variable `gh` reads survives from the parent; the child holds only the App's `GH_TOKEN`."""
+    """Every token variable `gh` reads is replaced by the App's `GH_TOKEN`; `PATH` and the rest pass through."""
     _store_secret()
     parent = {
         "GH_TOKEN": "ghp_st.ale-3",
@@ -413,13 +413,20 @@ def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: 
         "GH_ENTERPRISE_TOKEN": "ghp_ent.er-2",
         "GITHUB_ENTERPRISE_TOKEN": "ghp_gh.es-4",
         "HOME": "/home/agent",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "GH_HOST": "github.com",
+        "GH_REPO": "WebbPulse/webbpulse-python",
+        "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        "LANG": "en_US.UTF-8",
     }
     snapshot = dict(parent)
+    passthrough = {name: value for name, value in parent.items() if "TOKEN" not in name}
 
     run("api", "user", environ=parent)
 
     [(_, _, env)] = execute.calls
-    assert env == {"GH_TOKEN": f"{TOKEN_PREFIX}1", "HOME": "/home/agent"}
+    assert env == {**passthrough, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert env["PATH"] == "/usr/local/bin:/usr/bin:/bin"
     assert parent == snapshot
 
 
