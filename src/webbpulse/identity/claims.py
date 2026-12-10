@@ -11,7 +11,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
@@ -26,6 +26,7 @@ __all__ = [
     "MissingRequestContext",
     "NoClaimsSection",
     "UnparseableRequestContext",
+    "UntrustedRequestContext",
     "authorizer_claims",
     "claims_unexpired",
     "coerce_claims",
@@ -38,6 +39,7 @@ __all__ = [
     "require_verified_email",
     "stamp_email_verified",
     "subject_dependency",
+    "trusted_request_context",
 ]
 
 _log = logging.getLogger(__name__)
@@ -84,6 +86,12 @@ SCOPES_KEY: Final = "scopes"
 
 _REFUSED_ENVIRONMENTS: Final[frozenset[str]] = frozenset({"production", "prod"})
 
+FUNCTION_URL_HOST_MARKER: Final = ".lambda-url."
+"""The label every Lambda Function URL host carries, as in `<id>.lambda-url.<region>.on.aws`."""
+
+FUNCTION_URL_HOST_SUFFIXES: Final[tuple[str, ...]] = (".on.aws", ".on.amazonwebservices.com.cn")
+"""The domains a Lambda Function URL host ends in: the commercial partition, then China."""
+
 GATE_CLAIMS_KEY: Final = "jwt.claims"
 """The single `authorizer.lambda` context key the staging access gate publishes.
 
@@ -122,6 +130,14 @@ class NoClaimsSection(ClaimsUnavailable):
 
     The matched route key has no JWT authorizer attached, so the token was never checked and
     the request must be refused.
+    """
+
+
+class UntrustedRequestContext(ClaimsUnavailable):
+    """The request context describes a Lambda Function URL rather than API Gateway.
+
+    A Function URL has no API Gateway authorizer in front of it, so whatever claims its
+    context appears to carry were never verified and are refused.
     """
 
 
@@ -166,6 +182,132 @@ def _request_context_header() -> str:
     from webbpulse.http import REQUEST_CONTEXT_HEADER
 
     return REQUEST_CONTEXT_HEADER
+
+
+class HeaderCarrier(Protocol):
+    """The least of a request the context reader needs: its headers.
+
+    A Starlette request satisfies it, and so does a test double holding only `headers`. A
+    `scope` attribute is read when present and treated as absent otherwise.
+    """
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """The request headers, looked up case-insensitively on a real request."""
+        ...
+
+
+def _scope_event(request: HeaderCarrier) -> Mapping[str, Any] | None:
+    """The raw Lambda event Mangum stored in the request's ASGI scope, if there is one.
+
+    Args:
+        request: The incoming request, with or without an ASGI `scope`.
+
+    Returns:
+        The event mapping, or `None` when the request has no scope or no event in it.
+    """
+    scope = getattr(request, "scope", None)
+    if not isinstance(scope, Mapping):
+        return None
+    event = scope.get(_mangum_event_scope_key())
+    return event if isinstance(event, Mapping) else None
+
+
+def _mangum_event_scope_key() -> str:
+    """The ASGI scope key Mangum stores the raw event under, imported late like the header."""
+    from webbpulse.http import MANGUM_EVENT_SCOPE_KEY
+
+    return MANGUM_EVENT_SCOPE_KEY
+
+
+def _is_function_url_context(context: Mapping[str, Any]) -> bool:
+    """Whether a request context names a Lambda Function URL host as its `domainName`.
+
+    Args:
+        context: A parsed API Gateway or Function URL request context.
+
+    Returns:
+        `True` when `domainName` is a Function URL host in any partition, else `False`.
+    """
+    domain = context.get("domainName")
+    if not isinstance(domain, str):
+        return False
+    host = domain.strip().lower()
+    return FUNCTION_URL_HOST_MARKER in host and host.endswith(FUNCTION_URL_HOST_SUFFIXES)
+
+
+def _header_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
+    """Parse the request context the Lambda Web Adapter wrote into its header.
+
+    The adapter overwrites any client copy of the header with the invoke event's own
+    `requestContext`, so behind the adapter the header is the event's context.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The parsed context object.
+
+    Raises:
+        MissingRequestContext: The header is absent or blank.
+        UnparseableRequestContext: The header is not a JSON object.
+    """
+    header = _request_context_header()
+    raw = request.headers.get(header)
+    if raw is None or not raw.strip():
+        raise MissingRequestContext(
+            f"No {header} header on this request. Behind API Gateway the "
+            "Lambda Web Adapter always injects it, so this is a deployment fault rather "
+            "than an anonymous caller."
+        )
+    try:
+        context = json.loads(raw)
+    except ValueError as exc:
+        raise UnparseableRequestContext(
+            f"The {header} header is not JSON. The Lambda Web Adapter "
+            "sends it as a plain JSON string and never base64 encodes it, so this is a "
+            "bug in the chain that produced the header rather than a bad token."
+        ) from exc
+    if not isinstance(context, Mapping):
+        raise UnparseableRequestContext(
+            f"The {header} header parsed as {type(context).__name__} rather than a JSON object."
+        )
+    return context
+
+
+def trusted_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
+    """The API Gateway request context for this request, from a source a client cannot set.
+
+    When Mangum put the raw invoke event in the ASGI scope, its `requestContext` is used and
+    the header is ignored, because Mangum forwards client headers verbatim. Otherwise the
+    header is read, which the Lambda Web Adapter always overwrites from the event. Either
+    way, a context naming a Lambda Function URL host is refused, since no authorizer sits in
+    front of a Function URL.
+
+    Args:
+        request: The incoming request. One without an ASGI `scope` is read from its header.
+
+    Returns:
+        The request context to read authorizer output from.
+
+    Raises:
+        MissingRequestContext: Neither the event nor the header carries a context.
+        UnparseableRequestContext: The header is not a JSON object.
+        UntrustedRequestContext: The context describes a Lambda Function URL.
+    """
+    event = _scope_event(request)
+    if event is not None:
+        context = event.get("requestContext")
+        if not isinstance(context, Mapping):
+            raise MissingRequestContext("The Lambda event in the ASGI scope carries no `requestContext` object.")
+    else:
+        context = _header_request_context(request)
+    if _is_function_url_context(context):
+        raise UntrustedRequestContext(
+            f"The request context names the Lambda Function URL host {context.get('domainName')!r}. "
+            "No API Gateway authorizer runs in front of a Function URL, so its claims are refused."
+        )
+    return context
 
 
 def _coerce_int(value: Any) -> Any:
@@ -301,29 +443,22 @@ def coerce_claims(claims: Mapping[str, Any]) -> dict[str, Any]:
 def read_authorizer_claims(request: Request) -> AuthorizerClaims:
     """Return the verified claims for this request.
 
-    Raises one of the three `ClaimsUnavailable` types instead of failing closed, so a parse
-    fault is never mistaken for an anonymous caller.
+    The context comes from `trusted_request_context`. A `ClaimsUnavailable` is raised rather
+    than an empty result, so a parse fault is never mistaken for an anonymous caller.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The coerced authorizer claims, with the wire form kept alongside.
+
+    Raises:
+        MissingRequestContext: Neither the event nor the header carries a context.
+        UnparseableRequestContext: The header is not a JSON object.
+        UntrustedRequestContext: The context describes a Lambda Function URL.
+        NoClaimsSection: The context carries no authorizer claims.
     """
-    header = _request_context_header()
-    raw = request.headers.get(header)
-    if raw is None or not raw.strip():
-        raise MissingRequestContext(
-            f"No {header} header on this request. Behind API Gateway the "
-            "Lambda Web Adapter always injects it, so this is a deployment fault rather "
-            "than an anonymous caller."
-        )
-    try:
-        context = json.loads(raw)
-    except ValueError as exc:
-        raise UnparseableRequestContext(
-            f"The {header} header is not JSON. The Lambda Web Adapter "
-            "sends it as a plain JSON string and never base64 encodes it, so this is a "
-            "bug in the chain that produced the header rather than a bad token."
-        ) from exc
-    if not isinstance(context, Mapping):
-        raise UnparseableRequestContext(
-            f"The {header} header parsed as {type(context).__name__} rather than a JSON object."
-        )
+    context = trusted_request_context(request)
 
     authorizer = context.get("authorizer")
     if not isinstance(authorizer, Mapping):
@@ -426,16 +561,10 @@ def gate_claims(request: Request) -> dict[str, Any] | None:
     about, since that means the two sides disagree about the encoding rather than that the
     token was bad.
     """
-    header = _request_context_header()
-    raw = request.headers.get(header)
-    if raw is None or not raw.strip():
-        return None
     try:
-        context = json.loads(raw)
-    except ValueError:
-        _log.debug("The %s header is not JSON.", header)
-        return None
-    if not isinstance(context, Mapping):
+        context = trusted_request_context(request)
+    except ClaimsUnavailable as exc:
+        _log.debug("No trusted request context for the gate: %s", exc)
         return None
 
     authorizer = context.get("authorizer")
