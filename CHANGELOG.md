@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.132.0
+
+### Added
+
+- `webbpulse.billing.core` is the vendorable billing core, on the standard library and pydantic only: `Plan`, `Limit` and `PlanCatalogue`, the Stripe subscription status mapping to `EntitlementState` with `entitlement_state`, `grace_ends_at` and `deletion_due_at`, `Entitlements`, the meter identifiers `meter_event_identifier`, `gauge_event_identifier` and `window_start`, and the frontend payload `billing_summary` with `BillingSummary`, `PlanView`, `LimitView` and `UsageView`. `BillingSummary` and `PlanView` carry `is_free`, so a free-tier org serialises `is_free: true` (PLAT-246).
+- `webbpulse.billing.stripe.BillingService` runs Checkout with a trial and payment-method collection, the customer portal, comp grants and `billing_summary`, and `handle_webhook` syncs plan state from Stripe events: it verifies and claims each event, ignores stale events and other products' events, re-fetches the subscription, maintains the `METERED` org list and reconciles org status. A free org never gets a Stripe customer. `load_billing_stripe_settings` reads the API key and webhook secret from SSM SecureStrings. `webbpulse.billing` re-exports the core and the service without needing the `stripe` extra (PLAT-246).
+- `webbpulse.billing.fastapi` adds `billing_router` with the Checkout, portal, summary and webhook routes, and `require_entitled`, a dependency that answers 402 `entitlement_required` when the org's plan does not cover a feature. Install it with the `fastapi` extra (PLAT-246).
+- `BillingGateway.create_checkout_session` and `StripeGateway.create_checkout_session` take `trial_period_days` and `payment_method_collection`, and `FakeStripeGateway` records them (PLAT-246).
+- `WebhookEventStore.release` and `DynamoWebhookEventStore.release` delete a webhook claim. `BillingService.handle_webhook` releases the claim and re-raises when processing a claimed event fails, so Stripe's retry of that event is processed instead of answered as a duplicate (PLAT-246).
+
 ## 0.131.0
 
 ### Added
