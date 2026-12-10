@@ -331,10 +331,10 @@ def test_unknown_version_is_refused_at_construction() -> None:
         replace(VECTOR_ENVELOPE, version=2)
 
 
-def test_core_imports_only_stdlib_pydantic_and_cryptography() -> None:
-    """Every import in the vendored core is stdlib, pydantic or cryptography."""
+def test_sealed_imports_only_stdlib_and_cryptography() -> None:
+    """Every import in the vendored sealed module is stdlib or cryptography."""
     source = Path(sealed.__file__).read_text(encoding="utf-8")
-    allowed = set(sys.stdlib_module_names) | {"__future__", "pydantic", "cryptography"}
+    allowed = set(sys.stdlib_module_names) | {"__future__", "cryptography"}
     imported: set[str] = set()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
