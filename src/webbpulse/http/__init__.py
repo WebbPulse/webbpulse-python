@@ -1862,6 +1862,10 @@ def verify_hmac_signature(
     return True
 
 
+_CURSOR_SIGNATURE_BYTES: Final = 16
+_CURSOR_TAIL: Final = _CURSOR_SIGNATURE_BYTES + 1
+
+
 def encode_cursor(state: Mapping[str, Any], key: str | bytes) -> str:
     """One opaque, tamper-evident cursor carrying `state` across the wire.
 
@@ -1875,7 +1879,7 @@ def encode_cursor(state: Mapping[str, Any], key: str | bytes) -> str:
     and positions, never anything the caller may not already see.
     """
     payload = json.dumps(dict(state), separators=(",", ":"), sort_keys=True).encode()
-    signature = hmac.new(_cursor_key(key), payload, hashlib.sha256).digest()[:16]
+    signature = hmac.new(_cursor_key(key), payload, hashlib.sha256).digest()[:_CURSOR_SIGNATURE_BYTES]
     return _b64encode(payload + b"." + signature)
 
 
@@ -1891,11 +1895,12 @@ def decode_cursor(cursor: str, key: str | bytes) -> dict[str, Any]:
     except (ValueError, binascii.Error) as exc:
         raise InvalidCursor("The cursor is not valid.") from exc
 
-    payload, separator, signature = raw.rpartition(b".")
-    if not separator:
+    if len(raw) < _CURSOR_TAIL or raw[-_CURSOR_TAIL:-_CURSOR_SIGNATURE_BYTES] != b".":
         raise InvalidCursor("The cursor is not valid.")
+    payload = raw[:-_CURSOR_TAIL]
+    signature = raw[-_CURSOR_SIGNATURE_BYTES:]
 
-    expected = hmac.new(_cursor_key(key), payload, hashlib.sha256).digest()[:16]
+    expected = hmac.new(_cursor_key(key), payload, hashlib.sha256).digest()[:_CURSOR_SIGNATURE_BYTES]
     if not hmac.compare_digest(expected, signature):
         raise InvalidCursor("The cursor is not valid.")
 

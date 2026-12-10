@@ -52,11 +52,6 @@ def _cursor(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=InvalidCursor,
-    reason="PLAT-452: decode_cursor splits on the last '.', which a signature byte can be",
-)
 @given(state=states, key=signing_keys)
 @example(state={}, key=b"\x01=")
 def test_a_cursor_round_trips_its_state(state: dict[str, Any], key: bytes) -> None:

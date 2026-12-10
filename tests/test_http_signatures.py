@@ -116,6 +116,21 @@ def test_a_cursor_round_trips() -> None:
     assert decode_cursor(encode_cursor(state, KEY), KEY) == state
 
 
+def test_a_cursor_whose_signature_contains_the_separator_round_trips() -> None:
+    """A signature byte equal to the separator does not split the cursor in the wrong place."""
+    key = b"\x01="
+
+    assert decode_cursor(encode_cursor({}, key), key) == {}
+
+
+def test_a_cursor_too_short_to_hold_a_signature_is_refused() -> None:
+    """A cursor shorter than the separator and signature is refused, not read."""
+    cursor = base64.urlsafe_b64encode(b"." + b"x" * 15).decode().rstrip("=")
+
+    with pytest.raises(InvalidCursor):
+        decode_cursor(cursor, KEY)
+
+
 def test_a_cursor_is_url_safe_and_unpadded() -> None:
     """It lives in a query string, so it carries nothing that needs escaping."""
     cursor = encode_cursor({"pk": "ws-1", "sk": "a" * 40}, KEY)
