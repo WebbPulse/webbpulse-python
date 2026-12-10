@@ -147,7 +147,7 @@ def test_count_applies_a_filter(threads: Repository) -> None:
 
 def test_count_follows_last_evaluated_key(threads: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each page's count is summed and the walk resumes from each LastEvaluatedKey."""
-    responses = [
+    responses: list[dict[str, Any]] = [
         {"Count": 2, "LastEvaluatedKey": {"pk": "t1", "sk": "0001"}},
         {"Count": 3},
     ]
