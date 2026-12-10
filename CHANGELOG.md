@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.136.1
+
+### Fixed
+
+- `decode_cursor` refused about 6% of valid cursors from `encode_cursor`: it split at the last `.`, which a signature byte can be. It now splits at the fixed signature length. The wire format is unchanged, so every cursor already issued stays valid (PLAT-452).
+
 ## 0.136.0
 
 ### Added
