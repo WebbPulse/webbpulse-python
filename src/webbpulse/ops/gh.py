@@ -18,6 +18,10 @@ and exits `EXIT_FAILURE` without starting `gh`. On success `gh` runs with `GH_TO
 environment, never in its arguments, after every token variable `gh` reads (`GH_TOKEN`,
 `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) is removed, so no ambient
 credential can outrank it. Because the process becomes `gh`, `gh`'s exit code is the exit code.
+
+The wrapper refuses, before it obtains a token, the `gh` commands whose purpose is to print
+the token: `auth token`, and `auth status` with `-t` or `--show-token` (PLAT-463). `auth
+git-credential` still passes through, because git runs it as its credential helper.
 """
 
 from __future__ import annotations
@@ -60,6 +64,7 @@ __all__ = [
     "PathFinder",
     "child_environment",
     "main",
+    "refusal",
     "require_usable_token",
 ]
 
@@ -70,6 +75,9 @@ ORGANIZATION_VARIABLE: Final = "WEBBPULSE_GH_ORGANIZATION"
 PROFILE_VARIABLE: Final = "WEBBPULSE_GH_PROFILE"
 REGION_VARIABLE: Final = "WEBBPULSE_GH_REGION"
 SECRET_ID_VARIABLE: Final = "WEBBPULSE_GH_SECRET_ID"
+SHOW_TOKEN_FLAG: Final = "--show-token"
+SHORT_SHOW_TOKEN: Final = "t"
+SHORT_FLAGS_TAKING_VALUES: Final = frozenset("h")
 
 
 class Executor(Protocol):
@@ -141,6 +149,54 @@ def child_environment(environ: Mapping[str, str], token: str) -> dict[str, str]:
     return child
 
 
+def _shows_token(flag: str) -> bool:
+    """Whether one `auth status` argument asks `gh` to print the token.
+
+    Args:
+        flag: The argument as typed.
+
+    Returns:
+        True for `--show-token`, `--show-token=<anything>`, and a short-flag bundle such as
+        `-t` or `-at` that sets `t` before any flag that takes a value.
+    """
+    if flag == SHOW_TOKEN_FLAG or flag.startswith(f"{SHOW_TOKEN_FLAG}="):
+        return True
+    if not flag.startswith("-") or flag.startswith("--"):
+        return False
+    for letter in flag[1:]:
+        if letter == SHORT_SHOW_TOKEN:
+            return True
+        if letter in SHORT_FLAGS_TAKING_VALUES:
+            return False
+    return False
+
+
+def refusal(args: Sequence[str]) -> str | None:
+    """Explain why `gh` must not run with `args`, or return None when it may.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        The reason for `auth token` and for `auth status` with `-t` or `--show-token`, which
+        exist only to print the token; None for everything else, `auth git-credential`
+        included.
+    """
+    words = list(args)
+    if "--" in words:
+        words = words[: words.index("--")]
+    positions = [index for index, word in enumerate(words) if not word.startswith("-")]
+    if not positions or words[positions[0]] != "auth":
+        return None
+    rest = words[positions[0] + 1 :]
+    subcommand = next((word for word in rest if not word.startswith("-")), None)
+    if subcommand == "token":
+        return "refusing gh auth token: it prints the App token"
+    if subcommand == "status" and any(_shows_token(word) for word in rest):
+        return "refusing gh auth status --show-token: it prints the App token"
+    return None
+
+
 def _setting(environ: Mapping[str, str], name: str, default: str) -> str:
     """An environment setting, falling back to `default` when unset or blank.
 
@@ -185,6 +241,10 @@ def main(
     args = list(sys.argv[1:] if argv is None else argv)
     env: Mapping[str, str] = os.environ if environ is None else environ
     err: IO[str] = stderr if stderr is not None else sys.stderr
+    reason = refusal(args)
+    if reason is not None:
+        print(f"{PROG}: {reason}; not running {GH_EXECUTABLE}", file=err)
+        return EXIT_FAILURE
     gh = which(GH_EXECUTABLE)
     if gh is None:
         print(f"{PROG}: {GH_EXECUTABLE} is not on PATH; install the GitHub CLI", file=err)

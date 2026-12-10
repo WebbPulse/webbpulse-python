@@ -27,7 +27,7 @@ from moto import mock_aws
 from pytest import MonkeyPatch
 
 import webbpulse.ops.gh_token as gh_token
-from webbpulse.ops.gh import PROFILE_VARIABLE, main
+from webbpulse.ops.gh import PROFILE_VARIABLE, main, refusal
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
     DEFAULT_PROFILE,
@@ -766,3 +766,66 @@ def test_an_unimportable_configured_keyring_still_fails_closed_on_a_mint_failure
 def test_a_platform_without_a_pinned_keychain_has_no_cache() -> None:
     """An unknown platform gets no keyring rather than the configured default."""
     assert gh_token.safe_keyring("plan9") is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("auth", "token"),
+        ("auth", "token", "--hostname", "github.com"),
+        ("auth", "--help", "token"),
+        ("auth", "status", "-t"),
+        ("auth", "status", "--show-token"),
+        ("auth", "status", "--show-token=x"),
+        ("auth", "status", "--show-token=false"),
+        ("auth", "status", "-a", "-t"),
+        ("auth", "status", "-at"),
+        ("auth", "status", "--hostname", "github.com", "-t"),
+        ("auth", "status", "-h", "github.com", "--show-token"),
+    ],
+)
+def test_commands_that_print_the_token_are_refused_before_minting(
+    run: Wrapper, github: GitHub, execute: Exec, argv: tuple[str, ...]
+) -> None:
+    """`auth token` and `auth status --show-token` fail closed, without a token or `gh`."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result.code == EXIT_FAILURE
+    assert "refusing gh auth" in result.stderr
+    assert "not running gh" in result.stderr
+    assert execute.calls == []
+    assert github.minted == 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("auth", "git-credential", "get"),
+        ("auth", "status"),
+        ("auth", "status", "-a"),
+        ("auth", "status", "-h", "t"),
+        ("auth", "status", "-ht"),
+        ("auth", "setup-git"),
+        ("issue", "create", "--title", "auth", "--body", "token"),
+        ("api", "repos/o/r", "--", "auth", "token"),
+        ("pr", "view", "1", "--", "-t"),
+    ],
+)
+def test_other_commands_pass_through(run: Wrapper, execute: Exec, argv: tuple[str, ...]) -> None:
+    """`auth git-credential`, plain `auth status` and unrelated commands still exec `gh`."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    [(_, passed, _)] = execute.calls
+    assert passed[1:] == list(argv)
+
+
+def test_refusal_ignores_words_after_the_end_of_options() -> None:
+    """Arguments after `--` are operands, never `auth` subcommands or flags."""
+    assert refusal(["--", "auth", "token"]) is None
+    assert refusal(["auth", "status", "--", "--show-token"]) is None
+    assert refusal(["auth", "token", "--"]) is not None

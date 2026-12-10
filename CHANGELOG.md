@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.138.2
+
+### Security
+
+- `webbpulse-gh` refuses `gh auth token` and `gh auth status` with `-t`, `--show-token` or `--show-token=<value>`, wherever the flag sits, before it obtains a token, and exits `1` without starting `gh`, so the App token cannot be printed through the wrapper. `auth git-credential` passes through, because git runs it as its credential helper; words after `--` are operands and never trigger the refusal. `webbpulse.ops.gh.refusal` is the public check (PLAT-463).
+
 ## 0.138.1
 
 ### Fixed
