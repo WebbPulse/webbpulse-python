@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.136.0
+
+### Added
+
+- `webbpulse.e2e.isolation` is a shared cross-tenant isolation harness and pytest plugin (`pytest_plugins = ["webbpulse.e2e.isolation"]`). A table of cases, one per route, is sent as every other org, and a probe fails on any status other than 403/404 or on owner data in the body; routes taking resource ids are also sent under the intruder's own org with the owner's ids. `fastapi_routes` lists every hidden, included and mounted route so the coverage meta-test fails when a route has no case. Override `isolation_directory`, `isolation_requester` and, against a deployed stage, `isolation_orgs` (PLAT-357).
+- `webbpulse.e2e.iam_probes` assumes a role tagged with one org and asserts that another org's DynamoDB `LeadingKeys`, S3 prefix and KMS encryption context are refused with AccessDenied. Probes only read or generate a throwaway data key (PLAT-357).
+
 ## 0.135.0
 
 ### Added
