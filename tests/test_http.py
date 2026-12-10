@@ -38,6 +38,7 @@ from webbpulse.http import (
     install_dynamodb_handlers,
     mount_all,
     register_error_handlers,
+    request_context,
     request_id,
     route_key,
     user_id_dependency,
@@ -158,13 +159,60 @@ def test_client_ip_prefers_v2_in_the_mangum_event() -> None:
     assert client_ip(_request(event=event)) == "203.0.113.7"
 
 
-def test_client_ip_prefers_the_header_to_the_mangum_event() -> None:
-    """The adapter header is read before the event, flat or nested."""
+def test_client_ip_ignores_a_forged_header_when_mangum_put_the_event_in_scope() -> None:
+    """Mangum forwards client headers verbatim, so the event's `sourceIp` wins over a forged header."""
     event = {"requestContext": {"http": {"sourceIp": "198.51.100.9"}}}
-    flat = _request(_context_header({"http": {"sourceIp": "203.0.113.7"}}), event=event)
-    assert client_ip(flat) == "203.0.113.7"
-    nested = _request(_context_header({"requestContext": {"identity": {"sourceIp": "192.0.2.5"}}}), event=event)
-    assert client_ip(nested) == "192.0.2.5"
+    flat = _request(_context_header({"http": {"sourceIp": "1.2.3.4"}}), event=event)
+    assert client_ip(flat) == "198.51.100.9"
+    nested = _request(_context_header({"requestContext": {"identity": {"sourceIp": "1.2.3.4"}}}), event=event)
+    assert client_ip(nested) == "198.51.100.9"
+
+
+def test_client_ip_does_not_fall_back_to_the_header_when_the_event_has_no_source_ip() -> None:
+    """An event in scope is the only source read, even when it carries no usable IP."""
+    event: dict[str, Any] = {"requestContext": {"http": {}}}
+    request = _request(_context_header({"http": {"sourceIp": "1.2.3.4"}}), client=("127.0.0.1", 1), event=event)
+    assert client_ip(request) == "127.0.0.1"
+    assert client_ip(request, local_fallback=False) == "unknown"
+
+
+def test_request_context_reads_the_mangum_event_over_a_forged_header() -> None:
+    """`request_context` returns the event's `requestContext`, never the client-set header."""
+    event_context = {"routeKey": "GET /items", "http": {"sourceIp": "198.51.100.9"}}
+    request = _request(_context_header({"http": {"sourceIp": "1.2.3.4"}}), event={"requestContext": event_context})
+    assert request_context(request) == event_context
+
+
+def test_request_context_reads_the_header_without_an_event() -> None:
+    """Behind the Web Adapter, which overwrites the header, the header is the context."""
+    assert request_context(_request(_context_header({"routeKey": "GET /items"}))) == {"routeKey": "GET /items"}
+
+
+def test_request_context_is_none_with_neither_source() -> None:
+    """A local run has no event and no header, which is no context rather than an error."""
+    assert request_context(_request()) is None
+
+
+def test_client_ip_reads_a_mangum_function_url_event_over_a_forged_header() -> None:
+    """Lambda sets a Function URL event's `sourceIp`, so it is the caller's IP despite the host."""
+    event = {
+        "requestContext": {"domainName": "abc123.lambda-url.us-east-1.on.aws", "http": {"sourceIp": "198.51.100.9"}}
+    }
+    request = _request(_context_header({"http": {"sourceIp": "1.2.3.4"}}), client=("127.0.0.1", 1), event=event)
+    assert client_ip(request) == "198.51.100.9"
+
+
+def test_request_context_still_refuses_a_function_url_event() -> None:
+    """Only the source IP is trusted on a Function URL; the context itself stays refused."""
+    event = {"requestContext": {"domainName": "abc123.lambda-url.us-east-1.on.aws", "routeKey": "$default"}}
+    assert request_context(_request(event=event)) is None
+
+
+def test_client_ip_ignores_a_function_url_context_in_the_header() -> None:
+    """Without an event, a header naming a Lambda Function URL host is not trusted, so the peer is used."""
+    context = {"domainName": "abc123.lambda-url.us-east-1.on.aws", "http": {"sourceIp": "1.2.3.4"}}
+    request = _request(_context_header(context), client=("127.0.0.1", 1))
+    assert client_ip(request) == "127.0.0.1"
 
 
 def test_client_ip_falls_through_a_header_without_a_source_ip_to_the_event() -> None:
@@ -1517,6 +1565,19 @@ class TestRouteKeyHeader:
     def test_a_context_without_a_route_key_has_none(self) -> None:
         """A REST-format context carries no `routeKey`, which is not an error."""
         assert route_key(_request(_context_header({"http": {"sourceIp": "203.0.113.7"}}))) == ""
+
+    def test_the_mangum_event_route_key_wins_over_a_forged_header(self) -> None:
+        """Under Mangum the header is client-set, so the event's `routeKey` is read instead."""
+        request = _request(
+            _context_header({"routeKey": "GET /forged"}),
+            event={"requestContext": {"routeKey": "GET /api/parts/{part_id}"}},
+        )
+        assert route_key(request) == "GET /api/parts/{part_id}"
+
+    def test_a_function_url_context_has_no_route_key(self) -> None:
+        """A Function URL context is not trusted, so its `routeKey` is not reported."""
+        context = {"domainName": "abc123.lambda-url.us-east-1.on.aws", "routeKey": "$default"}
+        assert route_key(_request(_context_header(context))) == ""
 
     def test_a_non_string_route_key_is_ignored(self) -> None:
         """A malformed value is no value, since the caller compares it against a key."""

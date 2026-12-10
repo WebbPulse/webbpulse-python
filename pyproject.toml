@@ -48,6 +48,7 @@ tenancy = ["boto3>=1.35", "botocore>=1.35", "fastapi>=0.115", "starlette>=0.40",
 tf = ["httpx>=0.27", "boto3>=1.35", "botocore>=1.35", "keyring>=25"]
 device-login = ["httpx>=0.27", "keyring>=25"]
 e2e = ["httpx>=0.27", "boto3>=1.35", "pytest>=8", "playwright>=1.47", "cryptography>=43"]
+status-page = ["boto3>=1.35", "botocore>=1.35"]
 
 [project.scripts]
 webbpulse-admin = "webbpulse.ops.admin:main"
@@ -81,7 +82,7 @@ include = ["src/webbpulse", "README.md", "LICENSE"]
 [tool.ruff]
 line-length = 120
 target-version = "py313"
-src = ["src", "tests"]
+src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = [
@@ -104,7 +105,8 @@ known-first-party = ["webbpulse"]
 [tool.mypy]
 python_version = "3.13"
 strict = true
-files = ["src/webbpulse", "tests"]
+files = ["src/webbpulse", "tests", "scripts"]
+mypy_path = "scripts"
 ignore_missing_imports = false
 warn_unused_ignores = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
@@ -123,6 +125,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 addopts = "-q --strict-markers --strict-config --maxprocesses=4"
 markers = [
   "e2e_writes: a post-deploy case that signs in, writes or mutates. Skipped when E2E_READ_ONLY is set",
