@@ -205,12 +205,22 @@ def test_count_stops_at_up_to(threads: Repository, monkeypatch: pytest.MonkeyPat
     assert threads.count(Key("pk").eq("t1"), up_to=50) == 30
 
 
-def test_count_up_to_keeps_paging_past_filtered_pages(threads: Repository) -> None:
-    """A filter can leave a bounded page short, so the walk continues until `up_to` or the end."""
+def test_count_up_to_keeps_paging_past_filtered_pages(threads: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A filter can leave a bounded page short, so the walk continues with a smaller Limit each page."""
     seed(threads, 10)
     for index in range(0, 10, 2):
         threads.remove_attributes({"pk": "t1", "sk": f"{index:04d}"}, ["unread"])
+    limits: list[int] = []
+    real_query = threads.table.query
+
+    def recording_query(**kwargs: Any) -> dict[str, Any]:
+        """Record each page's Limit and pass the call through."""
+        limits.append(kwargs["Limit"])
+        return dict(real_query(**kwargs))
+
+    monkeypatch.setattr(threads.table, "query", recording_query)
     assert threads.count(Key("pk").eq("t1"), filter_expression=Attr("unread").exists(), up_to=3) == 3
+    assert limits == [3, 2, 1]
     assert threads.count(Key("pk").eq("t1"), filter_expression=Attr("unread").exists(), up_to=9) == 5
 
 
@@ -265,3 +275,28 @@ def test_max_items_bounds_unlimited_pages(threads: Repository, monkeypatch: pyte
     assert len(list(threads.iter_scan(page_size=None, max_items=4))) == 4
     assert len(list(threads.iter_scan(page_size=None))) == 30
     assert limits == [7, 4, None]
+
+
+@pytest.mark.parametrize("page_size", [None, 5])
+def test_max_items_zero_sends_no_request(
+    threads: Repository, monkeypatch: pytest.MonkeyPatch, page_size: int | None
+) -> None:
+    """`max_items=0` yields nothing and never calls DynamoDB, whatever the page size."""
+    seed(threads, 3)
+
+    def refuse(**kwargs: Any) -> dict[str, Any]:
+        """Fail the test if any request is sent."""
+        raise AssertionError(f"unexpected request {kwargs}")
+
+    monkeypatch.setattr(threads.table, "query", refuse)
+    monkeypatch.setattr(threads.table, "scan", refuse)
+    assert list(threads.iter_query(Key("pk").eq("t1"), page_size=page_size, max_items=0)) == []
+    assert list(threads.iter_scan(page_size=page_size, max_items=0)) == []
+
+
+def test_a_negative_max_items_is_refused(threads: Repository) -> None:
+    """A negative `max_items` raises instead of sending a negative Limit."""
+    with pytest.raises(ValueError):
+        list(threads.iter_query(Key("pk").eq("t1"), page_size=None, max_items=-1))
+    with pytest.raises(ValueError):
+        list(threads.iter_scan(page_size=None, max_items=-1))

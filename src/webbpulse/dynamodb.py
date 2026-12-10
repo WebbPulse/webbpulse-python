@@ -1314,7 +1314,15 @@ class Repository:
         The default read path: it handles empty filtered pages, and `max_items` bounds the
         work so an unfiltered call cannot walk an entire partition. With `page_size=None` each
         page asks for no more than the items still wanted, so `max_items` bounds the read too.
+        A `max_items` of 0 yields nothing and sends no request.
+
+        Raises:
+            ValueError: When `max_items` is negative.
         """
+        if max_items is not None and max_items < 0:
+            raise ValueError(f"max_items cannot be negative, got {max_items}.")
+        if max_items == 0:
+            return
         yielded = 0
         start_key: Item | None = kwargs.pop("start_key", None)
         while True:
@@ -1429,7 +1437,7 @@ class Repository:
         expression_values: Mapping[str, Any] | None = None,
         expression_names: Mapping[str, str] | None = None,
         condition: Any | None = None,
-        return_values: str = "NONE",
+        return_values: ReturnValues = "NONE",
     ) -> Item | None:
         """Apply an `UpdateExpression` to one item and optionally return the result.
 
@@ -1466,7 +1474,7 @@ class Repository:
         attributes: Mapping[str, Any],
         *,
         condition: Any | None = None,
-        return_values: str = "ALL_NEW",
+        return_values: ReturnValues = "ALL_NEW",
     ) -> Item | None:
         """`SET` each of `attributes` on one item, aliasing every name.
 
@@ -1515,7 +1523,7 @@ class Repository:
         names: Sequence[str],
         *,
         condition: Any | None = None,
-        return_values: str = "ALL_NEW",
+        return_values: ReturnValues = "ALL_NEW",
     ) -> Item | None:
         """`REMOVE` each of `names` from one item, aliasing every name.
 
@@ -1742,8 +1750,16 @@ class Repository:
         own paging loop: an empty page with a cursor still set is normal after a filter and
         is the bug a hand-rolled loop reliably has. `max_items` bounds the work, since an
         unbounded scan of a large table is rarely what was wanted, and with `page_size=None`
-        each page asks for no more than the items still wanted.
+        each page asks for no more than the items still wanted. A `max_items` of 0 yields
+        nothing and sends no request.
+
+        Raises:
+            ValueError: When `max_items` is negative.
         """
+        if max_items is not None and max_items < 0:
+            raise ValueError(f"max_items cannot be negative, got {max_items}.")
+        if max_items == 0:
+            return
         yielded = 0
         start_key: Item | None = kwargs.pop("start_key", None)
         while True:
