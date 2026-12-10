@@ -32,7 +32,7 @@ import pytest
 from webbpulse.config import rate_limits_apply
 
 from . import runwide
-from .access_log import AccessLogEntry, AccessLogLookup
+from .access_log import AccessLogEntry, AccessLogLookup, logs_client
 from .client import DEFAULT_PER_MINUTE, E2EClient, RequestRecord
 from .ephemeral import (
     CREATE_PATH,
@@ -933,7 +933,7 @@ def access_log(e2e_env: E2EEnvironment, request: pytest.FixtureRequest) -> Acces
     if e2e_env.is_local:
         pytest.skip(LOCAL_ACCESS_LOG_REASON)
     boto3_session = request.getfixturevalue("boto3_session")
-    return AccessLogLookup(boto3_session.client("logs"), e2e_env.access_log_group)
+    return AccessLogLookup(logs_client(boto3_session), e2e_env.access_log_group)
 
 
 @pytest.fixture(scope="session")
@@ -1224,7 +1224,7 @@ def _controller_access_log(
     import boto3
 
     session = boto3.session.Session(region_name=env.aws_region)
-    lookup = AccessLogLookup(session.client("logs"), env.access_log_group)
+    lookup = AccessLogLookup(logs_client(session), env.access_log_group)
     return lookup.correlate(request.request_id for request in requests), ""
 
 

@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.126.2
+
+### Added
+
+- `webbpulse.e2e.logs_client(session)` builds a CloudWatch Logs client with adaptive retries and 10 attempts (PLAT-323).
+
+### Fixed
+
+- The e2e access-log reader retries `FilterLogEvents` throttling with a capped exponential backoff and paces its per-request reads, so a suite that checks many request ids no longer fails on the account's FilterLogEvents rate limit (PLAT-323).
+- The 0.126.0 entry listed a widened `stripe` extra range that had not merged; that line is removed. The extra is still `stripe~=15.6`.
+
 ## 0.126.1
 
 ### Fixed
@@ -25,7 +36,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `create_identity_tables` enables the declared TTL on identity tables it skips because they already exist (PLAT-331).
 - `TailSamplingSpanProcessor.on_end` never calls the exporter. Traces resolved early, by the per-trace cap or by eviction, join the export queue under the processor lock and go out on the next `force_flush`, so a slow export can no longer stall the thread ending a span (PLAT-326).
-- The `stripe` extra allows `stripe>=15.6,<18.0`.
 
 ## 0.125.0
 
