@@ -58,6 +58,7 @@ _REFUSED_KEYRINGS: Final = frozenset(
     {
         "keyrings.alt.file.PlaintextKeyring",
         "keyring.backends.fail.Keyring",
+        "keyrings.codeartifact.CodeArtifactBackend",
     }
 )
 
@@ -141,14 +142,19 @@ def _check_issuer(issuer: str) -> str:
 def _default_keyring() -> KeyringBackend:
     """The `keyring` module, or a `DeviceLoginError` naming the extra to install or the backend refused.
 
-    A backend that writes secrets to disk in plaintext, or one that fails every call, is
-    refused by name rather than used, so tokens never land somewhere unprotected.
+    A backend that writes secrets to disk in plaintext, one that fails every call, or one that
+    cannot hold arbitrary secrets is refused by name rather than used, so tokens never land
+    somewhere unprotected. A configured backend that cannot be loaded, such as one named in
+    `keyringrc.cfg` but not installed alongside this package, is refused the same way.
     """
     try:
         import keyring
     except ImportError as exc:
         raise DeviceLoginError("device login needs keyring; install webbpulse[device-login]") from exc
-    backend = keyring.get_keyring()
+    try:
+        backend = keyring.get_keyring()
+    except (ImportError, AttributeError) as exc:
+        raise DeviceLoginError(f"the configured keyring backend could not be loaded: {exc}") from exc
     name = f"{type(backend).__module__}.{type(backend).__qualname__}"
     if name in _REFUSED_KEYRINGS:
         raise DeviceLoginError(

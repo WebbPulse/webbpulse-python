@@ -31,11 +31,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import json
 import re
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import IO, TYPE_CHECKING, Final, Protocol
 
@@ -58,6 +59,7 @@ __all__ = [
     "EXIT_USAGE",
     "KEYRING_SERVICE",
     "PROG",
+    "SECURE_KEYRINGS",
     "TOKEN_PATTERN",
     "SecretReader",
     "TokenMintError",
@@ -238,18 +240,44 @@ class TokenStore:
             self.keyring.set_password(KEYRING_SERVICE, self.organization, entry)
 
 
-def safe_keyring() -> KeyringBackend | None:
-    """The OS keyring, or None when it is not installed or would store tokens unsafely.
+SECURE_KEYRINGS: Final[Mapping[str, tuple[str, str]]] = {
+    "darwin": ("keyring.backends.macOS", "Keyring"),
+    "win32": ("keyring.backends.Windows", "WinVaultKeyring"),
+    "linux": ("keyring.backends.SecretService", "Keyring"),
+}
+"""The operating system's own secure keyring backend, as (module, class), per `sys.platform`."""
+
+
+def safe_keyring(platform: str = sys.platform) -> KeyringBackend | None:
+    """The operating system's secure keyring, pinned by name, or None when it is unavailable.
+
+    The token cache never follows the `keyring` package's configured default, so a
+    `keyringrc.cfg` or `PYTHON_KEYRING_BACKEND` naming another backend (a CodeArtifact
+    credential helper, a plaintext file) can neither capture the token nor break the tool.
+    When the platform has no pinned backend, or it cannot be imported or is not viable here,
+    the cache is skipped and every call mints a fresh token.
+
+    Args:
+        platform: The `sys.platform` value to pick the backend for.
 
     Returns:
-        The keyring module, or None.
+        A backend instance for the platform's secure keyring, or None.
     """
-    from webbpulse.device_login import DeviceLoginError, _default_keyring
-
-    try:
-        return _default_keyring()
-    except DeviceLoginError:
+    location = SECURE_KEYRINGS.get(platform)
+    if location is None:
         return None
+    module_name, class_name = location
+    try:
+        from keyring.backend import KeyringBackend as Backend
+
+        backend_class: object = getattr(importlib.import_module(module_name), class_name)
+    except (ImportError, AttributeError):
+        return None
+    if not (isinstance(backend_class, type) and issubclass(backend_class, Backend)):
+        return None
+    if not backend_class.viable:
+        return None
+    return backend_class()
 
 
 def _secrets_client(profile: str | None, region: str) -> SecretReader:
