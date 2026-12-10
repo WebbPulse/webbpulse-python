@@ -19,6 +19,8 @@ from typing import Any, TypedDict
 
 import pytest
 
+from webbpulse.abuse import ABUSE_AUDIT_ACTIONS, OPERATOR_DETECTOR, SuspensionService
+from webbpulse.audit import AuditActor, AuditCatalogue, AuditRecorder, InMemoryAuditLogStore
 from webbpulse.billing import (
     AlreadySubscribed,
     BillingService,
@@ -36,7 +38,7 @@ from webbpulse.billing import (
 from webbpulse.billing.stripe import BillingNotice
 from webbpulse.dynamodb import Repository, create_tables
 from webbpulse.integrations.stripe import StripeNotConfigured, StripeSignatureError
-from webbpulse.tenancy.core import Forbidden, Org, OrgContext, OrgId, OrgRole
+from webbpulse.tenancy.core import Forbidden, Org, OrgContext, OrgId, OrgRole, SuspensionCause
 from webbpulse.tenancy.store import (
     DIRECTORY_TABLE_NAME,
     DynamoOrgDirectory,
@@ -180,6 +182,17 @@ class Harness:
         org = asyncio.run(self.directory.get_org(org_id))
         assert org is not None
         return org.status
+
+    def cause(self, org_id: OrgId) -> SuspensionCause | None:
+        """The org's recorded suspension cause."""
+        org = asyncio.run(self.directory.get_org(org_id))
+        assert org is not None
+        return org.suspension_cause
+
+    def suspensions(self) -> SuspensionService:
+        """The abuse suspension service over the same directory."""
+        recorder = AuditRecorder(InMemoryAuditLogStore(), AuditCatalogue(ABUSE_AUDIT_ACTIONS), best_effort=False)
+        return SuspensionService(self.directory, recorder, metrics_enabled=False)
 
     def metered(self) -> tuple[OrgId, ...]:
         """Every org on the `METERED` list."""
@@ -856,3 +869,123 @@ def test_invalid_secret_errors_name_the_field_not_the_value() -> None:
     assert leaked not in str(caught.value)
     assert API_KEY not in str(caught.value)
     assert caught.value.__cause__ is None
+
+
+OPERATOR = AuditActor(id="operator-1", kind="user", source="admin")
+
+
+def _can_work_events(harness: Harness, ids: Ids, *, start: int) -> None:
+    """Deliver a plan sync and a paid invoice for a live subscription, each of which lets the org work."""
+    harness.subscription(ids["subscription_id"])["status"] = "active"
+    synced = harness.deliver("customer_subscription_updated.json", created=start, event_id=f"evt_sync_{start}", **ids)
+    paid = harness.deliver("invoice_paid.json", created=start + 1, event_id=f"evt_paid_{start}", **ids)
+    assert (synced.result, paid.result) == ("processed", "processed")
+    assert asyncio.run(harness.service.entitlements(ids["org_id"])).can_work
+
+
+@pytest.mark.parametrize(("detector", "cause"), [("signup_velocity", "abuse"), (OPERATOR_DETECTOR, "operator")])
+def test_an_abuse_or_operator_suspension_survives_a_can_work_webhook(
+    harness: Harness, detector: str, cause: SuspensionCause
+) -> None:
+    """A plan sync or paid invoice never lifts a suspension `SuspensionService` made; only unsuspend does."""
+    org = harness.org()
+    customer_id, subscription_id = harness.checkout(org.org_id)
+    ids: Ids = {"org_id": org.org_id, "customer_id": customer_id, "subscription_id": subscription_id}
+    suspensions = harness.suspensions()
+    suspended = asyncio.run(suspensions.suspend(org.org_id, reason="Card testing.", actor=OPERATOR, detector=detector))
+    assert suspended.org.suspension_cause == cause
+
+    _can_work_events(harness, ids, start=CREATED + 100)
+    assert harness.status(org.org_id) == "suspended"
+    assert harness.cause(org.org_id) == cause
+
+    restored = asyncio.run(suspensions.unsuspend(org.org_id, reason="Cleared on review.", actor=OPERATOR))
+    assert restored.org.status == "active"
+    assert restored.org.suspension_cause is None
+
+
+def test_a_billing_lapsed_org_is_suspended_for_billing_and_reactivates(paid_harness: Harness) -> None:
+    """A lapse suspends with the billing cause, and the next paid event lifts it and clears the cause."""
+    harness = paid_harness
+    org = harness.org()
+    customer_id, subscription_id = harness.checkout(org.org_id)
+    ids: Ids = {"org_id": org.org_id, "customer_id": customer_id, "subscription_id": subscription_id}
+    harness.subscription(subscription_id)["status"] = "unpaid"
+    harness.deliver("customer_subscription_updated.json", created=CREATED + 100, event_id="evt_unpaid", **ids)
+    assert harness.status(org.org_id) == "suspended"
+    assert harness.cause(org.org_id) == "billing"
+
+    _can_work_events(harness, ids, start=CREATED + 200)
+    assert harness.status(org.org_id) == "active"
+    assert harness.cause(org.org_id) is None
+
+
+def test_abuse_on_a_billing_suspended_org_restamps_the_cause_so_billing_cannot_lift_it(paid_harness: Harness) -> None:
+    """Suspending an org billing already suspended records abuse, and a later payment leaves it suspended."""
+    harness = paid_harness
+    org = harness.org()
+    customer_id, subscription_id = harness.checkout(org.org_id)
+    ids: Ids = {"org_id": org.org_id, "customer_id": customer_id, "subscription_id": subscription_id}
+    harness.subscription(subscription_id)["status"] = "unpaid"
+    harness.deliver("customer_subscription_updated.json", created=CREATED + 100, event_id="evt_unpaid", **ids)
+    change = asyncio.run(harness.suspensions().suspend(org.org_id, reason="Fraud.", detector="card_velocity"))
+    assert change.changed
+    assert (change.previous_status, change.org.suspension_cause) == ("suspended", "abuse")
+
+    _can_work_events(harness, ids, start=CREATED + 200)
+    assert (harness.status(org.org_id), harness.cause(org.org_id)) == ("suspended", "abuse")
+
+
+def test_a_legacy_suspended_org_with_no_cause_still_reactivates(harness: Harness) -> None:
+    """An org suspended before causes were recorded behaves as before: a can-work event activates it."""
+    org = harness.org()
+    customer_id, subscription_id = harness.checkout(org.org_id)
+    ids: Ids = {"org_id": org.org_id, "customer_id": customer_id, "subscription_id": subscription_id}
+    asyncio.run(harness.directory.set_status(org.org_id, "suspended"))
+    assert harness.cause(org.org_id) is None
+
+    _can_work_events(harness, ids, start=CREATED + 100)
+    assert harness.status(org.org_id) == "active"
+
+
+def test_an_abuse_suspension_landing_mid_reconcile_is_not_lifted(
+    paid_harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When abuse re-stamps a billing suspension after billing read the org, billing's guarded write skips."""
+    harness = paid_harness
+    org = harness.org()
+    customer_id, subscription_id = harness.checkout(org.org_id)
+    ids: Ids = {"org_id": org.org_id, "customer_id": customer_id, "subscription_id": subscription_id}
+    harness.subscription(subscription_id)["status"] = "unpaid"
+    harness.deliver("customer_subscription_updated.json", created=CREATED + 100, event_id="evt_unpaid", **ids)
+    directory = harness.directory
+    read = directory.get_org
+
+    async def racing_get_org(org_id: OrgId) -> Org | None:
+        """Read the org, then let an abuse suspension re-stamp it before billing writes."""
+        current = await read(org_id)
+        if current is not None and current.suspension_cause == "billing":
+            await directory.set_status(org_id, "suspended", expected="suspended", cause="abuse")
+        return current
+
+    monkeypatch.setattr(directory, "get_org", racing_get_org)
+    harness.subscription(subscription_id)["status"] = "active"
+    outcome = harness.deliver("customer_subscription_updated.json", created=CREATED + 200, event_id="evt_ok", **ids)
+    monkeypatch.undo()
+    assert outcome.result == "processed"
+    assert (harness.status(org.org_id), harness.cause(org.org_id)) == ("suspended", "abuse")
+
+
+def test_a_delivery_signed_outside_the_tolerance_is_refused_before_anything_is_written(harness: Harness) -> None:
+    """A correctly signed delivery whose signature is older than the tolerance is refused and claims nothing."""
+    org = harness.org()
+    body = fixture(
+        "customer_subscription_updated.json", customer="cus_x", subscription="sub_x", org_id=org.org_id, product=PRODUCT
+    )
+    payload = json.dumps(body).encode()
+    stale = int(datetime.now(UTC).timestamp()) - 3600
+    with pytest.raises(StripeSignatureError):
+        asyncio.run(
+            harness.service.handle_webhook(payload, sign_stripe_payload(payload, WEBHOOK_SECRET, timestamp=stale))
+        )
+    assert asyncio.run(harness.service.events.claim("stripe", body["id"])) is True

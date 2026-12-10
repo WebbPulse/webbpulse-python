@@ -37,7 +37,7 @@ from webbpulse.abuse import (
 from webbpulse.audit import AuditActor, AuditCatalogue, AuditRecorder, InMemoryAuditLogStore
 from webbpulse.dynamodb import Repository, create_tables
 from webbpulse.ratelimit import RateLimitDecision, RateLimiter
-from webbpulse.tenancy.core import InvalidOrgId, Org, OrgId, OrgNotFound, OrgStatus, new_org_id
+from webbpulse.tenancy.core import InvalidOrgId, Org, OrgId, OrgNotFound, OrgStatus, SuspensionCause, new_org_id
 from webbpulse.tenancy.store import DynamoOrgDirectory, directory_table_spec, org_scoped_table_spec
 
 if TYPE_CHECKING:
@@ -174,9 +174,9 @@ def test_a_seeded_signup_burst_suspends_the_org_and_emits_the_alarm_metric(
     [event] = harness.audit.events
     assert event.action == ORG_SUSPENDED_ACTION
     assert event.tenant_id == orgs[2].org_id
-    assert event.payload == {"reason": change.reason, "detector": "signup_velocity_ip"}
+    assert event.payload == {"reason": change.reason, "detector": "signup_velocity_ip", "cause": "abuse"}
     assert event.before == {"status": "active"}
-    assert event.after == {"status": "suspended"}
+    assert event.after == {"status": "suspended", "suspension_cause": "abuse"}
 
     [document] = metric_documents(capsys.readouterr().out)
     assert document[ORG_SUSPENDED_METRIC] == 1
@@ -302,6 +302,42 @@ def test_a_repeat_changes_nothing_and_records_nothing(harness: Harness, capsys: 
     assert metric_documents(capsys.readouterr().out) == []
 
 
+def test_a_suspension_records_its_cause_and_an_unsuspend_clears_it(harness: Harness) -> None:
+    """A detector records `abuse`, an operator `operator`, and unsuspend clears the cause it lifts."""
+    detected, handled = harness.org("alpha"), harness.org("bravo")
+    by_detector = run(harness.service.suspend(detected.org_id, reason="Burst.", detector="signup_velocity"))
+    by_operator = run(harness.service.suspend(handled.org_id, reason="Fraud.", actor=OPERATOR))
+    assert by_detector.org.suspension_cause == "abuse"
+    assert by_operator.org.suspension_cause == "operator"
+    assert harness.audit.events[0].after == {"status": "suspended", "suspension_cause": "abuse"}
+
+    restored = run(harness.service.unsuspend(detected.org_id, reason="Cleared.", actor=OPERATOR))
+    assert (restored.org.status, restored.org.suspension_cause) == ("active", None)
+    stored = run(harness.directory.get_org(detected.org_id))
+    assert stored is not None
+    assert stored.suspension_cause is None
+
+
+@pytest.mark.parametrize("cause", ["billing", None])
+def test_suspending_an_org_billing_or_legacy_suspended_restamps_its_cause(
+    harness: Harness, cause: SuspensionCause | None
+) -> None:
+    """An org suspended by billing, or with no cause recorded, takes the abuse cause and records the change."""
+    org = harness.org("alpha", status="active")
+    run(harness.directory.set_status(org.org_id, "suspended", cause=cause))
+    change = run(harness.service.suspend(org.org_id, reason="Fraud.", detector="card_velocity"))
+    assert change.changed
+    assert (change.previous_status, change.org.status, change.org.suspension_cause) == (
+        "suspended",
+        "suspended",
+        "abuse",
+    )
+    assert [e.action for e in harness.audit.events] == [ORG_SUSPENDED_ACTION]
+    again = run(harness.service.suspend(org.org_id, reason="Fraud again.", actor=OPERATOR))
+    assert not again.changed
+    assert again.org.suspension_cause == "abuse"
+
+
 def test_a_pending_org_can_be_suspended_but_not_unsuspended(harness: Harness) -> None:
     """A pending org is suspendable; an unsuspend of one is a conflict, not a silent activation."""
     pending = harness.org("pending-org", status="pending")
@@ -343,9 +379,16 @@ def test_a_concurrent_status_change_is_not_overwritten(harness: Harness) -> None
                 await directory.set_status(org_id, "deleting")
             return current
 
-        async def set_status(self, org_id: OrgId, status: OrgStatus, *, expected: OrgStatus | None = None) -> Org:
+        async def set_status(
+            self,
+            org_id: OrgId,
+            status: OrgStatus,
+            *,
+            expected: OrgStatus | None = None,
+            cause: SuspensionCause | None = None,
+        ) -> Org:
             """Write through to the real directory."""
-            return await directory.set_status(org_id, status, expected=expected)
+            return await directory.set_status(org_id, status, expected=expected, cause=cause)
 
     service = SuspensionService(Racing(), harness.service.audit, metrics_enabled=False)
     with pytest.raises(SuspensionConflict):
@@ -374,7 +417,14 @@ def test_the_service_refuses_a_catalogue_without_the_abuse_actions() -> None:
             """Never called."""
             raise AssertionError
 
-        async def set_status(self, org_id: OrgId, status: OrgStatus, *, expected: OrgStatus | None = None) -> Org:
+        async def set_status(
+            self,
+            org_id: OrgId,
+            status: OrgStatus,
+            *,
+            expected: OrgStatus | None = None,
+            cause: SuspensionCause | None = None,
+        ) -> Org:
             """Never called."""
             raise AssertionError
 

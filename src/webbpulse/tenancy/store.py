@@ -15,7 +15,7 @@ product that vendors the core implements them without this module, and are re-ex
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -49,6 +49,7 @@ from webbpulse.tenancy.core import (
     OrgShredded,
     OrgStatus,
     SlugUnavailable,
+    SuspensionCause,
     WrappedKek,
     WriteCondition,
     assert_not_last_owner,
@@ -116,6 +117,8 @@ _METERED_PK: Final = "METERED"
 _MAX_KEK_VERSION: Final = 9999
 _SHREDDED_SK: Final = "SHREDDED"
 _KEK_VERSION: Final = "kek_version"
+_SUSPENSION_CAUSE: Final = "suspension_cause"
+_SUSPENDED: Final[OrgStatus] = "suspended"
 _MEMBER_VERSION: Final = "member_version"
 _BILLING: Final = "billing"
 _BILLING_EVENT_CREATED: Final = "billing_event_created"
@@ -722,32 +725,68 @@ class DynamoOrgDirectory(OrgDirectory):
         items = await asyncio.to_thread(lambda: list(self.members.iter_query(condition, consistent=True)))
         return tuple(self._membership_from_item(item) for item in items)
 
-    async def set_status(self, org_id: OrgId, status: OrgStatus, *, expected: OrgStatus | None = None) -> Org:
-        """Move the org to `status`. `deleted` is terminal.
+    async def set_status(
+        self,
+        org_id: OrgId,
+        status: OrgStatus,
+        *,
+        expected: OrgStatus | None = None,
+        cause: SuspensionCause | None = None,
+        releasable_causes: Collection[SuspensionCause] | None = None,
+    ) -> Org:
+        """Move the org to `status`, and its suspension cause with it, in one write. `deleted` is terminal.
+
+        Moving to any status but `suspended` clears the suspension cause. Moving to
+        `suspended` records `cause` when given and keeps the recorded cause otherwise.
 
         Args:
             org_id: The org.
             status: The new status.
             expected: When given, the write lands only while the org is still in this status,
                 so a caller that read the status first cannot overwrite a concurrent change.
+            cause: Why the org is being suspended. Only with `status` `suspended`.
+            releasable_causes: When given, the write lands only while the org has no
+                suspension cause or one of these, so billing cannot lift an abuse suspension
+                that landed after it read the org.
 
         Returns:
             The updated org.
 
         Raises:
-            OrgNotFound: When the org is absent, already deleted, or not in `expected`.
+            ValueError: When `cause` is given for a status other than `suspended`.
+            OrgNotFound: When the org is absent, already deleted, not in `expected`, or held
+                by a suspension cause outside `releasable_causes`.
         """
         from boto3.dynamodb.conditions import Attr
 
+        if cause is not None and status != _SUSPENDED:
+            raise ValueError("A suspension cause is recorded only when suspending.")
         condition = Attr(_PK).exists() & Attr("status").ne(_DELETED)
         if expected is not None:
             condition = condition & Attr("status").eq(expected)
+        if releasable_causes is not None:
+            uncaused = Attr(_SUSPENSION_CAUSE).not_exists()
+            releasable = sorted(releasable_causes)
+            condition = condition & (uncaused | Attr(_SUSPENSION_CAUSE).is_in(releasable) if releasable else uncaused)
+        names = {"#status": "status", "#cause": _SUSPENSION_CAUSE}
+        values: dict[str, str] = {":status": status}
+        if status != _SUSPENDED:
+            expression = "SET #status = :status REMOVE #cause"
+        elif cause is not None:
+            expression = "SET #status = :status, #cause = :cause"
+            values[":cause"] = cause
+        else:
+            expression = "SET #status = :status"
+            del names["#cause"]
         try:
             item = await asyncio.to_thread(
-                self.directory.set_attributes,
+                self.directory.update,
                 self._org_key(parse_org_id(org_id)),
-                {"status": status},
+                update_expression=expression,
+                expression_values=values,
+                expression_names=names,
                 condition=condition,
+                return_values="ALL_NEW",
             )
         except ConditionFailed as exc:
             raise OrgNotFound(f"No live org {org_id}.") from exc

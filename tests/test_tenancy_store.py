@@ -323,6 +323,40 @@ def test_set_status_with_expected_writes_only_from_that_status(stores: Stores) -
     assert run(stores.directory.set_status(org.org_id, "deleted", expected="deleting")).status == "deleted"
 
 
+def test_set_status_records_and_clears_the_suspension_cause_with_the_status(stores: Stores) -> None:
+    """A suspension's cause lands with the status, a bare suspend keeps it, and leaving `suspended` clears it."""
+    org = make_org(stores, "alpha")
+    with pytest.raises(ValueError, match="only when suspending"):
+        run(stores.directory.set_status(org.org_id, "active", cause="abuse"))
+    assert run(stores.directory.set_status(org.org_id, "suspended", cause="abuse")).suspension_cause == "abuse"
+    assert run(stores.directory.set_status(org.org_id, "suspended")).suspension_cause == "abuse"
+    item = stores.directory_repo.get({"pk": f"ORG#{org.org_id}", "sk": "ORG"})
+    assert item is not None
+    assert item["suspension_cause"] == "abuse"
+    assert run(stores.directory.set_status(org.org_id, "active")).suspension_cause is None
+    item = stores.directory_repo.get({"pk": f"ORG#{org.org_id}", "sk": "ORG"})
+    assert item is not None
+    assert "suspension_cause" not in item
+
+
+def test_set_status_with_releasable_causes_lifts_only_those_or_no_cause(stores: Stores) -> None:
+    """A guarded lift refuses an org held by another cause and passes one with no cause recorded."""
+    held, legacy = make_org(stores, "alpha"), make_org(stores, "bravo")
+    run(stores.directory.set_status(held.org_id, "suspended", cause="abuse"))
+    run(stores.directory.set_status(legacy.org_id, "suspended"))
+    with pytest.raises(OrgNotFound):
+        run(stores.directory.set_status(held.org_id, "active", expected="suspended", releasable_causes={"billing"}))
+    with pytest.raises(OrgNotFound):
+        run(stores.directory.set_status(held.org_id, "active", releasable_causes=()))
+    assert run(stores.directory.get_org(held.org_id)) == held.model_copy(
+        update={"status": "suspended", "suspension_cause": "abuse"}
+    )
+    assert run(stores.directory.set_status(legacy.org_id, "active", releasable_causes={"billing"})).status == "active"
+    run(stores.directory.set_status(held.org_id, "suspended", cause="billing"))
+    lifted = run(stores.directory.set_status(held.org_id, "active", releasable_causes={"billing"}))
+    assert (lifted.status, lifted.suspension_cause) == ("active", None)
+
+
 def test_link_external_is_idempotent_exclusive_and_sets_the_stripe_customer(stores: Stores) -> None:
     """An external id links to one org, relinking is a no-op, and a Stripe link lands on the org."""
     org_a, org_b = make_org(stores, "alpha"), make_org(stores, "bravo")
