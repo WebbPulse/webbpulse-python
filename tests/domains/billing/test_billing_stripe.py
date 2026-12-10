@@ -1,6 +1,6 @@
 """Tests for `webbpulse.billing.stripe`: Checkout, portal, comp grants and webhook plan sync.
 
-Every webhook body is a recorded Stripe payload under `tests/fixtures/stripe`, with the
+Every webhook body is a recorded Stripe payload under `tests/domains/billing/fixtures/stripe`, with the
 customer, subscription, org and product ids filled in per test. Stripe itself is the
 in-memory `FakeStripeGateway`; no test reaches a real Stripe API.
 """

@@ -1,0 +1,89 @@
+{
+  "results": [
+    {
+      "code": "86     policy = gate_policy(domain, expires).encode(\"utf-8\")\n87     signature = key.sign(policy, padding.PKCS1v15(), hashes.SHA1())\n88     return cloudfront_safe_base64(policy), cloudfront_safe_base64(signature)\n",
+      "col_offset": 53,
+      "end_col_offset": 66,
+      "filename": "src/webbpulse/e2e/gate.py",
+      "issue_confidence": "HIGH",
+      "issue_cwe": {
+        "id": 327,
+        "link": "https://cwe.mitre.org/data/definitions/327.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Use of insecure MD2, MD4, MD5, or SHA1 hash function.",
+      "line_number": 87,
+      "line_range": [
+        87
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b303-md5",
+      "test_id": "B303",
+      "test_name": "blacklist"
+    },
+    {
+      "code": "185         try:\n186             with urllib.request.urlopen(request, timeout=timeout) as response:\n187                 return WebhookResponse(\n",
+      "col_offset": 17,
+      "end_col_offset": 65,
+      "filename": "src/webbpulse/events/webhooks.py",
+      "issue_confidence": "HIGH",
+      "issue_cwe": {
+        "id": 22,
+        "link": "https://cwe.mitre.org/data/definitions/22.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Audit url open for permitted schemes. Allowing use of file:/ or custom schemes is often unexpected.",
+      "line_number": 186,
+      "line_range": [
+        186
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b310-urllib-urlopen",
+      "test_id": "B310",
+      "test_name": "blacklist"
+    },
+    {
+      "code": "66     url = f\"{normalised}{DISCOVERY_PATH}\"\n67     with urlopen(url, timeout=timeout) as response:\n68         document = json.loads(response.read())\n",
+      "col_offset": 9,
+      "end_col_offset": 38,
+      "filename": "src/webbpulse/identity/verifier.py",
+      "issue_confidence": "HIGH",
+      "issue_cwe": {
+        "id": 22,
+        "link": "https://cwe.mitre.org/data/definitions/22.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Audit url open for permitted schemes. Allowing use of file:/ or custom schemes is often unexpected.",
+      "line_number": 67,
+      "line_range": [
+        67
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b310-urllib-urlopen",
+      "test_id": "B310",
+      "test_name": "blacklist"
+    },
+    {
+      "code": "61     port: int | None = None,\n62     host: str = \"0.0.0.0\",\n63     log_config: dict[str, Any] | None = None,\n64     **uvicorn_kwargs: Any,\n65 ) -> None:\n66     \"\"\"Serve `app` with uvicorn on the port the Web Adapter expects.\n67 \n68     Blocks until the server stops, so it is the last call in an entrypoint. `log_config`\n",
+      "col_offset": 16,
+      "end_col_offset": 25,
+      "filename": "src/webbpulse/lambda_entry.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 605,
+        "link": "https://cwe.mitre.org/data/definitions/605.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible binding to all interfaces.",
+      "line_number": 62,
+      "line_range": [
+        59,
+        60,
+        61,
+        62,
+        63,
+        64
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b104_hardcoded_bind_all_interfaces.html",
+      "test_id": "B104",
+      "test_name": "hardcoded_bind_all_interfaces"
+    }
+  ]
+}

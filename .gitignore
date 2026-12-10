@@ -10,3 +10,5 @@ dist/
 .mypy_cache/
 .coverage
 htmlcov/
+.hypothesis/
+mutants/

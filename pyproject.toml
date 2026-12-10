@@ -62,9 +62,12 @@ Source = "https://github.com/WebbPulse/webbpulse-python"
 [dependency-groups]
 dev = [
   "webbpulse[aws-otel,device-login,dynamodb,e2e,fastapi,github,identity,oauth,otel,passkeys,safe-http,saml,security,sso,stripe,tenancy,testing,tf]",
+  "bandit>=1.8",
   "boto3-stubs[dynamodb,kms,s3,secretsmanager,ssm]",
   "botocore-stubs",
+  "hypothesis>=6",
   "mypy>=1.13",
+  "pip-audit>=2.9",
   "pytest-cov>=6",
   "pytest-xdist>=3",
   "ruff>=0.8",
@@ -129,8 +132,24 @@ pythonpath = ["scripts"]
 addopts = "-q --strict-markers --strict-config --maxprocesses=4"
 markers = [
   "e2e_writes: a post-deploy case that signs in, writes or mutates. Skipped when E2E_READ_ONLY is set",
+  "property: a Hypothesis property test, run again in CI's Property tests job under a logged seed",
 ]
 filterwarnings = [
   "error",
   "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning:starlette.testclient",
 ]
+
+[tool.mutmut]
+source_paths = ["src/"]
+only_mutate = ["src/webbpulse/tenancy/*", "src/webbpulse/dynamodb.py"]
+also_copy = ["scripts/"]
+pytest_add_cli_args_test_selection = ["tests/"]
+pytest_add_cli_args = [
+  "-p",
+  "no:cacheprovider",
+  "--deselect=tests/test_tenancy_core.py::test_core_imports_only_the_standard_library_and_pydantic",
+  "--deselect=tests/test_tenancy_core.py::test_core_loads_standalone_outside_the_package",
+  "--deselect=tests/test_tenancy_sealed.py::test_sealed_imports_only_stdlib_and_cryptography",
+  "--deselect=tests/test_tenancy_sealed.py::test_core_runs_as_a_standalone_copy",
+]
+mutate_only_covered_lines = true
