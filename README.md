@@ -92,6 +92,7 @@ its dev dependencies.
 | `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
 | `webbpulse.e2e` | A pytest plugin and generic post-deploy suite: route cut, coverage, reachability, identity, frontend and hygiene against a real stage | [End to end tests: the `webbpulse.e2e` plugin](https://standupless.dev/w/webbpulse/documents/01M9CKDADKB8D2BRGPVF0V9ZZS) |
 | `webbpulse.ops.config` | The `webbpulse-config` console script: operators set keys in the `<prefix>/app` secret and the `/<prefix>/config` parameter | [Operator config CLI](#operator-config-cli) |
+| `webbpulse.ops.gh` | The `webbpulse-gh` console script: runs `gh` with the App token, failing closed when no usable token can be obtained | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
 | `webbpulse.ops.gh_token` | The `webbpulse-gh-token` console script: mints a short-lived WebbPulse Agent GitHub App installation token for an agent session | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
 | `webbpulse.ops.admin` | The `webbpulse-admin` console script: operators grant, revoke and list admins in a product's identity `users` table | [Operator admin CLI](#operator-admin-cli) |
 | `webbpulse.tf` | The `wp-tf` console script: device-flow login, speculative plans and run operations on the WebbPulse Terraform control plane, for what stock `terraform` cannot do | [Terraform CLI](#terraform-cli-wp-tf) |
@@ -315,6 +316,19 @@ kept in the OS keyring until ten minutes before it expires, so separate shell ca
 token an hour without touching AWS; a plaintext keyring is never used, and `--no-cache` mints
 every time. The private key is never written anywhere, the token goes only to stdout, and a
 terminal on stdout is refused. Exit codes: `0` success, `1` failure, `2` stdout is a terminal.
+
+`webbpulse-gh <gh args...>` is the fail-closed form (PLAT-458). An empty `GH_TOKEN` makes `gh`
+fall back to the operator's own login, so the wrapper obtains the token in-process through the
+same keyring-or-mint path and replaces itself with `gh` only once it holds a non-empty,
+unexpired token. Every argument goes to `gh`; settings come from `WEBBPULSE_GH_ORGANIZATION`,
+`WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`. `gh` gets the token
+as `GH_TOKEN` after `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+`GITHUB_ENTERPRISE_TOKEN` are removed, and its exit code is the
+wrapper's. Any failure exits `1` without starting `gh`.
+
+```bash
+webbpulse-gh pr checks 123 --watch
+```
 
 ## Terraform CLI (`wp-tf`)
 

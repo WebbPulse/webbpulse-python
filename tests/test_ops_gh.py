@@ -1,0 +1,613 @@
+"""Tests for the fail-closed `webbpulse-gh` wrapper in `webbpulse.ops.gh`.
+
+Secrets Manager is moto, GitHub is an `httpx.MockTransport`, and `exec` and `PATH` lookup are
+recorded fakes; nothing reaches a real account and no `gh` ever starts.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+import boto3
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from moto import mock_aws
+from pytest import MonkeyPatch
+
+from webbpulse.ops.gh import PROFILE_VARIABLE, main
+from webbpulse.ops.gh_token import (
+    CACHE_MARGIN_SECONDS,
+    DEFAULT_PROFILE,
+    DEFAULT_REGION,
+    DEFAULT_SECRET_ID,
+    EXIT_FAILURE,
+    EXIT_OK,
+    KEYRING_SERVICE,
+)
+
+NOW = 1_800_000_000.0
+APP_ID = "424242"
+INSTALLATION = 77
+GH_PATH = "/opt/bin/gh"
+TOKEN_PREFIX = "ghs_ab.cd-EF"
+
+
+def _private_pem() -> str:
+    """A fresh RSA private key PEM.
+
+    Returns:
+        The private PEM.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+PRIVATE_PEM = _private_pem()
+
+
+@dataclass
+class Clock:
+    """A settable clock standing in for `time.time`."""
+
+    now: float = NOW
+
+    def __call__(self) -> float:
+        """The current fake time.
+
+        Returns:
+            The fake epoch second.
+        """
+        return self.now
+
+
+@dataclass
+class FakeKeyring:
+    """An in-memory keyring."""
+
+    entries: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def get_password(self, service_name: str, username: str) -> str | None:
+        """The stored entry, or None.
+
+        Args:
+            service_name: The keyring service.
+            username: The entry name.
+
+        Returns:
+            The stored text, or None.
+        """
+        return self.entries.get((service_name, username))
+
+    def set_password(self, service_name: str, username: str, password: str) -> None:
+        """Store an entry.
+
+        Args:
+            service_name: The keyring service.
+            username: The entry name.
+            password: The text to store.
+        """
+        self.entries[(service_name, username)] = password
+
+    def delete_password(self, service_name: str, username: str) -> None:
+        """Remove an entry.
+
+        Args:
+            service_name: The keyring service.
+            username: The entry name.
+        """
+        self.entries.pop((service_name, username), None)
+
+
+class BrokenKeyring(FakeKeyring):
+    """A keyring whose every call fails."""
+
+    def get_password(self, service_name: str, username: str) -> str | None:
+        """Fail.
+
+        Args:
+            service_name: The keyring service.
+            username: The entry name.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("locked")
+
+    def set_password(self, service_name: str, username: str, password: str) -> None:
+        """Fail.
+
+        Args:
+            service_name: The keyring service.
+            username: The entry name.
+            password: The text to store.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("locked")
+
+
+@dataclass
+class GitHub:
+    """A scripted GitHub that knows one org installation and mints numbered tokens."""
+
+    clock: Clock
+    installed: bool = True
+    token_value: str | None = None
+    lifetime: float = 3600
+    minted: int = 0
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        """Answer the installation lookup and the token exchange.
+
+        Args:
+            request: The request GitHub received.
+
+        Returns:
+            The scripted response.
+        """
+        if request.method == "GET" and request.url.path == "/orgs/WebbPulse/installation" and self.installed:
+            return httpx.Response(200, json={"id": INSTALLATION})
+        if request.method == "POST" and request.url.path == f"/app/installations/{INSTALLATION}/access_tokens":
+            self.minted += 1
+            expires = datetime.fromtimestamp(self.clock.now + self.lifetime, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            token = self.token_value if self.token_value is not None else f"{TOKEN_PREFIX}{self.minted}"
+            return httpx.Response(201, json={"token": token, "expires_at": expires})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+
+@dataclass
+class Exec:
+    """A recorded stand-in for `os.execvpe` that returns instead of replacing the process."""
+
+    calls: list[tuple[str, list[str], dict[str, str]]] = field(default_factory=list)
+
+    def __call__(self, file: str, args: Sequence[str], env: Mapping[str, str], /) -> object:
+        """Record one exec.
+
+        Args:
+            file: The program to run.
+            args: Its argv.
+            env: Its environment.
+
+        Returns:
+            None.
+        """
+        self.calls.append((file, list(args), dict(env)))
+        return None
+
+
+@dataclass
+class Which:
+    """A `PATH` lookup that knows `gh` only when told to."""
+
+    found: str | None = GH_PATH
+    asked: list[str] = field(default_factory=list)
+
+    def __call__(self, cmd: str, /) -> str | None:
+        """Resolve `cmd`.
+
+        Args:
+            cmd: The program name.
+
+        Returns:
+            The configured path, or None.
+        """
+        self.asked.append(cmd)
+        return self.found
+
+
+@dataclass(frozen=True)
+class Result:
+    """One wrapper run's exit code and stderr."""
+
+    code: int
+    stderr: str
+
+
+@pytest.fixture(autouse=True)
+def _aws(monkeypatch: MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    """Give moto an AWS config that defines the default SSO profile with fake keys.
+
+    Args:
+        monkeypatch: The pytest monkeypatch fixture.
+        tmp_path: A per-test directory for the AWS config file.
+
+    Yields:
+        Nothing, inside the moto mock.
+    """
+    for name in (
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    config = tmp_path / "aws-config"
+    config.write_text(
+        f"[profile {DEFAULT_PROFILE}]\naws_access_key_id = testing\naws_secret_access_key = testing\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent-credentials"))
+    with mock_aws():
+        yield
+
+
+@pytest.fixture
+def clock() -> Clock:
+    """A fake clock at a fixed instant.
+
+    Returns:
+        The clock.
+    """
+    return Clock()
+
+
+@pytest.fixture
+def github(clock: Clock) -> GitHub:
+    """A scripted GitHub on the fake clock.
+
+    Args:
+        clock: The fake clock.
+
+    Returns:
+        The scripted GitHub.
+    """
+    return GitHub(clock=clock)
+
+
+@pytest.fixture
+def keyring() -> FakeKeyring:
+    """An empty in-memory keyring.
+
+    Returns:
+        The keyring.
+    """
+    return FakeKeyring()
+
+
+@pytest.fixture
+def execute() -> Exec:
+    """A recorded exec.
+
+    Returns:
+        The exec fake.
+    """
+    return Exec()
+
+
+@pytest.fixture
+def which() -> Which:
+    """A `PATH` lookup that finds `gh`.
+
+    Returns:
+        The lookup fake.
+    """
+    return Which()
+
+
+@dataclass
+class Wrapper:
+    """Runs the wrapper against the scripted GitHub, fake keyring, clock, exec and lookup."""
+
+    github: GitHub
+    keyring: FakeKeyring
+    clock: Clock
+    execute: Exec
+    which: Which
+
+    def __call__(
+        self,
+        *argv: str,
+        environ: Mapping[str, str] | None = None,
+        keyring_backend: FakeKeyring | None = None,
+    ) -> Result:
+        """Run `webbpulse-gh` once.
+
+        Args:
+            *argv: The arguments for `gh`.
+            environ: The parent environment, empty when omitted.
+            keyring_backend: A keyring to use in place of the fixture's.
+
+        Returns:
+            The exit code and stderr.
+        """
+        err = io.StringIO()
+        code = main(
+            list(argv),
+            environ=dict(environ or {}),
+            stderr=err,
+            http=httpx.Client(transport=httpx.MockTransport(self.github.handler)),
+            keyring_backend=keyring_backend if keyring_backend is not None else self.keyring,
+            clock=self.clock,
+            execute=self.execute,
+            which=self.which,
+        )
+        return Result(code=code, stderr=err.getvalue())
+
+
+@pytest.fixture
+def run(github: GitHub, keyring: FakeKeyring, clock: Clock, execute: Exec, which: Which) -> Wrapper:
+    """The wrapper runner.
+
+    Args:
+        github: The scripted GitHub.
+        keyring: The fake keyring.
+        clock: The fake clock.
+        execute: The exec fake.
+        which: The lookup fake.
+
+    Returns:
+        The runner.
+    """
+    return Wrapper(github=github, keyring=keyring, clock=clock, execute=execute, which=which)
+
+
+def _store_secret(value: str | None = None) -> None:
+    """Create the App secret, in the standard shape unless `value` is given.
+
+    Args:
+        value: The secret string, or None for the standard App secret.
+    """
+    secret = value or json.dumps({"GITHUB_APP_ID": APP_ID, "GITHUB_PRIVATE_KEY": PRIVATE_PEM})
+    boto3.client("secretsmanager", region_name=DEFAULT_REGION).create_secret(
+        Name=DEFAULT_SECRET_ID, SecretString=secret
+    )
+
+
+def _cache(keyring: FakeKeyring, token: str, expires_at: float) -> None:
+    """Put a token straight into the keyring entry `webbpulse-gh-token` keeps.
+
+    Args:
+        keyring: The fake keyring.
+        token: The token value.
+        expires_at: Its expiry, in epoch seconds.
+    """
+    keyring.set_password(KEYRING_SERVICE, "WebbPulse", json.dumps({"token": token, "expires_at": expires_at}))
+
+
+def test_execs_gh_with_the_args_and_the_token_in_the_environment(run: Wrapper, execute: Exec) -> None:
+    """Success replaces the process with the resolved `gh`, every argument passed through."""
+    _store_secret()
+
+    result = run("pr", "checks", "123", "--watch", environ={"PATH": "/opt/bin", "HOME": "/home/agent"})
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    [(file, argv, env)] = execute.calls
+    assert file == GH_PATH
+    assert argv == [GH_PATH, "pr", "checks", "123", "--watch"]
+    assert env == {"PATH": "/opt/bin", "HOME": "/home/agent", "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+
+
+def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) -> None:
+    """`--help`, `--profile` and friends belong to `gh`, not the wrapper."""
+    _store_secret()
+
+    run("--help", "--profile", "x", "--no-cache")
+
+    [(_, argv, _)] = execute.calls
+    assert argv == [GH_PATH, "--help", "--profile", "x", "--no-cache"]
+
+
+def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: Wrapper, execute: Exec) -> None:
+    """Every token variable `gh` reads is replaced by the App's `GH_TOKEN`; `PATH` and the rest pass through."""
+    _store_secret()
+    parent = {
+        "GH_TOKEN": "ghp_st.ale-3",
+        "GITHUB_TOKEN": "ghp_us.er-1",
+        "GH_ENTERPRISE_TOKEN": "ghp_ent.er-2",
+        "GITHUB_ENTERPRISE_TOKEN": "ghp_gh.es-4",
+        "HOME": "/home/agent",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "GH_HOST": "github.com",
+        "GH_REPO": "WebbPulse/webbpulse-python",
+        "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        "LANG": "en_US.UTF-8",
+    }
+    snapshot = dict(parent)
+    passthrough = {name: value for name, value in parent.items() if "TOKEN" not in name}
+
+    run("api", "user", environ=parent)
+
+    [(_, _, env)] = execute.calls
+    assert env == {**passthrough, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert env["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+    assert parent == snapshot
+
+
+def test_the_token_never_appears_in_output_or_argv(
+    run: Wrapper, execute: Exec, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The token travels only in the child environment."""
+    _store_secret()
+
+    result = run("auth", "status")
+
+    [(file, argv, _)] = execute.calls
+    captured = capsys.readouterr()
+    for text in (result.stderr, captured.out, captured.err, file, *argv):
+        assert TOKEN_PREFIX not in text
+
+
+def test_a_cached_token_is_reused_without_aws_or_github(
+    run: Wrapper, github: GitHub, keyring: FakeKeyring, execute: Exec
+) -> None:
+    """A keyring token with time left is used even with no secret to mint from."""
+    _cache(keyring, "ghs_cached.k-Y9", NOW + CACHE_MARGIN_SECONDS + 60)
+
+    result = run("repo", "view")
+
+    assert result.code == EXIT_OK
+    assert github.minted == 0
+    [(_, _, env)] = execute.calls
+    assert env["GH_TOKEN"] == "ghs_cached.k-Y9"
+
+
+def test_a_minted_token_is_cached_for_the_next_call(run: Wrapper, github: GitHub, execute: Exec) -> None:
+    """Two runs inside the hour mint once."""
+    _store_secret()
+
+    run("a")
+    run("b")
+
+    assert github.minted == 1
+    assert [env["GH_TOKEN"] for _, _, env in execute.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}1"]
+
+
+def test_gh_missing_from_path_fails_before_minting(run: Wrapper, which: Which, github: GitHub, execute: Exec) -> None:
+    """No `gh` means no token and no exec."""
+    _store_secret()
+    which.found = None
+
+    result = run("pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert "gh is not on PATH" in result.stderr
+    assert github.minted == 0
+    assert execute.calls == []
+
+
+def test_a_missing_secret_fails_closed(run: Wrapper, execute: Exec) -> None:
+    """A secret that does not exist is named, and `gh` never starts."""
+    result = run("pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert f"{DEFAULT_SECRET_ID} is missing" in result.stderr
+    assert execute.calls == []
+
+
+def test_an_aws_credential_failure_fails_closed(run: Wrapper, execute: Exec) -> None:
+    """A profile boto3 cannot use is reported with its login hint, and `gh` never starts."""
+    result = run("pr", "list", environ={PROFILE_VARIABLE: "Absent/AgentToolkit"})
+
+    assert result.code == EXIT_FAILURE
+    assert "aws sso login --profile Absent/AgentToolkit" in result.stderr
+    assert execute.calls == []
+
+
+def test_a_github_refusal_fails_closed(run: Wrapper, github: GitHub, execute: Exec) -> None:
+    """An App not installed on the org stops the run, with the key kept out of stderr."""
+    _store_secret()
+    github.installed = False
+
+    result = run("pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert "not running gh" in result.stderr
+    assert "PRIVATE KEY" not in result.stderr
+    assert execute.calls == []
+
+
+def test_an_empty_minted_token_fails_closed(run: Wrapper, github: GitHub, execute: Exec) -> None:
+    """GitHub answering an empty token is a failure, never an empty `GH_TOKEN`."""
+    _store_secret()
+    github.token_value = ""
+
+    result = run("pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert "no token" in result.stderr
+    assert execute.calls == []
+
+
+def test_an_empty_cached_token_fails_closed(run: Wrapper, keyring: FakeKeyring, execute: Exec) -> None:
+    """An empty token in the keyring is refused rather than handed to `gh`."""
+    _cache(keyring, "", NOW + 3600)
+
+    result = run("pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert "empty GitHub token" in result.stderr
+    assert execute.calls == []
+
+
+def test_an_expired_token_fails_closed(run: Wrapper, github: GitHub, execute: Exec) -> None:
+    """A token whose expiry is already past by the clock is refused."""
+    _store_secret()
+    github.lifetime = -60
+
+    result = run("pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert "already expired" in result.stderr
+    assert execute.calls == []
+
+
+def test_a_token_that_is_not_shell_safe_fails_closed(run: Wrapper, github: GitHub, execute: Exec) -> None:
+    """A token outside the safe pattern is refused without being echoed."""
+    _store_secret()
+    github.token_value = "ghs_x; rm -rf /"
+
+    result = run("pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert "unexpected characters" in result.stderr
+    assert "rm -rf" not in result.stderr
+    assert execute.calls == []
+
+
+def test_a_broken_keyring_with_no_secret_fails_closed(run: Wrapper, execute: Exec) -> None:
+    """A keyring that cannot answer falls through to a mint, and a failed mint stops the run."""
+    result = run("pr", "list", keyring_backend=BrokenKeyring())
+
+    assert result.code == EXIT_FAILURE
+    assert f"{DEFAULT_SECRET_ID} is missing" in result.stderr
+    assert execute.calls == []
+
+
+def test_a_broken_keyring_still_mints_and_execs(run: Wrapper, execute: Exec) -> None:
+    """A keyring failure alone only costs the cache."""
+    _store_secret()
+
+    result = run("pr", "list", keyring_backend=BrokenKeyring())
+
+    assert result.code == EXIT_OK
+    [(_, _, env)] = execute.calls
+    assert env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+
+
+def test_an_exec_failure_is_reported(run: Wrapper) -> None:
+    """An OS error starting `gh` is a failure, not a crash."""
+    _store_secret()
+
+    def refuse(file: str, args: Sequence[str], env: Mapping[str, str], /) -> object:
+        """Fail to start the program.
+
+        Args:
+            file: The program to run.
+            args: Its argv.
+            env: Its environment.
+
+        Raises:
+            PermissionError: Always.
+        """
+        raise PermissionError(13, "Permission denied")
+
+    result = main(
+        ["pr", "list"],
+        environ={},
+        stderr=(err := io.StringIO()),
+        http=httpx.Client(transport=httpx.MockTransport(run.github.handler)),
+        keyring_backend=run.keyring,
+        clock=run.clock,
+        execute=refuse,
+        which=run.which,
+    )
+
+    assert result == EXIT_FAILURE
+    assert "could not start gh: Permission denied" in err.getvalue()

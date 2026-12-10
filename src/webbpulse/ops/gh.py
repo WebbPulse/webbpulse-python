@@ -1,0 +1,224 @@
+"""`webbpulse-gh`: run `gh` as the WebbPulse Agent GitHub App, failing closed.
+
+`GH_TOKEN="$(webbpulse-gh-token)" gh ...` hands `gh` an empty `GH_TOKEN` when the helper
+fails, and `gh` then quietly falls back to the operator's own login. This wrapper takes the
+token in-process instead, through the same `obtain_token` path as `webbpulse-gh-token`, and
+replaces itself with `gh` only once it holds a usable token:
+
+    webbpulse-gh pr checks 123 --watch
+
+Every argument passes through to `gh` untouched; the wrapper has no flags of its own. Its
+settings come from the environment, each defaulting to the `webbpulse-gh-token` default:
+`WEBBPULSE_GH_ORGANIZATION`, `WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and
+`WEBBPULSE_GH_SECRET_ID`.
+
+When anything goes wrong (no `gh` on `PATH`, no AWS credentials, a missing secret, a GitHub
+refusal, or a token that is empty, expired or not shell-safe) it writes the failure to stderr
+and exits `EXIT_FAILURE` without starting `gh`. On success `gh` runs with `GH_TOKEN` set in its
+environment, never in its arguments, after every token variable `gh` reads (`GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) is removed, so no ambient
+credential can outrank it. Because the process becomes `gh`, `gh`'s exit code is the exit code.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from typing import IO, TYPE_CHECKING, Final, Protocol
+
+import httpx
+
+from webbpulse.integrations.github import GitHubError, InstallationToken
+from webbpulse.ops.gh_token import (
+    DEFAULT_ORGANIZATION,
+    DEFAULT_PROFILE,
+    DEFAULT_REGION,
+    DEFAULT_SECRET_ID,
+    EXIT_FAILURE,
+    EXIT_OK,
+    TOKEN_PATTERN,
+    TokenMintError,
+    obtain_token,
+    safe_keyring,
+)
+
+if TYPE_CHECKING:
+    from webbpulse.device_login import KeyringBackend
+
+__all__ = [
+    "GH_EXECUTABLE",
+    "ORGANIZATION_VARIABLE",
+    "PROFILE_VARIABLE",
+    "PROG",
+    "REGION_VARIABLE",
+    "SECRET_ID_VARIABLE",
+    "STRIPPED_VARIABLES",
+    "Executor",
+    "PathFinder",
+    "child_environment",
+    "main",
+    "require_usable_token",
+]
+
+PROG: Final = "webbpulse-gh"
+GH_EXECUTABLE: Final = "gh"
+STRIPPED_VARIABLES: Final = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+ORGANIZATION_VARIABLE: Final = "WEBBPULSE_GH_ORGANIZATION"
+PROFILE_VARIABLE: Final = "WEBBPULSE_GH_PROFILE"
+REGION_VARIABLE: Final = "WEBBPULSE_GH_REGION"
+SECRET_ID_VARIABLE: Final = "WEBBPULSE_GH_SECRET_ID"
+
+
+class Executor(Protocol):
+    """Replace the process with a program, the shape of `os.execvpe`."""
+
+    def __call__(self, file: str, args: list[str], env: Mapping[str, str], /) -> object:
+        """Run `file` with `args` and `env` in place of this process.
+
+        Args:
+            file: The program to run.
+            args: Its full argv, program name first.
+            env: Its whole environment.
+
+        Returns:
+            Nothing in production, where the call never returns.
+        """
+        ...
+
+
+class PathFinder(Protocol):
+    """Find a program on `PATH`, the shape of `shutil.which`."""
+
+    def __call__(self, cmd: str, /) -> str | None:
+        """The resolved path of `cmd`.
+
+        Args:
+            cmd: The program name.
+
+        Returns:
+            Its absolute path, or None when it is not on `PATH`.
+        """
+        ...
+
+
+def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]) -> str:
+    """The token's value, once it is known to be non-empty, unexpired and shell-safe.
+
+    Args:
+        token: The installation token.
+        clock: The epoch-seconds clock its expiry is checked against.
+
+    Returns:
+        The token value.
+
+    Raises:
+        TokenMintError: The token is empty, has expired, or holds unexpected characters.
+    """
+    if not token.token:
+        raise TokenMintError("got an empty GitHub token")
+    if token.expires_at is not None and token.expires_at <= clock():
+        raise TokenMintError("got a GitHub token that has already expired")
+    if not TOKEN_PATTERN.fullmatch(token.token):
+        raise TokenMintError("GitHub answered a token with unexpected characters")
+    return token.token
+
+
+def child_environment(environ: Mapping[str, str], token: str) -> dict[str, str]:
+    """A fresh environment for `gh` that authenticates with `token` alone.
+
+    Args:
+        environ: The parent environment, left unchanged.
+        token: The installation token.
+
+    Returns:
+        A copy of `environ` without `STRIPPED_VARIABLES` and with `GH_TOKEN` set to `token`.
+    """
+    child = {name: value for name, value in environ.items() if name not in STRIPPED_VARIABLES}
+    child["GH_TOKEN"] = token
+    return child
+
+
+def _setting(environ: Mapping[str, str], name: str, default: str) -> str:
+    """An environment setting, falling back to `default` when unset or blank.
+
+    Args:
+        environ: The environment to read.
+        name: The variable name.
+        default: The value when the variable is unset or blank.
+
+    Returns:
+        The setting.
+    """
+    return environ.get(name, "").strip() or default
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+    http: httpx.Client | None = None,
+    keyring_backend: KeyringBackend | None = None,
+    clock: Callable[[], float] = time.time,
+    execute: Executor = os.execvpe,
+    which: PathFinder = shutil.which,
+) -> int:
+    """Obtain the App token and replace this process with `gh`, or fail without starting it.
+
+    Args:
+        argv: The arguments for `gh`, defaulting to `sys.argv[1:]`.
+        environ: The environment to read settings from and hand to `gh`, defaulting to `os.environ`.
+        stderr: Where diagnostics go, defaulting to `sys.stderr`.
+        http: An `httpx.Client` for GitHub, for tests.
+        keyring_backend: The keyring to cache in, defaulting to the OS keyring when it is safe.
+        clock: The epoch-seconds clock.
+        execute: The exec call, for tests.
+        which: The `PATH` lookup, for tests.
+
+    Returns:
+        `EXIT_FAILURE` when `gh` was not started; `EXIT_OK` only when `execute` returns, which
+        `os.execvpe` never does.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    err: IO[str] = stderr if stderr is not None else sys.stderr
+    gh = which(GH_EXECUTABLE)
+    if gh is None:
+        print(f"{PROG}: {GH_EXECUTABLE} is not on PATH; install the GitHub CLI", file=err)
+        return EXIT_FAILURE
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError
+    except ImportError:
+        print(f"{PROG}: needs boto3; install webbpulse[gh-token]", file=err)
+        return EXIT_FAILURE
+    profile = _setting(env, PROFILE_VARIABLE, DEFAULT_PROFILE)
+    try:
+        token = obtain_token(
+            organization=_setting(env, ORGANIZATION_VARIABLE, DEFAULT_ORGANIZATION),
+            profile=profile,
+            region=_setting(env, REGION_VARIABLE, DEFAULT_REGION),
+            secret_id=_setting(env, SECRET_ID_VARIABLE, DEFAULT_SECRET_ID),
+            http=http,
+            keyring=keyring_backend or safe_keyring(),
+            clock=clock,
+        )
+        value = require_usable_token(token, clock=clock)
+    except (TokenMintError, GitHubError, ValueError) as exc:
+        print(f"{PROG}: {exc}; not running {GH_EXECUTABLE}", file=err)
+        return EXIT_FAILURE
+    except (BotoCoreError, ClientError) as exc:
+        print(f"{PROG}: {exc}; if the SSO session expired, run aws sso login --profile {profile}", file=err)
+        return EXIT_FAILURE
+    try:
+        execute(gh, [gh, *args], child_environment(env, value))
+    except OSError as exc:
+        print(f"{PROG}: could not start {GH_EXECUTABLE}: {exc.strerror}", file=err)
+        return EXIT_FAILURE
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
