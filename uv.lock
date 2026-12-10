@@ -2977,6 +2977,10 @@ sso = [
     { name = "httpx" },
     { name = "pyjwt", extra = ["crypto"] },
 ]
+status-page = [
+    { name = "boto3" },
+    { name = "botocore" },
+]
 stripe = [
     { name = "stripe" },
 ]
@@ -3016,10 +3020,12 @@ requires-dist = [
     { name = "bcrypt", marker = "extra == 'security'", specifier = ">=4.1" },
     { name = "boto3", marker = "extra == 'dynamodb'", specifier = ">=1.35" },
     { name = "boto3", marker = "extra == 'e2e'", specifier = ">=1.35" },
+    { name = "boto3", marker = "extra == 'status-page'", specifier = ">=1.35" },
     { name = "boto3", marker = "extra == 'tenancy'", specifier = ">=1.35" },
     { name = "boto3", marker = "extra == 'tf'", specifier = ">=1.35" },
     { name = "botocore", marker = "extra == 'aws-otel'", specifier = ">=1.35" },
     { name = "botocore", marker = "extra == 'dynamodb'", specifier = ">=1.35" },
+    { name = "botocore", marker = "extra == 'status-page'", specifier = ">=1.35" },
     { name = "botocore", marker = "extra == 'tenancy'", specifier = ">=1.35" },
     { name = "botocore", marker = "extra == 'tf'", specifier = ">=1.35" },
     { name = "cryptography", marker = "extra == 'e2e'", specifier = ">=43" },
@@ -3064,7 +3070,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'fastapi'", specifier = ">=0.32" },
     { name = "webauthn", marker = "extra == 'passkeys'", specifier = ">=2.7,<4" },
 ]
-provides-extras = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "safe-http", "saml", "security", "sso", "stripe", "tenancy", "testing", "tf"]
+provides-extras = ["aws-otel", "device-login", "dynamodb", "e2e", "fastapi", "github", "identity", "oauth", "otel", "passkeys", "safe-http", "saml", "security", "sso", "status-page", "stripe", "tenancy", "testing", "tf"]
 
 [package.metadata.requires-dev]
 dev = [
