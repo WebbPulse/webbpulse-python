@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, Final
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import FastAPI
 
+    from webbpulse.otel import TelemetryFlushMiddleware
+
 __all__ = [
     "ADAPTER_IMAGE",
     "AWS_LWA_PORT_ENV",
@@ -67,8 +69,31 @@ def run_uvicorn(
 
     Blocks until the server stops, so it is the last call in an entrypoint. `log_config`
     stays `None` so uvicorn leaves the JSON logging configuration alone.
+
+    On Lambda an application object is served inside `TelemetryFlushMiddleware`, so every
+    request, a stream or queue batch on the adapter's pass-through route included, ends in a
+    flush before its final body is sent. The wrap goes around the whole application rather
+    than into its middleware stack because FastAPI's own telemetry opens the request's server
+    span outside that stack and ends it only after the final body is sent: a flush inside the
+    stack finds the trace still open and leaves it buffered, until a later batch's span evicts
+    it by age. Outermost, the flush runs once that span has ended. A flush `instrument_fastapi`
+    installed inside the stack stands aside for it, so a request is flushed once. An import
+    string is served as given, since there is no application object to wrap.
+
+    Args:
+        app: The application, or an import string uvicorn resolves.
+        port: The port to bind. `None` reads `resolve_port`.
+        host: The interface to bind.
+        log_config: uvicorn's logging configuration; `None` leaves logging alone.
+        **uvicorn_kwargs: Passed through to `uvicorn.run`.
     """
     import uvicorn
+
+    served: FastAPI | TelemetryFlushMiddleware | str = app
+    if is_lambda() and not isinstance(app, str):
+        from webbpulse.otel import TelemetryFlushMiddleware
+
+        served = TelemetryFlushMiddleware(app, enabled=True)
 
     resolved_port = port if port is not None else resolve_port()
     _log.info(
@@ -76,7 +101,7 @@ def run_uvicorn(
         extra={"port": resolved_port, "host": host, "on_lambda": is_lambda()},
     )
     uvicorn.run(
-        app,
+        served,
         host=host,
         port=resolved_port,
         log_config=log_config,
