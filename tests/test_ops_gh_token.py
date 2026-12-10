@@ -490,7 +490,25 @@ def test_render_token_accepts_current_installation_token_formats(token: str) -> 
     assert render_token(InstallationToken(token=token, expires_at=NOW), exports=False) == f"{token}\n"
 
 
-@pytest.mark.parametrize("token", ["ghs_x y", "ghs_x$(id)", "ghs_x`id`", "ghs_x'y", 'ghs_x"y', "ghs_x\ny"])
+@pytest.mark.parametrize(
+    "token",
+    [
+        "ghs_x y",
+        "ghs_x\ty",
+        "ghs_x$(id)",
+        "ghs_x`id`",
+        "ghs_x'y",
+        'ghs_x"y',
+        "ghs_x\ny",
+        "ghs_x\n",
+        "ghs_x;id",
+        "ghs_x|id",
+        "ghs_x&id",
+        "ghs_x<y",
+        "ghs_x>y",
+        "ghs_x\\y",
+    ],
+)
 def test_render_token_refuses_each_shell_metacharacter(token: str) -> None:
     """Whitespace, substitution and quoting characters are still refused."""
     with pytest.raises(TokenMintError):
