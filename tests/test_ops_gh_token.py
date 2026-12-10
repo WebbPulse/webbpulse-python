@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import boto3
 import httpx
@@ -36,6 +36,9 @@ from webbpulse.ops.gh_token import (
     main,
     render_token,
 )
+
+if TYPE_CHECKING:
+    from webbpulse.device_login import KeyringBackend
 
 NOW = 1_800_000_000.0
 APP_ID = "424242"
@@ -293,16 +296,19 @@ def run(github: GitHub, keyring: FakeKeyring, clock: Clock) -> Runner:
         A function taking CLI arguments and keyword overrides, answering the exit code, stdout and stderr.
     """
 
-    def runner(*argv: str, stdout: io.StringIO | None = None, **overrides: Any) -> tuple[int, str, str]:
+    def runner(
+        *argv: str, stdout: io.StringIO | None = None, keyring_backend: KeyringBackend | None = None
+    ) -> tuple[int, str, str]:
         out = stdout if stdout is not None else io.StringIO()
         err = io.StringIO()
-        options: dict[str, Any] = {
-            "http": httpx.Client(transport=httpx.MockTransport(github.handler)),
-            "keyring_backend": keyring,
-            "clock": clock,
-        }
-        options.update(overrides)
-        code = main(list(argv), stdout=out, stderr=err, **options)
+        code = main(
+            list(argv),
+            stdout=out,
+            stderr=err,
+            http=httpx.Client(transport=httpx.MockTransport(github.handler)),
+            keyring_backend=keyring_backend if keyring_backend is not None else keyring,
+            clock=clock,
+        )
         return code, out.getvalue(), err.getvalue()
 
     return runner
