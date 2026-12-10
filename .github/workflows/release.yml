@@ -1,0 +1,23 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('release-{0}', github.ref) }}
+  cancel-in-progress: false
+
+jobs:
+  release-tag:
+    name: Release tag
+    permissions:
+      contents: read
+    uses: WebbPulse/.github/.github/workflows/release-tag.yml@v3
+    with:
+      create-release: false
+    secrets: inherit
