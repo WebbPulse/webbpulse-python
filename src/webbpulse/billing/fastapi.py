@@ -1,0 +1,272 @@
+"""FastAPI routes for org billing and the `require_entitled` guard.
+
+`billing_router` serves the billing routes of the shared multi-tenant interface: the org's
+`BillingSummary`, a Checkout Session, a customer portal session, and the Stripe webhook. The
+checkout and portal routes declare `billing:manage`, so an owner or billing member can still
+reach them while the org is suspended. `require_entitled` refuses an org whose plan lacks a
+feature, or which cannot work at all, with a 402.
+
+Import this module directly; `webbpulse.billing` does not import FastAPI.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Final, Protocol
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from webbpulse.billing.core import BillingSummary, Entitlements, UnknownPlan
+from webbpulse.billing.stripe import (
+    AlreadySubscribed,
+    BillingService,
+    FreePlanCheckout,
+    NoStripeCustomer,
+    PriceUnavailable,
+    WebhookOutcome,
+)
+from webbpulse.identity.claims import AuthorizerClaims
+from webbpulse.integrations.stripe import StripeNotConfigured, StripeSignatureError
+from webbpulse.messages import STATUS_MESSAGES, conflict, validation_failed
+from webbpulse.tenancy.core import OrgContext, OrgId
+from webbpulse.tenancy.fastapi import org_context_dependency, require_org_permission
+
+__all__ = [
+    "BILLING_CONFLICT_ERROR_CODE",
+    "BILLING_UNAVAILABLE_ERROR_CODE",
+    "ENTITLEMENT_REQUIRED_ERROR_CODE",
+    "INVALID_PLAN_ERROR_CODE",
+    "INVALID_SIGNATURE_ERROR_CODE",
+    "BillingUrls",
+    "CheckoutRequest",
+    "EntitlementSource",
+    "SessionUrl",
+    "billing_router",
+    "require_entitled",
+]
+
+ENTITLEMENT_REQUIRED_ERROR_CODE: Final = "entitlement_required"
+"""The error code of the 402 an org gets when its plan does not cover a request."""
+
+INVALID_PLAN_ERROR_CODE: Final = "invalid_plan"
+"""The error code of the 422 for a Checkout naming an unknown or free plan, or a bad quantity."""
+
+BILLING_CONFLICT_ERROR_CODE: Final = "billing_conflict"
+"""The error code of the 409 for a Checkout on a subscribed org or a portal with no customer."""
+
+BILLING_UNAVAILABLE_ERROR_CODE: Final = "billing_unavailable"
+"""The error code of the 503 when Stripe is not configured or has no price for a plan."""
+
+INVALID_SIGNATURE_ERROR_CODE: Final = "invalid_signature"
+"""The error code of the 400 for a webhook delivery whose signature does not verify."""
+
+_PAYMENT_REQUIRED_MESSAGE: Final = "Your plan does not include this. Update billing to continue."
+
+
+def _https(value: str) -> str:
+    """Refuse a redirect URL that is not https.
+
+    Raises:
+        ValueError: When `value` does not start with `https://`.
+    """
+    if not value.startswith("https://"):
+        raise ValueError("billing redirect URLs must be https")
+    return value
+
+
+class BillingUrls(BaseModel):
+    """Where Stripe sends a customer back to, from the product's configuration.
+
+    Each URL may contain `{org_id}`, replaced with the org's id.
+
+    Attributes:
+        success_url: Where Checkout sends the customer after paying.
+        cancel_url: Where Checkout sends the customer on cancel.
+        return_url: Where the customer portal sends the customer back to.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    success_url: str
+    cancel_url: str
+    return_url: str
+
+    @field_validator("success_url", "cancel_url", "return_url")
+    @classmethod
+    def _require_https(cls, value: str) -> str:
+        """Refuse a URL that is not https."""
+        return _https(value)
+
+    def for_org(self, org_id: OrgId) -> BillingUrls:
+        """These URLs with `{org_id}` filled in.
+
+        Args:
+            org_id: The org.
+
+        Returns:
+            The org's URLs.
+        """
+        return BillingUrls(
+            success_url=self.success_url.replace("{org_id}", org_id),
+            cancel_url=self.cancel_url.replace("{org_id}", org_id),
+            return_url=self.return_url.replace("{org_id}", org_id),
+        )
+
+
+class CheckoutRequest(BaseModel):
+    """The body of `POST /orgs/{org_id}/billing/checkout-session`.
+
+    Attributes:
+        lookup_key: The plan's lookup key.
+        quantity: The licensed quantity, such as seats.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lookup_key: str = Field(min_length=1)
+    quantity: int = Field(default=1, ge=1)
+
+
+class SessionUrl(BaseModel):
+    """A Stripe-hosted page to send the browser to.
+
+    Attributes:
+        url: The https URL of the Checkout or portal session.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def _require_https(cls, value: str) -> str:
+        """Refuse a URL that is not https."""
+        return _https(value)
+
+
+class EntitlementSource(Protocol):
+    """Where `require_entitled` reads an org's entitlements; `BillingService` satisfies it."""
+
+    async def entitlements(self, org_id: OrgId) -> Entitlements:
+        """The org's entitlements now."""
+        ...
+
+
+def _refusal(status: int, message: str, error_code: str) -> HTTPException:
+    """An `HTTPException` with the shared `{message, error_code}` detail."""
+    return HTTPException(status_code=status, detail={"message": message, "error_code": error_code})
+
+
+def require_entitled(
+    feature: str,
+    *,
+    source: EntitlementSource,
+    context_dependency: Callable[..., Awaitable[OrgContext]],
+) -> Callable[..., Awaitable[OrgContext]]:
+    """Build a dependency refusing, with a 402, an org that cannot use `feature`.
+
+    The org is refused when it cannot work at all (its subscription lapsed or it never had
+    one) or when its plan does not include `feature`.
+
+    Args:
+        feature: The feature the route needs, such as `tf.policy_checks`.
+        source: Where the org's entitlements are read.
+        context_dependency: The dependency `org_context_dependency` built.
+
+    Returns:
+        An `async def` dependency returning the `OrgContext` it checked.
+    """
+
+    async def dependency(ctx: OrgContext = Depends(context_dependency)) -> OrgContext:
+        """Return the context when the org is entitled to `feature`, or raise a 402."""
+        granted = await source.entitlements(ctx.org_id)
+        if not granted.has(feature):
+            raise _refusal(402, _PAYMENT_REQUIRED_MESSAGE, ENTITLEMENT_REQUIRED_ERROR_CODE)
+        return ctx
+
+    dependency.__name__ = "require_entitled"
+    return dependency
+
+
+def billing_router(
+    service: BillingService,
+    *,
+    urls: BillingUrls,
+    claims_dependency: Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]] | None = None,
+) -> APIRouter:
+    """Build the billing routes for one product.
+
+    - `GET /orgs/{org_id}/billing` (`billing:read`) answers the `BillingSummary`.
+    - `POST /orgs/{org_id}/billing/checkout-session` (`billing:manage`) takes
+      `{lookup_key, quantity}` and answers `{url}`.
+    - `POST /orgs/{org_id}/billing/portal-session` (`billing:manage`) answers `{url}`.
+    - `POST /billing/stripe/webhook` verifies the `Stripe-Signature` header and answers 200 on
+      success, a duplicate, or an ignored event, and 400 on a bad signature.
+
+    Args:
+        service: The product's billing service.
+        urls: Where Stripe sends a customer back to.
+        claims_dependency: The dependency producing the verified claims, passed to
+            `org_context_dependency`.
+
+    Returns:
+        The router, to include in the product's app.
+    """
+    router = APIRouter()
+    org_context = org_context_dependency(service.directory, claims_dependency=claims_dependency)
+    can_read = require_org_permission("billing:read", context_dependency=org_context)
+    can_manage = require_org_permission("billing:manage", context_dependency=org_context)
+
+    @router.get("/orgs/{org_id}/billing", response_model=BillingSummary)
+    async def get_billing(ctx: OrgContext = Depends(can_read)) -> BillingSummary:
+        """Answer the org's billing summary."""
+        return await service.billing_summary(ctx)
+
+    @router.post("/orgs/{org_id}/billing/checkout-session", response_model=SessionUrl)
+    async def create_checkout_session(body: CheckoutRequest, ctx: OrgContext = Depends(can_manage)) -> SessionUrl:
+        """Start a Checkout for a paid plan and answer its URL."""
+        org_urls = urls.for_org(ctx.org_id)
+        try:
+            url = await service.checkout_session(
+                ctx,
+                lookup_key=body.lookup_key,
+                quantity=body.quantity,
+                success_url=org_urls.success_url,
+                cancel_url=org_urls.cancel_url,
+            )
+        except (UnknownPlan, FreePlanCheckout) as exc:
+            raise _refusal(422, validation_failed("plan"), INVALID_PLAN_ERROR_CODE) from exc
+        except AlreadySubscribed as exc:
+            raise _refusal(409, conflict("subscription"), BILLING_CONFLICT_ERROR_CODE) from exc
+        except (PriceUnavailable, StripeNotConfigured) as exc:
+            raise _refusal(503, STATUS_MESSAGES[503], BILLING_UNAVAILABLE_ERROR_CODE) from exc
+        return SessionUrl(url=url)
+
+    @router.post("/orgs/{org_id}/billing/portal-session", response_model=SessionUrl)
+    async def create_portal_session(ctx: OrgContext = Depends(can_manage)) -> SessionUrl:
+        """Open the customer portal and answer its URL."""
+        try:
+            url = await service.portal_session(ctx, return_url=urls.for_org(ctx.org_id).return_url)
+        except NoStripeCustomer as exc:
+            raise _refusal(409, conflict("billing account"), BILLING_CONFLICT_ERROR_CODE) from exc
+        except StripeNotConfigured as exc:
+            raise _refusal(503, STATUS_MESSAGES[503], BILLING_UNAVAILABLE_ERROR_CODE) from exc
+        return SessionUrl(url=url)
+
+    @router.post("/billing/stripe/webhook", response_model=WebhookOutcome)
+    async def stripe_webhook(
+        request: Request,
+        stripe_signature: str | None = Header(default=None, alias="Stripe-Signature"),
+    ) -> WebhookOutcome:
+        """Verify and apply one Stripe webhook delivery."""
+        payload = await request.body()
+        try:
+            return await service.handle_webhook(payload, stripe_signature)
+        except StripeSignatureError as exc:
+            raise _refusal(400, STATUS_MESSAGES[400], INVALID_SIGNATURE_ERROR_CODE) from exc
+        except StripeNotConfigured as exc:
+            raise _refusal(503, STATUS_MESSAGES[503], BILLING_UNAVAILABLE_ERROR_CODE) from exc
+
+    return router

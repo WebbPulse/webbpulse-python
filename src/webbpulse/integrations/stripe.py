@@ -26,14 +26,18 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 if TYPE_CHECKING:  # pragma: no cover
     import stripe
     from stripe.params import CustomerCreateParams
-    from stripe.params.checkout import SessionCreateParamsLineItem
+    from stripe.params.checkout import (
+        SessionCreateParams,
+        SessionCreateParamsLineItem,
+        SessionCreateParamsSubscriptionData,
+    )
 
 __all__ = [
     "CUSTOMER_IDEMPOTENCY_PREFIX",
@@ -45,6 +49,7 @@ __all__ = [
     "BillingGateway",
     "CheckoutLineItem",
     "EventClaimStore",
+    "PaymentMethodCollection",
     "StripeCustomerConflict",
     "StripeEvent",
     "StripeGateway",
@@ -100,6 +105,9 @@ _CONFLICT_ATTEMPTS: Final = 4
 _CONFLICT_BACKOFF_SECONDS: Final = 0.5
 
 _log = logging.getLogger(__name__)
+
+type PaymentMethodCollection = Literal["always", "if_required"]
+"""Whether a subscription Checkout collects a payment method up front, even for a free trial."""
 
 
 class StripeIntegrationError(Exception):
@@ -532,6 +540,8 @@ class BillingGateway(Protocol):
         quantity: int = 1,
         metadata: Mapping[str, str] | None = None,
         line_items: Sequence[CheckoutLineItem] | None = None,
+        trial_period_days: int | None = None,
+        payment_method_collection: PaymentMethodCollection | None = None,
     ) -> str:
         """Create a subscription Checkout Session for one price or several and return its URL."""
         ...
@@ -687,6 +697,8 @@ class StripeGateway:
         quantity: int = 1,
         metadata: Mapping[str, str] | None = None,
         line_items: Sequence[CheckoutLineItem] | None = None,
+        trial_period_days: int | None = None,
+        payment_method_collection: PaymentMethodCollection | None = None,
     ) -> str:
         """Create a subscription mode Checkout Session and return its URL.
 
@@ -705,31 +717,40 @@ class StripeGateway:
             quantity: The single price's quantity.
             metadata: Tags set on the session and on the subscription it creates.
             line_items: Every price of a multi-price Checkout, in place of `price_id`.
+            trial_period_days: Days of free trial the subscription starts with, or None for none.
+            payment_method_collection: Whether Checkout always collects a payment method, even
+                for a trial, or None for Stripe's default.
 
         Returns:
             The Checkout Session's URL.
 
         Raises:
             ValueError: When the prices are not exactly one of `price_id` or `line_items`, as
-                `checkout_line_items` checks.
+                `checkout_line_items` checks, or when `trial_period_days` is below 1.
             stripe.StripeError: When Stripe refuses the session or answers it without a URL.
         """
         import stripe
 
         items = checkout_line_items(price_id=price_id, quantity=quantity, line_items=line_items)
         tags = dict(metadata or {})
-        session = self.client.v1.checkout.sessions.create(
-            params={
-                "mode": "subscription",
-                "customer": customer_id,
-                "client_reference_id": reference_id,
-                "line_items": [_stripe_line_item(item) for item in items],
-                "success_url": success_url,
-                "cancel_url": cancel_url,
-                "metadata": tags,
-                "subscription_data": {"metadata": tags},
-            }
-        )
+        subscription_data: SessionCreateParamsSubscriptionData = {"metadata": tags}
+        if trial_period_days is not None:
+            if trial_period_days < 1:
+                raise ValueError("trial_period_days must be at least 1")
+            subscription_data["trial_period_days"] = trial_period_days
+        params: SessionCreateParams = {
+            "mode": "subscription",
+            "customer": customer_id,
+            "client_reference_id": reference_id,
+            "line_items": [_stripe_line_item(item) for item in items],
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+            "metadata": tags,
+            "subscription_data": subscription_data,
+        }
+        if payment_method_collection is not None:
+            params["payment_method_collection"] = payment_method_collection
+        session = self.client.v1.checkout.sessions.create(params=params)
         if not session.url:
             raise stripe.StripeError("Checkout Session has no URL")
         return session.url

@@ -37,7 +37,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from fastapi.testclient import TestClient
     from mypy_boto3_dynamodb.service_resource import Table
 
-    from webbpulse.integrations.stripe import CheckoutLineItem, StripeEvent
+    from webbpulse.integrations.stripe import CheckoutLineItem, PaymentMethodCollection, StripeEvent
 
 __all__ = [
     "CheckedKey",
@@ -1168,6 +1168,8 @@ class FakeStripeGateway:
         quantity: int = 1,
         metadata: Mapping[str, str] | None = None,
         line_items: Sequence[CheckoutLineItem] | None = None,
+        trial_period_days: int | None = None,
+        payment_method_collection: PaymentMethodCollection | None = None,
     ) -> str:
         """Record the session and answer a fake Checkout URL.
 
@@ -1184,16 +1186,21 @@ class FakeStripeGateway:
             quantity: The single price's quantity.
             metadata: Tags recorded on the session.
             line_items: Every price of a multi-price Checkout, in place of `price_id`.
+            trial_period_days: Days of free trial, recorded as given.
+            payment_method_collection: The payment method collection mode, recorded as given.
 
         Returns:
             A fake Checkout URL naming the recorded session.
 
         Raises:
-            ValueError: When the prices are not exactly one of `price_id` or `line_items`.
+            ValueError: When the prices are not exactly one of `price_id` or `line_items`, or
+                `trial_period_days` is below 1.
         """
         from webbpulse.integrations.stripe import checkout_line_items
 
         items = checkout_line_items(price_id=price_id, quantity=quantity, line_items=line_items)
+        if trial_period_days is not None and trial_period_days < 1:
+            raise ValueError("trial_period_days must be at least 1")
         with self._lock:
             session_id = self._next("cs")
             self.checkout_sessions.append(
@@ -1212,6 +1219,8 @@ class FakeStripeGateway:
                     "success_url": success_url,
                     "cancel_url": cancel_url,
                     "metadata": dict(metadata or {}),
+                    "trial_period_days": trial_period_days,
+                    "payment_method_collection": payment_method_collection,
                 }
             )
         return f"https://checkout.stripe.test/{session_id}"

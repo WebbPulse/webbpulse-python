@@ -570,3 +570,17 @@ def test_membership_contention_that_outlasts_the_retries_is_a_membership_conflic
         run(stores.directory.set_role(org.org_id, "u2", "member"))
 
     assert len(sends) == TRANSACTION_RETRY_ATTEMPTS
+
+
+def test_webhook_release_removes_the_claim(stores: Stores) -> None:
+    """A released event has no claim item left, so the next delivery claims it again."""
+    events = DynamoWebhookEventStore(stores.directory_repo)
+    assert run(events.claim("stripe", "evt_1")) is True
+    assert run(events.claim("stripe", "evt_2")) is True
+    run(events.release("stripe", "evt_1"))
+    assert stores.directory_repo.get({"pk": "STRIPE_EVENT#evt_1", "sk": "EVENT"}) is None
+    assert stores.directory_repo.get({"pk": "STRIPE_EVENT#evt_2", "sk": "EVENT"}) is not None
+    assert run(events.claim("stripe", "evt_1")) is True
+    run(events.release("stripe", "evt_never_claimed"))
+    with pytest.raises(ValueError):
+        run(events.release("stripe", ""))

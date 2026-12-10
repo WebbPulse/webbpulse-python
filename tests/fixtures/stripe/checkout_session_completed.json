@@ -1,0 +1,38 @@
+{
+  "id": "evt_1SkQf4Lr9aKpXz1dCkout01",
+  "object": "event",
+  "api_version": "2025-08-27.basil",
+  "created": 1767225600,
+  "data": {
+    "object": {
+      "id": "cs_test_a1B2c3D4e5F6g7H8",
+      "object": "checkout.session",
+      "amount_subtotal": 0,
+      "amount_total": 0,
+      "cancel_url": "https://app.example.test/orgs/__ORG_ID__/billing",
+      "client_reference_id": "__ORG_ID__",
+      "currency": "usd",
+      "customer": "__CUSTOMER__",
+      "livemode": false,
+      "metadata": {
+        "org_id": "__ORG_ID__",
+        "product": "__PRODUCT__"
+      },
+      "mode": "subscription",
+      "payment_method_collection": "always",
+      "payment_status": "no_payment_required",
+      "status": "complete",
+      "subscription": "__SUBSCRIPTION__",
+      "success_url": "https://app.example.test/orgs/__ORG_ID__/billing?checkout=success",
+      "url": null
+    },
+    "previous_attributes": {}
+  },
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": {
+    "id": "req_Q7nXz1d2Lr9aKp",
+    "idempotency_key": "9b2f6a1e-1c4d-4f0e-8a51-3c7b5d2e9f10"
+  },
+  "type": "checkout.session.completed"
+}

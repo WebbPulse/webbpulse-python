@@ -1,0 +1,49 @@
+{
+  "id": "evt_1SkQf9Lr9aKpXz1dInvPd01",
+  "object": "event",
+  "api_version": "2025-08-27.basil",
+  "created": 1767225600,
+  "data": {
+    "object": {
+      "id": "in_1SkQf3Lr9aKpXz1dInv0001",
+      "object": "invoice",
+      "account_country": "US",
+      "amount_due": 6000,
+      "amount_paid": 6000,
+      "amount_remaining": 0,
+      "billing_reason": "subscription_cycle",
+      "collection_method": "charge_automatically",
+      "currency": "usd",
+      "customer": "__CUSTOMER__",
+      "livemode": false,
+      "metadata": {},
+      "parent": {
+        "quote_details": null,
+        "subscription_details": {
+          "metadata": {
+            "org_id": "__ORG_ID__",
+            "product": "__PRODUCT__"
+          },
+          "subscription": "__SUBSCRIPTION__"
+        },
+        "type": "subscription_details"
+      },
+      "status": "paid",
+      "status_transitions": {
+        "finalized_at": 1768435260,
+        "marked_uncollectible_at": null,
+        "paid_at": 1768435300,
+        "voided_at": null
+      },
+      "total": 6000
+    },
+    "previous_attributes": {}
+  },
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": {
+    "id": "req_Q7nXz1d2Lr9aKp",
+    "idempotency_key": "9b2f6a1e-1c4d-4f0e-8a51-3c7b5d2e9f10"
+  },
+  "type": "invoice.paid"
+}
