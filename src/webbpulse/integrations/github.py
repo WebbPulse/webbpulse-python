@@ -8,7 +8,10 @@ reports through: check runs, commit statuses and issue comments. It also reads a
 installation's own record, the repositories it covers, and the installation a repository
 belongs to. Through an installation it reads commits, comparisons, pull requests with their
 commits and files, check runs, issue comments, tags and releases, and downloads repository
-archives and release assets. Reads retry a transport failure, a 5xx or a refused token with
+archives and release assets. It creates, updates, reads and lists issues, manages a
+repository's labels, and adds and removes the labels on an issue. A repository is named
+`owner/name`, or by its numeric id when the call names its installation, which survives a
+rename. Reads retry a transport failure, a 5xx or a refused token with
 backoff, and listings page to a bounded number of pages. `convert_manifest_code` finishes
 the App manifest flow, before any App configuration exists. Binding installations to orgs
 and routing webhooks by installation live in `webbpulse.integrations.github_install`; nothing
@@ -28,9 +31,9 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Final, Literal, Self
@@ -79,7 +82,12 @@ __all__ = [
     "GitHubUnavailable",
     "GitHubUnprocessable",
     "InstallationToken",
+    "Issue",
     "IssueComment",
+    "IssueState",
+    "IssueStateFilter",
+    "IssueStateReason",
+    "Label",
     "PullRequest",
     "PullRequestFile",
     "Release",
@@ -142,6 +150,10 @@ _ORGANIZATION_PATTERN: Final = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$"
 
 _SHA_PATTERN: Final = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
+_REPOSITORY_ID_PATTERN: Final = re.compile(r"^[1-9][0-9]*$")
+
+_COLOR_PATTERN: Final = re.compile(r"^[0-9a-fA-F]{6}$")
+
 _MANIFEST_CODE_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -162,6 +174,12 @@ CheckRunConclusion = Literal[
 ]
 
 CommitState = Literal["error", "failure", "pending", "success"]
+
+IssueState = Literal["open", "closed"]
+
+IssueStateFilter = Literal["open", "closed", "all"]
+
+IssueStateReason = Literal["completed", "not_planned", "reopened"]
 
 
 class GitHubError(Exception):
@@ -382,6 +400,40 @@ class IssueComment:
 
 
 @dataclass(frozen=True, slots=True)
+class Label:
+    """A repository label as GitHub answered it, its color as six lowercase hex digits."""
+
+    name: str
+    color: str = ""
+    description: str | None = None
+    id: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Issue:
+    """An issue as GitHub answered it.
+
+    The issues API answers pull requests too; `pull_request` is True for one. `assignees`
+    and `user_login` are GitHub logins, and `state_reason` says why a closed issue closed.
+    """
+
+    number: int
+    title: str
+    state: str
+    html_url: str
+    id: int = 0
+    body: str = ""
+    labels: tuple[Label, ...] = ()
+    assignees: tuple[str, ...] = ()
+    user_login: str = ""
+    state_reason: str | None = None
+    pull_request: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    closed_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Commit:
     """A commit as GitHub answered it, its parents' shas in order."""
 
@@ -558,6 +610,78 @@ def _repository(value: str) -> str:
         msg = "repository must be 'owner/name'"
         raise ValueError(msg)
     return value
+
+
+def _repository_path(value: str) -> str:
+    """The API path of a repository named `owner/name` or by its numeric id.
+
+    Args:
+        value: The repository as `owner/name`, or its id as decimal digits.
+
+    Returns:
+        `/repos/owner/name` or `/repositories/{id}`.
+
+    Raises:
+        ValueError: When `value` is neither.
+    """
+    if _REPOSITORY_ID_PATTERN.fullmatch(value):
+        return f"/repositories/{value}"
+    return f"/repos/{_repository(value)}"
+
+
+def _label_name(value: str) -> str:
+    """A label name quoted to fill exactly one path segment.
+
+    Args:
+        value: The label's name.
+
+    Returns:
+        The name with every reserved character percent-encoded.
+
+    Raises:
+        ValueError: When the name is empty.
+    """
+    if not value:
+        msg = "a label name must not be empty"
+        raise ValueError(msg)
+    return quote(value, safe="")
+
+
+def _color(value: str) -> str:
+    """A label color as the six lowercase hex digits GitHub takes, a leading `#` dropped.
+
+    Args:
+        value: The color, as `rrggbb` or `#rrggbb`.
+
+    Returns:
+        The six hex digits, lowercased.
+
+    Raises:
+        ValueError: When the color is not six hex digits.
+    """
+    color = value.removeprefix("#")
+    if not _COLOR_PATTERN.fullmatch(color):
+        msg = "color must be six hex digits, such as 'd73a4a'"
+        raise ValueError(msg)
+    return color.lower()
+
+
+def _since(value: datetime) -> str:
+    """A timezone-aware instant as the UTC ISO 8601 string GitHub's `since` takes.
+
+    Args:
+        value: The instant.
+
+    Returns:
+        The instant as `YYYY-MM-DDTHH:MM:SSZ`.
+
+    Raises:
+        ValueError: When `value` is naive.
+    """
+    if value.tzinfo is None:
+        msg = "since must be timezone-aware"
+        raise ValueError(msg)
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _sha(value: str) -> str:
@@ -976,6 +1100,307 @@ class GitHubAppClient:
         )
         return _issue_comment(answer)
 
+    def create_issue(
+        self,
+        repository: str,
+        *,
+        title: str,
+        body: str | None = None,
+        labels: Sequence[str] = (),
+        assignees: Sequence[str] = (),
+        installation_id: int | str | None = None,
+    ) -> Issue:
+        """Open an issue.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            title: The issue's title.
+            body: The issue's Markdown body, left out when None.
+            labels: Names of labels to put on it; GitHub creates any that do not exist.
+            assignees: Logins to assign it to.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The issue as GitHub answered it.
+
+        Raises:
+            GitHubError: The subclass for whatever GitHub refused.
+        """
+        payload: dict[str, Any] = {"title": title}
+        if body is not None:
+            payload["body"] = body
+        if labels:
+            payload["labels"] = list(labels)
+        if assignees:
+            payload["assignees"] = list(assignees)
+        answer = self._repository_call(repository, installation_id, "POST", "/issues", json=payload)
+        return _issue(answer)
+
+    def update_issue(
+        self,
+        repository: str,
+        number: int | str,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: IssueState | None = None,
+        state_reason: IssueStateReason | None = None,
+        labels: Sequence[str] | None = None,
+        assignees: Sequence[str] | None = None,
+        installation_id: int | str | None = None,
+    ) -> Issue:
+        """Change an issue, sending only the fields given.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            number: The issue's number.
+            title: A new title.
+            body: A new Markdown body.
+            state: `open` or `closed`.
+            state_reason: Why the state changed, such as `not_planned`.
+            labels: The issue's full new label set; an empty sequence clears it.
+            assignees: The issue's full new assignee logins; an empty sequence clears them.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The issue as GitHub answered it.
+
+        Raises:
+            ValueError: When no field is given.
+            GitHubError: The subclass for whatever GitHub refused.
+        """
+        fields: dict[str, Any] = {"title": title, "body": body, "state": state, "state_reason": state_reason}
+        payload = {name: value for name, value in fields.items() if value is not None}
+        if labels is not None:
+            payload["labels"] = list(labels)
+        if assignees is not None:
+            payload["assignees"] = list(assignees)
+        if not payload:
+            msg = "update_issue needs at least one field to change"
+            raise ValueError(msg)
+        suffix = f"/issues/{_identifier(number, 'number')}"
+        return _issue(self._repository_call(repository, installation_id, "PATCH", suffix, json=payload))
+
+    def get_issue(self, repository: str, number: int | str, *, installation_id: int | str | None = None) -> Issue:
+        """One issue, or pull request, by number.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            number: The issue's number.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The issue as GitHub answered it.
+
+        Raises:
+            GitHubNotFound: When there is no such issue, or the App cannot see it.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        return _issue(self._read(repository, installation_id, f"/issues/{_identifier(number, 'number')}"))
+
+    def list_issues(
+        self,
+        repository: str,
+        *,
+        state: IssueStateFilter = "open",
+        labels: Sequence[str] = (),
+        since: datetime | None = None,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        installation_id: int | str | None = None,
+    ) -> Iterator[Issue]:
+        """Iterate a repository's issues, newest first, reading each page of 100 as it is reached.
+
+        GitHub lists pull requests here too, marked by `Issue.pull_request`.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            state: `open`, `closed` or `all`.
+            labels: Names an issue must carry every one of.
+            since: Only issues updated at or after this timezone-aware instant.
+            max_pages: The most pages to read.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            An iterator of issues that calls GitHub lazily as it is consumed.
+
+        Raises:
+            ValueError: When `max_pages` is below 1, `since` is naive or the repository is malformed.
+        """
+        if max_pages < 1:
+            msg = "max_pages must be at least 1"
+            raise ValueError(msg)
+        _repository_path(repository)
+        params: dict[str, Any] = {"state": state}
+        if labels:
+            params["labels"] = ",".join(labels)
+        if since is not None:
+            params["since"] = _since(since)
+        pages = self._pages(repository, installation_id, "/issues", max_pages=max_pages, params=params)
+        return (_issue(item) for item in pages)
+
+    def list_labels(
+        self, repository: str, *, max_pages: int = DEFAULT_MAX_PAGES, installation_id: int | str | None = None
+    ) -> list[Label]:
+        """Every label of a repository, up to `max_pages` pages of 100.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            max_pages: The most pages to read.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The labels, in GitHub's order.
+
+        Raises:
+            GitHubError: The subclass for whatever GitHub refused.
+        """
+        return [_label(item) for item in self._read_pages(repository, installation_id, "/labels", max_pages=max_pages)]
+
+    def create_label(
+        self,
+        repository: str,
+        name: str,
+        color: str,
+        *,
+        description: str | None = None,
+        installation_id: int | str | None = None,
+    ) -> Label:
+        """Create a repository label.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            name: The label's name.
+            color: Six hex digits, with or without a leading `#`.
+            description: A short description; GitHub refuses one over 100 characters.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The label as GitHub answered it.
+
+        Raises:
+            ValueError: When the name is empty or the color is not six hex digits.
+            GitHubUnprocessable: When a label of that name already exists.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        _label_name(name)
+        payload: dict[str, Any] = {"name": name, "color": _color(color)}
+        if description is not None:
+            payload["description"] = description
+        return _label(self._repository_call(repository, installation_id, "POST", "/labels", json=payload))
+
+    def update_label(
+        self,
+        repository: str,
+        name: str,
+        *,
+        new_name: str | None = None,
+        color: str | None = None,
+        description: str | None = None,
+        installation_id: int | str | None = None,
+    ) -> Label:
+        """Rename, recolor or describe a repository label, sending only the fields given.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            name: The label's current name.
+            new_name: A new name.
+            color: A new color, six hex digits with or without a leading `#`.
+            description: A new description; an empty string clears it.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The label as GitHub answered it.
+
+        Raises:
+            ValueError: When no field is given, a name is empty or the color is malformed.
+            GitHubNotFound: When the repository has no label called `name`.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        segment = _label_name(name)
+        payload: dict[str, Any] = {}
+        if new_name is not None:
+            _label_name(new_name)
+            payload["new_name"] = new_name
+        if color is not None:
+            payload["color"] = _color(color)
+        if description is not None:
+            payload["description"] = description
+        if not payload:
+            msg = "update_label needs at least one field to change"
+            raise ValueError(msg)
+        answer = self._repository_call(repository, installation_id, "PATCH", f"/labels/{segment}", json=payload)
+        return _label(answer)
+
+    def delete_label(self, repository: str, name: str, *, installation_id: int | str | None = None) -> None:
+        """Delete a repository label, taking it off every issue that carries it.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            name: The label's name.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Raises:
+            ValueError: When the name is empty.
+            GitHubNotFound: When the repository has no label called `name`.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        segment = _label_name(name)
+        self._repository_call(repository, installation_id, "DELETE", f"/labels/{segment}")
+
+    def add_labels(
+        self,
+        repository: str,
+        number: int | str,
+        names: Sequence[str],
+        *,
+        installation_id: int | str | None = None,
+    ) -> list[Label]:
+        """Add labels to an issue or pull request, keeping the ones it already carries.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            number: The issue's number.
+            names: The labels to add; GitHub creates any that do not exist.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            Every label the issue carries afterwards.
+
+        Raises:
+            ValueError: When `names` is empty or holds an empty name.
+            GitHubError: The subclass for whatever GitHub refused.
+        """
+        if not names:
+            msg = "add_labels needs at least one label name"
+            raise ValueError(msg)
+        for name in names:
+            _label_name(name)
+        suffix = f"/issues/{_identifier(number, 'number')}/labels"
+        answer = self._repository_call(repository, installation_id, "POST", suffix, json={"labels": list(names)})
+        return _labels(answer)
+
+    def remove_label(
+        self, repository: str, number: int | str, name: str, *, installation_id: int | str | None = None
+    ) -> list[Label]:
+        """Take one label off an issue or pull request.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            number: The issue's number.
+            name: The label to remove.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            Every label the issue still carries.
+
+        Raises:
+            ValueError: When the name is empty.
+            GitHubNotFound: When the issue does not carry the label.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        suffix = f"/issues/{_identifier(number, 'number')}/labels/{_label_name(name)}"
+        return _labels(self._repository_call(repository, installation_id, "DELETE", suffix))
+
     def get_commit(self, repository: str, ref: str, *, installation_id: int | str | None = None) -> Commit:
         """The commit `ref` names, a sha, branch or tag."""
         body = self._read(repository, installation_id, f"/commits/{quote(_ref(ref), safe='/')}")
@@ -1164,9 +1589,9 @@ class GitHubAppClient:
         *,
         params: Mapping[str, Any] | None = None,
     ) -> Any:
-        """One GET under `/repos/{repository}`, retried."""
-        name = _repository(repository)
-        return self._retrying(lambda: self._repository_call(name, installation_id, "GET", suffix, params=params))
+        """One GET under the repository's path, retried."""
+        _repository_path(repository)
+        return self._retrying(lambda: self._repository_call(repository, installation_id, "GET", suffix, params=params))
 
     def _read_pages(
         self,
@@ -1185,16 +1610,39 @@ class GitHubAppClient:
         if max_pages < 1:
             msg = "max_pages must be at least 1"
             raise ValueError(msg)
-        items: list[dict[str, Any]] = []
+        return list(self._pages(repository, installation_id, suffix, max_pages=max_pages, params=params, key=key))
+
+    def _pages(
+        self,
+        repository: str,
+        installation_id: int | str | None,
+        suffix: str,
+        *,
+        max_pages: int,
+        params: Mapping[str, Any] | None = None,
+        key: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield each object a paged listing answers, reading a page only when the last is spent.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            installation_id: The installation to call as, or None to resolve it.
+            suffix: The listing's path under the repository.
+            max_pages: The most pages to read.
+            params: Query parameters sent with every page.
+            key: The list inside an object answer, such as `check_runs`.
+
+        Yields:
+            Each object of each page, in GitHub's order, stopping at a short page.
+        """
         for page in range(1, max_pages + 1):
             query = {**(params or {}), "per_page": _PAGE_SIZE, "page": page}
             body = self._read(repository, installation_id, suffix, params=query)
             batch = body.get(key) if key is not None and isinstance(body, dict) else body
             batch = batch if isinstance(batch, list) else []
-            items.extend(item for item in batch if isinstance(item, dict))
+            yield from (item for item in batch if isinstance(item, dict))
             if len(batch) < _PAGE_SIZE:
-                break
-        return items
+                return
 
     def _download(
         self,
@@ -1206,16 +1654,15 @@ class GitHubAppClient:
         hosts: Collection[str],
         max_bytes: int,
     ) -> Download:
-        """Fetch `/repos/{repository}{suffix}` into `target`, following one redirect to `hosts`, retried."""
+        """Fetch the repository's path plus `suffix` into `target`, following one redirect to `hosts`, retried."""
         if max_bytes < 1:
             msg = "max_bytes must be at least 1"
             raise ValueError(msg)
-        name = _repository(repository)
-        path = f"/repos/{name}{suffix}"
+        path = f"{_repository_path(repository)}{suffix}"
 
         def attempt() -> Download:
             """One try: resolve the installation, then fetch with its token."""
-            key, looked_up = self._installation_for(name, installation_id)
+            key, looked_up = self._installation_for(repository, installation_id)
             return self._with_installation(
                 key, looked_up, lambda token: self._fetch(path, token, target, accept, hosts, max_bytes)
             )
@@ -1255,11 +1702,26 @@ class GitHubAppClient:
             raise GitHubUnavailable(msg, method="GET", path=path) from exc
 
     def _installation_for(self, name: str, installation_id: int | str | None) -> tuple[str, str | None]:
-        """The installation a call on `name` runs as, and the lookup key when it was looked up."""
+        """The installation a call on `name` runs as, and the lookup key when it was looked up.
+
+        Args:
+            name: The repository, as `owner/name` or its numeric id.
+            installation_id: The installation the caller named, if any.
+
+        Returns:
+            The installation id, and the lookup cache key when it was looked up by name.
+
+        Raises:
+            ValueError: When `name` is a repository id and no installation is known, since
+                the installation lookup reads a repository by `owner/name`.
+        """
         if installation_id is not None:
             return _identifier(installation_id, "installation_id"), None
         if self._installation_id is not None:
             return self._installation_id, None
+        if _REPOSITORY_ID_PATTERN.fullmatch(name):
+            msg = "a repository named by id needs an installation_id"
+            raise ValueError(msg)
         return str(self.repository_installation(name)), name.lower()
 
     def _repository_call(
@@ -1272,10 +1734,10 @@ class GitHubAppClient:
         json: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
     ) -> Any:
-        """One call under `/repos/{repository}`, as the installation that resolves for it."""
-        name = _repository(repository)
-        key, looked_up = self._installation_for(name, installation_id)
-        return self._as_installation(key, looked_up, method, f"/repos/{name}{suffix}", json=json, params=params)
+        """One call under the repository's path, as the installation that resolves for it."""
+        path = f"{_repository_path(repository)}{suffix}"
+        key, looked_up = self._installation_for(repository, installation_id)
+        return self._as_installation(key, looked_up, method, path, json=json, params=params)
 
     def _as_installation(
         self,
@@ -1502,6 +1964,69 @@ def _issue_comment(body: Any) -> IssueComment:
         body=str(mapping.get("body") or ""),
         user_login=str(user.get("login", "")),
         user_type=str(user.get("type", "")),
+    )
+
+
+def _label(body: Any) -> Label:
+    """Read a label answer into `Label`.
+
+    Args:
+        body: The parsed label object.
+
+    Returns:
+        The label, with empty fields for anything absent.
+    """
+    mapping = _object(body)
+    return Label(
+        name=str(mapping.get("name") or ""),
+        color=str(mapping.get("color") or ""),
+        description=_optional_str(mapping.get("description")),
+        id=_int(mapping.get("id")),
+    )
+
+
+def _labels(body: Any) -> list[Label]:
+    """Read a list of label answers.
+
+    Args:
+        body: The parsed list.
+
+    Returns:
+        Each label object in it, skipping anything that is not one.
+    """
+    return [_label(item) for item in (body if isinstance(body, list) else []) if isinstance(item, dict)]
+
+
+def _issue(body: Any) -> Issue:
+    """Read an issue answer into `Issue`.
+
+    Args:
+        body: The parsed issue object.
+
+    Returns:
+        The issue, with empty fields for anything absent.
+    """
+    mapping = _object(body)
+    assignees = mapping.get("assignees")
+    return Issue(
+        number=_int(mapping.get("number")),
+        title=str(mapping.get("title") or ""),
+        state=str(mapping.get("state") or ""),
+        html_url=str(mapping.get("html_url") or ""),
+        id=_int(mapping.get("id")),
+        body=str(mapping.get("body") or ""),
+        labels=tuple(_labels(mapping.get("labels"))),
+        assignees=tuple(
+            str(assignee.get("login") or "")
+            for assignee in (assignees if isinstance(assignees, list) else [])
+            if isinstance(assignee, dict)
+        ),
+        user_login=str(_object(mapping.get("user")).get("login") or ""),
+        state_reason=_optional_str(mapping.get("state_reason")),
+        pull_request=isinstance(mapping.get("pull_request"), dict),
+        created_at=_timestamp(mapping.get("created_at")),
+        updated_at=_timestamp(mapping.get("updated_at")),
+        closed_at=_timestamp(mapping.get("closed_at")),
     )
 
 

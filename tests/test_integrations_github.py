@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -40,7 +40,9 @@ from webbpulse.integrations.github import (
     GitHubUnavailable,
     GitHubUnprocessable,
     InstallationToken,
+    Issue,
     IssueComment,
+    Label,
     PullRequest,
     PullRequestFile,
     Release,
@@ -1259,3 +1261,283 @@ def test_organization_installation_refuses_a_bad_login(client: GitHubAppClient, 
     """A login that could escape its path segment is refused before any call."""
     with pytest.raises(ValueError, match="organization"):
         client.organization_installation(organization)
+
+
+def _issue_body(number: int, **overrides: Any) -> dict[str, Any]:
+    """An issue object as GitHub answers it."""
+    body: dict[str, Any] = {
+        "id": 1000 + number,
+        "number": number,
+        "title": f"Issue {number}",
+        "state": "open",
+        "html_url": f"https://github.com/{REPO}/issues/{number}",
+        "body": "Details",
+        "labels": [{"id": 7, "name": "bug", "color": "d73a4a", "description": "Something is broken"}],
+        "assignees": [{"login": "octocat"}],
+        "user": {"login": "reporter"},
+        "state_reason": None,
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-02T00:00:00Z",
+        "closed_at": None,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_create_issue_sends_its_fields_and_answers_a_typed_issue(client: GitHubAppClient, github: GitHub) -> None:
+    """An issue opens with its title, body, labels and assignees and reads back as `Issue`."""
+    github.on("POST", f"/repos/{REPO}/issues", 201, _issue_body(5))
+    issue = client.create_issue(
+        REPO, title="Issue 5", body="Details", labels=["bug"], assignees=["octocat"], installation_id=INSTALLATION
+    )
+    assert issue == Issue(
+        number=5,
+        title="Issue 5",
+        state="open",
+        html_url=f"https://github.com/{REPO}/issues/5",
+        id=1005,
+        body="Details",
+        labels=(Label(name="bug", color="d73a4a", description="Something is broken", id=7),),
+        assignees=("octocat",),
+        user_login="reporter",
+        state_reason=None,
+        pull_request=False,
+        created_at=datetime(2026, 12, 1, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 2, tzinfo=UTC),
+        closed_at=None,
+    )
+    (request,) = github.api_requests()
+    assert _body(request) == {"title": "Issue 5", "body": "Details", "labels": ["bug"], "assignees": ["octocat"]}
+    assert request.headers["authorization"] == "Bearer ghs_token1"
+
+
+def test_create_issue_leaves_out_what_is_not_given(client: GitHubAppClient, github: GitHub) -> None:
+    """A bare issue sends only its title."""
+    github.on("POST", f"/repos/{REPO}/issues", 201, {"number": 6})
+    issue = client.create_issue(REPO, title="Only a title", installation_id=INSTALLATION)
+    assert (issue.number, issue.labels, issue.assignees, issue.body) == (6, (), (), "")
+    assert _body(github.api_requests()[0]) == {"title": "Only a title"}
+
+
+def test_update_issue_sends_only_the_fields_given(client: GitHubAppClient, github: GitHub) -> None:
+    """A close sends its state and reason, and an empty label set clears the labels."""
+    closed = _issue_body(5, state="closed", state_reason="not_planned", labels=[], closed_at="2026-12-03T00:00:00Z")
+    github.on("PATCH", f"/repos/{REPO}/issues/5", 200, closed)
+    issue = client.update_issue(REPO, 5, state="closed", state_reason="not_planned", labels=[], installation_id=1)
+    assert (issue.state, issue.state_reason, issue.labels) == ("closed", "not_planned", ())
+    assert issue.closed_at == datetime(2026, 12, 3, tzinfo=UTC)
+    assert _body(github.api_requests()[0]) == {"state": "closed", "state_reason": "not_planned", "labels": []}
+
+
+def test_update_issue_with_title_body_and_assignees(client: GitHubAppClient, github: GitHub) -> None:
+    """Text edits and a new assignee set are sent as given."""
+    github.on("PATCH", f"/repos/{REPO}/issues/5", 200, _issue_body(5))
+    client.update_issue(REPO, "5", title="New", body="", assignees=["a", "b"], installation_id=1)
+    assert _body(github.api_requests()[0]) == {"title": "New", "body": "", "assignees": ["a", "b"]}
+
+
+def test_update_issue_with_nothing_to_change_is_refused(client: GitHubAppClient, github: GitHub) -> None:
+    """An update naming no field never reaches GitHub."""
+    with pytest.raises(ValueError, match="at least one field"):
+        client.update_issue(REPO, 5, installation_id=1)
+    assert github.requests == []
+
+
+def test_get_issue_marks_a_pull_request(reader: GitHubAppClient, github: GitHub) -> None:
+    """The issues API answers pull requests too, and they read with `pull_request` set."""
+    github.on("GET", f"/repos/{REPO}/issues/9", 200, _issue_body(9, pull_request={"url": "u"}))
+    issue = reader.get_issue(REPO, 9)
+    assert issue.pull_request is True
+    assert issue.number == 9
+
+
+def test_get_issue_not_found(reader: GitHubAppClient, sleeps: list[float]) -> None:
+    """A missing issue raises `GitHubNotFound` without a retry."""
+    with pytest.raises(GitHubNotFound):
+        reader.get_issue(REPO, 404)
+    assert sleeps == []
+
+
+def test_list_issues_filters_and_reads_lazily(reader: GitHubAppClient, github: GitHub) -> None:
+    """The listing sends its filters and reads each page only once the last one is spent."""
+    github.routes[("GET", f"/repos/{REPO}/issues")] = _paged(150, lambda i: _issue_body(i + 1))
+    since = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
+    issues = reader.list_issues(REPO, state="all", labels=["bug", "p1"], since=since)
+    assert github.requests == []
+    first = next(issues)
+    assert first.number == 1
+    assert len(github.api_requests()) == 1
+    rest = list(issues)
+    assert [issue.number for issue in rest][-1] == 150
+    assert len(rest) == 149
+    pages = github.api_requests()
+    assert [r.url.params["page"] for r in pages] == ["1", "2"]
+    params = pages[0].url.params
+    assert (params["state"], params["labels"], params["since"]) == ("all", "bug,p1", "2026-12-01T09:30:00Z")
+
+
+def test_list_issues_defaults_to_open_and_stops_at_max_pages(reader: GitHubAppClient, github: GitHub) -> None:
+    """With no filters only open issues are asked for, and no more than `max_pages` pages are read."""
+    github.routes[("GET", f"/repos/{REPO}/issues")] = _paged(1000, lambda i: _issue_body(i + 1))
+    assert len(list(reader.list_issues(REPO, max_pages=2))) == 200
+    requests = github.api_requests()
+    assert len(requests) == 2
+    assert requests[0].url.params["state"] == "open"
+    assert "labels" not in requests[0].url.params
+    assert "since" not in requests[0].url.params
+
+
+@pytest.mark.parametrize(
+    ("call", "error"),
+    [
+        (lambda c: c.list_issues(REPO, max_pages=0), "max_pages"),
+        (lambda c: c.list_issues(REPO, since=datetime(2026, 12, 1)), "timezone-aware"),
+        (lambda c: c.list_issues("../x"), "repository"),
+    ],
+)
+def test_list_issues_refuses_bad_input_before_iterating(
+    reader: GitHubAppClient, github: GitHub, call: Callable[[GitHubAppClient], Any], error: str
+) -> None:
+    """A bad bound, a naive instant or a malformed repository raise at the call, not on first use."""
+    with pytest.raises(ValueError, match=error):
+        call(reader)
+    assert github.requests == []
+
+
+def test_list_issues_converts_since_to_utc(reader: GitHubAppClient, github: GitHub) -> None:
+    """An aware instant in another zone is sent as its UTC equivalent."""
+    github.routes[("GET", f"/repos/{REPO}/issues")] = _paged(0, lambda i: {})
+    eastern = datetime(2026, 11, 30, 23, 30, tzinfo=timezone(timedelta(hours=-5)))
+    assert list(reader.list_issues(REPO, since=eastern)) == []
+    assert github.api_requests()[0].url.params["since"] == "2026-12-01T04:30:00Z"
+
+
+def test_list_labels_is_typed(reader: GitHubAppClient, github: GitHub) -> None:
+    """Labels read with their color and description, an empty description as None."""
+    github.routes[("GET", f"/repos/{REPO}/labels")] = _paged(
+        2, lambda i: {"id": i + 1, "name": f"l{i}", "color": "ededed", "description": "" if i else "First"}
+    )
+    assert reader.list_labels(REPO) == [
+        Label(name="l0", color="ededed", description="First", id=1),
+        Label(name="l1", color="ededed", description=None, id=2),
+    ]
+
+
+def test_create_label_normalizes_its_color(client: GitHubAppClient, github: GitHub) -> None:
+    """A `#RRGGBB` color is sent as six lowercase hex digits, with the description when given."""
+    github.on("POST", f"/repos/{REPO}/labels", 201, {"id": 3, "name": "bug", "color": "d73a4a"})
+    label = client.create_label(REPO, "bug", "#D73A4A", description="Broken", installation_id=1)
+    assert label == Label(name="bug", color="d73a4a", id=3)
+    assert _body(github.api_requests()[0]) == {"name": "bug", "color": "d73a4a", "description": "Broken"}
+
+
+def test_create_label_that_exists_is_unprocessable(client: GitHubAppClient, github: GitHub) -> None:
+    """A taken name raises `GitHubUnprocessable`, so a caller can treat it as already there."""
+    github.on("POST", f"/repos/{REPO}/labels", 422, {"message": "Validation Failed"})
+    with pytest.raises(GitHubUnprocessable):
+        client.create_label(REPO, "bug", "d73a4a", installation_id=1)
+    assert "description" not in _body(github.api_requests()[0])
+
+
+def test_update_label_quotes_the_name_and_sends_only_given_fields(client: GitHubAppClient, github: GitHub) -> None:
+    """A name with a space or slash fills one path segment, and only the given fields are sent."""
+    github.on("PATCH", f"/repos/{REPO}/labels/area/web ui", 200, {"name": "area: web", "color": "0e8a16"})
+    label = client.update_label(REPO, "area/web ui", new_name="area: web", color="0E8A16", installation_id=1)
+    assert label.name == "area: web"
+    (request,) = github.api_requests()
+    assert request.url.raw_path == f"/repos/{REPO}/labels/area%2Fweb%20ui".encode()
+    assert _body(request) == {"new_name": "area: web", "color": "0e8a16"}
+
+
+def test_update_label_can_clear_its_description(client: GitHubAppClient, github: GitHub) -> None:
+    """An empty description is sent, clearing it."""
+    github.on("PATCH", f"/repos/{REPO}/labels/bug", 200, {"name": "bug", "description": None})
+    assert client.update_label(REPO, "bug", description="", installation_id=1).description is None
+    assert _body(github.api_requests()[0]) == {"description": ""}
+
+
+def test_delete_label_and_a_missing_one(client: GitHubAppClient, github: GitHub) -> None:
+    """A delete answers nothing, and a label that is not there raises `GitHubNotFound`."""
+    github.routes[("DELETE", f"/repos/{REPO}/labels/bug")] = lambda _: httpx.Response(204)
+    client.delete_label(REPO, "bug", installation_id=1)
+    assert github.api_requests()[0].method == "DELETE"
+    with pytest.raises(GitHubNotFound):
+        client.delete_label(REPO, "gone", installation_id=1)
+
+
+def test_add_labels_answers_every_label_the_issue_carries(client: GitHubAppClient, github: GitHub) -> None:
+    """Adding labels posts their names and answers the issue's full label set."""
+    github.on(
+        "POST", f"/repos/{REPO}/issues/5/labels", 200, [{"name": "bug", "color": "d73a4a"}, {"name": "p1"}, "junk"]
+    )
+    labels = client.add_labels(REPO, 5, ["p1"], installation_id=1)
+    assert [label.name for label in labels] == ["bug", "p1"]
+    assert _body(github.api_requests()[0]) == {"labels": ["p1"]}
+
+
+def test_remove_label_answers_what_is_left(client: GitHubAppClient, github: GitHub) -> None:
+    """Removing a label deletes it by quoted name and answers the labels that remain."""
+    github.on("DELETE", f"/repos/{REPO}/issues/5/labels/needs triage", 200, [{"name": "bug"}])
+    assert client.remove_label(REPO, 5, "needs triage", installation_id=1) == [Label(name="bug")]
+    assert github.api_requests()[0].url.raw_path == f"/repos/{REPO}/issues/5/labels/needs%20triage".encode()
+
+
+@pytest.mark.parametrize(
+    ("call", "error"),
+    [
+        (lambda c: c.create_label(REPO, "", "d73a4a", installation_id=1), "label name"),
+        (lambda c: c.create_label(REPO, "bug", "red", installation_id=1), "six hex digits"),
+        (lambda c: c.create_label(REPO, "bug", "#d73a4", installation_id=1), "six hex digits"),
+        (lambda c: c.update_label(REPO, "bug", installation_id=1), "at least one field"),
+        (lambda c: c.update_label(REPO, "bug", new_name="", installation_id=1), "label name"),
+        (lambda c: c.update_label(REPO, "bug", color="xyzxyz", installation_id=1), "six hex digits"),
+        (lambda c: c.delete_label(REPO, "", installation_id=1), "label name"),
+        (lambda c: c.add_labels(REPO, 5, [], installation_id=1), "at least one label"),
+        (lambda c: c.add_labels(REPO, 5, ["ok", ""], installation_id=1), "label name"),
+        (lambda c: c.remove_label(REPO, 5, "", installation_id=1), "label name"),
+        (lambda c: c.remove_label(REPO, 0, "bug", installation_id=1), "number"),
+        (lambda c: c.get_issue(REPO, -1, installation_id=1), "number"),
+    ],
+)
+def test_issue_and_label_inputs_are_validated(
+    client: GitHubAppClient, github: GitHub, call: Callable[[GitHubAppClient], Any], error: str
+) -> None:
+    """Empty names, malformed colors, empty updates and bad numbers never reach GitHub."""
+    with pytest.raises(ValueError, match=error):
+        call(client)
+    assert github.requests == []
+
+
+def test_a_repository_named_by_id_uses_the_repositories_path(client: GitHubAppClient, github: GitHub) -> None:
+    """A numeric repository addresses `/repositories/{id}`, which survives a rename."""
+    github.on("POST", "/repositories/123456/issues", 201, _issue_body(1))
+    github.on("GET", "/repositories/123456/issues/1", 200, _issue_body(1))
+    created = client.create_issue("123456", title="t", installation_id=INSTALLATION)
+    read = client.get_issue("123456", created.number, installation_id=INSTALLATION)
+    assert read == created
+    assert [r.url.path for r in github.api_requests()] == [
+        "/repositories/123456/issues",
+        "/repositories/123456/issues/1",
+    ]
+
+
+def test_a_repository_named_by_id_needs_an_installation(client: GitHubAppClient, github: GitHub) -> None:
+    """With no installation named or pinned, an id cannot be looked up and is refused before any call."""
+    with pytest.raises(ValueError, match="installation_id"):
+        client.add_labels("123456", 1, ["bug"])
+    assert github.requests == []
+
+
+@pytest.mark.parametrize("repository", ["0", "0123", "-5"])
+def test_a_malformed_repository_id_is_refused(client: GitHubAppClient, github: GitHub, repository: str) -> None:
+    """Only a positive id without leading zeros names a repository."""
+    with pytest.raises(ValueError, match="repository"):
+        client.create_issue(repository, title="t", installation_id=INSTALLATION)
+    assert github.requests == []
+
+
+def test_a_download_by_repository_id(reader: GitHubAppClient, github: GitHub, tmp_path: Path) -> None:
+    """Downloads address a numeric repository by its id too."""
+    github.routes[("GET", f"/repositories/99/tarball/{SHA}")] = lambda _: httpx.Response(200, content=b"tar")
+    download = reader.download_tarball("99", SHA, tmp_path / "out.tar.gz", max_bytes=100)
+    assert download.size == 3

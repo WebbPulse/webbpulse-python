@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.141.0
+
+### Added
+
+- `GitHubAppClient` covers the issue surface: `create_issue`, `update_issue` (sends only the fields given), `get_issue` and `list_issues`, a lazy iterator that reads a page of 100 only when the last is spent and filters by `state`, `labels` and a timezone-aware `since`. Issues read as the new frozen `Issue` dataclass, with `pull_request` set for the pull requests the issues API also answers (PLAT-209).
+- Label calls: `list_labels`, `create_label`, `update_label`, `delete_label`, and `add_labels` and `remove_label` on an issue, which answer the labels it carries afterwards. Labels read as the new `Label` dataclass. A color is taken with or without its `#` and sent as six lowercase hex digits; a label name is quoted into one path segment. A taken name raises `GitHubUnprocessable` and a missing label `GitHubNotFound`, so a caller decides what is idempotent (PLAT-209).
+- Every repository call takes a repository by its numeric id as well as `owner/name`, addressing `/repositories/{id}`, which survives a rename. An id needs an `installation_id`, named or pinned, since the installation lookup reads a repository by name (PLAT-209).
+
 ## 0.140.0
 
 ### Fixed
