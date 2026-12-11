@@ -1,0 +1,22 @@
+name: Code scanning
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-scanning-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-scanning:
+    name: Code scanning
+    uses: WebbPulse/.github/.github/workflows/code-scanning.yml@v3
+    permissions:
+      contents: read
+      security-events: write
