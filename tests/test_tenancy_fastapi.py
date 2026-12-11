@@ -20,6 +20,7 @@ from webbpulse.tenancy.fastapi import (
     FORBIDDEN_ERROR_CODE,
     NOT_FOUND_ERROR_CODE,
     ORG_SUSPENDED_ERROR_CODE,
+    allows_suspended_write,
     declared_org_permissions,
     org_context_dependency,
     require_org_permission,
@@ -128,6 +129,33 @@ def client_for(directory: DynamoOrgDirectory) -> TestClient:
         """A write needing `billing:manage` and a permission a suspended org drops."""
         return {"role": ctx.role}
 
+    @app.post("/orgs/{org_id}/query")
+    def query(
+        ctx: OrgContext = Depends(require_org_permission("data:read", "org:read", context_dependency=org_context)),
+    ) -> dict[str, str]:
+        """A read-only POST carrying a query body, declaring only read permissions."""
+        return {"role": ctx.role}
+
+    @app.post("/orgs/{org_id}/keys/revoke")
+    def revoke(
+        ctx: OrgContext = Depends(
+            require_org_permission("data:write", context_dependency=org_context, allow_when_suspended=True)
+        ),
+    ) -> dict[str, str]:
+        """A credential revoke, a write marked as allowed while suspended."""
+        return {"role": ctx.role}
+
+    revocations = APIRouter(
+        dependencies=[Depends(org_context), Depends(require_org_permission("data:write", allow_when_suspended=True))]
+    )
+
+    @revocations.delete("/orgs/{org_id}/keys/{key_id}")
+    def delete_key(key_id: str) -> dict[str, str]:
+        """A credential revoke marked on its router rather than the route."""
+        return {"key_id": key_id}
+
+    app.include_router(revocations)
+
     @app.post("/orgs/{org_id}/undeclared")
     def undeclared(ctx: OrgContext = Depends(org_context)) -> dict[str, str]:
         """A write that declares no permission at all."""
@@ -235,6 +263,57 @@ def test_a_suspended_org_refuses_billing_writes_without_billing_manage(
     response = client_for(directory).post(f"/orgs/{org.org_id}/{route}", headers={"x-sub": user_id})
     assert response.status_code == 403
     assert response.json()["error_code"] == ORG_SUSPENDED_ERROR_CODE
+
+
+READ_ROLES = ["owner", "admin", "member", "viewer"]
+
+
+@pytest.mark.parametrize("status", ["active", "suspended"])
+@pytest.mark.parametrize("user_id", READ_ROLES)
+def test_a_read_only_post_answers_in_any_org(directory: DynamoOrgDirectory, user_id: str, status: OrgStatus) -> None:
+    """A POST declaring only read permissions answers every role that reads, suspended or not."""
+    org = make_org(directory, status=status)
+    response = client_for(directory).post(f"/orgs/{org.org_id}/query", headers={"x-sub": user_id})
+    assert response.status_code == 200
+    assert response.json() == {"role": USER_ROLES[user_id]}
+
+
+def test_a_read_only_post_refuses_a_suspended_role_without_the_read(directory: DynamoOrgDirectory) -> None:
+    """A billing member, who lacks `data:read`, still gets `org_suspended` on a read-only POST."""
+    org = make_org(directory, status="suspended")
+    response = client_for(directory).post(f"/orgs/{org.org_id}/query", headers={"x-sub": "biller"})
+    assert response.status_code == 403
+    assert response.json()["error_code"] == ORG_SUSPENDED_ERROR_CODE
+
+
+@pytest.mark.parametrize("user_id", ["owner", "admin", "member"])
+def test_a_suspended_org_can_revoke_its_credentials(directory: DynamoOrgDirectory, user_id: str) -> None:
+    """A write marked `allow_when_suspended`, on the route or its router, reaches a suspended org."""
+    org = make_org(directory, status="suspended")
+    client = client_for(directory)
+    revoked = client.post(f"/orgs/{org.org_id}/keys/revoke", headers={"x-sub": user_id})
+    assert revoked.status_code == 200
+    assert revoked.json() == {"role": user_id}
+    deleted = client.delete(f"/orgs/{org.org_id}/keys/k1", headers={"x-sub": user_id})
+    assert deleted.status_code == 200
+    assert deleted.json() == {"key_id": "k1"}
+
+
+@pytest.mark.parametrize(("method", "route"), [("POST", "keys/revoke"), ("DELETE", "keys/k1")])
+@pytest.mark.parametrize("user_id", ["biller", "viewer"])
+def test_a_suspended_revoke_still_needs_the_declared_permission(
+    directory: DynamoOrgDirectory, user_id: str, method: str, route: str
+) -> None:
+    """`allow_when_suspended` lifts only the suspension; a role without `data:write` gets 403 `FORBIDDEN`."""
+    org = make_org(directory, status="suspended")
+    response = client_for(directory).request(method, f"/orgs/{org.org_id}/{route}", headers={"x-sub": user_id})
+    assert response.status_code == 403
+    assert response.json()["error_code"] == FORBIDDEN_ERROR_CODE
+
+
+def test_allows_suspended_write_fails_closed_without_a_route() -> None:
+    """Anything that is not a route, so declares nothing, is refused for every role."""
+    assert not any(allows_suspended_write(None, role) for role in USER_ROLES.values())
 
 
 def test_declared_org_permissions_reads_every_level_of_the_route(directory: DynamoOrgDirectory) -> None:
