@@ -6,10 +6,11 @@ secret, and `load_github_app_settings` resolves it from the environment and that
 per installation until shortly before it expires, and makes the handful of calls a product
 reports through: check runs, commit statuses and issue comments. It also reads an
 installation's own record, the repositories it covers, and the installation a repository
-belongs to. Through an installation it reads commits, comparisons, pull requests with their
-commits and files, check runs, issue comments, tags and releases, and downloads repository
-archives and release assets. It creates, updates, reads and lists issues, manages a
-repository's labels, and adds and removes the labels on an issue. A repository is named
+belongs to. Through an installation it reads repositories, accounts, commits, comparisons,
+pull requests with their commits and files, check runs and check suites, deployments and
+their statuses, issue comments, tags and releases, and downloads repository archives and
+release assets. It creates, updates, reads and lists issues, creates and updates releases,
+manages a repository's labels, and adds and removes the labels on an issue. A repository is named
 `owner/name`, or by its numeric id when the call names its installation, which survives a
 rename. Reads retry a transport failure, a 5xx or a refused token with
 backoff, and listings page to a bounded number of pages. `convert_manifest_code` finishes
@@ -18,7 +19,10 @@ and routing webhooks by installation live in `webbpulse.integrations.github_inst
 here knows any product's naming.
 
 Every failure is a `GitHubError` subclass chosen by status, so a caller can tell a missing
-repository from a rate limit without reading status codes. Only a 2xx is success: redirects
+repository from a rate limit without reading status codes. A rate limit is surfaced, never
+slept through: `GitHubRateLimited.retry_after` always names a wait (see `_retry_after`). A
+`GitHubCallHook` handed to the client sees every API call before it is made and every answer,
+so a consumer can meter calls against its own budget. Only a 2xx is success: redirects
 are never followed, and a 3xx raises `GitHubRedirected`. The App private key and every
 token stay out of reprs, exception messages and log lines.
 """
@@ -36,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Final, Literal, Self
+from typing import Any, Final, Literal, Protocol, Self
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -55,6 +59,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "READ_ATTEMPTS",
     "READ_BACKOFF_SECONDS",
+    "SECONDARY_RATE_LIMIT_SECONDS",
     "SETTINGS_KEYS",
     "TARBALL_HOSTS",
     "TOKEN_REFRESH_MARGIN_SECONDS",
@@ -64,13 +69,18 @@ __all__ = [
     "CheckRunConclusion",
     "CheckRunOutput",
     "CheckRunStatus",
+    "CheckSuite",
     "Commit",
     "CommitComparison",
     "CommitState",
     "CommitStatus",
+    "Deployment",
+    "DeploymentStatus",
     "Download",
     "GitHubAppClient",
     "GitHubAppSettings",
+    "GitHubCall",
+    "GitHubCallHook",
     "GitHubDownloadTooLarge",
     "GitHubError",
     "GitHubForbidden",
@@ -81,6 +91,7 @@ __all__ = [
     "GitHubUnauthorized",
     "GitHubUnavailable",
     "GitHubUnprocessable",
+    "GitHubUser",
     "InstallationToken",
     "Issue",
     "IssueComment",
@@ -92,6 +103,7 @@ __all__ = [
     "PullRequestFile",
     "Release",
     "ReleaseAsset",
+    "Repository",
     "Tag",
     "convert_manifest_code",
     "load_github_app_settings",
@@ -124,6 +136,11 @@ READ_ATTEMPTS: Final = 3
 
 READ_BACKOFF_SECONDS: Final = 0.5
 """The wait before the second attempt of a read, doubling for each attempt after it."""
+
+SECONDARY_RATE_LIMIT_SECONDS: Final = 60.0
+"""The wait after a rate limit that names no delay, the minute GitHub's documentation asks for."""
+
+_PRIMARY_RESET_FLOOR_SECONDS: Final = 1.0
 
 TARBALL_HOSTS: Final = frozenset({"codeload.github.com"})
 """Where a repository archive redirect may point. Anything else is refused."""
@@ -253,9 +270,13 @@ class GitHubDownloadTooLarge(GitHubError):
 
 
 class GitHubRateLimited(GitHubError):
-    """A 429, or a 403 carrying GitHub's rate limit headers.
+    """A 429, or a 403 that GitHub's rate limit headers or its body call a primary or secondary limit.
 
-    `retry_after` is the number of seconds GitHub asked the caller to wait, when it said.
+    `retry_after` is the number of seconds to wait before calling again. The client always
+    sets it: `Retry-After` when GitHub sent a readable one; else, with the primary budget
+    spent, the time until `X-RateLimit-Reset` and at least one second; else
+    `SECONDARY_RATE_LIMIT_SECONDS`. A 403 whose body says "secondary rate limit" is one even
+    with no rate limit header at all.
     """
 
     def __init__(self, message: str, *, retry_after: float | None = None, **kwargs: Any) -> None:
@@ -364,6 +385,8 @@ class CheckRun:
     """A check run as GitHub answered it.
 
     `app_id` is the App that created it, which a listing needs to tell this App's runs apart.
+    `check_suite_id` is the suite it belongs to; an Actions job's check run belongs to its
+    workflow run's suite.
     """
 
     id: int
@@ -374,6 +397,25 @@ class CheckRun:
     head_sha: str = ""
     external_id: str | None = None
     app_id: int | None = None
+    check_suite_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CheckSuite:
+    """A check suite as GitHub answered it.
+
+    An Actions workflow run is one check suite, and its `conclusion` follows the run's latest
+    attempt. `conclusion` is None until the suite completes.
+    """
+
+    id: int
+    status: str
+    conclusion: str | None
+    head_sha: str = ""
+    head_branch: str | None = None
+    app_id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,7 +544,10 @@ class ReleaseAsset:
 
 @dataclass(frozen=True, slots=True)
 class Release:
-    """A release as GitHub answered it, a draft included when the App can see drafts."""
+    """A release as GitHub answered it, a draft included when the App can see drafts.
+
+    `published_at` is None for a draft.
+    """
 
     id: int
     tag_name: str
@@ -511,6 +556,73 @@ class Release:
     prerelease: bool
     html_url: str
     assets: tuple[ReleaseAsset, ...]
+    body: str = ""
+    target_commitish: str = ""
+    created_at: datetime | None = None
+    published_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Deployment:
+    """A deployment as GitHub answered it.
+
+    `ref` is the branch, tag or sha that was asked to deploy, and `sha` the commit it named.
+    """
+
+    id: int
+    sha: str
+    ref: str
+    environment: str
+    task: str = ""
+    description: str | None = None
+    creator_login: str = ""
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeploymentStatus:
+    """One status of a deployment as GitHub answered it.
+
+    `state` is one of `error`, `failure`, `inactive`, `in_progress`, `queued`, `pending` or
+    `success`. An Actions deployment's `log_url` links the job that ran it.
+    """
+
+    id: int
+    state: str
+    environment: str = ""
+    description: str | None = None
+    target_url: str | None = None
+    log_url: str | None = None
+    environment_url: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubUser:
+    """A GitHub account as GitHub answered it. `login` can be renamed; `id` never changes."""
+
+    id: int
+    login: str
+    type: str = ""
+    name: str | None = None
+    html_url: str = ""
+    avatar_url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Repository:
+    """A repository as GitHub answered it. `id` survives a rename or transfer; `full_name` does not."""
+
+    id: int
+    name: str
+    full_name: str
+    owner_login: str
+    html_url: str = ""
+    default_branch: str = ""
+    private: bool = False
+    archived: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -573,6 +685,46 @@ class AppManifestConversion:
         if self.webhook_secret is not None:
             values["GITHUB_WEBHOOK_SECRET"] = self.webhook_secret.get_secret_value()
         return values
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubCall:
+    """One call the client makes to the GitHub API, as a `GitHubCallHook` sees it.
+
+    `path` is the API path without its query. `installation_id` is the installation the call
+    runs as, or None for a call made with the App JWT, which GitHub meters separately.
+    """
+
+    method: str
+    path: str
+    installation_id: int | None
+
+
+class GitHubCallHook(Protocol):
+    """Sees every call a `GitHubAppClient` makes to the API, to meter it against a budget.
+
+    `before_call` runs before the request is sent, every retry included; raising there
+    refuses the call, and the exception reaches the caller unchanged. `after_call` runs with
+    every answer GitHub gave, a refusal included, before the client judges it, and never
+    when GitHub did not answer. A download's redirect to an asset host is not an API call
+    and is not seen.
+    """
+
+    def before_call(self, call: GitHubCall) -> None:
+        """Run before `call` is sent, raising to refuse it.
+
+        Args:
+            call: The call about to be made.
+        """
+
+    def after_call(self, call: GitHubCall, status_code: int, headers: Mapping[str, str]) -> None:
+        """Run with the answer GitHub gave `call`.
+
+        Args:
+            call: The call that was made.
+            status_code: The status GitHub answered.
+            headers: The answer's headers, such as `x-ratelimit-remaining`, read case-insensitively.
+        """
 
 
 @dataclass(slots=True)
@@ -731,30 +883,79 @@ def _github_message(response: httpx.Response) -> str:
     return ""
 
 
-def _retry_after(response: httpx.Response, now: float) -> float | None:
-    """Seconds to wait from `Retry-After`, else from `X-RateLimit-Reset`, else None."""
-    header = response.headers.get("retry-after")
-    if header is not None:
-        try:
-            return max(float(header), 0.0)
-        except ValueError:
-            return None
-    reset = response.headers.get("x-ratelimit-reset")
-    if reset is not None:
-        try:
-            return max(float(reset) - now, 0.0)
-        except ValueError:
-            return None
-    return None
+def _seconds(raw: str | None) -> float | None:
+    """A header's non-negative number of seconds.
+
+    Args:
+        raw: The header's value, or None when it is absent.
+
+    Returns:
+        The number, or None when it is absent, unreadable or negative.
+    """
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _retry_after(response: httpx.Response, now: float) -> float:
+    """How many seconds to wait after a rate limit, in the order GitHub documents its signals.
+
+    Args:
+        response: The rate limited answer.
+        now: The current epoch second.
+
+    Returns:
+        A readable `Retry-After`; else, with `X-RateLimit-Remaining` at 0 and a readable
+        `X-RateLimit-Reset`, the time until the reset and at least one second; else
+        `SECONDARY_RATE_LIMIT_SECONDS`.
+    """
+    asked = _seconds(response.headers.get("retry-after"))
+    if asked is not None:
+        return asked
+    reset = _seconds(response.headers.get("x-ratelimit-reset"))
+    if response.headers.get("x-ratelimit-remaining") == "0" and reset is not None:
+        return max(reset - now, _PRIMARY_RESET_FLOOR_SECONDS)
+    return SECONDARY_RATE_LIMIT_SECONDS
+
+
+def _secondary_limit(response: httpx.Response) -> bool:
+    """Whether an error body says a secondary rate limit was hit, which may come with no header at all.
+
+    Args:
+        response: The refused answer.
+
+    Returns:
+        True when the body's `message` mentions a secondary rate limit.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    message = body.get("message") if isinstance(body, dict) else None
+    return isinstance(message, str) and "secondary rate limit" in message.lower()
 
 
 def _is_rate_limited(response: httpx.Response) -> bool:
-    """Whether a 403 or 429 is GitHub's primary or secondary rate limit."""
+    """Whether a 403 or 429 is GitHub's primary or secondary rate limit.
+
+    Args:
+        response: The refused answer.
+
+    Returns:
+        True for a 429, and for a 403 with `X-RateLimit-Remaining` at 0, a `Retry-After`, or a
+        body that names a secondary rate limit.
+    """
     if response.status_code == 429:
         return True
-    return response.status_code == 403 and (
-        response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
-    )
+    if response.status_code != 403:
+        return False
+    if response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers:
+        return True
+    return _secondary_limit(response)
 
 
 def _error_for(response: httpx.Response, method: str, path: str, now: float) -> GitHubError:
@@ -798,6 +999,11 @@ class GitHubAppClient:
     then twice as long each time, when GitHub does not answer, answers a 5xx, or refuses the
     installation token (which is then minted afresh). Writes are never retried, since a
     write GitHub applied but did not confirm would be applied twice.
+
+    `call_hook` sees every API call before it is sent and every answer GitHub gives, so a
+    consumer can meter the installation's budget and refuse a call by raising from
+    `before_call`. An `httpx.Client` handed in with its own `event_hooks` works too, but sees
+    the token exchanges and asset downloads alongside the API calls, with no installation.
     """
 
     def __init__(
@@ -814,6 +1020,7 @@ class GitHubAppClient:
         read_attempts: int = READ_ATTEMPTS,
         read_backoff_seconds: float = READ_BACKOFF_SECONDS,
         sleep: Callable[[float], None] = time.sleep,
+        call_hook: GitHubCallHook | None = None,
     ) -> None:
         """Hold the App id, the private key PEM and an optional pinned installation."""
         if not str(app_id).strip():
@@ -836,6 +1043,7 @@ class GitHubAppClient:
         self._read_attempts = read_attempts
         self._read_backoff = read_backoff_seconds
         self._sleep = sleep
+        self._call_hook = call_hook
         self._tokens: dict[str, _CachedToken] = {}
         self._installations: dict[str, str] = {}
         self._lock = threading.Lock()
@@ -1534,6 +1742,271 @@ class GitHubAppClient:
         body = self._read(repository, installation_id, f"/releases/tags/{quote(_ref(tag), safe='')}")
         return _release(body)
 
+    def create_release(
+        self,
+        repository: str,
+        *,
+        tag_name: str,
+        target_commitish: str | None = None,
+        name: str | None = None,
+        body: str | None = None,
+        draft: bool = False,
+        prerelease: bool = False,
+        installation_id: int | str | None = None,
+    ) -> Release:
+        """Publish a release at `tag_name`, creating the tag at `target_commitish` when it does not exist.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            tag_name: The tag the release is for.
+            target_commitish: The branch or sha a new tag is made at; GitHub's default branch when None.
+            name: The release's title, left out when None.
+            body: The release notes in Markdown, left out when None.
+            draft: Whether the release is an unpublished draft.
+            prerelease: Whether the release is marked as a pre-release.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The release as GitHub answered it.
+
+        Raises:
+            ValueError: When `tag_name` or `target_commitish` is not a valid ref.
+            GitHubUnprocessable: When a release already holds the tag.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        payload: dict[str, Any] = {"tag_name": _ref(tag_name), "draft": draft, "prerelease": prerelease}
+        if target_commitish is not None:
+            payload["target_commitish"] = _ref(target_commitish)
+        if name is not None:
+            payload["name"] = name
+        if body is not None:
+            payload["body"] = body
+        return _release(self._repository_call(repository, installation_id, "POST", "/releases", json=payload))
+
+    def update_release(
+        self,
+        repository: str,
+        release_id: int | str,
+        *,
+        tag_name: str | None = None,
+        target_commitish: str | None = None,
+        name: str | None = None,
+        body: str | None = None,
+        draft: bool | None = None,
+        prerelease: bool | None = None,
+        installation_id: int | str | None = None,
+    ) -> Release:
+        """Change a release, sending only the fields given.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            release_id: The release's id.
+            tag_name: A new tag for the release.
+            target_commitish: The branch or sha a new tag is made at.
+            name: A new title.
+            body: New release notes in Markdown.
+            draft: Whether the release is an unpublished draft.
+            prerelease: Whether the release is marked as a pre-release.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The release as GitHub answered it.
+
+        Raises:
+            ValueError: When no field is given, or a ref is not valid.
+            GitHubError: The subclass for whatever GitHub refused.
+        """
+        fields: dict[str, Any] = {
+            "tag_name": None if tag_name is None else _ref(tag_name),
+            "target_commitish": None if target_commitish is None else _ref(target_commitish),
+            "name": name,
+            "body": body,
+            "draft": draft,
+            "prerelease": prerelease,
+        }
+        payload = {field_name: value for field_name, value in fields.items() if value is not None}
+        if not payload:
+            msg = "update_release needs at least one field to change"
+            raise ValueError(msg)
+        suffix = f"/releases/{_identifier(release_id, 'release_id')}"
+        return _release(self._repository_call(repository, installation_id, "PATCH", suffix, json=payload))
+
+    def get_check_run(
+        self, repository: str, check_run_id: int | str, *, installation_id: int | str | None = None
+    ) -> CheckRun:
+        """One check run by id. An Actions job's id is its check run's id.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            check_run_id: The check run's id.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The check run, with the suite it belongs to.
+
+        Raises:
+            GitHubNotFound: When there is no such check run, such as a job that has not started.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        return _check_run(
+            self._read(repository, installation_id, f"/check-runs/{_identifier(check_run_id, 'check_run_id')}")
+        )
+
+    def get_check_suite(
+        self, repository: str, check_suite_id: int | str, *, installation_id: int | str | None = None
+    ) -> CheckSuite:
+        """One check suite by id. An Actions workflow run is one check suite.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            check_suite_id: The check suite's id.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The check suite as GitHub answered it.
+
+        Raises:
+            GitHubNotFound: When there is no such check suite.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        suffix = f"/check-suites/{_identifier(check_suite_id, 'check_suite_id')}"
+        return _check_suite(self._read(repository, installation_id, suffix))
+
+    def list_deployments(
+        self,
+        repository: str,
+        *,
+        sha: str | None = None,
+        ref: str | None = None,
+        task: str | None = None,
+        environment: str | None = None,
+        first_page: int = 1,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        installation_id: int | str | None = None,
+    ) -> list[Deployment]:
+        """The repository's deployments, newest first, narrowed by whichever filters are given.
+
+        GitHub cannot list from a given deployment, so a caller paging back through history
+        reads one page at a time with `max_pages=1` and its own `first_page`: a new deployment
+        only pushes older ones to later pages, so resuming there misses nothing.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            sha: Only deployments of this commit sha.
+            ref: Only deployments of this branch, tag or sha.
+            task: Only deployments of this task, such as `deploy`.
+            environment: Only deployments to this environment.
+            first_page: The page of 100 to start on.
+            max_pages: The most pages to read.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The deployments, stopping at a short page or after `max_pages`.
+
+        Raises:
+            ValueError: When a filter, `first_page` or `max_pages` is not valid.
+            GitHubError: The subclass for whatever GitHub refused.
+        """
+        params: dict[str, Any] = {}
+        if sha is not None:
+            params["sha"] = _sha(sha)
+        if ref is not None:
+            params["ref"] = _ref(ref)
+        if task is not None:
+            params["task"] = task
+        if environment is not None:
+            params["environment"] = environment
+        listed = self._read_pages(
+            repository, installation_id, "/deployments", params=params, max_pages=max_pages, first_page=first_page
+        )
+        return [_deployment(item) for item in listed]
+
+    def get_deployment(
+        self, repository: str, deployment_id: int | str, *, installation_id: int | str | None = None
+    ) -> Deployment:
+        """One deployment by id.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            deployment_id: The deployment's id.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The deployment as GitHub answered it.
+
+        Raises:
+            GitHubNotFound: When there is no such deployment.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        suffix = f"/deployments/{_identifier(deployment_id, 'deployment_id')}"
+        return _deployment(self._read(repository, installation_id, suffix))
+
+    def list_deployment_statuses(
+        self,
+        repository: str,
+        deployment_id: int | str,
+        *,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        installation_id: int | str | None = None,
+    ) -> list[DeploymentStatus]:
+        """The statuses of one deployment, newest first.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            deployment_id: The deployment's id.
+            max_pages: The most pages of 100 to read.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The statuses, stopping at a short page or after `max_pages`.
+
+        Raises:
+            GitHubNotFound: When there is no such deployment.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        suffix = f"/deployments/{_identifier(deployment_id, 'deployment_id')}/statuses"
+        listed = self._read_pages(repository, installation_id, suffix, max_pages=max_pages)
+        return [_deployment_status(item) for item in listed]
+
+    def get_repository(self, repository: str, *, installation_id: int | str | None = None) -> Repository:
+        """One repository, by its numeric id or by `owner/name`.
+
+        A person naming a repository has no id to give, so `owner/name` reads it once and the
+        answer's `id` addresses it from then on; a renamed repository's `owner/name` raises
+        `GitHubRedirected`.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The repository as GitHub answered it.
+
+        Raises:
+            GitHubNotFound: When there is no such repository, or the installation cannot see it.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        return _repository_answer(self._read(repository, installation_id, ""))
+
+    def get_user(self, user_id: int | str, *, installation_id: int | str | None = None) -> GitHubUser:
+        """One GitHub account by its numeric id, which survives a login rename.
+
+        Args:
+            user_id: The account's id.
+            installation_id: The installation to call as, or None for the pinned one.
+
+        Returns:
+            The account with its current login.
+
+        Raises:
+            ValueError: When no installation is named or pinned.
+            GitHubNotFound: When there is no such account.
+            GitHubError: The subclass for whatever else GitHub refused.
+        """
+        key = self._named_installation(installation_id, "get_user")
+        path = f"/user/{_identifier(user_id, 'user_id')}"
+        return _user(self._retrying(lambda: self._as_installation(key, None, "GET", path)))
+
     def download_tarball(
         self,
         repository: str,
@@ -1602,15 +2075,30 @@ class GitHubAppClient:
         max_pages: int,
         params: Mapping[str, Any] | None = None,
         key: str | None = None,
+        first_page: int = 1,
     ) -> list[dict[str, Any]]:
         """Every object a paged listing answers, stopping at a short page or after `max_pages`.
 
-        `key` names the list inside an object answer, such as `check_runs`.
+        `key` names the list inside an object answer, such as `check_runs`, and `first_page`
+        the page the listing starts on.
         """
         if max_pages < 1:
             msg = "max_pages must be at least 1"
             raise ValueError(msg)
-        return list(self._pages(repository, installation_id, suffix, max_pages=max_pages, params=params, key=key))
+        if first_page < 1:
+            msg = "first_page must be at least 1"
+            raise ValueError(msg)
+        return list(
+            self._pages(
+                repository,
+                installation_id,
+                suffix,
+                max_pages=max_pages,
+                params=params,
+                key=key,
+                first_page=first_page,
+            )
+        )
 
     def _pages(
         self,
@@ -1621,6 +2109,7 @@ class GitHubAppClient:
         max_pages: int,
         params: Mapping[str, Any] | None = None,
         key: str | None = None,
+        first_page: int = 1,
     ) -> Iterator[dict[str, Any]]:
         """Yield each object a paged listing answers, reading a page only when the last is spent.
 
@@ -1631,11 +2120,12 @@ class GitHubAppClient:
             max_pages: The most pages to read.
             params: Query parameters sent with every page.
             key: The list inside an object answer, such as `check_runs`.
+            first_page: The page to start on.
 
         Yields:
             Each object of each page, in GitHub's order, stopping at a short page.
         """
-        for page in range(1, max_pages + 1):
+        for page in range(first_page, first_page + max_pages):
             query = {**(params or {}), "per_page": _PAGE_SIZE, "page": page}
             body = self._read(repository, installation_id, suffix, params=query)
             batch = body.get(key) if key is not None and isinstance(body, dict) else body
@@ -1664,20 +2154,48 @@ class GitHubAppClient:
             """One try: resolve the installation, then fetch with its token."""
             key, looked_up = self._installation_for(repository, installation_id)
             return self._with_installation(
-                key, looked_up, lambda token: self._fetch(path, token, target, accept, hosts, max_bytes)
+                key, looked_up, lambda token: self._fetch(path, token, key, target, accept, hosts, max_bytes)
             )
 
         return self._retrying(attempt)
 
     def _fetch(
-        self, path: str, token: str, target: Path, accept: str, hosts: Collection[str], max_bytes: int
+        self,
+        path: str,
+        token: str,
+        installation: str,
+        target: Path,
+        accept: str,
+        hosts: Collection[str],
+        max_bytes: int,
     ) -> Download:
-        """One download: the API call with the token, then any redirect without it."""
+        """One download: the API call with the token, then any redirect without it.
+
+        Args:
+            path: The API path to fetch.
+            token: The installation token.
+            installation: The installation the call runs as, for the call hook.
+            target: Where the bytes are written.
+            accept: The media type asked for.
+            hosts: The hosts a redirect may point to.
+            max_bytes: The most bytes written before the download is abandoned.
+
+        Returns:
+            The size and SHA-256 of what was written.
+
+        Raises:
+            GitHubError: The subclass for whatever GitHub refused, or a redirect elsewhere.
+        """
         headers = {"Accept": accept, "X-GitHub-Api-Version": API_VERSION, "Authorization": f"Bearer {token}"}
+        call = GitHubCall(method="GET", path=path, installation_id=int(installation))
+        if self._call_hook is not None:
+            self._call_hook.before_call(call)
         try:
             with self._client.stream(
                 "GET", f"{self._api_url}{path}", headers=headers, follow_redirects=False
             ) as response:
+                if self._call_hook is not None:
+                    self._call_hook.after_call(call, response.status_code, response.headers)
                 if response.status_code == 200:
                     return _save(response, target, max_bytes, path)
                 if response.status_code not in _REDIRECTS:
@@ -1724,6 +2242,26 @@ class GitHubAppClient:
             raise ValueError(msg)
         return str(self.repository_installation(name)), name.lower()
 
+    def _named_installation(self, installation_id: int | str | None, caller: str) -> str:
+        """The installation a call outside any repository runs as.
+
+        Args:
+            installation_id: The installation the caller named, if any.
+            caller: The method's name, for the error.
+
+        Returns:
+            The named installation, else the pinned one.
+
+        Raises:
+            ValueError: When neither is known, since there is no repository to look one up by.
+        """
+        if installation_id is not None:
+            return _identifier(installation_id, "installation_id")
+        if self._installation_id is not None:
+            return self._installation_id
+        msg = f"{caller} needs an installation_id"
+        raise ValueError(msg)
+
     def _repository_call(
         self,
         repository: str,
@@ -1751,7 +2289,9 @@ class GitHubAppClient:
     ) -> Any:
         """One call as installation `key`, forgetting whatever cached state GitHub refused."""
         return self._with_installation(
-            key, looked_up, lambda token: self._call(method, path, token=token, json=json, params=params)
+            key,
+            looked_up,
+            lambda token: self._call(method, path, token=token, json=json, params=params, installation=key),
         )
 
     def _with_installation[T](self, key: str, looked_up: str | None, send: Callable[[str], T]) -> T:
@@ -1784,9 +2324,37 @@ class GitHubAppClient:
         token: str,
         json: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
+        installation: str | None = None,
     ) -> Any:
-        """One GitHub call with `token`, answering the parsed body or raising `GitHubError`."""
-        return _send(self._client, self._api_url, method, path, token=token, json=json, params=params, now=self._clock)
+        """One GitHub call with `token`, answering the parsed body or raising `GitHubError`.
+
+        Args:
+            method: The HTTP method.
+            path: The API path.
+            token: The App JWT or an installation token.
+            json: The JSON body, if any.
+            params: The query parameters, if any.
+            installation: The installation the token belongs to, or None for the App JWT.
+
+        Returns:
+            The parsed body, or None for an empty one.
+
+        Raises:
+            GitHubError: The subclass for whatever GitHub refused.
+        """
+        call = GitHubCall(method=method, path=path, installation_id=None if installation is None else int(installation))
+        return _send(
+            self._client,
+            self._api_url,
+            method,
+            path,
+            token=token,
+            json=json,
+            params=params,
+            now=self._clock,
+            hook=self._call_hook,
+            call=call,
+        )
 
 
 def _send(
@@ -1799,16 +2367,21 @@ def _send(
     json: Mapping[str, Any] | None = None,
     params: Mapping[str, Any] | None = None,
     now: Callable[[], float] = time.time,
+    hook: GitHubCallHook | None = None,
+    call: GitHubCall | None = None,
 ) -> Any:
     """One GitHub call, answering the parsed body or raising the mapped `GitHubError`.
 
     `token` is sent as a bearer when given; the manifest conversion is the one call without.
     Anything but a 2xx raises, a 3xx included, since redirects are never followed (see
     `GitHubRedirected`). A failure logs the method, the path and the status, and never a header.
+    `hook` sees `call` before it is sent and its answer before it is judged.
     """
     headers = {"Accept": ACCEPT, "X-GitHub-Api-Version": API_VERSION}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
+    if hook is not None and call is not None:
+        hook.before_call(call)
     try:
         response = http.request(
             method,
@@ -1824,6 +2397,8 @@ def _send(
         )
         msg = f"{method} {path} did not answer"
         raise GitHubUnavailable(msg, method=method, path=path) from exc
+    if hook is not None and call is not None:
+        hook.after_call(call, response.status_code, response.headers)
     if not 200 <= response.status_code < 300:
         raise _refused(response, method, path, now())
     if not response.content:
@@ -1951,6 +2526,117 @@ def _check_run(body: Any) -> CheckRun:
         head_sha=str(mapping.get("head_sha", "")),
         external_id=_optional_str(mapping.get("external_id")),
         app_id=app_id or None,
+        check_suite_id=_int(_object(mapping.get("check_suite")).get("id")) or None,
+    )
+
+
+def _check_suite(body: Any) -> CheckSuite:
+    """Read a check suite answer into `CheckSuite`.
+
+    Args:
+        body: The parsed check suite object.
+
+    Returns:
+        The check suite, with empty fields for anything absent.
+    """
+    mapping = _object(body)
+    return CheckSuite(
+        id=_int(mapping.get("id")),
+        status=str(mapping.get("status") or ""),
+        conclusion=_optional_str(mapping.get("conclusion")),
+        head_sha=str(mapping.get("head_sha") or ""),
+        head_branch=_optional_str(mapping.get("head_branch")),
+        app_id=_int(_object(mapping.get("app")).get("id")) or None,
+        created_at=_timestamp(mapping.get("created_at")),
+        updated_at=_timestamp(mapping.get("updated_at")),
+    )
+
+
+def _deployment(body: Any) -> Deployment:
+    """Read a deployment answer into `Deployment`.
+
+    Args:
+        body: The parsed deployment object.
+
+    Returns:
+        The deployment, with empty fields for anything absent.
+    """
+    mapping = _object(body)
+    return Deployment(
+        id=_int(mapping.get("id")),
+        sha=str(mapping.get("sha") or ""),
+        ref=str(mapping.get("ref") or ""),
+        environment=str(mapping.get("environment") or ""),
+        task=str(mapping.get("task") or ""),
+        description=_optional_str(mapping.get("description")),
+        creator_login=str(_object(mapping.get("creator")).get("login") or ""),
+        created_at=_timestamp(mapping.get("created_at")),
+        updated_at=_timestamp(mapping.get("updated_at")),
+    )
+
+
+def _deployment_status(body: Any) -> DeploymentStatus:
+    """Read a deployment status answer into `DeploymentStatus`.
+
+    Args:
+        body: The parsed deployment status object.
+
+    Returns:
+        The status, with empty fields for anything absent.
+    """
+    mapping = _object(body)
+    return DeploymentStatus(
+        id=_int(mapping.get("id")),
+        state=str(mapping.get("state") or ""),
+        environment=str(mapping.get("environment") or ""),
+        description=_optional_str(mapping.get("description")),
+        target_url=_optional_str(mapping.get("target_url")),
+        log_url=_optional_str(mapping.get("log_url")),
+        environment_url=_optional_str(mapping.get("environment_url")),
+        created_at=_timestamp(mapping.get("created_at")),
+        updated_at=_timestamp(mapping.get("updated_at")),
+    )
+
+
+def _user(body: Any) -> GitHubUser:
+    """Read an account answer into `GitHubUser`.
+
+    Args:
+        body: The parsed user object.
+
+    Returns:
+        The account, with empty fields for anything absent.
+    """
+    mapping = _object(body)
+    return GitHubUser(
+        id=_int(mapping.get("id")),
+        login=str(mapping.get("login") or ""),
+        type=str(mapping.get("type") or ""),
+        name=_optional_str(mapping.get("name")),
+        html_url=str(mapping.get("html_url") or ""),
+        avatar_url=str(mapping.get("avatar_url") or ""),
+    )
+
+
+def _repository_answer(body: Any) -> Repository:
+    """Read a repository answer into `Repository`.
+
+    Args:
+        body: The parsed repository object.
+
+    Returns:
+        The repository, with empty fields for anything absent.
+    """
+    mapping = _object(body)
+    return Repository(
+        id=_int(mapping.get("id")),
+        name=str(mapping.get("name") or ""),
+        full_name=str(mapping.get("full_name") or ""),
+        owner_login=str(_object(mapping.get("owner")).get("login") or ""),
+        html_url=str(mapping.get("html_url") or ""),
+        default_branch=str(mapping.get("default_branch") or ""),
+        private=mapping.get("private") is True,
+        archived=mapping.get("archived") is True,
     )
 
 
@@ -2087,4 +2773,8 @@ def _release(body: Any) -> Release:
             for item in (assets if isinstance(assets, list) else [])
             if isinstance(item, dict)
         ),
+        body=str(mapping.get("body") or ""),
+        target_commitish=str(mapping.get("target_commitish") or ""),
+        created_at=_timestamp(mapping.get("created_at")),
+        published_at=_timestamp(mapping.get("published_at")),
     )
