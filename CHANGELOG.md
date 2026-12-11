@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.154.0
+
+### Changed
+
+- `webbpulse.tenancy.fastapi.org_context_dependency` lets a write reach a suspended org when every permission the route declares through `require_org_permission` is one the caller's role keeps while suspended (`SUSPENDED_ORG_PERMISSIONS`). Read-only `POST` routes, whose declared permissions are all reads such as `data:read`, now answer in a suspended org instead of 403 `org_suspended`, so a query or evaluate route keeps working; `billing:manage` routes pass as before. A route declaring nothing, or any permission a suspended org drops, is still refused (PLAT-569).
+
+### Added
+
+- `require_org_permission(..., allow_when_suspended=True)` marks a write that a suspension must never block, such as revoking a leaked credential. The route passes the suspended-org check whatever it declares, from the route or its `APIRouter`; the caller's role must still grant every declared permission, or the route answers 403 `FORBIDDEN`. The default `False` changes nothing (PLAT-569).
+- `allows_suspended_write(route, role)`, exported from `webbpulse.tenancy.fastapi`, is the predicate `org_context_dependency` applies, for guards that need the same exemption (PLAT-569).
+- Consumers: bump the pin. A product whose `POST` route declares only read permissions but writes must declare the write permission it needs. Mark credential revoke routes with `allow_when_suspended=True`; Flagvane's SDK key revoke route is the first (FLAG-62) (PLAT-569).
+
 ## 0.153.0
 
 ### Added

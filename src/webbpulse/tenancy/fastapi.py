@@ -11,19 +11,22 @@ The existing `tenant_id` names (`webbpulse.identity.scopes.require_tenant`, the 
 the `webbpulse.audit` hash key) are unchanged and carry the `org_id` value; an API key bound to
 another org is refused here with the same 404.
 
-A suspended org answers reads and refuses writes, except on a route that declares
-`billing:manage` through `require_org_permission`, so its owner or billing member can still pay to
-lift the suspension.
+A suspended org answers reads and refuses writes, except on a route whose every permission
+declared through `require_org_permission` is one the caller's role keeps while suspended: a
+read-only `POST` declaring only read permissions, such as a query or evaluate route, and a
+`billing:manage` route, so its owner or billing member can still pay to lift the suspension. A
+route declared with `allow_when_suspended=True`, such as revoking a leaked credential, is let
+through too.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.routing import APIRoute
@@ -52,6 +55,7 @@ __all__ = [
     "SAFE_METHODS",
     "SUSPENDED_WRITE_PERMISSION",
     "AssumeRoleClient",
+    "allows_suspended_write",
     "declared_org_permissions",
     "org_context_dependency",
     "require_org_permission",
@@ -74,13 +78,15 @@ ORG_CONTEXT_STATE: Final = "webbpulse_org_context"
 """The `request.state` attribute `org_context_dependency` stores the resolved context under."""
 
 SUSPENDED_WRITE_PERMISSION: Final[OrgPermission] = "billing:manage"
-"""The permission whose routes still accept writes in a suspended org, for roles that hold it."""
+"""The one write permission a suspended org keeps, so its routes still accept writes from roles holding it."""
 
 _HIDDEN_STATUSES: Final = frozenset({"deleting", "deleted"})
 
 _ORG_ID_TAG: Final = "org_id"
 
 _DECLARED_PERMISSIONS: Final[WeakKeyDictionary[Callable[..., Any], frozenset[OrgPermission]]] = WeakKeyDictionary()
+
+_ALLOWED_WHEN_SUSPENDED: Final[WeakSet[Callable[..., Any]]] = WeakSet()
 
 
 class AssumeRoleClient(Protocol):
@@ -123,28 +129,45 @@ def declared_org_permissions(route: object) -> frozenset[OrgPermission]:
     Returns:
         The union of the declared permissions, empty for anything that is not an `APIRoute`.
     """
-    if not isinstance(route, APIRoute):
-        return frozenset()
     declared: set[OrgPermission] = set()
+    for call in _route_calls(route):
+        declared.update(_DECLARED_PERMISSIONS.get(call, frozenset()))
+    return frozenset(declared)
+
+
+def _route_calls(route: object) -> Iterator[Callable[..., Any]]:
+    """Every dependency callable in the route's own tree, nothing for anything that is not an `APIRoute`."""
+    if not isinstance(route, APIRoute):
+        return
     pending = [route.dependant]
     while pending:
         dependant = pending.pop()
         if dependant.call is not None:
-            declared.update(_DECLARED_PERMISSIONS.get(dependant.call, frozenset()))
+            yield dependant.call
         pending.extend(dependant.dependencies)
-    return frozenset(declared)
 
 
-def _suspended_write_allowed(route: object, role: OrgRole) -> bool:
-    """Whether a write to a suspended org may proceed on `route` for `role`.
+def allows_suspended_write(route: object, role: OrgRole) -> bool:
+    """Whether a write (a method outside `SAFE_METHODS`) on `route` may reach a suspended org for `role`.
 
-    Only a route declaring `SUSPENDED_WRITE_PERMISSION` qualifies, and only when the role keeps
-    every permission the route declares in a suspended org.
+    A route qualifies when a `require_org_permission` in its tree was built with
+    `allow_when_suspended=True`, or when it declares at least one permission and `role` keeps
+    every permission it declares while suspended (`SUSPENDED_ORG_PERMISSIONS`). The second rule
+    admits read-only `POST` routes, whose declared permissions are all reads such as
+    `data:read`, and `billing:manage` routes. A route declaring nothing, or any permission a
+    suspended org drops, stays refused, so an undeclared route fails closed.
+
+    Args:
+        route: The route, such as `request.scope["route"]`.
+        role: The caller's role in the org.
+
+    Returns:
+        True when the write may proceed.
     """
+    if any(call in _ALLOWED_WHEN_SUSPENDED for call in _route_calls(route)):
+        return True
     declared = declared_org_permissions(route)
-    return SUSPENDED_WRITE_PERMISSION in declared and all(
-        can_in_org(role, "suspended", permission) for permission in declared
-    )
+    return bool(declared) and all(can_in_org(role, "suspended", permission) for permission in declared)
 
 
 def org_context_dependency(
@@ -162,9 +185,10 @@ def org_context_dependency(
       `deleting` or `deleted`, or a caller who is not a member: 404, all with one body, so a
       caller cannot learn which orgs exist.
     - A write (any method outside `SAFE_METHODS`) to a `suspended` org: 403 `org_suspended`,
-      unless the route declares `billing:manage` through `require_org_permission` and the
-      caller's role keeps every permission the route declares while suspended (owner and
-      billing, per `SUSPENDED_ORG_PERMISSIONS`).
+      unless `allows_suspended_write` lets the route through for the caller's role: a route
+      whose declared permissions are all ones the role keeps while suspended (read-only routes,
+      and `billing:manage` routes for owner and billing), or one declared with
+      `allow_when_suspended=True`.
 
     The resolved context is also stored on `request.state` under `ORG_CONTEXT_STATE`.
 
@@ -201,7 +225,7 @@ def org_context_dependency(
         if (
             org.status == "suspended"
             and request.method.upper() not in SAFE_METHODS
-            and not _suspended_write_allowed(request.scope.get("route"), membership.role)
+            and not allows_suspended_write(request.scope.get("route"), membership.role)
         ):
             raise HTTPException(
                 status_code=403,
@@ -245,12 +269,14 @@ def _context_source(
 def require_org_permission(
     *permissions: OrgPermission,
     context_dependency: Callable[..., Awaitable[OrgContext]] | None = None,
+    allow_when_suspended: bool = False,
 ) -> Callable[..., Awaitable[OrgContext]]:
     """Build a dependency refusing a caller whose role lacks any of `permissions`, with a 403.
 
-    The permissions are also the route's declaration, read by `declared_org_permissions`. A
-    route declaring `billing:manage` this way still accepts writes from roles that hold it when
-    the org is suspended, which is how billing checkout and portal routes stay reachable.
+    The permissions are also the route's declaration, read by `declared_org_permissions` and
+    `allows_suspended_write`. A route declaring only permissions a role keeps while the org is
+    suspended still accepts writes from that role: a read-only `POST` declaring `data:read`, or
+    a billing checkout or portal route declaring `billing:manage`.
 
     Args:
         permissions: Every permission the route needs.
@@ -258,6 +284,9 @@ def require_org_permission(
             context is read from `request.state`, so `org_context_dependency` must run first,
             as a router dependency or an earlier parameter; if it has not, the request fails
             closed with a 500.
+        allow_when_suspended: Let the route's writes reach a suspended org whatever it declares,
+            for a write that must never be blocked by a suspension, such as revoking a leaked
+            credential. The role must still grant every one of `permissions`.
 
     Returns:
         An `async def` dependency returning the `OrgContext` it checked.
@@ -275,6 +304,8 @@ def require_org_permission(
 
     dependency.__name__ = "require_org_permission"
     _DECLARED_PERMISSIONS[dependency] = frozenset(permissions)
+    if allow_when_suspended:
+        _ALLOWED_WHEN_SUSPENDED.add(dependency)
     return dependency
 
 
