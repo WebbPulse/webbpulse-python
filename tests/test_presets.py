@@ -31,8 +31,9 @@ def test_ruff_preset_selects_all_with_the_google_convention() -> None:
 
 def test_ruff_preset_per_file_ignores_reach_out_of_the_vendor_directory() -> None:
     per_file = tomllib.loads(presets.preset_bytes("ruff.toml").decode())["lint"]["per-file-ignores"]
-    assert set(per_file) == {"../**/tests/**", "../**/scripts/**"}
+    assert set(per_file) == {"../**/tests/**", "../**/e2e/**", "../**/scripts/**"}
     assert set(per_file["../**/tests/**"]) == {"ANN", "D", "INP001", "PLR2004", "S101", "SLF001"}
+    assert per_file["../**/e2e/**"] == per_file["../**/tests/**"]
     assert set(per_file["../**/scripts/**"]) == {"INP001", "T201"}
 
 

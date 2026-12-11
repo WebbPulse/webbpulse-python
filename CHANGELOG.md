@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.145.2
+
+### Fixed
+
+- The ruff preset now gives `e2e/` directories the same per-file ignores as `tests/` (`ANN`, `D`, `INP001`, `PLR2004`, `S101`, `SLF001`). A product's pytest e2e suite can extend the preset without a local `e2e/**` ignore that the Standards `floor` rule reports (PLAT-509).
+
 ## 0.145.1
 
 ### Fixed
