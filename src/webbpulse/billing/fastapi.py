@@ -191,41 +191,61 @@ def require_entitled(
     return dependency
 
 
+def _checked_org_prefix(org_prefix: str) -> str:
+    """Refuse an org route prefix that would not join cleanly onto `/orgs/...`.
+
+    Raises:
+        ValueError: When `org_prefix` is not empty and does not start with `/`, or ends with `/`.
+    """
+    if org_prefix and (not org_prefix.startswith("/") or org_prefix.endswith("/")):
+        msg = "org_prefix must be empty or start with '/' and not end with '/'"
+        raise ValueError(msg)
+    return org_prefix
+
+
 def billing_router(
     service: BillingService,
     *,
     urls: BillingUrls,
     claims_dependency: Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]] | None = None,
+    org_prefix: str = "",
 ) -> APIRouter:
     """Build the billing routes for one product.
 
-    - `GET /orgs/{org_id}/billing` (`billing:read`) answers the `BillingSummary`.
-    - `POST /orgs/{org_id}/billing/checkout-session` (`billing:manage`) takes
+    - `GET {org_prefix}/orgs/{org_id}/billing` (`billing:read`) answers the `BillingSummary`.
+    - `POST {org_prefix}/orgs/{org_id}/billing/checkout-session` (`billing:manage`) takes
       `{lookup_key, quantity}` and answers `{url}`.
-    - `POST /orgs/{org_id}/billing/portal-session` (`billing:manage`) answers `{url}`.
+    - `POST {org_prefix}/orgs/{org_id}/billing/portal-session` (`billing:manage`) answers `{url}`.
     - `POST /billing/stripe/webhook` verifies the `Stripe-Signature` header and answers 200 on
-      success, a duplicate, or an ignored event, and 400 on a bad signature.
+      success, a duplicate, or an ignored event, and 400 on a bad signature. `org_prefix`
+      never moves it, since it is the URL Stripe posts to.
 
     Args:
         service: The product's billing service.
         urls: Where Stripe sends a customer back to.
         claims_dependency: The dependency producing the verified claims, passed to
             `org_context_dependency`.
+        org_prefix: A path prefix for the three org routes only, such as `/v1` when only
+            `/v1/orgs/...` sits behind the product's authorizer. Empty by default.
 
     Returns:
         The router, to include in the product's app.
+
+    Raises:
+        ValueError: When `org_prefix` is not empty and does not start with `/`, or ends with `/`.
     """
+    org_billing = f"{_checked_org_prefix(org_prefix)}/orgs/{{org_id}}/billing"
     router = APIRouter()
     org_context = org_context_dependency(service.directory, claims_dependency=claims_dependency)
     can_read = require_org_permission("billing:read", context_dependency=org_context)
     can_manage = require_org_permission("billing:manage", context_dependency=org_context)
 
-    @router.get("/orgs/{org_id}/billing", response_model=BillingSummary)
+    @router.get(org_billing, response_model=BillingSummary)
     async def get_billing(ctx: OrgContext = Depends(can_read)) -> BillingSummary:
         """Answer the org's billing summary."""
         return await service.billing_summary(ctx)
 
-    @router.post("/orgs/{org_id}/billing/checkout-session", response_model=SessionUrl)
+    @router.post(f"{org_billing}/checkout-session", response_model=SessionUrl)
     async def create_checkout_session(body: CheckoutRequest, ctx: OrgContext = Depends(can_manage)) -> SessionUrl:
         """Start a Checkout for a paid plan and answer its URL."""
         org_urls = urls.for_org(ctx.org_id)
@@ -245,7 +265,7 @@ def billing_router(
             raise _refusal(503, STATUS_MESSAGES[503], BILLING_UNAVAILABLE_ERROR_CODE) from exc
         return SessionUrl(url=url)
 
-    @router.post("/orgs/{org_id}/billing/portal-session", response_model=SessionUrl)
+    @router.post(f"{org_billing}/portal-session", response_model=SessionUrl)
     async def create_portal_session(ctx: OrgContext = Depends(can_manage)) -> SessionUrl:
         """Open the customer portal and answer its URL."""
         try:

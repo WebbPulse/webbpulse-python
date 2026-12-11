@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.147.0
+
+### Added
+
+- `billing_router(..., org_prefix=)` mounts the three org routes under a path prefix, such as `/v1` for `GET /v1/orgs/{org_id}/billing` and its `checkout-session` and `portal-session` routes, while `POST /billing/stripe/webhook` stays where Stripe posts to. The default `""` keeps every route where it was. A prefix that does not start with `/`, or ends with one, raises `ValueError` when the router is built (PLAT-533).
+
 ## 0.146.0
 
 ### Added

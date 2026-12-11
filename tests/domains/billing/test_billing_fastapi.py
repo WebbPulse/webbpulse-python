@@ -83,8 +83,12 @@ def header_claims(request: Request) -> AuthorizerClaims:
 class App:
     """A product app with the billing router and one entitled route."""
 
-    def __init__(self) -> None:
-        """Build the service over the moto tables, which the caller has created."""
+    def __init__(self, org_prefix: str = "") -> None:
+        """Build the service over the moto tables, which the caller has created.
+
+        Args:
+            org_prefix: The `org_prefix` given to `billing_router`.
+        """
         self.directory = DynamoOrgDirectory(
             Repository(DIRECTORY_TABLE_NAME, prefix=""), Repository(MEMBERS_TABLE, prefix="")
         )
@@ -99,7 +103,10 @@ class App:
         )
         app = FastAPI()
         register_error_handlers(app, error_codes=True)
-        app.include_router(billing_router(self.service, urls=URLS, claims_dependency=header_claims))
+        app.include_router(
+            billing_router(self.service, urls=URLS, claims_dependency=header_claims, org_prefix=org_prefix)
+        )
+        self.app = app
         org_context = org_context_dependency(self.directory, claims_dependency=header_claims)
         needs_sso = require_entitled("tf.sso", source=self.service, context_dependency=org_context)
 
@@ -119,9 +126,8 @@ class App:
         return asyncio.run(self.directory.set_status(org.org_id, status))
 
 
-@pytest.fixture
-def app(dynamodb_resource: Any) -> App:
-    """The app over moto tables."""
+def create_billing_tables(dynamodb_resource: Any) -> None:
+    """Create the directory and members tables in moto."""
     create_tables(
         dynamodb_resource.meta.client,
         [directory_table_spec(), org_scoped_table_spec(MEMBERS_TABLE)],
@@ -129,7 +135,56 @@ def app(dynamodb_resource: Any) -> App:
         wait=False,
         allow_aws=True,
     )
+
+
+@pytest.fixture
+def app(dynamodb_resource: Any) -> App:
+    """The app over moto tables."""
+    create_billing_tables(dynamodb_resource)
     return App()
+
+
+def billing_paths(app: App) -> set[tuple[str, str]]:
+    """The `(method, path)` pairs of the billing operations the app's OpenAPI schema publishes."""
+    paths: dict[str, dict[str, object]] = app.app.openapi()["paths"]
+    return {(method.upper(), path) for path, operations in paths.items() if "billing" in path for method in operations}
+
+
+@pytest.mark.parametrize("org_prefix", ["", "/v1", "/api/v2"])
+def test_org_prefix_moves_only_the_org_routes(dynamodb_resource: Any, org_prefix: str) -> None:
+    """The three org routes sit under `org_prefix` and the webhook stays at `/billing/stripe/webhook`."""
+    create_billing_tables(dynamodb_resource)
+    assert billing_paths(App(org_prefix)) == {
+        ("GET", f"{org_prefix}/orgs/{{org_id}}/billing"),
+        ("POST", f"{org_prefix}/orgs/{{org_id}}/billing/checkout-session"),
+        ("POST", f"{org_prefix}/orgs/{{org_id}}/billing/portal-session"),
+        ("POST", "/billing/stripe/webhook"),
+    }
+
+
+def test_org_routes_answer_under_v1_and_not_at_the_root(dynamodb_resource: Any) -> None:
+    """With `/v1`, the org routes answer there, the unprefixed paths are gone, and the webhook still verifies."""
+    create_billing_tables(dynamodb_resource)
+    app = App("/v1")
+    org = app.org()
+    summary = app.client.get(f"/v1/orgs/{org.org_id}/billing", headers={"x-sub": "member"})
+    assert summary.status_code == 200
+    assert summary.json()["is_free"] is True
+    portal = app.client.post(f"/v1/orgs/{org.org_id}/billing/portal-session", headers={"x-sub": "owner"})
+    assert portal.status_code == 409
+    assert app.client.get(f"/orgs/{org.org_id}/billing", headers={"x-sub": "member"}).status_code == 404
+    assert app.client.post("/v1/billing/stripe/webhook", content=b"{}").status_code == 404
+    unsigned = app.client.post("/billing/stripe/webhook", content=b"{}")
+    assert unsigned.status_code == 400
+    assert unsigned.json()["error_code"] == INVALID_SIGNATURE_ERROR_CODE
+
+
+@pytest.mark.parametrize("org_prefix", ["v1", "/v1/", "/"])
+def test_org_prefix_must_join_cleanly(dynamodb_resource: Any, org_prefix: str) -> None:
+    """A prefix without a leading `/`, or with a trailing one, is refused when the router is built."""
+    create_billing_tables(dynamodb_resource)
+    with pytest.raises(ValueError, match="org_prefix"):
+        App(org_prefix)
 
 
 def test_get_billing_serialises_a_free_org(app: App) -> None:
