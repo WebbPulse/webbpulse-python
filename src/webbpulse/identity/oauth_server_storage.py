@@ -8,16 +8,19 @@ storage reclamation with the deadline re-checked in code.
 from __future__ import annotations
 
 import dataclasses
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec, now_iso
+from webbpulse.identity.event_sink import deliver
 from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, is_expired
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
+    from webbpulse.identity.event_sink import IdentityEventSink
 
 __all__ = [
     "AUTHORIZATION_CODES_TABLE",
@@ -39,6 +42,8 @@ __all__ = [
     "OAuthClientStore",
     "OAuthServerStores",
 ]
+
+_log = logging.getLogger(__name__)
 
 OAUTH_CLIENTS_TABLE: Final = "oauth-clients"
 AUTHORIZATION_CODES_TABLE: Final = "authorization-codes"
@@ -436,12 +441,30 @@ class DynamoAuthorizationCodeStore(AuthorizationCodeStore):
 
 
 class DynamoConsentStore(ConsentStore):
-    """`ConsentStore` over a `webbpulse.dynamodb.Repository`, with a `user_id-index` GSI."""
+    """`ConsentStore` over a `webbpulse.dynamodb.Repository`, with a `user_id-index` GSI.
 
-    def __init__(self, repository: Repository, *, user_index: str = CONSENT_USER_INDEX) -> None:
-        """Bind this store to its repository and the name of its user index."""
+    With an event sink, a write first reads whether the consent exists, so the sink can tell
+    a first grant from a re-authorization, and a delete returns the row it removed, so the
+    sink hears of a revocation only when there was a grant to revoke.
+    """
+
+    def __init__(
+        self,
+        repository: Repository,
+        *,
+        user_index: str = CONSENT_USER_INDEX,
+        events: IdentityEventSink | None = None,
+    ) -> None:
+        """Bind this store to its repository and the name of its user index.
+
+        Args:
+            repository: The repository for the `oauth-consents` table.
+            user_index: The name of the index keyed by `user_id`.
+            events: Told of each grant written and each grant deleted, best effort.
+        """
         self._repo = repository
         self._user_index = user_index
+        self._events = events
 
     def get(self, consent_id: str) -> ConsentRecord | None:
         """The consent, or `None`."""
@@ -449,7 +472,9 @@ class DynamoConsentStore(ConsentStore):
         return None if item is None else _consent_from_item(item)
 
     def put(self, record: ConsentRecord) -> None:
-        """Write or replace a consent grant."""
+        """Write or replace a consent grant, then tell the event sink whether it was the first."""
+        events = self._events
+        first_grant = events is not None and self._absent(record.consent_id)
         self._repo.put(
             {
                 "consent_id": record.consent_id,
@@ -463,6 +488,20 @@ class DynamoConsentStore(ConsentStore):
                 "last_used_at": record.last_used_at,
             }
         )
+        if events is not None:
+            deliver("consent_granted", lambda: events.on_consent_granted(record, first_grant=first_grant))
+
+    def _absent(self, consent_id: str) -> bool:
+        """Whether no consent is stored under this id, counting an unreadable one as absent.
+
+        An unreadable row counts as absent so a failed read can never hide a first grant.
+        """
+        try:
+            existing = self.get(consent_id)
+        except Exception:
+            _log.warning("identity_event_read_failed", extra={"identity_event": "consent_granted"}, exc_info=True)
+            return True
+        return existing is None
 
     def list_for_user(self, user_id: str) -> list[ConsentRecord]:
         """Every consent this user has granted, through the GSI."""
@@ -472,8 +511,15 @@ class DynamoConsentStore(ConsentStore):
         return [_consent_from_item(item) for item in items]
 
     def delete(self, consent_id: str) -> None:
-        """Revoke a consent. Idempotent."""
-        self._repo.delete({"consent_id": consent_id})
+        """Revoke a consent, telling the event sink when a grant was there. Idempotent."""
+        events = self._events
+        if events is None:
+            self._repo.delete({"consent_id": consent_id})
+            return
+        response = self._repo.table.delete_item(Key={"consent_id": consent_id}, ReturnValues="ALL_OLD")
+        old = response.get("Attributes")
+        if old:
+            deliver("consent_revoked", lambda: events.on_consent_revoked(_consent_from_item(old)))
 
     def mark_used(self, consent_id: str, last_used_at: str) -> bool:
         """Stamp a consent as used with an update conditioned on the row existing.

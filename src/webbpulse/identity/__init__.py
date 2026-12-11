@@ -188,6 +188,7 @@ if TYPE_CHECKING:  # pragma: no cover
         render_registration_notice,
         render_verification,
     )
+    from webbpulse.identity.event_sink import IdentityEventName, IdentityEventSink, IgnoreIdentityEvents
     from webbpulse.identity.events import (
         DEFAULT_EVENTS_PATH,
         DEFAULT_USERS_KEY_ATTRIBUTE,
@@ -832,6 +833,7 @@ _EXPORTS: Final[dict[str, tuple[str, ...]]] = {
         "render_registration_notice",
         "render_verification",
     ),
+    "event_sink": ("IdentityEventName", "IdentityEventSink", "IgnoreIdentityEvents"),
     "events": (
         "DEFAULT_EVENTS_PATH",
         "DEFAULT_USERS_KEY_ATTRIBUTE",
@@ -1570,12 +1572,15 @@ __all__ = [
     "HttpClient",
     "HttpResponse",
     "HttpxClient",
+    "IdentityEventName",
+    "IdentityEventSink",
     "IdentityFlows",
     "IdentityHooks",
     "IdentitySettings",
     "IdentityStores",
     "IdentityTokenRecord",
     "IdentityTokenStore",
+    "IgnoreIdentityEvents",
     "InMemoryApiKeyStore",
     "InMemoryAuthorizationCodeStore",
     "InMemoryConsentStore",

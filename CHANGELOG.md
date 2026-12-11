@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.144.0
+
+### Added
+
+- `webbpulse.identity.IdentityEventSink`, a Protocol with one typed method per identity store event: `on_refresh_token_issued`, `on_refresh_token_revoked`, `on_login_attempt_failed`, `on_consent_granted` (with `first_grant`), `on_consent_revoked` and `on_device_grant_opened`. `IgnoreIdentityEvents` is a do-nothing base for a sink that wants only some of them (PLAT-211).
+- `DynamoRefreshTokenStore`, `DynamoLoginAttemptStore`, `DynamoConsentStore` and `DynamoDeviceGrantStore` take an optional keyword `events`. Each calls the sink only after its write succeeds, and a sink that raises is logged as `identity_event_sink_failed` and never fails the write. A revocation reports each family that was live before this call ended it, and a consent delete reports only a grant that was there. With `events` unset, every store behaves exactly as before. This replaces the product subclasses that audited after `super()` and broke silently when a store's internals moved (PLAT-211).
+- `webbpulse.audit.IdentityAuditSink` adapts the sink to an `AuditRecorder`: a sign-in (generation 1 only), each revoked session, each failed password or second-factor attempt against a known account, a first consent grant, each revoked consent and each opened device grant. User events land in every tenant the `tenants` lookup names; consent events land in the consent's own tenant. `IdentityAuditActions` renames or switches off each action. It does not throttle failed sign-ins; a product that wants a throttle keeps it in its own sink (PLAT-211).
+
 ## 0.143.1
 
 ### Fixed

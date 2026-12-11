@@ -23,10 +23,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec
+from webbpulse.identity.event_sink import deliver
 from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, is_expired
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
+    from webbpulse.identity.event_sink import IdentityEventSink
 
 __all__ = [
     "DEVICE_CODES_TABLE",
@@ -598,13 +600,26 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
 class DynamoDeviceGrantStore(DeviceGrantStore):
     """`DeviceGrantStore` over a `webbpulse.dynamodb.Repository`, with a `user_id-index` GSI."""
 
-    def __init__(self, repository: Repository, *, user_index: str = DEVICE_GRANT_USER_INDEX) -> None:
-        """Bind this store to its repository and the name of its user index."""
+    def __init__(
+        self,
+        repository: Repository,
+        *,
+        user_index: str = DEVICE_GRANT_USER_INDEX,
+        events: IdentityEventSink | None = None,
+    ) -> None:
+        """Bind this store to its repository and the name of its user index.
+
+        Args:
+            repository: The repository for the `device-grants` table.
+            user_index: The name of the index keyed by `user_id`.
+            events: Told of each grant after it is written, best effort.
+        """
         self._repo = repository
         self._user_index = user_index
+        self._events = events
 
     def put(self, record: DeviceGrantRecord) -> None:
-        """Write a grant."""
+        """Write a grant, then tell the event sink it opened."""
         self._repo.put(
             {
                 "grant_id": record.grant_id,
@@ -622,6 +637,9 @@ class DynamoDeviceGrantStore(DeviceGrantStore):
                 IDENTITY_TTL_ATTRIBUTE: record.expires_at,
             }
         )
+        events = self._events
+        if events is not None:
+            deliver("device_grant_opened", lambda: events.on_device_grant_opened(record))
 
     def get(self, grant_id: str) -> DeviceGrantRecord | None:
         """The grant, strongly consistent, or `None`."""
