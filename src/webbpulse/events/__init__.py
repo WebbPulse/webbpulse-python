@@ -236,7 +236,7 @@ def enqueue(
 
 def _sqs_client() -> Any:
     """An SQS client built on demand, never at import time."""
-    import boto3
+    import boto3  # noqa: PLC0415
 
     return boto3.client("sqs")
 
@@ -250,7 +250,7 @@ def deserialize_image(record: Mapping[str, Any], image: ImageName = "NewImage") 
     read of the same item would. A record with no such image, which is a `REMOVE` asked for its
     `NewImage`, is an empty mapping rather than an error, since that is a shape and not a failure.
     """
-    from boto3.dynamodb.types import TypeDeserializer
+    from boto3.dynamodb.types import TypeDeserializer  # noqa: PLC0415
 
     section = record.get("dynamodb")
     if not isinstance(section, Mapping):
@@ -355,7 +355,7 @@ def _bind_fastapi_request() -> None:
     """Put `fastapi.Request` in this module's globals for FastAPI's annotation lookup."""
     global _FastAPIRequest
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
 
@@ -389,7 +389,7 @@ def arrived_through_api_gateway(request: Any) -> bool:
     literal `null`, because there was no HTTP request at the edge to describe. Only a JSON
     object counts, so a bare request id header, which the runtime adds to both, proves nothing.
     """
-    from webbpulse.http import REQUEST_CONTEXT_HEADER
+    from webbpulse.http import REQUEST_CONTEXT_HEADER  # noqa: PLC0415
 
     raw = (request.headers.get(REQUEST_CONTEXT_HEADER) or "").strip()
     if not raw:
@@ -531,8 +531,8 @@ def register_stream_consumer(
     to answer a gateway request, so one gets a 404 rather than a refusal that would confirm
     the route exists. The route is excluded from the schema either way.
     """
-    from fastapi import HTTPException
-    from fastapi.responses import JSONResponse
+    from fastapi import HTTPException  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
     _bind_fastapi_request()
     route_path = path if path is not None else events_path()
@@ -575,9 +575,9 @@ def stream_consumer_app(
     is not part of any API. Each entry of `middleware` is passed to `app.add_middleware`,
     either a class or a `(class, kwargs)` pair.
     """
-    from fastapi import APIRouter
+    from fastapi import APIRouter  # noqa: PLC0415
 
-    from webbpulse.http import create_app
+    from webbpulse.http import create_app  # noqa: PLC0415
 
     fastapi_kwargs.setdefault("openapi_url", None)
     app = create_app(

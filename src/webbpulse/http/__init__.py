@@ -44,8 +44,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, create_model
+from starlette._utils import is_async_callable
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.responses import Response
 from starlette.routing import Match
 
@@ -56,7 +59,7 @@ from webbpulse.http.retry import (
     parse_retry_after,
     send_with_retry,
 )
-from webbpulse.log_context import current_context, request_id_var, set_request_id, set_user_id
+from webbpulse.log_context import current_context, request_id_var, set_request_id, set_user_id, user_id_var
 from webbpulse.messages import DEFAULT_MESSAGE, STATUS_MESSAGES
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -213,7 +216,7 @@ def request_context(request: Request) -> Mapping[str, Any] | None:
         when the header is not a JSON object, which is logged and then ignored rather than
         failing the request, or when the context describes a Function URL.
     """
-    from webbpulse.identity.claims import ClaimsUnavailable, UnparseableRequestContext, trusted_request_context
+    from webbpulse.identity.claims import ClaimsUnavailable, UnparseableRequestContext, trusted_request_context  # noqa: PLC0415
 
     try:
         return trusted_request_context(request)
@@ -314,7 +317,6 @@ async def bind_user_id(user_id: object, request: Request | None = None) -> str:
     request log report a subject bound inside a route handler.
     """
     set_user_id(user_id)
-    from webbpulse.log_context import user_id_var
 
     cleaned = user_id_var.get()
     if request is not None:
@@ -369,7 +371,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         token = set_request_id(rid)
 
         try:
-            from opentelemetry import trace
+            from opentelemetry import trace  # noqa: PLC0415
 
             span = trace.get_current_span()
             if span.get_span_context().is_valid:
@@ -615,9 +617,6 @@ def _scope_exception_handler(scope: Mapping[str, Any], error: BaseException) -> 
 
 async def _call_exception_handler(handler: Any, request: Request, error: BaseException) -> Response | None:
     """Invoke one exception handler, on the loop or in the threadpool as it needs."""
-    from starlette._utils import is_async_callable
-    from starlette.concurrency import run_in_threadpool
-
     if is_async_callable(handler):
         result = await handler(request, error)
     else:
@@ -815,8 +814,6 @@ def _guard_beneath_server_errors(stack: Any, logger: logging.Logger | None) -> A
     Only a stack with no `ServerErrorMiddleware` at all, which `create_app` never builds, gets
     the guard around the outside, since there is nothing above to hide it behind.
     """
-    from starlette.middleware.errors import ServerErrorMiddleware
-
     innermost: Any = None
     current: Any = stack
     for _ in range(32):
@@ -1422,9 +1419,9 @@ def install_dynamodb_handlers(
         error_codes = True
     render_codes = _renders_codes(renderer, error_codes=error_codes)
 
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import ClientError  # noqa: PLC0415
 
-    from webbpulse.dynamodb import TransactionCanceled
+    from webbpulse.dynamodb import TransactionCanceled  # noqa: PLC0415
 
     def _code(status_code: int, override: str | None = None) -> str | None:
         """The `error_code` for a response, or `None` when codes are off."""
@@ -1573,7 +1570,7 @@ def install_dynamodb_error_handlers(
     The four message arguments pin a consumer's own wording; each one left `None` keeps the
     package default.
     """
-    from webbpulse.dynamodb import ConditionFailed, ItemNotFound, TransactionCanceled, UnprocessedItems
+    from webbpulse.dynamodb import ConditionFailed, ItemNotFound, TransactionCanceled, UnprocessedItems  # noqa: PLC0415
 
     renderer = resolve_error_envelope(error_envelope)
     if renderer is _render_detailed:
@@ -1760,7 +1757,7 @@ def create_app(
         app.include_router(router, prefix=router_prefix)
 
     if instrument:
-        from webbpulse.otel import instrument_fastapi
+        from webbpulse.otel import instrument_fastapi  # noqa: PLC0415
 
         instrument_fastapi(app)
 

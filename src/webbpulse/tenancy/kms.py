@@ -178,7 +178,7 @@ class SharedKmsKeyProvider:
             EnvelopeOpenFailed: When KMS refuses the key, the org, the product or the
                 purpose. Throttling and other transient KMS errors propagate as is.
         """
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         kms_context = self._context(org_id, context)
         try:
@@ -223,7 +223,7 @@ class SharedKmsKeyProvider:
             The client.
         """
         if self._client is None:
-            import boto3
+            import boto3  # noqa: PLC0415
 
             self._client = boto3.client("kms", region_name=self._region_name)
         return self._client

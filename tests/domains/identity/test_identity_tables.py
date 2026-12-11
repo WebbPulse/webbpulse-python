@@ -15,7 +15,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import boto3
 import pytest
+from moto import mock_aws
 
 from webbpulse.dynamodb import KeyAttribute
 from webbpulse.identity import (
@@ -302,9 +304,6 @@ def test_time_to_live_request_follows_the_ttl_attribute(logical: str) -> None:
 
 def test_the_specs_create_against_dynamodb(aws_credentials: None) -> None:
     """Every request is one DynamoDB accepts, with the indexes it declares."""
-    import boto3
-    from moto import mock_aws
-
     with mock_aws():
         client = boto3.client("dynamodb", region_name="us-west-2")
         for spec in TABLES:

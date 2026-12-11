@@ -26,9 +26,11 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.responses import Response
 
 from webbpulse.http import ExceptionGroupMiddleware, create_app, guard_exception_groups
+from webbpulse.otel import OTEL_DISABLED_ENV, configure_tracing, instrument_fastapi, shutdown_tracing
 
 
 class DomainFailure(Exception):
@@ -435,8 +437,6 @@ def _layers(stack: Any) -> list[Any]:
 
 def _assert_one_guard_under_innermost_server_errors(layers: list[Any]) -> None:
     """One guard beneath the innermost `ServerErrorMiddleware`, with only tracing layers between."""
-    from starlette.middleware.errors import ServerErrorMiddleware
-
     server_errors = [index for index, layer in enumerate(layers) if isinstance(layer, ServerErrorMiddleware)]
     assert server_errors, "Starlette's own last resort must still be installed"
     guards = [index for index, layer in enumerate(layers) if isinstance(layer, ExceptionGroupMiddleware)]
@@ -451,8 +451,6 @@ def _assert_one_guard_under_innermost_server_errors(layers: list[Any]) -> None:
 
 def test_create_app_leaves_server_errors_on_top_and_the_guard_beneath() -> None:
     """The top stays `ServerErrorMiddleware` so the OTel instrumentor still recognises the stack."""
-    from starlette.middleware.errors import ServerErrorMiddleware
-
     app = create_app()
     layers = _layers(app.build_middleware_stack())
     assert isinstance(layers[0], ServerErrorMiddleware), "the top of the stack must not be the guard"
@@ -471,7 +469,6 @@ def test_tracing_survives_either_order_against_the_guard(
     product its request spans. Both orders must keep the span middleware and one guard.
     """
     pytest.importorskip("opentelemetry.instrumentation.fastapi")
-    from webbpulse.otel import OTEL_DISABLED_ENV, configure_tracing, instrument_fastapi, shutdown_tracing
 
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     configure_tracing("posts", endpoint="http://localhost:4318/v1/traces")
@@ -516,8 +513,6 @@ def test_a_non_http_scope_passes_straight_through() -> None:
 
 def _otel_stack() -> FastAPI:
     """An app carrying the OpenTelemetry ASGI middleware plus a `BaseHTTPMiddleware`."""
-    from webbpulse.otel import configure_tracing, instrument_fastapi
-
     configure_tracing("posts", endpoint="http://localhost:4318/v1/traces")
     app = FastAPI()
     app.include_router(_boom_router())
@@ -535,7 +530,6 @@ def test_the_otel_instrumented_stack_never_leaks_a_group(monkeypatch: pytest.Mon
     the way out to uvicorn.
     """
     pytest.importorskip("opentelemetry.instrumentation.fastapi")
-    from webbpulse.otel import OTEL_DISABLED_ENV, shutdown_tracing
 
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     app = _otel_stack()

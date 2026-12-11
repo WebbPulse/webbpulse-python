@@ -10,10 +10,14 @@ import os
 from typing import Any
 
 import pytest
+from boto3.dynamodb.conditions import Key as KeyCondition
 from fastapi import FastAPI, Request
 
-from webbpulse.http import REQUEST_CONTEXT_HEADER, client_ip
-from webbpulse.testing import create_table, make_request_context_headers
+import webbpulse.testing as testing_module
+from webbpulse.events.webhooks import WebhookResponse
+from webbpulse.http import REQUEST_CONTEXT_HEADER, client_ip, create_app
+from webbpulse.ratelimit import RATE_LIMIT_TABLE, TTL_ATTRIBUTE
+from webbpulse.testing import FakeQueue, FakeWebhookSender, create_table, make_request_context_headers
 
 
 def test_aws_credentials_are_set_and_restored(aws_credentials: None) -> None:
@@ -30,9 +34,7 @@ def test_the_credential_fixture_restores_the_previous_environment(
     """The fixture must not leak its placeholders into the rest of the session."""
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "the-original-value")
 
-    from webbpulse.testing import aws_credentials as fixture
-
-    generator = fixture.__wrapped__()  # type: ignore[attr-defined]
+    generator = testing_module.aws_credentials.__wrapped__()  # type: ignore[attr-defined]
     next(generator)
     assert os.environ["AWS_ACCESS_KEY_ID"] == "testing"
     with pytest.raises(StopIteration):
@@ -52,7 +54,6 @@ def test_create_table_supports_a_range_key(dynamodb_resource: Any) -> None:
     table = create_table(dynamodb_resource, "events", hash_key="pk", range_key="sk")
     table.put_item(Item={"pk": "a", "sk": "1"})
     table.put_item(Item={"pk": "a", "sk": "2"})
-    from boto3.dynamodb.conditions import Key as KeyCondition
 
     result = table.query(KeyConditionExpression=KeyCondition("pk").eq("a"))
     assert result["Count"] == 2
@@ -82,7 +83,6 @@ def test_create_table_builds_a_global_secondary_index(dynamodb_resource: Any) ->
         ],
     )
     table.put_item(Item={"pk": "a", "owner": "alice"})
-    from boto3.dynamodb.conditions import Key as KeyCondition
 
     result = table.query(IndexName="by-owner", KeyConditionExpression=KeyCondition("owner").eq("alice"))
     assert result["Count"] == 1
@@ -149,9 +149,7 @@ def test_dynamodb_resource_runs_reset_hooks_on_both_sides() -> None:
     """An overridden hook runs once before the mock opens and once after it closes."""
     calls: list[str] = []
 
-    from webbpulse.testing import dynamodb_resource as fixture
-
-    generator = fixture.__wrapped__(None, [lambda: calls.append("reset")])  # type: ignore[attr-defined]
+    generator = testing_module.dynamodb_resource.__wrapped__(None, [lambda: calls.append("reset")])  # type: ignore[attr-defined]
     resource = next(generator)
     assert calls == ["reset"]
     create_table(resource, "hooked")
@@ -162,8 +160,6 @@ def test_dynamodb_resource_runs_reset_hooks_on_both_sides() -> None:
 
 def test_the_rate_limit_table_matches_the_module_constants(rate_limit_table: Any) -> None:
     """The fixture table's name, key schema and TTL attribute match `webbpulse.ratelimit`."""
-    from webbpulse.ratelimit import RATE_LIMIT_TABLE, TTL_ATTRIBUTE
-
     assert rate_limit_table.name == RATE_LIMIT_TABLE
     assert rate_limit_table.key_schema == [{"AttributeName": "pk", "KeyType": "HASH"}]
     described = rate_limit_table.meta.client.describe_time_to_live(TableName=RATE_LIMIT_TABLE)
@@ -225,8 +221,6 @@ def test_the_client_fixture_renders_error_envelopes_rather_than_raising(
     test_client: Any,
 ) -> None:
     """`raise_server_exceptions=False` by default, so the 500 handler is what gets tested."""
-    from webbpulse.http import create_app
-
     app = create_app(service_name="svc", version="1.0.0")
 
     @app.get("/boom")
@@ -242,8 +236,6 @@ def test_the_client_fixture_renders_error_envelopes_rather_than_raising(
 
 def test_the_fake_queue_records_requests_and_answers_message_ids() -> None:
     """A producer test asserts on the body that was sent, not on a mock's call object."""
-    from webbpulse.testing import FakeQueue
-
     queue = FakeQueue()
 
     first = queue.send_message(QueueUrl="q", MessageBody='{"a":1}')
@@ -257,8 +249,6 @@ def test_the_fake_queue_records_requests_and_answers_message_ids() -> None:
 
 def test_the_fake_queue_spends_its_failure_budget_then_succeeds() -> None:
     """That is how a test exercises a producer's own retry or error handling."""
-    from webbpulse.testing import FakeQueue
-
     queue = FakeQueue(failing=2)
 
     for _ in range(2):
@@ -271,16 +261,11 @@ def test_the_fake_queue_spends_its_failure_budget_then_succeeds() -> None:
 
 def test_an_empty_fake_queue_reports_no_last_body() -> None:
     """Inspecting a queue nothing was sent through must not raise."""
-    from webbpulse.testing import FakeQueue
-
     assert FakeQueue().last_body is None
 
 
 def test_the_fake_webhook_sender_scripts_responses_then_falls_back() -> None:
     """Scripted responses are consumed one per attempt, and `default` answers the rest."""
-    from webbpulse.events.webhooks import WebhookResponse
-    from webbpulse.testing import FakeWebhookSender
-
     sender = FakeWebhookSender([503, WebhookResponse(status_code=500)], default=200)
 
     first = sender.post("https://e.test", body=b"{}", headers={"A": "1"}, timeout=1.0)
@@ -294,8 +279,6 @@ def test_the_fake_webhook_sender_scripts_responses_then_falls_back() -> None:
 
 def test_an_unscripted_fake_webhook_sender_always_delivers() -> None:
     """A fake with no script is the happy path, so a test need not spell it out."""
-    from webbpulse.testing import FakeWebhookSender
-
     sender = FakeWebhookSender()
 
     assert sender.post("https://e.test", body=b"{}", headers={}, timeout=1.0).delivered
@@ -304,6 +287,4 @@ def test_an_unscripted_fake_webhook_sender_always_delivers() -> None:
 
 def test_an_unused_fake_webhook_sender_reports_no_last_call() -> None:
     """Inspecting a sender nothing was posted through must not raise."""
-    from webbpulse.testing import FakeWebhookSender
-
     assert FakeWebhookSender().last_call is None

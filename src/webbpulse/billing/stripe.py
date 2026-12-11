@@ -1006,7 +1006,7 @@ def load_billing_stripe_settings(
         if name is None:
             continue
         if client is None:
-            import boto3
+            import boto3  # noqa: PLC0415
 
             client = boto3.client("ssm", region_name=region_name)
         values[key] = _read_parameter(client, name)

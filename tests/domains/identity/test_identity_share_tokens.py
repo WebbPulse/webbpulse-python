@@ -8,17 +8,23 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
 
-from webbpulse.dynamodb import KeyAttribute
+from webbpulse.dynamodb import KeyAttribute, Repository
 from webbpulse.identity.api_keys import (
     ACTOR_CLAIM,
     API_KEY_TABLE,
     API_KEY_TENANT_INDEX,
     TENANT_CLAIM,
+    ApiKeyRecord,
+    ApiKeyStore,
+    DynamoApiKeyStore,
     FakeApiKeyStore,
+    claims_for_key,
     mint,
     verify_for_tenant,
 )
@@ -39,6 +45,7 @@ from webbpulse.identity.share_tokens import (
     SHARE_TOKEN_TABLE,
     SHARE_TOKEN_TARGET_INDEX,
     SHARE_TOKEN_TENANT_INDEX,
+    DynamoShareTokenStore,
     FakeShareTokenStore,
     ShareTarget,
     ShareTokenRecord,
@@ -54,10 +61,8 @@ from webbpulse.identity.share_tokens import (
     share_token_capability,
     verify_share_token,
 )
+from webbpulse.identity.storage import TABLES
 from webbpulse.testing import assert_share_token_store_contract
-
-if TYPE_CHECKING:  # pragma: no cover
-    from fastapi.testclient import TestClient
 
 
 @pytest.fixture
@@ -109,7 +114,6 @@ def test_revoking_a_tenant_twice_revokes_nothing_the_second_time(keys: FakeApiKe
 
 def test_a_store_without_a_tenant_index_answers_empty_rather_than_scanning() -> None:
     """The default keeps a store written before this method existed satisfying the protocol."""
-    from webbpulse.identity.api_keys import ApiKeyRecord, ApiKeyStore
 
     class Legacy(ApiKeyStore):
         """A store predating the tenant dimension, implementing only the original six."""
@@ -160,8 +164,6 @@ def test_verify_for_tenant_refuses_an_unresolved_tenant(keys: FakeApiKeyStore) -
 def test_the_tenant_reaches_the_claims(keys: FakeApiKeyStore) -> None:
     """A product fails closed on mismatch by reading the tenant off the claims it was given."""
     minted = mint(user_id="u1", tenant_id="t1", scopes=[], store=keys)
-
-    from webbpulse.identity.api_keys import claims_for_key
 
     claims = claims_for_key(minted.record)
 
@@ -309,8 +311,6 @@ def test_a_key_and_a_jwt_carry_no_capability(keys: FakeApiKeyStore) -> None:
     """A route reads the capability unconditionally and gets nothing where there is none."""
     minted = mint(user_id="u1", tenant_id="t1", scopes=["issues:read"], store=keys)
 
-    from webbpulse.identity.api_keys import claims_for_key
-
     assert share_token_capability(claims_for_key(minted.record)) == {}
     assert share_token_capability(AuthorizerClaims({"sub": "u1"})) == {}
     assert not is_share_token_actor(AuthorizerClaims({"sub": "u1"}))
@@ -327,16 +327,11 @@ def test_the_share_token_table_declares_its_index_and_ttl() -> None:
 
 def test_the_share_token_table_is_in_tables() -> None:
     """It is provisioned with the rest of identity rather than by a product's own terraform."""
-    from webbpulse.identity.storage import TABLES
-
     assert SHARE_TOKEN_TABLE in TABLES
 
 
 def _three_credential_app(**kwargs: Any) -> TestClient:
     """A one-route app resolving all three credential kinds, returning a client for it."""
-    from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
-
     app = FastAPI()
     resolver = claims_or_credential(**kwargs)
 
@@ -421,9 +416,6 @@ def test_without_a_share_store_the_share_path_is_closed(shares: FakeShareTokenSt
 
 def test_a_share_token_carries_no_scopes_so_require_scopes_refuses_it(shares: FakeShareTokenStore) -> None:
     """A share's authority is its capability, never a scope, so a scoped route is closed to it."""
-    from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
-
     minted = mint_share_token(tenant_id="t1", capability={"issue": "i1"}, store=shares)
     app = FastAPI()
     guard = require_scopes("issues:read", claims_dependency=claims_or_credential(share_store=shares))
@@ -440,9 +432,6 @@ def test_a_share_token_carries_no_scopes_so_require_scopes_refuses_it(shares: Fa
 
 def _tenant_app(keys: FakeApiKeyStore, *, inline: bool) -> TestClient:
     """A tenant-scoped route, guarded either inside `claims_or_api_key` or by `require_tenant`."""
-    from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
-
     app = FastAPI()
     if inline:
         resolver = claims_or_api_key(
@@ -477,8 +466,6 @@ def test_a_key_reaches_its_own_tenant_and_no_other(keys: FakeApiKeyStore, inline
 
 def test_a_tenant_resolver_that_raises_fails_closed(keys: FakeApiKeyStore) -> None:
     """Failing to learn which tenant a request is in is exactly when a bound key must not pass."""
-    from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
 
     def explode(request: Any) -> str:
         """Fail the way a malformed path would."""
@@ -503,10 +490,6 @@ def test_a_tenant_resolver_that_raises_fails_closed(keys: FakeApiKeyStore) -> No
 
 def test_the_dynamo_stores_round_trip(dynamodb_resource: Any) -> None:
     """Both tables answer their tenant index against a real DynamoDB, moto backed."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.api_keys import DynamoApiKeyStore
-    from webbpulse.identity.share_tokens import DynamoShareTokenStore
-
     client = dynamodb_resource.meta.client
     for spec in (API_KEY_TABLE, SHARE_TOKEN_TABLE):
         client.create_table(**spec.create_table_request("wp-local"))
@@ -569,9 +552,6 @@ def test_the_in_memory_store_satisfies_the_share_token_contract(shares: FakeShar
 
 def test_the_dynamo_share_store_lists_and_revokes_by_target(dynamodb_resource: Any) -> None:
     """The target index answers per target against a real DynamoDB, moto backed."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.share_tokens import DynamoShareTokenStore
-
     dynamodb_resource.meta.client.create_table(**SHARE_TOKEN_TABLE.create_table_request("wp-local"))
     store = DynamoShareTokenStore(Repository(SHARE_TOKEN_TABLE.logical_name, prefix="wp-local"))
 
@@ -580,9 +560,6 @@ def test_the_dynamo_share_store_lists_and_revokes_by_target(dynamodb_resource: A
 
 def test_the_dynamo_share_store_touches_a_read_only_table_without_raising(dynamodb_resource: Any) -> None:
     """A read-only repository refuses the stamp the way AWS does, so `touch` stays best effort."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.share_tokens import DynamoShareTokenStore
-
     dynamodb_resource.meta.client.create_table(**SHARE_TOKEN_TABLE.create_table_request("wp-local"))
     writable = DynamoShareTokenStore(Repository(SHARE_TOKEN_TABLE.logical_name, prefix="wp-local"))
     minted = mint_share_token(tenant_id="t1", capability={"issue": "i1"}, store=writable)

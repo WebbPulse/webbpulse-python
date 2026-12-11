@@ -74,7 +74,7 @@ def _bind_fastapi_request() -> None:
     """
     global Request
     if Request is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         Request = _Request  # type: ignore[misc]
 
@@ -163,9 +163,9 @@ def has_scopes(claims: Mapping[str, Any], required: Iterable[str]) -> bool:
 
 def _unauthenticated(message: str = "Authentication is required.") -> Any:
     """The 401 every failed path here raises, with the package's envelope fields."""
-    from fastapi import HTTPException
+    from fastapi import HTTPException  # noqa: PLC0415
 
-    from webbpulse.messages import STATUS_MESSAGES
+    from webbpulse.messages import STATUS_MESSAGES  # noqa: PLC0415
 
     return HTTPException(
         status_code=401,
@@ -221,7 +221,7 @@ def claims_or_api_key(
     _bind_fastapi_request()
     liveness: Callable[[Mapping[str, Any]], bool] | None = None
     if device_grants is not None:
-        from webbpulse.identity.device_grant import DeviceGrantLiveness
+        from webbpulse.identity.device_grant import DeviceGrantLiveness  # noqa: PLC0415
 
         liveness = (
             device_grants if isinstance(device_grants, DeviceGrantLiveness) else DeviceGrantLiveness(device_grants)
@@ -314,9 +314,9 @@ def require_scopes(*required: str, claims_dependency: Any | None = None) -> Any:
         An `async def` dependency suitable for `Depends`, returning the claims it checked so a
         route can take it as its claims dependency rather than adding a second one.
     """
-    from fastapi import Depends, HTTPException
+    from fastapi import Depends, HTTPException  # noqa: PLC0415
 
-    from webbpulse.messages import forbidden
+    from webbpulse.messages import forbidden  # noqa: PLC0415
 
     wanted = tuple(scope for scope in required if scope)
     resolver = claims_dependency if claims_dependency is not None else claims_or_api_key()
@@ -359,7 +359,7 @@ def require_tenant(path_param: str = "tenant_id", *, claims_dependency: Any | No
     Returns:
         An `async def` dependency suitable for `Depends`, returning the claims it checked.
     """
-    from fastapi import Depends
+    from fastapi import Depends  # noqa: PLC0415
 
     _bind_fastapi_request()
     resolver = claims_dependency if claims_dependency is not None else claims_or_api_key()
@@ -426,7 +426,7 @@ def require_recent_auth(
     Raises:
         ValueError: When `max_age_seconds` is not a positive integer.
     """
-    from fastapi import Depends, HTTPException
+    from fastapi import Depends, HTTPException  # noqa: PLC0415
 
     if type(max_age_seconds) is not int or max_age_seconds <= 0:
         msg = "max_age_seconds must be a positive integer."

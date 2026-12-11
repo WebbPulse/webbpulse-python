@@ -17,6 +17,7 @@ from typing import Any, Final
 
 import boto3
 import pytest
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
@@ -103,8 +104,6 @@ class StatusPageWorld:
         Returns:
             The transition items.
         """
-        from boto3.dynamodb.conditions import Key
-
         response = self.table.query(
             KeyConditionExpression=Key("pk").eq(f"COMPONENT#{key}") & Key("sk").begins_with("TRANSITION#")
         )

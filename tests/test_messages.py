@@ -31,7 +31,7 @@ def test_the_catalogue_covers_the_refusal_statuses() -> None:
 def test_http_reads_its_defaults_from_the_catalogue() -> None:
     """The private table in `webbpulse.http` is this one, not a second copy that can drift."""
     pytest.importorskip("fastapi")
-    from webbpulse.http import _STATUS_MESSAGES
+    from webbpulse.http import _STATUS_MESSAGES  # noqa: PLC0415
 
     assert _STATUS_MESSAGES is STATUS_MESSAGES
 
@@ -92,6 +92,6 @@ def test_retry_after_replaces_the_vague_sentence() -> None:
 def test_the_rate_limiter_refuses_with_the_catalogue_sentence() -> None:
     """`webbpulse.ratelimit` no longer carries its own 429 copy."""
     pytest.importorskip("fastapi")
-    from webbpulse.identity.flows import RateLimited
+    from webbpulse.identity.flows import RateLimited  # noqa: PLC0415
 
     assert RateLimited(30).args[0] == rate_limited(scope="failed attempts")

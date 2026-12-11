@@ -326,7 +326,7 @@ def scoped_session_dependency(
     def client() -> AssumeRoleClient:
         """The STS client, created once."""
         if not clients:
-            import boto3
+            import boto3  # noqa: PLC0415
 
             clients.append(boto3.client("sts", region_name=region_name))
         return clients[0]
@@ -347,7 +347,7 @@ def scoped_session_dependency(
 
     async def dependency(ctx: OrgContext = Depends(source)) -> boto3.Session:
         """Return a session scoped to the request's org, assuming the role only when needed."""
-        import boto3
+        import boto3  # noqa: PLC0415
 
         org_id = ctx.org_id
         cached = cache.get(org_id)

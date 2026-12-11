@@ -38,6 +38,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import pytest
 
 from webbpulse.config import rate_limits_apply
@@ -403,7 +404,7 @@ READ_ONLY_REASON = (
 
 def pytest_addhooks(pluginmanager: Any) -> None:
     """Register this plugin's own hook specifications."""
-    from . import hookspecs
+    from . import hookspecs  # noqa: PLC0415
 
     pluginmanager.add_hookspecs(hookspecs)
 
@@ -569,7 +570,7 @@ def e2e_env() -> E2EEnvironment:
 @pytest.fixture(scope="session")
 def boto3_session(e2e_env: E2EEnvironment) -> Any:
     """One boto3 session for the run, pinned to the environment's region."""
-    import boto3
+    import boto3  # noqa: PLC0415
 
     return boto3.session.Session(region_name=e2e_env.aws_region)
 
@@ -1065,8 +1066,6 @@ def http(e2e_env: E2EEnvironment, gate_cookies: GateCookies | None) -> Iterator[
     UI and the shell assertions read as a broken deploy. The cookie values are handed to
     httpx and never printed.
     """
-    import httpx
-
     cookies = dict(gate_cookies.as_httpx_cookies()) if gate_cookies is not None else {}
     client = httpx.Client(timeout=30.0, follow_redirects=True, cookies=cookies)
     try:
@@ -1220,7 +1219,7 @@ def _controller_verdicts(config: pytest.Config, directory: Any) -> runwide.RunWi
     Returns None when the run had no environment to test against, which is the unconfigured
     shell the collection hook already skips the whole suite on.
     """
-    from .suite import _product_openapi_document
+    from .suite import _product_openapi_document  # noqa: PLC0415
 
     env = environment_for_collection()
     if env is None:
@@ -1266,7 +1265,7 @@ def _controller_access_log(
             "E2E_ACCESS_LOG_GROUP is unset, so the access log sweep was not made. Route "
             "coverage below was still measured."
         )
-    import boto3
+    import boto3  # noqa: PLC0415
 
     session = boto3.session.Session(region_name=env.aws_region)
     lookup = AccessLogLookup(logs_client(session), env.access_log_group)

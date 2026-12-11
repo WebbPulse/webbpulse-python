@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import dataclasses
+import html
+import html as html_module
+import re
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 from fastapi.testclient import TestClient
 
 from webbpulse.identity import (
@@ -17,6 +24,8 @@ from webbpulse.identity import (
     REGISTER_CLIENT_PATH,
     REVOKE_PATH,
     TOKEN_PATH,
+    AuthenticationRefused,
+    AuthorizationSubject,
     BaseIdentityHooks,
     ConsentPalette,
     ConsentRecord,
@@ -35,10 +44,12 @@ from webbpulse.identity import (
     OAuthServerService,
     OAuthServerStores,
     ScopeLabel,
+    SessionService,
     TenantChoice,
     TokenService,
     build_consent_renderer,
     build_identity_router,
+    coerce_claims,
     describe_scopes,
     identity_prefix,
     new_pkce_verifier,
@@ -251,8 +262,6 @@ class TestHappyPath:
 
     def test_coerce_claims_reads_the_scope_unchanged(self, client: TestClient, fake_kms: Any) -> None:
         """The existing claim coercion splits this server's `scope` with no change to it."""
-        from webbpulse.identity import coerce_claims
-
         settings = build_settings()
         claims = coerce_claims({"scope": "mcp:read mcp:write", "exp": "1700000000"})
         assert claims["scopes"] == ["mcp:read", "mcp:write"]
@@ -585,8 +594,6 @@ class TestConsent:
 
     def test_a_custom_renderer_replaces_the_screen(self, fake_kms: Any) -> None:
         """A product restyles consent without reimplementing the binding it carries."""
-        from fastapi.responses import HTMLResponse
-
         seen: list[ConsentContext] = []
 
         def render(context: ConsentContext) -> HTMLResponse:
@@ -1054,27 +1061,19 @@ def _only_consent(stores: OAuthServerStores) -> ConsentRecord:
 
 def _replace_last_used(record: ConsentRecord, value: str) -> ConsentRecord:
     """A copy of `record` with `last_used_at` set to `value`."""
-    import dataclasses
-
     return dataclasses.replace(record, last_used_at=value)
 
 
 def _form_fields(html: str) -> dict[str, str]:
     """Pull the hidden inputs out of the rendered consent form."""
-    import re
-
     fields: dict[str, str] = {}
     for match in re.finditer(r'<input type="hidden" name="([^"]*)" value="([^"]*)">', html):
-        import html as html_module
-
         fields[match.group(1)] = html_module.unescape(match.group(2))
     return fields
 
 
 def _code_from(location: str) -> tuple[str, str]:
     """Read the `code` and `state` back off a redirect to the client."""
-    from urllib.parse import parse_qs, urlsplit
-
     query = parse_qs(urlsplit(location).query)
     return query["code"][0], query.get("state", [""])[0]
 
@@ -1096,8 +1095,6 @@ class CookieHooks(Hooks):
 
     def may_authenticate(self, user: Any) -> None:
         """Refuse the listed users, as a product would a disabled account."""
-        from webbpulse.identity import AuthenticationRefused
-
         if user["id"] in self.refused:
             msg = "disabled"
             raise AuthenticationRefused(msg)
@@ -1108,8 +1105,6 @@ class Browser:
 
     def __init__(self, fake_kms: Any, *, hooks: CookieHooks | None = None, **overrides: Any) -> None:
         """Mount the identity router over in-memory stores built from `overrides`."""
-        from webbpulse.identity import SessionService
-
         self.settings = build_settings(**overrides)
         self.store = InMemoryRefreshTokenStore()
         self.sessions = SessionService(self.settings, self.store)
@@ -1293,8 +1288,6 @@ class TestLoginRedirect:
 
     def test_the_login_url_receives_the_authorize_url(self, fake_kms: Any) -> None:
         """The return parameter carries the full authorize request on the issuer."""
-        from urllib.parse import parse_qs, urlsplit
-
         browser = Browser(fake_kms, mcp_login_url=LOGIN_URL)
         verifier = new_pkce_verifier()
         response = browser.authorize(verifier)
@@ -1310,8 +1303,6 @@ class TestLoginRedirect:
 
     def test_the_return_url_ignores_the_request_host(self, fake_kms: Any) -> None:
         """The return URL is built from the issuer, so a spoofed Host cannot steer it."""
-        from urllib.parse import parse_qs, urlsplit
-
         browser = Browser(fake_kms, mcp_login_url=LOGIN_URL)
         response = browser.client.get(
             f"{browser.prefix}{AUTHORIZE_PATH}",
@@ -1398,8 +1389,6 @@ class TestPeek:
 
     def test_a_live_token_names_its_user_family_and_auth_time(self) -> None:
         """The family's `auth_time` comes back as the login set it."""
-        from webbpulse.identity import SessionService
-
         settings = build_settings()
         store = InMemoryRefreshTokenStore()
         sessions = SessionService(settings, store)
@@ -1410,10 +1399,6 @@ class TestPeek:
 
     def test_expired_and_capped_tokens_are_refused(self) -> None:
         """Past the token's own expiry, or the family's absolute cap, there is no session."""
-        from datetime import UTC, datetime
-
-        from webbpulse.identity import SessionService
-
         settings = build_settings()
         store = InMemoryRefreshTokenStore()
         sessions = SessionService(settings, store)
@@ -1736,10 +1721,6 @@ class TestRouterWiring:
 
     def test_switch_account_forces_a_fresh_sign_in_on_the_issuer(self, fake_kms: Any) -> None:
         """The switch link goes to sign-in with prompt=login and returns to the issuer's authorize."""
-        import html
-        import re
-        from urllib.parse import parse_qs, urlsplit
-
         browser = Browser(fake_kms, mcp_login_url=LOGIN_URL)
         browser.sign_in()
         page = browser.authorize().text
@@ -1810,10 +1791,6 @@ class SessionAwareApp:
 
     def __init__(self, fake_kms: Any, *, legacy_resolver: bool = False) -> None:
         """Mount the router with a `session_tenant_resolver` and a renderer that records each context."""
-        from fastapi.responses import HTMLResponse
-
-        from webbpulse.identity import AuthorizationSubject, SessionService
-
         self.settings = build_settings()
         self.store = InMemoryRefreshTokenStore()
         self.sessions = SessionService(self.settings, self.store)
@@ -1941,8 +1918,6 @@ class TestSessionTenantResolver:
 
     def test_peek_carries_the_family_amr(self) -> None:
         """`SessionService.peek` reports the sign-in `amr` the family recorded."""
-        from webbpulse.identity import SessionService
-
         sessions = SessionService(build_settings(), InMemoryRefreshTokenStore())
         issued = sessions.start_family(USER, amr=["swk", "pin"])
 
@@ -1957,8 +1932,6 @@ class TestRefreshFamilyContext:
 
     def test_the_code_exchange_records_the_ip_and_client(self, fake_kms: Any) -> None:
         """The token request's IP and user agent reach the family the exchange starts."""
-        from webbpulse.identity import SessionService
-
         service, _, refresh_tokens = _service_with_refresh(fake_kms)
         verifier = new_pkce_verifier()
         request = service.parse_authorization_request(authorize_params(verifier))
@@ -1979,8 +1952,6 @@ class TestRefreshFamilyContext:
 
     def test_a_refresh_records_the_last_seen_ip(self, fake_kms: Any) -> None:
         """A refresh records its address as last seen, and backfills a sign-in IP that was never known."""
-        from webbpulse.identity import SessionService
-
         service, _, refresh_tokens = _service_with_refresh(fake_kms)
         body = _grant(service)
 

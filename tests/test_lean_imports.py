@@ -17,7 +17,7 @@ import pytest
 import webbpulse.identity
 import webbpulse.tenancy
 from webbpulse._lazy import lazy_exports
-from webbpulse.identity import amr, mfa, passkeys, recent_auth
+from webbpulse.identity import amr, api_keys, claims, mfa, passkeys, recent_auth
 
 ENTRY_MODULES: Final[tuple[str, ...]] = (
     "webbpulse.config",
@@ -110,8 +110,6 @@ def test_every_exported_name_resolves(package: types.ModuleType) -> None:
 
 def test_a_lazy_name_is_the_submodule_object() -> None:
     """A lazy re-export, renamed or not, is the very object its submodule defines."""
-    from webbpulse.identity import api_keys, claims
-
     assert webbpulse.identity.AuthorizerClaims is claims.AuthorizerClaims
     assert webbpulse.identity.mint_api_key is api_keys.mint
     assert webbpulse.tenancy.seal is webbpulse.tenancy.sealed.seal

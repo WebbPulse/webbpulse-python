@@ -210,8 +210,8 @@ def _rsa_numbers_from_spki(der: bytes) -> tuple[int, int]:
     `cryptography` already arrives with `PyJWT[crypto]`, so no hand-rolled DER walk over
     attacker-adjacent input is needed.
     """
-    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-    from cryptography.hazmat.primitives.serialization import load_der_public_key
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey  # noqa: PLC0415
+    from cryptography.hazmat.primitives.serialization import load_der_public_key  # noqa: PLC0415
 
     key = load_der_public_key(der)
     if not isinstance(key, RSAPublicKey):
@@ -304,7 +304,7 @@ def identity_router(
     reachable with no authorizer and no access gate, or API Gateway cannot fetch the key and
     every authorized route fails closed. The paths are absolute and take no prefix.
     """
-    from fastapi import APIRouter
+    from fastapi import APIRouter  # noqa: PLC0415
 
     if not callable(jwks):
         msg = "jwks must be a zero-argument callable returning a list of JWKs."

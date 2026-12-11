@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from webbpulse.dynamodb import Repository
 from webbpulse.identity import (
     ACCOUNT_DISABLED,
     CREDENTIALS_TABLE,
@@ -20,8 +21,14 @@ from webbpulse.identity import (
     USERS_TABLE,
     AuthenticationRefused,
     CredentialRecord,
+    DynamoApiKeyStore,
     DynamoUsersHooks,
     DynamoUsersRepository,
+    IdentitySettings,
+    IdentityStores,
+    InMemoryCredentialStore,
+    InMemoryIdentityTokenStore,
+    InMemoryRefreshTokenStore,
     User,
     build_dynamo_router,
     create_identity_tables,
@@ -40,8 +47,6 @@ SIGNING_KEY = "arn:aws:kms:us-west-2:111122223333:key/aaaaaaaa-1111-1111-1111-aa
 
 def make_settings() -> Any:
     """`IdentitySettings` for a router this module builds."""
-    from webbpulse.identity import IdentitySettings
-
     return IdentitySettings(
         environment="test",
         issuer=ISSUER,
@@ -271,8 +276,6 @@ def test_a_subclass_overrides_only_claims_for(hooks: DynamoUsersHooks[User]) -> 
 
 def test_hooks_hand_the_purge_the_underlying_repository(hooks: DynamoUsersHooks[User]) -> None:
     """`user_repository` is the `webbpulse.dynamodb.Repository` the purge reaches for."""
-    from webbpulse.dynamodb import Repository
-
     assert isinstance(hooks.user_repository(), Repository)
 
 
@@ -323,8 +326,6 @@ def test_dynamo_stores_leaves_the_api_key_store_out_by_default() -> None:
 
 def test_dynamo_stores_builds_the_api_key_store_on_request() -> None:
     """`api_keys=True` gives the purge a store over the prefixed `api-keys` table."""
-    from webbpulse.identity import DynamoApiKeyStore
-
     stores = dynamo_stores("nonexistent-prefix", api_keys=True)
     assert isinstance(stores.api_keys, DynamoApiKeyStore)
     assert stores.require_api_keys() is stores.api_keys
@@ -419,13 +420,6 @@ def test_build_dynamo_router_mounts_the_discovery_routes(identity_tables: Any, f
 
 def test_build_dynamo_router_accepts_substituted_stores(fake_kms: Any) -> None:
     """A test passes in-memory stores, so the router needs no table at all."""
-    from webbpulse.identity import (
-        IdentityStores,
-        InMemoryCredentialStore,
-        InMemoryIdentityTokenStore,
-        InMemoryRefreshTokenStore,
-    )
-
     router = build_dynamo_router(
         make_settings(),
         DynamoUsersHooks(prefix=""),

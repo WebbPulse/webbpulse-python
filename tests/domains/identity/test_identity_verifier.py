@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import time
@@ -9,6 +10,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
 
+import jwt
 import pytest
 from starlette.requests import Request
 
@@ -48,8 +50,6 @@ class StubJwkClient:
 
     def get_signing_key_from_jwt(self, token: str) -> Any:
         """The signing key for the token's `kid`, or raise for an unknown one."""
-        import jwt
-
         self.fetches += 1
         kid = jwt.get_unverified_header(token)["kid"]
         for entry in self.jwks["keys"]:
@@ -140,8 +140,6 @@ def test_a_token_not_yet_valid_is_refused(verifier: JwksVerifier, signer: KmsSig
 
 def test_a_tampered_payload_is_refused(verifier: JwksVerifier, signer: KmsSigner) -> None:
     """A token whose payload was edited after signing fails the signature check."""
-    import base64
-
     header, payload, signature = token(signer).split(".")
     decoded = json.loads(base64.urlsafe_b64decode(payload + "=="))
     decoded["sub"] = "00000000-0000-7000-8000-000000000000"
@@ -152,7 +150,7 @@ def test_a_tampered_payload_is_refused(verifier: JwksVerifier, signer: KmsSigner
 
 def test_a_token_signed_by_an_unknown_key_is_refused(verifier: JwksVerifier) -> None:
     """A token whose `kid` is in no served key is refused rather than trusted."""
-    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: PLC0415
 
     stranger = KmsSigner(FakeKms(rsa.generate_private_key(public_exponent=65537, key_size=2048)), KEY_ID)
     with pytest.raises(InvalidToken):
@@ -161,8 +159,6 @@ def test_a_token_signed_by_an_unknown_key_is_refused(verifier: JwksVerifier) -> 
 
 def test_an_unsigned_token_is_refused(verifier: JwksVerifier) -> None:
     """An `alg: none` token is refused before any key is fetched."""
-    import jwt
-
     unsigned = jwt.encode({"sub": "x", "iss": ISSUER, "aud": AUDIENCE}, key="", algorithm="none")
     with pytest.raises(InvalidToken):
         verifier.verify(unsigned)
@@ -170,8 +166,6 @@ def test_an_unsigned_token_is_refused(verifier: JwksVerifier) -> None:
 
 def test_an_hs256_token_is_refused(verifier: JwksVerifier) -> None:
     """An HS256 token is refused: only RS256 is accepted."""
-    import jwt
-
     symmetric = jwt.encode({"sub": "x", "iss": ISSUER, "aud": AUDIENCE}, key="s" * 64, algorithm="HS256")
     with pytest.raises(InvalidToken):
         verifier.verify(symmetric)

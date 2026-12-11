@@ -32,6 +32,7 @@ from webbpulse.composition import (
     resolve_domains,
     scope_for,
 )
+from webbpulse.testing import assert_entrypoint_isolation, entrypoint_imports
 
 
 class Settings:
@@ -745,8 +746,6 @@ def test_the_isolation_helper_passes_for_a_clean_product(product: Path) -> None:
     The claim that makes N images smaller than N copies of one image, and what both
     adopting products assert today.
     """
-    from webbpulse.testing import assert_entrypoint_isolation
-
     registry = DomainRegistry([Domain(name="posts"), Domain(name="comments")])
     results = assert_entrypoint_isolation(registry, cwd=product)
     assert set(results) == {"posts", "comments"}
@@ -757,8 +756,6 @@ def test_the_isolation_helper_passes_for_a_clean_product(product: Path) -> None:
 
 def test_the_isolation_helper_names_the_domain_that_leaked(product: Path, tmp_path: Path) -> None:
     """A domain reaching into another fails here rather than in a deployed function."""
-    from webbpulse.testing import assert_entrypoint_isolation
-
     leaky = product / "app" / "domains" / "posts" / "leak.py"
     leaky.write_text("from app.domains.comments import api  # noqa: F401\n")
     entrypoint = product / "app" / "domains" / "posts" / "entrypoint.py"
@@ -775,8 +772,6 @@ def test_the_isolation_helper_names_the_domain_that_leaked(product: Path, tmp_pa
 
 def test_the_isolation_helper_reports_a_failing_build(product: Path) -> None:
     """An entrypoint that cannot build in a stripped environment says so with its stderr."""
-    from webbpulse.testing import entrypoint_imports
-
     with pytest.raises(AssertionError, match="failed"):
         entrypoint_imports(
             "missing",
@@ -789,8 +784,6 @@ def test_the_isolation_helper_reports_a_failing_build(product: Path) -> None:
 
 def test_entrypoint_imports_defaults_the_package_root(product: Path) -> None:
     """The single-domain form takes the same default as the whole-registry form."""
-    from webbpulse.testing import entrypoint_imports
-
     result = entrypoint_imports(
         "posts",
         module="app.domains.posts.entrypoint",
@@ -808,8 +801,6 @@ def test_an_allowed_foreign_import_is_not_reported(product: Path) -> None:
     cannot use the check as shipped without this, and narrowing it to the named module is
     what keeps the rest of that domain out of every image.
     """
-    from webbpulse.testing import assert_entrypoint_isolation
-
     glue = product / "app" / "domains" / "comments" / "package_glue.py"
     glue.write_text("SHARED = True\n")
     entrypoint = product / "app" / "domains" / "posts" / "entrypoint.py"
@@ -835,8 +826,6 @@ def test_a_foreign_import_outside_the_allowance_is_still_refused(product: Path) 
     Naming one module of a domain does not open the rest of it, which is the whole point:
     the glue lands in every image and the domain's endpoints must not follow it there.
     """
-    from webbpulse.testing import assert_entrypoint_isolation
-
     glue = product / "app" / "domains" / "comments" / "package_glue.py"
     glue.write_text("SHARED = True\n")
     leaky = product / "app" / "domains" / "posts" / "leak.py"
@@ -860,8 +849,6 @@ def test_a_foreign_import_outside_the_allowance_is_still_refused(product: Path) 
 
 def test_an_allowance_mapping_applies_per_domain(product: Path) -> None:
     """A mapping allows a module for the domain it names and for no other."""
-    from webbpulse.testing import assert_entrypoint_isolation
-
     glue = product / "app" / "domains" / "comments" / "package_glue.py"
     glue.write_text("SHARED = True\n")
     entrypoint = product / "app" / "domains" / "posts" / "entrypoint.py"

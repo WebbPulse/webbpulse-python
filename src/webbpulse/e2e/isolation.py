@@ -418,10 +418,10 @@ def _route_entries(routes: Sequence[BaseRoute]) -> Iterator[tuple[BaseRoute, str
     FastAPI 0.166 keeps an included router as one lazy entry and expands it through
     `iter_route_contexts`; earlier versions copy its routes into `app.routes`.
     """
-    from starlette.routing import Mount, Route
+    from starlette.routing import Mount, Route  # noqa: PLC0415
 
     try:
-        from fastapi.routing import iter_route_contexts
+        from fastapi.routing import iter_route_contexts  # noqa: PLC0415
     except ImportError:  # pragma: no cover
         for route in routes:
             if isinstance(route, Route):
@@ -446,7 +446,7 @@ def fastapi_routes(app: Starlette) -> frozenset[RouteKey]:
     Returns:
         The routes, with path convertors removed.
     """
-    from starlette.routing import Mount
+    from starlette.routing import Mount  # noqa: PLC0415
 
     def walk(owner: object, routes: Sequence[BaseRoute], prefix: str) -> Iterator[RouteKey]:
         """Yield the routes under one app or router, descending into mounts."""

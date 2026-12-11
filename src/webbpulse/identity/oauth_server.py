@@ -10,12 +10,14 @@ and `coerce_claims` handle them unchanged.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import secrets
 import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -140,12 +142,12 @@ def _bind_fastapi_request() -> None:
     """
     global _FastAPIRequest, JSONResponse, Request
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
         Request = _Request  # type: ignore[misc]
     if JSONResponse is None:
-        from fastapi.responses import JSONResponse as _Response
+        from fastapi.responses import JSONResponse as _Response  # noqa: PLC0415
 
         JSONResponse = _Response  # type: ignore[misc]
 
@@ -1004,8 +1006,6 @@ def _refresh_device(client_id: str, tenant_id: str = "") -> str:
 
 def _iso(moment: int) -> str:
     """An RFC 3339 timestamp for an epoch second, matching the other identity records."""
-    from datetime import UTC, datetime
-
     return datetime.fromtimestamp(moment, UTC).isoformat().replace("+00:00", "Z")
 
 
@@ -1018,8 +1018,6 @@ def _consent_signature(settings: IdentitySettings, payload: Mapping[str, str], *
     one account cannot be replayed into another account's session. Keyed on the signing
     material the deployment already holds.
     """
-    import hmac
-
     bound = {**payload, "\x00subject": subject}
     material = "|".join(f"{key}={bound.get(key, '')}" for key in sorted(bound))
     key = (settings.totp_master_key or settings.issuer).encode("utf-8")
@@ -1031,7 +1029,7 @@ def default_consent_renderer(context: ConsentContext) -> Any:
 
     A product brands it by passing a `ConsentTheme`, or replaces it with `consent_renderer`.
     """
-    from webbpulse.identity.consent_page import ConsentTheme, render_consent_page
+    from webbpulse.identity.consent_page import ConsentTheme, render_consent_page  # noqa: PLC0415
 
     return render_consent_page(context, ConsentTheme())
 
@@ -1064,13 +1062,13 @@ def build_oauth_server_router(
     `session_tenant_resolver` wins over `tenant_resolver`, which sees only the user id.
     `refresh_guard` is asked before each refresh rotates, as `OAuthServerService` documents.
     """
-    from fastapi import APIRouter
-    from fastapi.responses import JSONResponse, RedirectResponse
+    from fastapi import APIRouter  # noqa: PLC0415
+    from fastapi.responses import JSONResponse, RedirectResponse  # noqa: PLC0415
 
     _bind_fastapi_request()
 
     service = OAuthServerService(settings, stores, tokens, flows=flows, refresh_guard=refresh_guard)
-    from webbpulse.identity.consent_page import build_consent_renderer
+    from webbpulse.identity.consent_page import build_consent_renderer  # noqa: PLC0415
 
     render = consent_renderer or build_consent_renderer(consent_theme)
     metadata = build_authorization_server_metadata(settings)
@@ -1287,7 +1285,7 @@ def build_oauth_server_router(
         client library posts a form here, and accepting JSON as well would be a second
         parsing path into the most security-sensitive endpoint on the server.
         """
-        from webbpulse.http import client_ip
+        from webbpulse.http import client_ip  # noqa: PLC0415
 
         params = await _form_params(request)
         grant_type = params.get("grant_type", "")

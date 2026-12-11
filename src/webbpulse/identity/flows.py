@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping as RuntimeMapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from webbpulse.dynamodb import now_iso
-from webbpulse.identity.hooks import AuthenticationRefused
+from webbpulse.identity.hooks import AuthenticationRefused, BaseIdentityHooks
 from webbpulse.identity.lockout import (
     LockoutState,
     LoginAttemptStore,
@@ -32,13 +33,15 @@ from webbpulse.identity.mfa import (
     RecoveryCodeSet,
     access_token_amr,
 )
+from webbpulse.identity.oauth import AMR_OAUTH, ProviderTokens
 from webbpulse.identity.passwords import (
     check_password,
     equalise_password_timing,
     normalise_password,
 )
 from webbpulse.identity.sessions import SessionService
-from webbpulse.identity.storage import PurgeCoveredByTtl
+from webbpulse.identity.sso import SSO_CONNECTION_CLAIM, sso_connection_from_amr, sso_session_amr
+from webbpulse.identity.storage import CredentialRecord, PurgeCoveredByTtl
 from webbpulse.messages import rate_limited
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -47,7 +50,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.identity.desktop_handoff import DesktopHandoffService, MintedHandoff
     from webbpulse.identity.email import EmailMessage, EmailSender
     from webbpulse.identity.hooks import IdentityHooks
-    from webbpulse.identity.oauth import ProviderTokens
     from webbpulse.identity.passkeys import PasskeyService, RegistrationChallenge
     from webbpulse.identity.service import TokenService
     from webbpulse.identity.sessions import SessionSummary
@@ -261,8 +263,6 @@ class IdentityFlows:
         self._sessions = SessionService(settings, stores.require_refresh_tokens())
         self._provider_tokens: ProviderTokens | None = None
         if stores.oauth_links is not None:
-            from webbpulse.identity.oauth import ProviderTokens
-
             self._provider_tokens = ProviderTokens(
                 settings,
                 links=stores.oauth_links,
@@ -271,7 +271,7 @@ class IdentityFlows:
             )
         self._links: LinkService | None = None
         if email_sender is not None and stores.identity_tokens is not None:
-            from webbpulse.identity.verification import LinkService
+            from webbpulse.identity.verification import LinkService  # noqa: PLC0415
 
             self._links = LinkService(settings, stores.identity_tokens)
 
@@ -286,13 +286,13 @@ class IdentityFlows:
 
         self.passkeys: PasskeyService | None = None
         if settings.passkeys_enabled and stores.passkeys is not None and stores.webauthn_challenges is not None:
-            from webbpulse.identity.passkeys import PasskeyService
+            from webbpulse.identity.passkeys import PasskeyService  # noqa: PLC0415
 
             self.passkeys = PasskeyService(settings, stores)
 
         self.desktop_handoff: DesktopHandoffService | None = None
         if settings.desktop_handoff_schemes and stores.identity_tokens is not None:
-            from webbpulse.identity.desktop_handoff import DesktopHandoffService
+            from webbpulse.identity.desktop_handoff import DesktopHandoffService  # noqa: PLC0415
 
             self.desktop_handoff = DesktopHandoffService(settings, stores.identity_tokens)
 
@@ -365,7 +365,7 @@ class IdentityFlows:
 
         checked = check_password(password, breach_check=self._settings.password_breach_check)
 
-        from webbpulse.security import hash_password
+        from webbpulse.security import hash_password  # noqa: PLC0415
 
         existing = self._hooks.load_user_by_email(normalised_email)
         if existing is not None:
@@ -389,8 +389,6 @@ class IdentityFlows:
             | {"email_verified": False},
         )
         user_id = _user_id(user)
-
-        from webbpulse.identity.storage import CredentialRecord
 
         self._stores.require_credentials().put(
             CredentialRecord(
@@ -495,8 +493,6 @@ class IdentityFlows:
         MFA is honoured exactly as it is for a password, and `may_authenticate` is consulted,
         so a second front door cannot reach a disabled account. `amr` records the provider.
         """
-        from webbpulse.identity.oauth import AMR_OAUTH
-
         self._hooks.may_authenticate(user)
 
         amr = [AMR_OAUTH, provider]
@@ -521,8 +517,6 @@ class IdentityFlows:
         `may_authenticate` are honoured as for OAuth. `amr` carries `sso` and the protocol,
         and the access token names the connection in `sso_connection`, through every refresh.
         """
-        from webbpulse.identity.sso import sso_session_amr
-
         self._hooks.may_authenticate(user)
 
         amr = list(sso_session_amr(protocol, connection_id))
@@ -550,7 +544,7 @@ class IdentityFlows:
         to the access token's, and the original `auth_time`, so the desktop session has the
         same MFA level and no fresher sign-in than the browser had.
         """
-        from webbpulse.identity.desktop_handoff import HandoffRejected, normalise_scheme
+        from webbpulse.identity.desktop_handoff import HandoffRejected, normalise_scheme  # noqa: PLC0415
 
         service = self._require_desktop_handoff()
         amr = self._sessions.family_amr(session_id) or tuple(m for m in token_amr if m != "mfa") or (AMR_PASSWORD,)
@@ -605,7 +599,7 @@ class IdentityFlows:
         token for the browser audience, carrying the browser session's `amr` and `auth_time`.
         `may_authenticate` is consulted again, so a disabled account cannot redeem a code.
         """
-        from webbpulse.identity.desktop_handoff import HANDOFF_INVALID_MESSAGE, HandoffRejected
+        from webbpulse.identity.desktop_handoff import HANDOFF_INVALID_MESSAGE, HandoffRejected  # noqa: PLC0415
 
         service = self._require_desktop_handoff()
         try:
@@ -757,7 +751,7 @@ class IdentityFlows:
         The ticket is spent before the assertion is checked, as in `complete_mfa`, and the
         session's `amr` is the first factor's plus `swk`, which adds `mfa`.
         """
-        from webbpulse.identity.passkeys import AMR_PASSKEY
+        from webbpulse.identity.passkeys import AMR_PASSKEY  # noqa: PLC0415
 
         service, passkeys = self._require_passkey_factor()
         spent = service.redeem_ticket(ticket)
@@ -867,12 +861,12 @@ class IdentityFlows:
         service = self._require_passkeys()
         user = self._hooks.load_user_by_id(user_id)
         if user is None:
-            from webbpulse.identity.passkeys import PasskeyRejected
+            from webbpulse.identity.passkeys import PasskeyRejected  # noqa: PLC0415
 
             raise PasskeyRejected()
 
         self._hooks.may_authenticate(user)
-        from webbpulse.identity.passkeys import AMR_PASSKEY
+        from webbpulse.identity.passkeys import AMR_PASSKEY  # noqa: PLC0415
 
         service.finish_step_up(user_id, challenge_id=challenge_id, credential=credential)
         auth_time = int(time.time())
@@ -1058,7 +1052,7 @@ class IdentityFlows:
         credential = self._stores.require_credentials().get(user_id, PASSWORD_CREDENTIAL_TYPE)
         presented = normalise_password(current_password)
 
-        from webbpulse.security import verify_password
+        from webbpulse.security import verify_password  # noqa: PLC0415
 
         if credential is None or not credential.secret:
             equalise_password_timing(presented)
@@ -1070,8 +1064,7 @@ class IdentityFlows:
 
         checked = check_password(new_password, breach_check=self._settings.password_breach_check)
 
-        from webbpulse.identity.storage import CredentialRecord
-        from webbpulse.security import hash_password
+        from webbpulse.security import hash_password  # noqa: PLC0415
 
         self._stores.require_credentials().put(
             CredentialRecord(
@@ -1130,7 +1123,7 @@ class IdentityFlows:
         with the same message. The hook runs after the link is consumed.
         """
         links = self._require_links()
-        from webbpulse.identity.verification import ConfirmationFailed
+        from webbpulse.identity.verification import ConfirmationFailed  # noqa: PLC0415
 
         try:
             record = links.confirm(token, "verify_email")
@@ -1166,8 +1159,8 @@ class IdentityFlows:
 
         links = self._require_links()
         issued = links.issue(_user_id(user), "reset_password", attributes={"email": normalised})
-        from webbpulse.identity.email import render_password_reset
-        from webbpulse.identity.verification import describe_expiry
+        from webbpulse.identity.email import render_password_reset  # noqa: PLC0415
+        from webbpulse.identity.verification import describe_expiry  # noqa: PLC0415
 
         self._send(
             render_password_reset(
@@ -1193,7 +1186,7 @@ class IdentityFlows:
         The link is consumed before the policy is checked, which makes it genuinely single use.
         """
         links = self._require_links()
-        from webbpulse.identity.verification import ConfirmationFailed
+        from webbpulse.identity.verification import ConfirmationFailed  # noqa: PLC0415
 
         try:
             record = links.confirm(token, "reset_password")
@@ -1204,8 +1197,7 @@ class IdentityFlows:
 
         checked = check_password(new_password, breach_check=self._settings.password_breach_check)
 
-        from webbpulse.identity.storage import CredentialRecord
-        from webbpulse.security import hash_password
+        from webbpulse.security import hash_password  # noqa: PLC0415
 
         credentials = self._stores.require_credentials()
         existing = credentials.get(record.user_id, PASSWORD_CREDENTIAL_TYPE)
@@ -1411,7 +1403,7 @@ class IdentityFlows:
                 error_code="EMAIL_REQUIRED",
                 status_code=400,
             )
-        from webbpulse.identity.ephemeral_sweep import is_ephemeral_email
+        from webbpulse.identity.ephemeral_sweep import is_ephemeral_email  # noqa: PLC0415
 
         if not is_ephemeral_email(normalised_email):
             msg = "Ephemeral e2e users must use an e2e-<run>@e2e.invalid address."
@@ -1430,7 +1422,7 @@ class IdentityFlows:
                 status_code=409,
             )
 
-        from webbpulse.security import hash_password
+        from webbpulse.security import hash_password  # noqa: PLC0415
 
         secret = hash_password(checked)
         user = self._hooks.create_user(
@@ -1438,8 +1430,6 @@ class IdentityFlows:
             attributes=dict(attributes or {}) | {"email_verified": bool(verified), E2E_USER_ATTRIBUTE: True},
         )
         user_id = _user_id(user)
-
-        from webbpulse.identity.storage import CredentialRecord
 
         self._stores.require_credentials().put(
             CredentialRecord(
@@ -1484,7 +1474,7 @@ class IdentityFlows:
                 error_code="USER_ID_REQUIRED",
                 status_code=400,
             )
-        from webbpulse.identity.ephemeral_sweep import is_ephemeral_email
+        from webbpulse.identity.ephemeral_sweep import is_ephemeral_email  # noqa: PLC0415
 
         current = self._hooks.load_user_by_id(cleaned)
         if current is None:
@@ -1545,7 +1535,7 @@ class IdentityFlows:
                 error_code="USER_ID_REQUIRED",
                 status_code=400,
             )
-        from webbpulse.identity.ephemeral_sweep import is_ephemeral_email
+        from webbpulse.identity.ephemeral_sweep import is_ephemeral_email  # noqa: PLC0415
 
         current = self._hooks.load_user_by_id(cleaned)
         if current is None:
@@ -1587,7 +1577,7 @@ class IdentityFlows:
         Raises `LoginRejected` with a 403 when ephemeral users are disabled, and a 501 when
         the product's users table cannot be enumerated.
         """
-        from webbpulse.identity.ephemeral_sweep import (
+        from webbpulse.identity.ephemeral_sweep import (  # noqa: PLC0415
             EPHEMERAL_SWEEP_DEFAULT_AGE,
             EPHEMERAL_SWEEP_LIMIT,
             EPHEMERAL_SWEEP_MINIMUM_AGE,
@@ -1881,8 +1871,8 @@ class IdentityFlows:
                 "email": _normalise_email(str(user.get("email", ""))),
             },
         )
-        from webbpulse.identity.email import render_email_change
-        from webbpulse.identity.verification import describe_expiry
+        from webbpulse.identity.email import render_email_change  # noqa: PLC0415
+        from webbpulse.identity.verification import describe_expiry  # noqa: PLC0415
 
         self._send(
             render_email_change(
@@ -1908,7 +1898,7 @@ class IdentityFlows:
         """
         links = self._require_links()
         hook = self._require_email_change_hook()
-        from webbpulse.identity.verification import ConfirmationFailed
+        from webbpulse.identity.verification import ConfirmationFailed  # noqa: PLC0415
 
         try:
             record = links.confirm(token, "change_email")
@@ -1956,7 +1946,7 @@ class IdentityFlows:
         user = self._hooks.load_user_by_id(record.user_id)
         current = _normalise_email(str((user or {}).get("email", "")))
         if current and current != _normalise_email(bound):
-            from webbpulse.identity.verification import ConfirmationFailed
+            from webbpulse.identity.verification import ConfirmationFailed  # noqa: PLC0415
 
             refusal = ConfirmationFailed("address_changed")
             self._require_links().log_refusal(refusal, record.purpose)
@@ -1984,8 +1974,6 @@ class IdentityFlows:
         Checked before a link is issued or spent, so a product without the hook never mails
         a link that cannot land. The base class's refusing default counts as no hook.
         """
-        from webbpulse.identity.hooks import BaseIdentityHooks
-
         hook = getattr(self._hooks, "change_email", None)
         inherited = isinstance(self._hooks, BaseIdentityHooks) and (
             getattr(type(self._hooks), "change_email", None) is BaseIdentityHooks.change_email
@@ -2012,8 +2000,8 @@ class IdentityFlows:
 
     def _send_email_changed(self, old_email: str, new_email: str) -> None:
         """Tell the old address the sign-in address moved. Always best effort."""
-        from webbpulse.identity.email import render_email_changed
-        from webbpulse.ops.admin import mask_email
+        from webbpulse.identity.email import render_email_changed  # noqa: PLC0415
+        from webbpulse.ops.admin import mask_email  # noqa: PLC0415
 
         self._send(
             render_email_changed(self._settings, to=old_email, new_address=mask_email(new_email)),
@@ -2051,7 +2039,7 @@ class IdentityFlows:
         and a caller cannot read an account's existence out of a mail outage. The provider's
         own reason stays in the log.
         """
-        from webbpulse.identity.email import EmailSendFailed
+        from webbpulse.identity.email import EmailSendFailed  # noqa: PLC0415
 
         assert self._email is not None
         purpose = message.tags.get("purpose", "unknown")
@@ -2088,8 +2076,8 @@ class IdentityFlows:
             return
         links = self._require_links()
         issued = links.issue(user_id, "verify_email", attributes={"email": _normalise_email(email)})
-        from webbpulse.identity.email import render_verification
-        from webbpulse.identity.verification import describe_expiry
+        from webbpulse.identity.email import render_verification  # noqa: PLC0415
+        from webbpulse.identity.verification import describe_expiry  # noqa: PLC0415
 
         self._send(
             render_verification(
@@ -2109,7 +2097,7 @@ class IdentityFlows:
         """
         if not self.email_enabled:
             return
-        from webbpulse.identity.email import render_registration_notice
+        from webbpulse.identity.email import render_registration_notice  # noqa: PLC0415
 
         del user
         self._send(
@@ -2136,7 +2124,7 @@ class IdentityFlows:
         address = str((user or {}).get("email", "")).strip()
         if not address:
             return
-        from webbpulse.identity.email import render_password_changed
+        from webbpulse.identity.email import render_password_changed  # noqa: PLC0415
 
         self._send(
             render_password_changed(
@@ -2248,7 +2236,7 @@ class IdentityFlows:
 
         user = self._hooks.load_user_by_id(result.user_id)
         if user is None:
-            from webbpulse.identity.passkeys import PasskeyRejected
+            from webbpulse.identity.passkeys import PasskeyRejected  # noqa: PLC0415
 
             raise PasskeyRejected()
 
@@ -2341,8 +2329,7 @@ class IdentityFlows:
         `claims_for`, so a product hook cannot overwrite them. `mfa` is added alongside the
         specific factor when more than one was used.
         """
-        from webbpulse.identity.claims import stamp_email_verified
-        from webbpulse.identity.sso import SSO_CONNECTION_CLAIM, sso_connection_from_amr
+        from webbpulse.identity.claims import stamp_email_verified  # noqa: PLC0415
 
         claims = stamp_email_verified(self._hooks.claims_for(user), user)
         claims["amr"] = list(access_token_amr(amr))
@@ -2500,7 +2487,7 @@ class IdentityFlows:
                 purpose=purpose,
             )
 
-        from webbpulse.security import needs_rehash, verify_password
+        from webbpulse.security import needs_rehash, verify_password  # noqa: PLC0415
 
         if not verify_password(presented, credential.secret):
             self._fail(
@@ -2527,8 +2514,7 @@ class IdentityFlows:
             )
 
         if needs_rehash(credential.secret):
-            from webbpulse.identity.storage import CredentialRecord
-            from webbpulse.security import hash_password
+            from webbpulse.security import hash_password  # noqa: PLC0415
 
             self._stores.require_credentials().put(
                 CredentialRecord(
@@ -2581,8 +2567,6 @@ def _client_registration_attributes(raw: object, allowed: Sequence[str]) -> dict
     A value that is not a mapping is dropped whole, and so is every key not in `allowed`,
     so an anonymous caller cannot write `is_admin` or a billing field onto the new row.
     """
-    from collections.abc import Mapping as RuntimeMapping
-
     if not allowed or not isinstance(raw, RuntimeMapping):
         return {}
     permitted = set(allowed) - {E2E_USER_ATTRIBUTE}
@@ -2600,7 +2584,6 @@ def is_e2e_user(user: Mapping[str, Any] | object, settings: IdentitySettings) ->
     """
     if settings.environment.strip().lower() in _E2E_REFUSED_ENVIRONMENTS:
         return False
-    from collections.abc import Mapping as RuntimeMapping
 
     if isinstance(user, RuntimeMapping):
         marker = user.get(E2E_USER_ATTRIBUTE)
@@ -2674,6 +2657,6 @@ def _device_class(user_agent: str) -> str:
 
 def _purge_device_codes(codes: Any, user_id: str) -> int:
     """Delete a user's decided device requests and the failure counters of the current windows."""
-    from webbpulse.identity.device_grant import DEVICE_USER_CODE_FAILURE_LIMIT
+    from webbpulse.identity.device_grant import DEVICE_USER_CODE_FAILURE_LIMIT  # noqa: PLC0415
 
     return int(codes.delete_all_for_user(user_id, window=DEVICE_USER_CODE_FAILURE_LIMIT[1]))

@@ -8,11 +8,14 @@ response and proving the call raises rather than spinning.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
 from boto3.dynamodb.conditions import Attr
+from botocore.exceptions import ClientError
 
+import webbpulse.dynamodb as module
 from webbpulse.dynamodb import (
     BATCH_GET_LIMIT,
     BATCH_WRITE_LIMIT,
@@ -128,8 +131,6 @@ class UnprocessedStub:
 @pytest.fixture
 def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record and skip the backoff pauses, so the retry tests do not actually wait."""
-    import time
-
     slept: list[float] = []
 
     def record(seconds: float) -> None:
@@ -144,7 +145,6 @@ def stub_client(
     monkeypatch: pytest.MonkeyPatch, repo: Repository, stub: UnprocessedStub | WriteStub | CancellingStub
 ) -> None:
     """Point the repository's batch calls at `stub` instead of the moto client."""
-    import webbpulse.dynamodb as module
 
     class FakeResource:
         """Just enough of the service resource to hand back the stub as `meta.client`."""
@@ -472,8 +472,6 @@ def test_a_repeated_client_request_token_is_the_same_transaction(widgets: Widget
 
 def test_a_non_cancellation_client_error_is_not_swallowed(widgets: Widgets) -> None:
     """Only a cancellation becomes `TransactionCanceled`; every other fault propagates."""
-    from botocore.exceptions import ClientError
-
     with pytest.raises(ClientError) as caught:
         transact_write([{"Put": {"TableName": "no-such-table", "Item": {"pk": "x"}}}])
     assert not isinstance(caught.value, TransactionCanceled)
@@ -492,8 +490,6 @@ class CancellingStub:
 
     def transact_write_items(self, **kwargs: Any) -> dict[str, Any]:
         """Refuse the transaction the way the service does, as a `ClientError`."""
-        from botocore.exceptions import ClientError
-
         raise ClientError(
             {
                 "Error": {"Code": "TransactionCanceledException", "Message": "Transaction cancelled"},

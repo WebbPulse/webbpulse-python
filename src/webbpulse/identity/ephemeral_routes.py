@@ -85,11 +85,11 @@ def _bind_fastapi_request() -> None:
     """
     global _FastAPIRequest, JSONResponse
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
     if JSONResponse is None:
-        from fastapi.responses import JSONResponse as _Response
+        from fastapi.responses import JSONResponse as _Response  # noqa: PLC0415
 
         JSONResponse = _Response  # type: ignore[misc]
 
@@ -153,7 +153,7 @@ def caller_is_admin(request: Request) -> bool:
     caller through `_resolve_caller`, which also verifies a bearer token in process where no
     authorizer ran.
     """
-    from webbpulse.identity.claims import identity_claims
+    from webbpulse.identity.claims import identity_claims  # noqa: PLC0415
 
     claims = identity_claims(request)
     if claims is None:
@@ -183,14 +183,14 @@ def register_ephemeral_routes(
 
     _bind_fastapi_request()
 
-    from datetime import timedelta
+    from datetime import timedelta  # noqa: PLC0415
 
-    from fastapi import Body
-    from fastapi.responses import JSONResponse as _JSONResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse as _JSONResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import LoginRejected
-    from webbpulse.identity.passwords import PasswordRejected
-    from webbpulse.identity.router import run_sync
+    from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.passwords import PasswordRejected  # noqa: PLC0415
+    from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
     def _resolve_caller(request: Request) -> tuple[str, list[str]]:
         """This request's subject and roles, from whichever source could answer.
@@ -200,7 +200,7 @@ def register_ephemeral_routes(
         route key behind the staging access gate needs. A token that fails verification
         resolves to no subject, so it reads as not authenticated rather than as a fault.
         """
-        from webbpulse.identity.claims import identity_claims, is_browser_session
+        from webbpulse.identity.claims import identity_claims, is_browser_session  # noqa: PLC0415
 
         claims = identity_claims(request)
         if claims is not None:
@@ -274,7 +274,7 @@ def register_ephemeral_routes(
                 )
             )
         except PasswordRejected as exc:
-            from webbpulse.http import error_body
+            from webbpulse.http import error_body  # noqa: PLC0415
 
             return _JSONResponse(
                 error_body(422, exc.message, request, error_code=exc.error_code),

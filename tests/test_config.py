@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 
 import boto3
+import boto3 as boto3_module
 import pytest
 from moto import mock_aws
 from pydantic_settings import SettingsConfigDict
@@ -173,7 +174,6 @@ def test_load_secrets_reads_the_configured_arn(monkeypatch: MonkeyPatch) -> None
 
 def test_importing_the_module_calls_no_aws(monkeypatch: MonkeyPatch) -> None:
     """Importing the module and constructing settings must make no boto3 client."""
-    import boto3 as boto3_module
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Fail if boto3 builds a client during import or construction."""
@@ -499,7 +499,6 @@ def test_resolve_secret_prefers_the_environment(monkeypatch: MonkeyPatch) -> Non
 @pytest.mark.usefixtures("_clean_environment")
 def test_resolve_secret_does_not_read_the_secret_when_the_environment_has_it(monkeypatch: MonkeyPatch) -> None:
     """An environment value means no Secrets Manager call at all."""
-    import boto3 as boto3_module
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Fail if a Secrets Manager client is built."""

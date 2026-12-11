@@ -18,6 +18,7 @@ for the life of the process, and `verified_bearer_subject` is the optional-auth 
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -59,8 +60,7 @@ def discovery_jwks_uri(issuer: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
     Read once at construction rather than per request. A discovery document that omits
     `jwks_uri`, or advertises one for a different issuer, is refused rather than guessed.
     """
-    import json
-    from urllib.request import urlopen
+    from urllib.request import urlopen  # noqa: PLC0415
 
     normalised = issuer.rstrip("/")
     url = f"{normalised}{DISCOVERY_PATH}"
@@ -124,7 +124,7 @@ class JwksVerifier:
 
         self._jwks_uri = jwks_uri or f"{self._issuer}{JWKS_PATH}"
 
-        from jwt import PyJWKClient
+        from jwt import PyJWKClient  # noqa: PLC0415
 
         self._client = PyJWKClient(
             self._jwks_uri,
@@ -162,7 +162,7 @@ class JwksVerifier:
         RS256 only, and `alg` is checked against the header before any key is fetched so
         an `alg` confusion token is refused without a network call.
         """
-        import jwt
+        import jwt  # noqa: PLC0415
 
         try:
             header = jwt.get_unverified_header(token)
@@ -301,7 +301,7 @@ def verified_bearer_subject(
     if verifier is None:
         return ""
 
-    from webbpulse.identity.scopes import bearer_credential
+    from webbpulse.identity.scopes import bearer_credential  # noqa: PLC0415
 
     presented = bearer_credential(request)
     if not presented:

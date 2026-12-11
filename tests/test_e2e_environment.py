@@ -11,6 +11,7 @@ import re
 
 import pytest
 
+from webbpulse import e2e
 from webbpulse.e2e import E2E_PREFIX, E2EEnvironment, MissingEnvironment
 
 COMPLETE = {
@@ -134,8 +135,6 @@ class TestExports:
 
     def test_the_resource_prefix_constant_is_exported(self) -> None:
         """The e2e Standupless document has the cleanup hook import this to sweep by prefix."""
-        from webbpulse import e2e
-
         assert E2E_PREFIX == "e2e-"
         assert "E2E_PREFIX" in e2e.__all__
 

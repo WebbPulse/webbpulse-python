@@ -26,6 +26,7 @@ from lxml import etree
 from signxml.algorithms import CanonicalizationMethod
 from signxml.signer import XMLSigner
 
+import webbpulse.security as security
 from webbpulse.identity import (
     AMR_SSO,
     SSO_CONNECTION_CLAIM,
@@ -308,8 +309,6 @@ class FakeSsoHooks(SsoHooks):
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin bcrypt to its minimum cost for the whole module."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
 
     def cheap(password: str, *, rounds: int = 4) -> str:

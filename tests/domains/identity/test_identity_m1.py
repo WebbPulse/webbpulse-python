@@ -7,7 +7,11 @@ import time
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.requests import Request
 
+from webbpulse.config import rate_limits_apply
 from webbpulse.identity import (
     KMS_SIGNING_ALGORITHM,
     AuthorizerClaims,
@@ -26,6 +30,7 @@ from webbpulse.identity import (
     RefreshTokenRecord,
     TokenService,
     UnparseableRequestContext,
+    authorizer_claims,
     build_identity_router,
     coerce_claims,
     hash_token,
@@ -35,8 +40,9 @@ from webbpulse.identity import (
     read_authorizer_claims,
 )
 from webbpulse.identity.hooks import AuthenticationRefused
+from webbpulse.identity.local_authorizer import LocalAuthorizerMiddleware
 from webbpulse.identity.router import DISCOVERY_CACHE_CONTROL, JWKS_CACHE_CONTROL
-from webbpulse.identity.settings import MAX_EMAIL_TOKEN_TTL
+from webbpulse.identity.settings import MAX_EMAIL_TOKEN_TTL, UNSET_ENVIRONMENT
 
 cryptography = pytest.importorskip("cryptography")
 
@@ -182,9 +188,6 @@ def _unset_environment_settings(monkeypatch: pytest.MonkeyPatch, **overrides: An
 
 def test_an_unset_environment_reads_as_production(monkeypatch: pytest.MonkeyPatch) -> None:
     """A deployment that forgets `IDENTITY_ENVIRONMENT` gets the strictest checks, not local ones."""
-    from webbpulse.config import rate_limits_apply
-    from webbpulse.identity.settings import UNSET_ENVIRONMENT
-
     settings = _unset_environment_settings(monkeypatch)
     assert UNSET_ENVIRONMENT == "production"
     assert settings.environment == "production"
@@ -214,7 +217,6 @@ def test_an_unset_environment_refuses_the_local_signer(monkeypatch: pytest.Monke
 
 def test_an_unset_environment_refuses_the_local_authorizer(monkeypatch: pytest.MonkeyPatch) -> None:
     """In-process token verification never runs on a deployment that did not say it is local."""
-    from webbpulse.identity.local_authorizer import LocalAuthorizerMiddleware
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         """An ASGI app the middleware would wrap."""
@@ -347,8 +349,6 @@ def test_repr_does_not_spill_email_or_scopes() -> None:
 
 def make_request(headers: dict[str, str]) -> Any:
     """Build a minimal Starlette GET request carrying the given headers."""
-    from starlette.requests import Request
-
     raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
     return Request({"type": "http", "method": "GET", "path": "/", "headers": raw})
 
@@ -382,7 +382,6 @@ def test_claims_are_read_from_a_plain_json_header() -> None:
 
 def test_local_fallback_is_refused_in_production_at_construction_time() -> None:
     """A local fallback raises in production when the dependency is built, not per request."""
-    from webbpulse.identity import authorizer_claims
 
     def fallback(request: Any) -> dict[str, str]:
         """Return a fixed local development claim set."""
@@ -521,8 +520,6 @@ def test_discovery_document_has_the_required_members(kms: MultiKeyFakeKms) -> No
 
 def build_app(kms: MultiKeyFakeKms, **kwargs: Any) -> Any:
     """Build a FastAPI app carrying the identity router for the given settings overrides."""
-    from fastapi import FastAPI
-
     app = FastAPI()
     app.include_router(build_identity_router(make_settings(**kwargs), kms_client=kms))
     return app
@@ -533,8 +530,6 @@ def test_router_exposes_exactly_the_intended_routes(kms: MultiKeyFakeKms) -> Non
 
     All of them are served under the issuer's own path prefix.
     """
-    from fastapi import FastAPI
-
     app = FastAPI()
     settings = make_settings()
     router = build_identity_router(settings, kms_client=kms)
@@ -555,8 +550,6 @@ def test_router_exposes_exactly_the_intended_routes(kms: MultiKeyFakeKms) -> Non
 
 def test_documents_are_served_with_cache_control(kms: MultiKeyFakeKms) -> None:
     """Discovery and JWKS are served 200 with their expected `Cache-Control` headers."""
-    from fastapi.testclient import TestClient
-
     client = TestClient(build_app(kms))
 
     discovery = client.get("/api/auth/.well-known/openid-configuration")
@@ -578,9 +571,6 @@ def test_jwks_cache_is_shorter_than_discovery_cache() -> None:
 
 def test_health_matches_the_package_shape(kms: MultiKeyFakeKms) -> None:
     """The health route returns the package's status, service and version body."""
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
     app = FastAPI()
     app.include_router(build_identity_router(make_settings(), kms_client=kms, service="identity", version="0.9.0"))
     body = TestClient(app).get("/api/auth/health").json()

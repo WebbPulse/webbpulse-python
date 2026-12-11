@@ -11,14 +11,20 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import struct
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 from pydantic import ValidationError
 
+import webbpulse.identity.passwords as passwords
+import webbpulse.security as security
+from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
     LOGIN_PATH,
     LOGIN_TOTP_PATH,
@@ -50,15 +56,20 @@ from webbpulse.identity import (
     TotpFactorRecord,
     build_identity_router,
     encryption_context,
+    hash_token,
     identity_prefix,
     normalise_password,
 )
 from webbpulse.identity import totp as totp_module
+from webbpulse.identity.crypto import MASTER_KEY_BYTES, resolve_totp_master_key
 from webbpulse.identity.flows import (
     PASSWORD_CREDENTIAL_TYPE,
     IdentityFlows,
+    LoginRejected,
     MfaChallengeRequired,
+    RateLimited,
 )
+from webbpulse.identity.lockout import email_key, lockout_state, mfa_key
 from webbpulse.identity.mfa import (
     AMR_MFA,
     AMR_OTP,
@@ -72,6 +83,7 @@ from webbpulse.identity.mfa import (
     normalise_recovery_code,
 )
 from webbpulse.identity.service import ACCESS_TOKEN_TYPE, MFA_TICKET_TYPE, InvalidToken
+from webbpulse.identity.storage import _totp_factor_from_item
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -134,7 +146,6 @@ class FakeKms:
                 "EncryptionContext": dict(EncryptionContext),
             }
         )
-        import secrets
 
         plaintext = secrets.token_bytes(NumberOfBytes)
         blob = base64.b64encode(plaintext) + b"|" + _context_bytes(EncryptionContext)
@@ -161,8 +172,6 @@ def _context_bytes(context: Mapping[str, str]) -> bytes:
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin bcrypt to its minimum cost for the whole module, so hashing does not dominate."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
     real_needs = security.needs_rehash
 
@@ -176,7 +185,6 @@ def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr(security, "hash_password", cheap)
     monkeypatch.setattr(security, "needs_rehash", needs)
-    import webbpulse.identity.passwords as passwords
 
     monkeypatch.setattr(passwords, "_DUMMY_HASH", None)
     yield
@@ -318,8 +326,6 @@ def client(
     attempts: InMemoryLoginAttemptStore,
 ) -> Iterator[TestClient]:
     """A `TestClient` over an app mounting the identity router with the limiter off."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -352,14 +358,12 @@ def seed_account(
     **attributes: Any,
 ) -> dict[str, Any]:
     """An existing account with a stored bcrypt password, as a login would have left it."""
-    from webbpulse.security import hash_password
-
     user = hooks.add(email, user_id=user_id, **attributes)
     stores.require_credentials().put(
         CredentialRecord(
             user_id=user_id,
             credential_type=PASSWORD_CREDENTIAL_TYPE,
-            secret=hash_password(normalise_password(password)),
+            secret=security.hash_password(normalise_password(password)),
         )
     )
     return user
@@ -391,8 +395,6 @@ def clock_advanced(monkeypatch: pytest.MonkeyPatch, steps: int) -> Iterator[None
 
 def claims_of(token: str) -> dict[str, Any]:
     """The payload of a JWT, without verifying it. For asserting on claims only."""
-    import json
-
     payload = token.split(".")[1]
     padded = payload + "=" * (-len(payload) % 4)
     result: dict[str, Any] = json.loads(base64.urlsafe_b64decode(padded))
@@ -509,8 +511,6 @@ def test_the_provisioning_uri_is_a_uri_not_a_form_body() -> None:
 
 def test_the_provisioning_uri_carries_the_issuer_in_both_places() -> None:
     """The issuer appears in both the otpauth label prefix and the `issuer` parameter."""
-    from urllib.parse import parse_qs, unquote, urlsplit
-
     seed = totp_module.generate_seed()
     uri = totp_module.provisioning_uri(seed, account_name=EMAIL, issuer="Example")
     parts = urlsplit(uri)
@@ -888,8 +888,6 @@ def test_a_ticket_is_short_lived(mfa: MfaService) -> None:
 
 def test_a_ticket_is_recorded_before_it_is_returned(mfa: MfaService, stores: IdentityStores) -> None:
     """The ticket's row is in the identity token store by the time the ticket is returned."""
-    from webbpulse.identity import hash_token
-
     challenge = mfa.issue_challenge(USER_ID, factors=[TOTP_FACTOR])
     jti = str(claims_of(challenge.ticket)["jti"])
     record = stores.require_identity_tokens().get(hash_token(jti))
@@ -957,8 +955,6 @@ def test_a_wrong_password_is_refused_before_any_ticket_is_minted(
     flows: IdentityFlows, mfa: MfaService, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """A wrong password is refused before any MFA ticket row is written."""
-    from webbpulse.identity.flows import LoginRejected
-
     seed_account(hooks, stores)
     enrol(mfa)
     with pytest.raises(LoginRejected):
@@ -1169,9 +1165,6 @@ def test_a_stored_factor_carries_the_scheme_that_sealed_it() -> None:
     drops it rather than only through the flows, whose in-memory store keeps whole records
     and so cannot lose a field.
     """
-    from webbpulse.identity.crypto import MASTER_KEY_BYTES, SealedSecret, SecretMasterKeyCipher
-    from webbpulse.identity.storage import _totp_factor_from_item
-
     cipher = SecretMasterKeyCipher(os.urandom(MASTER_KEY_BYTES))
     seed = totp_module.generate_seed()
     sealed = cipher.seal(seed.encode("ascii"), user_id=USER_ID)
@@ -1203,9 +1196,6 @@ def test_a_stored_factor_carries_the_scheme_that_sealed_it() -> None:
 
 def test_a_row_without_a_scheme_reads_back_as_the_envelope_format() -> None:
     """A factor written before the master key cipher existed keeps working untouched."""
-    from webbpulse.identity.crypto import SCHEME_KMS_ENVELOPE
-    from webbpulse.identity.storage import _totp_factor_from_item
-
     record = _totp_factor_from_item(
         {
             "user_id": USER_ID,
@@ -1945,8 +1935,6 @@ def test_the_master_key_is_read_from_the_app_secret_not_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The key arrives from the app secret at runtime, which keeps it out of Lambda config."""
-    from webbpulse.identity.crypto import resolve_totp_master_key
-
     monkeypatch.delenv("IDENTITY_TOTP_MASTER_KEY", raising=False)
 
     class FakeSecrets:
@@ -1966,8 +1954,6 @@ def test_the_master_key_is_read_from_the_app_secret_not_the_environment(
 
 def test_the_environment_wins_over_the_app_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     """An explicit variable takes precedence, as it does for the OAuth client secrets."""
-    from webbpulse.identity.crypto import resolve_totp_master_key
-
     monkeypatch.setenv("IDENTITY_TOTP_MASTER_KEY", MASTER_KEY)
     assert resolve_totp_master_key(secret_arn="") == MASTER_KEY
 
@@ -2053,9 +2039,6 @@ def test_a_wrong_step_up_password_is_logins_refusal_and_counts_toward_lockout(
     flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, attempts: InMemoryLoginAttemptStore
 ) -> None:
     """A wrong password gives login's own 401 and records a failure under the account's email key."""
-    from webbpulse.identity.flows import LoginRejected
-    from webbpulse.identity.lockout import email_key
-
     seed_account(hooks, stores)
     with pytest.raises(LoginRejected) as by_login:
         flows.login(email=EMAIL, password="not the password")
@@ -2075,8 +2058,6 @@ def test_step_up_failures_lock_login_and_login_failures_lock_step_up(
     flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """Both routes share one lockout: five mixed failures make the next attempt on either a 429."""
-    from webbpulse.identity.flows import LoginRejected, RateLimited
-
     seed_account(hooks, stores)
     for index in range(5):
         with pytest.raises(LoginRejected):
@@ -2111,9 +2092,6 @@ def test_a_user_with_mfa_and_no_password_is_refused_as_a_wrong_password(
     attempts: InMemoryLoginAttemptStore,
 ) -> None:
     """With a factor but no password the attempt is login's 401, counted, rather than a 503."""
-    from webbpulse.identity.flows import LoginRejected
-    from webbpulse.identity.lockout import email_key
-
     hooks.add(EMAIL, user_id=USER_ID)
     enrol(mfa)
 
@@ -2140,8 +2118,6 @@ def test_password_step_up_is_refused_when_passwords_are_off(
     hooks: FakeHooks, stores: IdentityStores, kms: FakeKms
 ) -> None:
     """A deployment with password sign-in closed refuses a password step-up with the same 403."""
-    from webbpulse.identity.flows import LoginRejected
-
     settings = make_settings(passwords_enabled=False)
     flows = IdentityFlows(settings, hooks, stores, TokenService(settings, kms), kms_client=kms)
     seed_account(hooks, stores)
@@ -2154,8 +2130,6 @@ def test_password_step_up_is_refused_when_passwords_are_off(
 
 def test_password_step_up_over_http_without_mfa_stores(hooks: FakeHooks, kms: FakeKms) -> None:
     """The step-up route is mounted without MFA, and a password body steps up with no cookie."""
-    from webbpulse.http import register_error_handlers
-
     stores = IdentityStores(
         credentials=InMemoryCredentialStore(),
         refresh_tokens=InMemoryRefreshTokenStore(),
@@ -2264,8 +2238,6 @@ def test_wrong_codes_from_many_addresses_lock_the_mfa_step(
 
     The attacker holds the password, so each fresh login succeeds and must not clear the count.
     """
-    from webbpulse.identity.flows import RateLimited
-
     seed_account(hooks, stores)
     seed, _ = enrol(mfa)
     for index in range(5):
@@ -2293,11 +2265,6 @@ def test_the_mfa_lockout_lifts_after_its_delay_and_a_correct_code_clears_it(
     attempts: InMemoryLoginAttemptStore,
 ) -> None:
     """Step-up, disable and regenerate share one count; the delay decays and a success resets it."""
-    from datetime import UTC, datetime, timedelta
-
-    from webbpulse.identity.flows import RateLimited
-    from webbpulse.identity.lockout import lockout_state, mfa_key
-
     seed_account(hooks, stores)
     seed, _ = enrol(mfa)
     wrong = code_now(seed, offset=-5)
@@ -2333,8 +2300,6 @@ def test_a_password_failure_and_an_mfa_failure_are_counted_apart(
     attempts: InMemoryLoginAttemptStore,
 ) -> None:
     """A wrong code is recorded under the user's MFA key and never under the email key."""
-    from webbpulse.identity.lockout import email_key, mfa_key
-
     seed_account(hooks, stores)
     seed, _ = enrol(mfa)
     with pytest.raises(MfaRejected):

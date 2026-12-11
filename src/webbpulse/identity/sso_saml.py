@@ -133,7 +133,7 @@ def _not_installed() -> SsoRejected:
 def _etree() -> Any:
     """`lxml.etree`, imported on first use so a plain `identity` install never loads it."""
     try:
-        from lxml import etree
+        from lxml import etree  # noqa: PLC0415
     except ImportError as exc:
         raise _not_installed() from exc
     return etree
@@ -142,7 +142,7 @@ def _etree() -> Any:
 def _signxml() -> Any:
     """`signxml`, imported on first use."""
     try:
-        import signxml
+        import signxml  # noqa: PLC0415
     except ImportError as exc:
         raise _not_installed() from exc
     return signxml
@@ -208,7 +208,7 @@ def _pem(certificate: str) -> str:
 
 def _check_certificate(certificate: str) -> str:
     """The certificate as PEM after checking it parses, or `ValueError`."""
-    from cryptography import x509
+    from cryptography import x509  # noqa: PLC0415
 
     pem = _pem(certificate)
     x509.load_pem_x509_certificate(pem.encode("ascii"))
@@ -790,12 +790,12 @@ def fetch_saml_idp_metadata(
     `PublicUrlGuard` the default client connects only to the addresses it approved. Redirects
     are not followed, and a body over `SAML_METADATA_MAX_BYTES` is refused.
     """
-    from webbpulse.identity.sso_oidc import PublicUrlGuard
+    from webbpulse.identity.sso_oidc import PublicUrlGuard  # noqa: PLC0415
 
     guard = url_guard or PublicUrlGuard()
     guard(url)
     try:
-        import httpx
+        import httpx  # noqa: PLC0415
     except ImportError as exc:
         raise _not_installed() from exc
 

@@ -11,6 +11,8 @@ import json
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from starlette.requests import Request
 
 from webbpulse.identity import (
     REQUEST_CONTEXT_HEADER,
@@ -152,7 +154,6 @@ def test_the_injected_context_is_what_identity_claims_reads(settings: IdentitySe
     call(middleware, http_scope([(b"authorization", f"Bearer {token}".encode("latin-1"))]))
 
     assert app.scope is not None
-    from starlette.requests import Request
 
     claims = identity_claims(Request(app.scope))
     assert claims is not None
@@ -260,8 +261,6 @@ def test_the_verifier_is_built_once_and_lazily(settings: IdentitySettings, token
 
 def identity_app() -> Any:
     """A FastAPI app mounting the identity router the way a product's root does."""
-    from fastapi import FastAPI
-
     settings = make_settings()
     stores = IdentityStores(
         credentials=InMemoryCredentialStore(),
@@ -292,8 +291,6 @@ def test_an_app_mounting_the_identity_router_builds_its_openapi_document() -> No
 
 def test_the_middleware_authorizes_a_request_to_a_mounted_app(tokens: TokenService) -> None:
     """End to end: wrapped app, minted token, claims readable from the request."""
-    from starlette.requests import Request
-
     seen: list[str] = []
 
     async def app(scope: Any, receive: Any, send: Any) -> None:

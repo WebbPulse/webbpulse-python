@@ -78,7 +78,7 @@ def logs_client_config() -> Config:
     Returns:
         A botocore `Config` with adaptive retries and `CLIENT_MAX_ATTEMPTS` attempts.
     """
-    from botocore.config import Config
+    from botocore.config import Config  # noqa: PLC0415
 
     return Config(retries={"mode": "adaptive", "max_attempts": CLIENT_MAX_ATTEMPTS})
 
@@ -105,7 +105,7 @@ def _is_throttling(error: Exception) -> bool:
     Returns:
         True when the error code is one of `THROTTLING_ERROR_CODES`.
     """
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import ClientError  # noqa: PLC0415
 
     if not isinstance(error, ClientError):
         return False

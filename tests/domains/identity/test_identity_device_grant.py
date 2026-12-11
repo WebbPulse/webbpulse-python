@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import io
+import json
 import re
 import socket
 import threading
@@ -11,10 +13,17 @@ from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
 
+import boto3
 import pytest
-from fastapi import FastAPI
+import uvicorn
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from moto import mock_aws
+from starlette.requests import Request
 
+import webbpulse.security as security
+from webbpulse.device_login import DeviceLoginClient
+from webbpulse.dynamodb import TRANSACTION_RETRY_ATTEMPTS, Repository, TransactionCanceled
 from webbpulse.e2e.browser import browser_is_available
 from webbpulse.identity import (
     DEVICE_APPROVE_PATH,
@@ -26,11 +35,15 @@ from webbpulse.identity import (
     DEVICE_TOKEN_PATH,
     DEVICE_VERIFY_PATH,
     LOGOUT_ALL_PATH,
+    PASSWORD_CREDENTIAL_TYPE,
     BaseIdentityHooks,
     DeviceCodeRecord,
+    DeviceGrantKeyMissing,
+    DeviceGrantLiveness,
     DeviceGrantService,
     DeviceGrantStores,
     DynamoDeviceCodeStore,
+    IdentityFlows,
     IdentitySettings,
     IdentityStores,
     InMemoryCredentialStore,
@@ -46,11 +59,16 @@ from webbpulse.identity import (
     normalize_user_code,
 )
 from webbpulse.identity.device_grant import (
+    DEVICE_LIVENESS_MAX_CACHE_SECONDS,
     DEVICE_REFRESH_GRACE_SECONDS,
+    DEVICE_USER_CODE_FAILURE_LIMIT,
     USER_CODE_ALPHABET,
     DeviceApproval,
     new_user_code,
 )
+from webbpulse.identity.router import _authorization_subject_resolver, _claims_from_request
+from webbpulse.identity.scopes import claims_or_api_key
+from webbpulse.identity.storage import CredentialRecord, hash_token
 from webbpulse.identity.tokens import DISCOVERY_PATH
 
 KEY_A = "arn:aws:kms:us-west-2:111122223333:key/aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa"
@@ -172,8 +190,6 @@ class Harness:
 
     def _unpace(self, device_code: str) -> None:
         """Forget the last poll time, so a test can poll back to back without tripping `slow_down`."""
-        from webbpulse.identity.storage import hash_token
-
         codes = self.stores.codes
         assert isinstance(codes, InMemoryDeviceCodeStore)
         key = hash_token(device_code)
@@ -332,8 +348,6 @@ class TestPolling:
 
     def test_polling_too_fast_answers_slow_down_and_raises_the_interval(self, harness: Harness) -> None:
         """A second poll inside the interval is `slow_down`, and the interval grows by five seconds."""
-        from webbpulse.identity.storage import hash_token
-
         started = harness.start()
         data = {"grant_type": DEVICE_CODE_GRANT_TYPE, "device_code": started["device_code"], "client_id": CLIENT}
         first = harness.client.post(harness.url(DEVICE_TOKEN_PATH), data=data)
@@ -345,8 +359,6 @@ class TestPolling:
 
     def test_an_expired_code_answers_expired_token(self, harness: Harness) -> None:
         """Once past its life the device code is gone."""
-        from webbpulse.identity.storage import hash_token
-
         started = harness.start()
         codes = harness.stores.codes
         key = hash_token(started["device_code"])
@@ -965,9 +977,6 @@ class TestSecrets:
 @pytest.mark.usefixtures("aws_credentials")
 def test_the_dynamo_stores_run_the_whole_flow(fake_kms: Any) -> None:
     """The Dynamo stores against moto: start, approve, collect, rotate, detect reuse, list and revoke."""
-    import boto3
-    from moto import mock_aws
-
     with mock_aws():
         client = boto3.client("dynamodb", region_name="us-west-2")
         for spec in DEVICE_GRANT_TABLES:
@@ -1035,11 +1044,6 @@ def test_the_dynamo_code_store_retries_a_conflicted_put_a_bounded_number_of_time
     aws_credentials: None, monkeypatch: pytest.MonkeyPatch, conflicts: int, written: bool
 ) -> None:
     """Contention on the reservation is retried; contention that outlasts the retries is raised."""
-    import boto3
-    from moto import mock_aws
-
-    from webbpulse.dynamodb import TRANSACTION_RETRY_ATTEMPTS, Repository, TransactionCanceled
-
     monkeypatch.setattr("time.sleep", lambda _seconds: None)
     with mock_aws():
         client = boto3.client("dynamodb", region_name="us-west-2")
@@ -1072,9 +1076,6 @@ def test_the_dynamo_code_store_retries_a_conflicted_put_a_bounded_number_of_time
 
 def test_the_device_tables_create_against_dynamodb(aws_credentials: None) -> None:
     """Both table specs are ones DynamoDB accepts, with their GSIs and TTL."""
-    import boto3
-    from moto import mock_aws
-
     with mock_aws():
         client = boto3.client("dynamodb", region_name="us-west-2")
         for spec in DEVICE_GRANT_TABLES:
@@ -1094,9 +1095,6 @@ def test_the_cli_client_signs_in_against_the_server(
     harness: Harness, capsys: pytest.CaptureFixture[str], tmp_path: Any
 ) -> None:
     """`DeviceLoginClient` end to end: print, approve in a browser, refresh, revoke, with no token printed."""
-    import io
-
-    from webbpulse.device_login import DeviceLoginClient
 
     class Ring:
         def __init__(self) -> None:
@@ -1153,10 +1151,6 @@ def test_the_cli_client_signs_in_against_the_server(
 
 def _context_request(claims: dict[str, Any] | None = None, **headers: str) -> Any:
     """A Starlette request carrying gateway claims in the request context and any extra headers."""
-    import json
-
-    from starlette.requests import Request
-
     values = dict(headers)
     if claims is not None:
         values["x-amzn-request-context"] = json.dumps(
@@ -1182,8 +1176,6 @@ class TestAudienceSeparation:
 
     def test_claims_from_request_refuses_a_device_bearer(self, harness: Harness) -> None:
         """A device bearer reads as no session at all on an identity route."""
-        from webbpulse.identity.router import _claims_from_request
-
         body = harness.login()
         request = _context_request(authorization=f"Bearer {body['access_token']}")
         assert _claims_from_request(request, harness.tokens) == {}
@@ -1192,15 +1184,11 @@ class TestAudienceSeparation:
 
     def test_claims_from_request_refuses_device_gateway_claims(self, harness: Harness) -> None:
         """Gateway claims carrying the device grant are refused, whatever the audience says."""
-        from webbpulse.identity.router import _claims_from_request
-
         request = _context_request({"sub": USER, "aud": AUDIENCE, "grant": "device", "sid": "g"})
         assert _claims_from_request(request, harness.tokens) == {}
 
     def test_the_subject_resolver_does_not_fall_back_to_the_cookie(self, harness: Harness) -> None:
         """A device bearer alongside a live refresh cookie still resolves to no one."""
-        from webbpulse.identity.router import _authorization_subject_resolver
-
         peeked: list[str] = []
 
         class Sessions:
@@ -1221,8 +1209,6 @@ class TestAudienceSeparation:
 
     def test_the_subject_resolver_accepts_a_browser_bearer(self, harness: Harness) -> None:
         """A browser session still resolves to its user."""
-        from webbpulse.identity.router import _authorization_subject_resolver
-
         resolve = _authorization_subject_resolver(harness.settings, harness.hooks, None, harness.tokens)
         found = resolve(_context_request(authorization=harness.browser()["Authorization"]))
         assert found is not None and found.user_id == USER
@@ -1234,10 +1220,6 @@ class TestResourceServerCheck:
     @staticmethod
     def _client(device_grants: Any = None) -> TestClient:
         """A one-route app behind `claims_or_api_key`."""
-        from fastapi import Depends
-
-        from webbpulse.identity.scopes import claims_or_api_key
-
         app = FastAPI()
         dependency = claims_or_api_key(device_grants=device_grants)
 
@@ -1251,8 +1233,6 @@ class TestResourceServerCheck:
     @staticmethod
     def _headers(claims: dict[str, Any]) -> dict[str, str]:
         """The gateway request context for these claims."""
-        import json
-
         return {
             "x-amzn-request-context": json.dumps({"authorizer": {"jwt": {"claims": {"exp": 4102444800, **claims}}}})
         }
@@ -1267,8 +1247,6 @@ class TestResourceServerCheck:
 
     def test_a_live_grant_passes_and_a_revoked_one_does_not(self, harness: Harness) -> None:
         """With the store wired, revocation takes effect on the next request once the cache is off."""
-        from webbpulse.identity import DeviceGrantLiveness
-
         client = self._client(DeviceGrantLiveness(harness.stores.grants, ttl_seconds=0))
         body = harness.login()
         claims = dict(harness.tokens.verify_access_token(body["access_token"], audience=harness.tokens.device_audience))
@@ -1289,16 +1267,11 @@ class TestLivenessCache:
 
     def test_the_cache_cannot_exceed_the_cap(self, harness: Harness) -> None:
         """A longer cache is a configuration error."""
-        from webbpulse.identity import DeviceGrantLiveness
-        from webbpulse.identity.device_grant import DEVICE_LIVENESS_MAX_CACHE_SECONDS
-
         with pytest.raises(ValueError, match="ttl_seconds"):
             DeviceGrantLiveness(harness.stores.grants, ttl_seconds=DEVICE_LIVENESS_MAX_CACHE_SECONDS + 1)
 
     def test_a_decision_is_reused_only_within_the_ttl(self, harness: Harness) -> None:
         """A revocation is seen once the cached decision ages out."""
-        from webbpulse.identity import DeviceGrantLiveness
-
         moment = [100.0]
         live = DeviceGrantLiveness(harness.stores.grants, ttl_seconds=5, clock=lambda: moment[0])
         body = harness.login()
@@ -1315,8 +1288,6 @@ class TestMasterKey:
 
     def test_the_router_refuses_to_build_without_one(self, fake_kms: Any) -> None:
         """No master key, no device grant: the failure is at startup, not on the first login."""
-        from webbpulse.identity import DeviceGrantKeyMissing
-
         settings = build_settings(totp_master_key="")
         with pytest.raises(DeviceGrantKeyMissing):
             build_identity_router(
@@ -1334,8 +1305,6 @@ class TestLookupCap:
 
     def test_too_many_wrong_codes_return_429(self, harness: Harness) -> None:
         """After the cap, even a right code waits out the window."""
-        from webbpulse.identity.device_grant import DEVICE_USER_CODE_FAILURE_LIMIT
-
         headers = harness.browser()
         for _ in range(DEVICE_USER_CODE_FAILURE_LIMIT[0]):
             response = harness.client.get(
@@ -1359,14 +1328,10 @@ class TestRevocationOnPasswordAndPurge:
     @staticmethod
     def _flows(harness: Harness) -> Any:
         """Identity flows over the harness's device stores, with a password set for the user."""
-        from webbpulse.identity import PASSWORD_CREDENTIAL_TYPE, IdentityFlows
-        from webbpulse.identity.storage import CredentialRecord
-        from webbpulse.security import hash_password
-
         credentials = InMemoryCredentialStore()
         credentials.put(
             CredentialRecord(
-                user_id=USER, credential_type=PASSWORD_CREDENTIAL_TYPE, secret=hash_password("old-pass-123!")
+                user_id=USER, credential_type=PASSWORD_CREDENTIAL_TYPE, secret=security.hash_password("old-pass-123!")
             )
         )
         stores = IdentityStores(
@@ -1409,11 +1374,6 @@ class TestRevocationOnPasswordAndPurge:
 @pytest.mark.usefixtures("aws_credentials")
 def test_the_dynamo_purge_reaches_decided_codes_without_a_scan(fake_kms: Any) -> None:
     """The owner item lets a purge find the user's decided requests; counters and the item go too."""
-    import boto3
-    from moto import mock_aws
-
-    from webbpulse.identity import IdentityFlows
-
     with mock_aws():
         client = boto3.client("dynamodb", region_name="us-west-2")
         for spec in DEVICE_GRANT_TABLES:
@@ -1473,8 +1433,6 @@ def _free_port() -> int:
 @pytest.fixture
 def served(fake_kms: Any) -> Iterator[tuple[Harness, str]]:
     """A harness whose app listens on loopback, with its issuer on that same origin."""
-    import uvicorn
-
     port = _free_port()
     origin = f"http://127.0.0.1:{port}"
     harness = Harness(fake_kms, environment="local", issuer=f"{origin}/api/auth")
@@ -1495,7 +1453,7 @@ def served(fake_kms: Any) -> Iterator[tuple[Harness, str]]:
 @pytest.mark.skipif(bool(_CHROMIUM_MISSING), reason=_CHROMIUM_MISSING or "chromium is available")
 def test_a_browser_approves_through_the_real_page(served: tuple[Harness, str]) -> None:
     """Clicking "Allow access" in Chromium approves the code, and the CLI's next poll gets tokens."""
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
 
     harness, origin = served
     started = harness.start()

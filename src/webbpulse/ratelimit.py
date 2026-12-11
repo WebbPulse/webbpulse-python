@@ -16,6 +16,7 @@ conditional `UpdateItem` holding its minute and daily counters together.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import threading
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
-from webbpulse.dynamodb import Repository
+from webbpulse.dynamodb import ConditionFailed, Repository
 from webbpulse.messages import rate_limited
 from webbpulse.metrics import emit, metrics_enabled_from_env
 
@@ -209,14 +210,14 @@ def _bind_fastapi_request() -> None:
     """
     global _FastAPIRequest
     if _FastAPIRequest is None:
-        from fastapi import Request as ImportedRequest
+        from fastapi import Request as ImportedRequest  # noqa: PLC0415
 
         _FastAPIRequest = ImportedRequest
 
 
 def identity_from_ip(request: Request) -> str:
     """Default identity: the API Gateway source IP. See `webbpulse.http.client_ip`."""
-    from webbpulse.http import client_ip
+    from webbpulse.http import client_ip  # noqa: PLC0415
 
     return client_ip(request)
 
@@ -228,9 +229,7 @@ def identity_from_ip_prefix(request: Request) -> str:
     request, which would give it a fresh bucket each time under `identity_from_ip`. IPv4
     and anything unparseable key on the address as read.
     """
-    import ipaddress
-
-    from webbpulse.http import client_ip
+    from webbpulse.http import client_ip  # noqa: PLC0415
 
     address = client_ip(request)
     try:
@@ -260,7 +259,7 @@ def principal_identity(
 
     def identity(request: Request) -> str:
         """The principal key for this request, or the fallback identity."""
-        from webbpulse.identity.claims import identity_subject
+        from webbpulse.identity.claims import identity_subject  # noqa: PLC0415
 
         subject = identity_subject(request).strip()
         if subject:
@@ -445,8 +444,6 @@ class RateLimiter(Repository):
         The conditional update extends the live window; when the TTL has already passed the
         condition fails and the row is replaced, which opens a new window at 1.
         """
-        from webbpulse.dynamodb import ConditionFailed
-
         current = int(now)
         key = {"pk": self._key(identity)}
         expires_at = current + window_seconds
@@ -885,8 +882,6 @@ class TieredRateLimiter(RateLimiter):
         are complementary, so the other is tried only when a concurrent writer moved the
         minute between the prediction and the write.
         """
-        from webbpulse.dynamodb import ConditionFailed
-
         names = {
             "#m": f"{counter}_m",
             "#w": f"{counter}_w",
@@ -960,8 +955,8 @@ def rate_limit(
     which a success instead leaves on `request.state.rate_limit_headers`. The limiter is
     built once, when the dependency is, so the cached table resource is reused.
     """
-    from fastapi import HTTPException
-    from starlette.concurrency import run_in_threadpool
+    from fastapi import HTTPException  # noqa: PLC0415
+    from starlette.concurrency import run_in_threadpool  # noqa: PLC0415
 
     resolved = limiter if limiter is not None else RateLimiter(namespace=namespace)
 
@@ -999,7 +994,7 @@ def default_renderer(decision: RateLimitDecision) -> Response:
     The sentence comes from `webbpulse.messages.rate_limited`, carrying the same
     `reset_after` the `Retry-After` header does so the copy names a real number.
     """
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse  # noqa: PLC0415
 
     headers = {**rate_limit_headers(decision), "Retry-After": str(decision.reset_after)}
     return JSONResponse(
@@ -1043,8 +1038,8 @@ def rate_limit_middleware(
     class is in `tiers.ip_classes` or its plan limits none of those keys. Without `tiers`
     the middleware behaves exactly as it always has.
     """
-    from starlette.concurrency import run_in_threadpool
-    from starlette.responses import Response as StarletteResponse
+    from starlette.concurrency import run_in_threadpool  # noqa: PLC0415
+    from starlette.responses import Response as StarletteResponse  # noqa: PLC0415
 
     if not classes:
         msg = "rate_limit_middleware needs at least one LimitClass."

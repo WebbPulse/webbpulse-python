@@ -17,14 +17,15 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import quote, urlencode, urlsplit
 
-from webbpulse.dynamodb import now_iso, ttl_in
+from webbpulse.dynamodb import ConditionFailed, now_iso, ttl_in
+from webbpulse.identity.crypto import EnvelopeCipher, SealedSecret, SecretMasterKeyCipher, resolve_totp_master_key
 from webbpulse.identity.storage import constant_time_equals, is_expired
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Callable, Mapping
 
     from webbpulse.dynamodb import Repository
-    from webbpulse.identity.crypto import SealedSecret, TotpCipher
+    from webbpulse.identity.crypto import TotpCipher
     from webbpulse.identity.hooks import IdentityHooks
     from webbpulse.identity.settings import IdentitySettings
     from webbpulse.identity.storage import CredentialStore, PasskeyStore
@@ -168,7 +169,7 @@ class HttpxClient:
     def _require(self) -> Any:
         """Build the `httpx` client on first use, and return it thereafter."""
         if self._client is None:
-            import httpx
+            import httpx  # noqa: PLC0415
 
             transport = self._transport_factory() if self._transport_factory is not None else None
             self._client = httpx.Client(timeout=self._timeout, follow_redirects=False, transport=transport)
@@ -502,7 +503,7 @@ class DynamoOAuthStateStore(OAuthStateStore):
         `ReturnValues=ALL_OLD` makes this one operation, so a second callback carrying the
         same state finds nothing.
         """
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             response = self._repo.table.delete_item(
@@ -540,7 +541,7 @@ class DynamoOAuthLinkStore(OAuthLinkStore):
 
     def list_for_user(self, user_id: str) -> list[OAuthLinkRecord]:
         """Every link for a user, from the GSI, so it may be slightly stale."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         return [
             _link_from_item(item)
@@ -553,9 +554,7 @@ class DynamoOAuthLinkStore(OAuthLinkStore):
 
     def claim(self, record: OAuthLinkRecord) -> bool:
         """Conditionally write a link, returning `False` when the key already exists."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.put(
@@ -572,7 +571,7 @@ class DynamoOAuthLinkStore(OAuthLinkStore):
         Enumerates through the `user_id-index` GSI, whose read may be slightly stale, and
         batches the deletes.
         """
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         keys = [
             {"provider_subject": str(item["provider_subject"])}
@@ -646,11 +645,9 @@ def _link_from_item(item: Mapping[str, Any]) -> OAuthLinkRecord:
 
 
 def _sealed_token_from_item(item: Mapping[str, Any]) -> SealedSecret | None:
-    """The sealed provider token on a link row, without importing the cipher for a row with none."""
+    """The sealed provider token on a link row, or `None` for a row that carries none."""
     if not item.get("secret_ciphertext"):
         return None
-    from webbpulse.identity.crypto import SealedSecret
-
     return SealedSecret.from_item(item)
 
 
@@ -714,7 +711,7 @@ def _held_secrets(client_secrets: Mapping[str, str] | None) -> Mapping[str, str]
     Copying a `LazySecrets` would call its loader, which is exactly the build-time read it
     exists to defer.
     """
-    from webbpulse.security import LazySecrets
+    from webbpulse.security import LazySecrets  # noqa: PLC0415
 
     if isinstance(client_secrets, LazySecrets):
         return client_secrets
@@ -755,7 +752,7 @@ def _apple_client_secret(settings: IdentitySettings, private_key: str) -> str:
     A key that will not sign refuses like a missing secret. Only the exception's type reaches
     the log, since its text could quote the key.
     """
-    import jwt
+    import jwt  # noqa: PLC0415
 
     now = int(time.time())
     try:
@@ -794,7 +791,7 @@ def published_provider_keys(http: HttpClient, config: OAuthProviderConfig) -> li
 
 def provider_key_for(keys: list[Any], kid: str) -> Any:
     """The public key published under this `kid`, or `None` when it is not published."""
-    import jwt
+    import jwt  # noqa: PLC0415
 
     for entry in keys:
         if isinstance(entry, dict) and str(entry.get("kid", "")) == kid:
@@ -829,8 +826,6 @@ class ProviderTokens:
 
     def _cipher(self) -> TotpCipher | None:
         """The configured cipher, or `None` when this deployment has no key to seal with."""
-        from webbpulse.identity.crypto import EnvelopeCipher, SecretMasterKeyCipher, resolve_totp_master_key
-
         if self._settings.totp_cipher == "secret":
             raw = self._settings.totp_master_key_bytes
             if not raw:
@@ -1270,7 +1265,7 @@ class OAuthService:
         Fetched through `self._http` so the call carries a timeout. An unpublished `kid` is
         refused.
         """
-        import jwt
+        import jwt  # noqa: PLC0415
 
         header = jwt.get_unverified_header(id_token)
         keys = published_provider_keys(self._http, config)
@@ -1289,7 +1284,7 @@ class OAuthService:
         Checks the signature against the published JWKS, then `iss`, `aud`, `exp` and, after
         the signature and never before, the `nonce` this flow generated.
         """
-        import jwt
+        import jwt  # noqa: PLC0415
 
         audience = self._client_id(config.name)
         try:
@@ -1618,7 +1613,7 @@ class OAuthService:
         `end_sessions` signs a user out everywhere, and comes from the flows. See
         `oauth_notifications.AppleNotifications`.
         """
-        from webbpulse.identity.oauth_notifications import AppleNotifications
+        from webbpulse.identity.oauth_notifications import AppleNotifications  # noqa: PLC0415
 
         notifications = AppleNotifications(
             self._settings,
@@ -1643,7 +1638,7 @@ class OAuthService:
                 return True
 
         if self._credentials is not None:
-            from webbpulse.identity.flows import PASSWORD_CREDENTIAL_TYPE
+            from webbpulse.identity.flows import PASSWORD_CREDENTIAL_TYPE  # noqa: PLC0415
 
             password = self._credentials.get(user_id, PASSWORD_CREDENTIAL_TYPE)
             if password is not None and password.secret:

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from webbpulse.dynamodb import Repository
 from webbpulse.identity import (
     IdentitySettings,
     InMemoryRefreshTokenStore,
@@ -21,7 +22,7 @@ from webbpulse.identity import (
     oauth_client_of_device,
     platform_from_user_agent,
 )
-from webbpulse.identity.storage import RefreshTokenRecord, hash_token
+from webbpulse.identity.storage import DynamoRefreshTokenStore, RefreshTokenRecord, hash_token
 
 KEY_A = "arn:aws:kms:us-west-2:111122223333:key/aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa"
 USER_ID = "user-0001"
@@ -305,9 +306,6 @@ def test_a_browser_family_started_before_the_field_existed_falls_back(
 
 def test_the_dynamo_store_round_trips_the_new_fields(dynamodb_resource: Any) -> None:
     """`ip_last_seen`, `client` and `platform` survive a write and a read, and stay off a row without them."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     dynamodb_resource.create_table(
         TableName="refresh-tokens",
         KeySchema=[{"AttributeName": "token_hash", "KeyType": "HASH"}],

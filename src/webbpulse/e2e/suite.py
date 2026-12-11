@@ -45,12 +45,20 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 from webbpulse.http import ROUTE_KEY_HEADER
 
-from . import runwide
+from . import (
+    NO_ENVIRONMENT_REASON,
+    READ_ONLY_REASON,
+    E2EEnvironment,
+    _read_only_from_environ,
+    environment_for_collection,
+    runwide,
+)
 from .access_log import AccessLogEntry, AccessLogLookup
 from .browser import (
     ROOT_SELECTORS,
@@ -72,13 +80,16 @@ from .gateway import (
     Operation,
     Route,
     concrete_path,
+    fetch_routes,
     identity_authorization_is_observable,
     matching_route,
     native_identity_mode,
+    operations_from_openapi,
     probe_method,
     probe_path,
     route_key_is_expressible,
     route_requires_identity,
+    routes_from_openapi,
 )
 from .identity import DEFAULT_LOGIN_PATH, JWKS_PATH, decode_claims, login, logout, refresh
 from .journeys import (
@@ -187,7 +198,6 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     names = [name for name in wanted if name in metafunc.fixturenames]
     if not names:
         return
-    from . import environment_for_collection
 
     if environment_for_collection() is None:
         _parametrise_without_an_environment(metafunc, names)
@@ -213,8 +223,6 @@ def _parametrise_without_an_environment(metafunc: pytest.Metafunc, names: Sequen
     e2e suite alone. A single placeholder per fixture keeps the cases collected and reported
     as skipped, which is what an unconfigured shell should see.
     """
-    from . import NO_ENVIRONMENT_REASON
-
     for name in names:
         metafunc.parametrize(name, [pytest.param(None, marks=pytest.mark.skip(reason=NO_ENVIRONMENT_REASON))])
 
@@ -234,8 +242,6 @@ def _parametrise_browser_cases(metafunc: pytest.Metafunc) -> None:
     leaving an unparametrised fixture behind, which would error as a missing fixture and
     read as a broken plugin rather than as a product that declared no routes.
     """
-    from . import READ_ONLY_REASON, E2EEnvironment, _read_only_from_environ
-
     contract = browser_contract(metafunc.config, E2EEnvironment.from_environ())
     declared: dict[str, tuple[RouteSpec, ...] | tuple[Journey, ...]] = {
         "declared_route": contract.routes,
@@ -302,16 +308,13 @@ class CollectionInputs:
         routes are synthesized from the very document the operations come from. Everywhere
         else the route table is read live from `apigatewayv2 get-routes`.
         """
-        from . import E2EEnvironment
-        from .gateway import fetch_routes, operations_from_openapi, routes_from_openapi
-
         env = E2EEnvironment.from_environ()
         document = _product_openapi_document(config)
         self.operations: tuple[Operation, ...] = operations_from_openapi(document)
         if env.is_local:
             self.routes: tuple[Route, ...] = routes_from_openapi(document)
             return
-        import boto3
+        import boto3  # noqa: PLC0415
 
         session = boto3.session.Session(region_name=env.aws_region)
         self.routes = fetch_routes(session.client("apigatewayv2"), env.api_id)
@@ -916,8 +919,8 @@ class TestIdentity:
         if e2e_env.read_only or not admin_mint_token:
             pytest.skip("TOTP enrolment needs to create a user, which needs a writable environment and an admin token")
 
-        from webbpulse.identity import totp
-        from webbpulse.identity.router import (
+        from webbpulse.identity import totp  # noqa: PLC0415
+        from webbpulse.identity.router import (  # noqa: PLC0415
             LOGIN_TOTP_PATH,
             TOTP_ACTIVATE_PATH,
             TOTP_DISABLE_PATH,
@@ -1680,8 +1683,6 @@ def _settle(page: Any, path: str, env: Any, expected: str = "") -> str:
 
 def _path_of(url: str) -> str:
     """The path and query of a URL, which is what a declared route is written as."""
-    from urllib.parse import urlsplit
-
     parts = urlsplit(url)
     return parts.path or "/"
 

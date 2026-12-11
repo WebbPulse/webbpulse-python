@@ -118,7 +118,7 @@ def set_span_context_attributes() -> None:
     A no-op without the `otel` extra or without a recording span, and it never raises.
     """
     try:
-        from opentelemetry import trace
+        from opentelemetry import trace  # noqa: PLC0415
     except ImportError:  # pragma: no cover
         return
 

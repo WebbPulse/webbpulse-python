@@ -542,7 +542,7 @@ class StripeMeterEventGateway:
             stripe.StripeError: When Stripe refuses the event for any reason but a duplicate
                 identifier.
         """
-        import stripe
+        import stripe  # noqa: PLC0415
 
         try:
             self.client.v1.billing.meter_events.create(
@@ -701,7 +701,7 @@ class DynamoUsageCounter:
             UnknownMeter: When the meter is unknown.
             MeteringError: When the meter is a gauge.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         self._sum_meter(batch.meter)
         window = batch.window_start or window_start(self._clock())
@@ -753,7 +753,7 @@ class DynamoUsageCounter:
                 than the ledger line already existing, such as a `TransactionConflict` a
                 retry can clear.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         meter = self._sum_meter(event.meter)
         if not meter.ledgered:
@@ -836,7 +836,7 @@ class DynamoUsageCounter:
         Returns:
             The snapshot, or None when it was never set in either month.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         key = self._gauge_key(org_id, meter, period)
         item = await asyncio.to_thread(self.repository.get, key, consistent=True)
@@ -897,7 +897,7 @@ class DynamoUsageCounter:
 
     async def _total(self, org_id: OrgId, meter: str, period: str, *, fresh: bool) -> int:
         """The month's total, reading the open hour afresh when `fresh` is set."""
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         if self.meter(meter).aggregation == "last":
             return await self.gauge(org_id, meter, period) or 0
@@ -926,7 +926,7 @@ class DynamoUsageCounter:
 
     async def _release_expired(self, org_id: OrgId, meter: str, now: datetime) -> None:
         """Release every unsettled reservation on a meter whose hold has expired."""
-        from boto3.dynamodb.conditions import Attr, Key
+        from boto3.dynamodb.conditions import Attr, Key  # noqa: PLC0415
 
         pk = self._reserve_pk(org_id, meter)
         items = await asyncio.to_thread(lambda: list(self.repository.iter_query(Key(_PK).eq(pk), consistent=True)))
@@ -991,7 +991,7 @@ class DynamoUsageCounter:
             QuotaExceeded: When the hold would cross `limit`.
             ValueError: When `amount` is negative or `ttl_seconds` is not positive.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         if amount < 0 or ttl_seconds <= 0:
             msg = "A reservation needs a non-negative amount and a positive TTL."
@@ -1076,7 +1076,7 @@ class DynamoUsageCounter:
         Raises:
             ValueError: When `actual` is negative.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         if actual < 0:
             msg = "Actual usage cannot be negative."

@@ -28,6 +28,7 @@ from webbpulse.http import (
     detailed_error_body,
     install_dynamodb_error_handlers,
     register_error_handlers,
+    request_id,
     resolve_error_envelope,
 )
 
@@ -596,8 +597,6 @@ class TestCallableRenderer:
     @staticmethod
     def _renderer(context: ErrorContext) -> dict[str, Any]:
         """Render a flat shape of the consumer's own design."""
-        from webbpulse.http import request_id
-
         body: dict[str, Any] = {
             "ok": False,
             "code": context.error_code,

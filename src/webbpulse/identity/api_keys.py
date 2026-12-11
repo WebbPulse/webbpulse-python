@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 
-from webbpulse.dynamodb import IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
+from webbpulse.dynamodb import ConditionFailed, IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.storage import (
     constant_time_equals,
@@ -728,7 +728,7 @@ class DynamoApiKeyStore(ApiKeyStore):
 
     def list_for_user(self, user_id: str) -> list[ApiKeyRecord]:
         """Every key a user holds, from the GSI, so the read may be slightly stale."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         return [
             _record_from_item(item)
@@ -737,9 +737,7 @@ class DynamoApiKeyStore(ApiKeyStore):
 
     def revoke(self, key_hash: str, *, revoked_at: str | None = None) -> ApiKeyRecord | None:
         """Atomically mark a key revoked, returning it as it was, or `None` if already revoked."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             old = self._repo.update(
@@ -764,8 +762,8 @@ class DynamoApiKeyStore(ApiKeyStore):
         domain holding this table read-only behaves locally as it does in AWS, where the same
         write comes back as an `AccessDeniedException`.
         """
-        from boto3.dynamodb.conditions import Attr
-        from botocore.exceptions import ClientError
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             self._repo.update(
@@ -800,9 +798,7 @@ class DynamoApiKeyStore(ApiKeyStore):
             The record before the change, or `None` when the key is unknown, revoked or
             already superseded.
         """
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         stamp = superseded_at or now_iso()
         values: dict[str, Any] = {":rotated_to": rotated_to, ":stamp": stamp}
@@ -829,7 +825,7 @@ class DynamoApiKeyStore(ApiKeyStore):
 
     def delete_all_for_user(self, user_id: str) -> int:
         """Delete every key a user holds, enumerating through the GSI and batching the deletes."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         keys = [
             {"key_hash": str(item["key_hash"])}
@@ -850,7 +846,7 @@ class DynamoApiKeyStore(ApiKeyStore):
         minted a second ago appearing a second late is invisible, whereas a key that cannot
         authenticate immediately after minting is a bug its owner reports.
         """
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         return [
             _record_from_item(item)
@@ -868,7 +864,7 @@ class DynamoApiKeyStore(ApiKeyStore):
         Paginated, because `Count` is per page and a tenant whose index entries spill past 1 MB
         would otherwise report only the first page's worth and let a cap be walked past.
         """
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         if not tenant_id:
             return 0

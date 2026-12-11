@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from webbpulse.http import register_error_handlers
@@ -194,8 +194,6 @@ def test_the_challenge_header_follows_rfc_9470() -> None:
 
 def test_http_exception_extra_never_overrides_the_base_keys() -> None:
     """An `extra` key naming a base field is dropped, and a 5xx carries no extra at all."""
-    from fastapi import HTTPException
-
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
 

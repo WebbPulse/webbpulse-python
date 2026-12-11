@@ -185,9 +185,9 @@ class PasskeyService:
         `exclude_credentials` lists the account's existing passkeys so an authenticator
         declines a duplicate. The row is written before the options are returned.
         """
-        from webauthn import generate_registration_options, options_to_json
-        from webauthn.helpers.cose import COSEAlgorithmIdentifier
-        from webauthn.helpers.structs import (
+        from webauthn import generate_registration_options, options_to_json  # noqa: PLC0415
+        from webauthn.helpers.cose import COSEAlgorithmIdentifier  # noqa: PLC0415
+        from webauthn.helpers.structs import (  # noqa: PLC0415
             AuthenticatorSelectionCriteria,
             PublicKeyCredentialDescriptor,
             ResidentKeyRequirement,
@@ -233,10 +233,10 @@ class PasskeyService:
         The challenge is spent before the attestation is checked, and its recorded `user_id`
         must match the caller so a challenge cannot be answered against another account.
         """
-        from webauthn import verify_registration_response
-        from webauthn.helpers.cose import COSEAlgorithmIdentifier
-        from webauthn.helpers.exceptions import WebAuthnException
-        from webauthn.helpers.structs import CredentialDeviceType
+        from webauthn import verify_registration_response  # noqa: PLC0415
+        from webauthn.helpers.cose import COSEAlgorithmIdentifier  # noqa: PLC0415
+        from webauthn.helpers.exceptions import WebAuthnException  # noqa: PLC0415
+        from webauthn.helpers.structs import CredentialDeviceType  # noqa: PLC0415
 
         record = self._spend_challenge(challenge_id, expected_purpose="register")
         if record.user_id != user_id:
@@ -307,8 +307,8 @@ class PasskeyService:
         The caller resolves the user and passes an empty string when there is none, so an
         unknown address produces the same shape as a genuine discoverable request.
         """
-        from webauthn import generate_authentication_options, options_to_json
-        from webauthn.helpers.structs import (
+        from webauthn import generate_authentication_options, options_to_json  # noqa: PLC0415
+        from webauthn.helpers.structs import (  # noqa: PLC0415
             PublicKeyCredentialDescriptor,
             UserVerificationRequirement,
         )
@@ -346,8 +346,8 @@ class PasskeyService:
         Mints nothing; `flows.IdentityFlows.login_with_passkey` turns this into a session.
         Spends the challenge first, and every failure is the same refusal.
         """
-        from webauthn import verify_authentication_response
-        from webauthn.helpers.exceptions import WebAuthnException
+        from webauthn import verify_authentication_response  # noqa: PLC0415
+        from webauthn.helpers.exceptions import WebAuthnException  # noqa: PLC0415
 
         record = self._spend_challenge(challenge_id, expected_purpose="login")
 
@@ -419,8 +419,8 @@ class PasskeyService:
         Raises `PasskeyRejected` with `PASSKEY_NONE_REGISTERED` when the subject has no
         passkey, which is an honest 404: the caller is asking about their own account.
         """
-        from webauthn import generate_authentication_options, options_to_json
-        from webauthn.helpers.structs import (
+        from webauthn import generate_authentication_options, options_to_json  # noqa: PLC0415
+        from webauthn.helpers.structs import (  # noqa: PLC0415
             PublicKeyCredentialDescriptor,
             UserVerificationRequirement,
         )
@@ -464,8 +464,8 @@ class PasskeyService:
         authenticator must report user verification. Each refusal is the shared one, so a
         caller learns nothing about another account from the shape of the failure.
         """
-        from webauthn import verify_authentication_response
-        from webauthn.helpers.exceptions import WebAuthnException
+        from webauthn import verify_authentication_response  # noqa: PLC0415
+        from webauthn.helpers.exceptions import WebAuthnException  # noqa: PLC0415
 
         record = self._spend_challenge(challenge_id, expected_purpose="step_up")
         if record.user_id != user_id:

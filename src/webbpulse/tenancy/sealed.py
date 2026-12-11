@@ -352,7 +352,7 @@ class LocalKeyProvider:
         Raises:
             ValueError: When `org_id` is empty or `context` names another org.
         """
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
         associated = _context_for(org_id, context)
         plaintext = os.urandom(DATA_KEY_BYTES)
@@ -377,8 +377,8 @@ class LocalKeyProvider:
             EnvelopeOpenFailed: When the key id is not this provider's, or the wrapped
                 key was issued for another org or context or was tampered with.
         """
-        from cryptography.exceptions import InvalidTag
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.exceptions import InvalidTag  # noqa: PLC0415
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
         associated = _context_for(org_id, context)
         if key_id != self._key_id:
@@ -486,7 +486,7 @@ def seal(provider: KeyProvider, org_id: str, plaintext: bytes, *, aad: Mapping[s
         ValueError: When `org_id` is empty, `aad` sets `org_id`, or the provider returns
             a data key that is not 32 bytes.
     """
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
     context = envelope_context(org_id, aad)
     associated = canonical_json(context)
@@ -516,8 +516,8 @@ def open_(provider: KeyProvider, org_id: str, envelope: Envelope, *, aad: Mappin
         EnvelopeOpenFailed: When the envelope belongs to another org, the additional data
             differs, or any part was tampered with.
     """
-    from cryptography.exceptions import InvalidTag
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.exceptions import InvalidTag  # noqa: PLC0415
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
     context = envelope_context(org_id, aad)
     associated = canonical_json(context)

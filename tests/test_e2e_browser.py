@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import json
 import sys
+import zipfile
 from pathlib import Path
 from typing import ClassVar
 
 import pytest
 
+from webbpulse import e2e
+from webbpulse.e2e import suite
 from webbpulse.e2e.browser import (
     DEFAULT_ARTIFACTS_DIR,
     ROOT_SELECTORS,
@@ -665,8 +668,6 @@ class TestSuiteExports:
 
     def test_the_browser_group_is_exported(self) -> None:
         """`TestBrowser` reaches the product's `test_shared.py` through `__all__`."""
-        from webbpulse.e2e import suite
-
         assert "TestBrowser" in suite.__all__
         assert hasattr(suite, "TestBrowser")
 
@@ -678,8 +679,6 @@ class TestSuiteExports:
 
     def test_the_declaration_types_are_importable_from_the_plugin(self) -> None:
         """A conftest imports these by name, so they are part of the package surface."""
-        from webbpulse import e2e
-
         for name in ("LoginForm", "RouteSpec", "Journey", "Goto", "Click", "Fill", "Record"):
             assert name in e2e.__all__
             assert hasattr(e2e, name)
@@ -818,8 +817,6 @@ class TestTraceRedaction:
     @staticmethod
     def _zip_with_the_secret(path: object, secret: str) -> None:
         """Build a small zip carrying the secret in two separate entries."""
-        import zipfile
-
         with zipfile.ZipFile(str(path), "w") as writer:
             writer.writestr(
                 "trace.trace",
@@ -830,8 +827,6 @@ class TestTraceRedaction:
 
     def test_every_entry_is_scrubbed(self, tmp_path: object) -> None:
         """The secret is gone from all three entries, and the count names how many changed."""
-        import zipfile
-
         secret = "a-very-secret-password"
         source = tmp_path / "raw.zip"  # type: ignore[operator]
         destination = tmp_path / "out" / "trace.zip"  # type: ignore[operator]
@@ -849,9 +844,6 @@ class TestTraceRedaction:
 
     def test_the_trace_entry_stays_valid_jsonl(self, tmp_path: object) -> None:
         """Replacing bytes inside a JSON string leaves the trace parseable, so it still opens."""
-        import json
-        import zipfile
-
         secret = "a-very-secret-password"
         source = tmp_path / "raw.zip"  # type: ignore[operator]
         destination = tmp_path / "trace.zip"  # type: ignore[operator]
@@ -866,8 +858,6 @@ class TestTraceRedaction:
 
     def test_an_untouched_entry_is_copied_through(self, tmp_path: object) -> None:
         """An entry that never held the secret is preserved exactly."""
-        import zipfile
-
         source = tmp_path / "raw.zip"  # type: ignore[operator]
         destination = tmp_path / "trace.zip"  # type: ignore[operator]
         with zipfile.ZipFile(str(source), "w") as writer:

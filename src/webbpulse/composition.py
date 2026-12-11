@@ -254,7 +254,7 @@ def configure_logging(
     A thin call into `webbpulse.logging.configure_logging` that saves each product writing
     the same three-argument wrapper. Calling it twice is harmless.
     """
-    from webbpulse.logging import configure_logging as _configure_logging
+    from webbpulse.logging import configure_logging as _configure_logging  # noqa: PLC0415
 
     _configure_logging(
         level=settings.log_level,
@@ -285,8 +285,8 @@ def configure_tracing(
         _log.debug("Tracing not configured: %s is unset.", OTLP_ENDPOINT_ENV)
         return False
 
-    from webbpulse.otel import configure_tracing as _configure_tracing
-    from webbpulse.otel import resolve_sample_ratio
+    from webbpulse.otel import configure_tracing as _configure_tracing  # noqa: PLC0415
+    from webbpulse.otel import resolve_sample_ratio  # noqa: PLC0415
 
     resolved = resolve_domains(domain, registry)[0]
     tracing_kwargs.setdefault("sample_ratio", resolve_sample_ratio())
@@ -389,7 +389,7 @@ def local_authorizer(
     reaches a product's identity glue, which would put that glue into every other domain's
     image and break the isolation the split is for.
     """
-    from webbpulse.identity import LOCAL_ENVIRONMENT, LocalAuthorizerMiddleware
+    from webbpulse.identity import LOCAL_ENVIRONMENT, LocalAuthorizerMiddleware  # noqa: PLC0415
 
     if str(getattr(settings, "environment", "")).strip().lower() != LOCAL_ENVIRONMENT:
         return False
@@ -484,7 +484,7 @@ def build_domain_app(
     built, and this function instruments the finished application itself, after the product's
     own middleware is on rather than underneath it.
     """
-    from webbpulse.http import create_app
+    from webbpulse.http import create_app  # noqa: PLC0415
 
     resolved = resolve_domains(domains, registry)
     if not resolved:
@@ -523,7 +523,7 @@ def build_domain_app(
         hook(app, resolved)
 
     if instrument:
-        from webbpulse.otel import instrument_fastapi
+        from webbpulse.otel import instrument_fastapi  # noqa: PLC0415
 
         instrument_fastapi(app)
 
@@ -606,13 +606,13 @@ def _default_logging(settings: SettingsLike, *, service: str | None = None) -> N
     `configure_logging` parameter, which shadows the module function inside it, and because
     a test monkeypatching `webbpulse.composition.configure_logging` must still be seen.
     """
-    import webbpulse.composition as module
+    import webbpulse.composition as module  # noqa: PLC0415
 
     module.configure_logging(settings, service=service)
 
 
 def _run_uvicorn(app: FastAPI) -> None:
     """Serve `app` with uvicorn on the port the Lambda Web Adapter expects."""
-    from webbpulse.lambda_entry import run_uvicorn
+    from webbpulse.lambda_entry import run_uvicorn  # noqa: PLC0415
 
     run_uvicorn(app)

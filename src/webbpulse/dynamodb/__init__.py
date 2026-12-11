@@ -12,6 +12,7 @@ import base64
 import binascii
 import json
 import os
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -442,7 +443,7 @@ def _encode_key_value(value: Any) -> dict[str, str]:
     if isinstance(value, (bytes, bytearray)):
         return {"B": base64.b64encode(bytes(value)).decode("ascii")}
 
-    from boto3.dynamodb.types import Binary
+    from boto3.dynamodb.types import Binary  # noqa: PLC0415
 
     if isinstance(value, Binary):
         raw: Any = value.__bytes__()
@@ -616,7 +617,7 @@ def _apply_condition(action: dict[str, Any], condition: Any) -> None:
         action["ConditionExpression"] = condition
         return
 
-    from boto3.dynamodb.conditions import ConditionExpressionBuilder
+    from boto3.dynamodb.conditions import ConditionExpressionBuilder  # noqa: PLC0415
 
     built = ConditionExpressionBuilder().build_expression(condition, is_key_condition=False)
     action["ConditionExpression"] = built.condition_expression
@@ -641,7 +642,7 @@ def _describe_condition(condition: Any) -> str:
     if isinstance(condition, str):
         return condition
     try:
-        from boto3.dynamodb.conditions import ConditionExpressionBuilder
+        from boto3.dynamodb.conditions import ConditionExpressionBuilder  # noqa: PLC0415
 
         built = ConditionExpressionBuilder().build_expression(condition, is_key_condition=False)
     except Exception:
@@ -685,7 +686,7 @@ def transact_write(
         msg = f"transact_write accepts at most {TRANSACT_WRITE_LIMIT} actions, got {len(actions)}."
         raise ValueError(msg)
 
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import ClientError  # noqa: PLC0415
 
     kwargs: dict[str, Any] = {"TransactItems": [dict(action) for action in actions]}
     if client_request_token is not None:
@@ -725,8 +726,6 @@ def retry_transaction[T](operation: Callable[[], T], *, max_attempts: int = TRAN
         msg = f"max_attempts must be at least 1, got {max_attempts}."
         raise ValueError(msg)
 
-    import time
-
     attempt = 0
     while True:
         try:
@@ -744,7 +743,7 @@ def _resource(region_name: str | None, endpoint_url: str | None) -> DynamoDBServ
 
     `endpoint_url` is here for DynamoDB Local during local development.
     """
-    import boto3
+    import boto3  # noqa: PLC0415
 
     resource: DynamoDBServiceResource = boto3.resource("dynamodb", region_name=region_name, endpoint_url=endpoint_url)
     return resource
@@ -1263,7 +1262,7 @@ class TableResolver:
         if not tables:
             msg = "check_ready needs at least one table to describe."
             raise ValueError(msg)
-        from botocore.exceptions import BotoCoreError, ClientError
+        from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
 
         try:
             for table in tables:
@@ -1540,7 +1539,7 @@ class Repository:
         untouched, since a throttle or an access denial is a fault, not a conflict. The
         `ClientError` stays as `__cause__`, so nothing about the original failure is lost.
         """
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             yield
@@ -1871,8 +1870,6 @@ class Repository:
         if not requests:
             return
 
-        import time
-
         client = _resource(self._region_name, self._endpoint_url).meta.client
         for start in range(0, len(requests), BATCH_WRITE_LIMIT):
             pending: Sequence[WriteRequest] = list(requests[start : start + BATCH_WRITE_LIMIT])
@@ -2007,8 +2004,6 @@ class Repository:
             raise ValueError(msg)
         if not keys:
             return []
-
-        import time
 
         client = _resource(self._region_name, self._endpoint_url).meta.client
         found: list[Item] = []
@@ -2266,7 +2261,7 @@ class IdempotencyStore:
             msg = f"claim needs a positive ttl_seconds, got {ttl_seconds}."
             raise ValueError(msg)
 
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         item: Item = {
             self.key_attribute: key,

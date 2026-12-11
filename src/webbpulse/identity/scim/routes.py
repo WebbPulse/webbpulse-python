@@ -58,14 +58,14 @@ MAX_BODY_BYTES: Final = 1_000_000
 def _bind_fastapi_request() -> None:
     """Put `fastapi.Request` in this module's globals, so FastAPI can resolve the annotation."""
     if globals().get("_FastAPIRequest") is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         globals()["_FastAPIRequest"] = _Request
 
 
 def _response(body: Any, status: int = 200, headers: dict[str, str] | None = None) -> Response:
     """A SCIM JSON response."""
-    from starlette.responses import Response
+    from starlette.responses import Response  # noqa: PLC0415
 
     content = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return Response(content=content, status_code=status, media_type=SCIM_MEDIA_TYPE, headers=headers)
@@ -73,7 +73,7 @@ def _response(body: Any, status: int = 200, headers: dict[str, str] | None = Non
 
 def _empty(status: int, headers: dict[str, str] | None = None) -> Response:
     """A response with no body, such as a 204 or a 304."""
-    from starlette.responses import Response
+    from starlette.responses import Response  # noqa: PLC0415
 
     return Response(status_code=status, headers=headers)
 
@@ -184,9 +184,9 @@ def build_scim_router(
         dependencies: FastAPI dependencies for every route, such as a rate limit.
         default_count: The page size when a list names no `count`.
     """
-    from fastapi import APIRouter
+    from fastapi import APIRouter  # noqa: PLC0415
 
-    from webbpulse.identity.router import run_sync
+    from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
     _bind_fastapi_request()
     router = APIRouter(prefix=prefix, dependencies=list(dependencies), tags=["scim"])

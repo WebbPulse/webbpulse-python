@@ -8,17 +8,26 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+import webbpulse.identity.passwords as passwords
+import webbpulse.security as security
+from webbpulse.email_layout import DEFAULT_ACCENT, EmailPalette, EmailTheme
+from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
     CONFIRMATION_FAILED_MESSAGE,
     EMAIL_UNAVAILABLE_MESSAGE,
     RESET_CONFIRM_PATH,
+    RESET_EMAIL_LIMIT,
+    RESET_IP_LIMIT,
     RESET_LINK_PATH,
     RESET_REQUEST_PATH,
     RESET_REQUESTED_MESSAGE,
     VERIFY_CONFIRM_PATH,
+    VERIFY_EMAIL_LIMIT,
+    VERIFY_IP_LIMIT,
     VERIFY_LINK_PATH,
     VERIFY_REQUEST_PATH,
     AuthenticationRefused,
@@ -34,6 +43,7 @@ from webbpulse.identity import (
     InMemoryLoginAttemptStore,
     InMemoryRefreshTokenStore,
     LinkService,
+    PasswordRejected,
     RecordingEmailSender,
     SesV2EmailSender,
     TokenService,
@@ -113,8 +123,6 @@ class FakeKms:
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin bcrypt to its minimum cost for the whole module, so hashing does not dominate."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
     real_needs = security.needs_rehash
 
@@ -128,7 +136,6 @@ def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr(security, "hash_password", cheap)
     monkeypatch.setattr(security, "needs_rehash", needs)
-    import webbpulse.identity.passwords as passwords
 
     monkeypatch.setattr(passwords, "_DUMMY_HASH", None)
     yield
@@ -298,14 +305,12 @@ def seed_account(
     **attributes: Any,
 ) -> dict[str, Any]:
     """An existing account with a stored bcrypt password, as a login would have left it."""
-    from webbpulse.security import hash_password
-
     user = hooks.add(email, user_id=user_id, **attributes)
     stores.require_credentials().put(
         CredentialRecord(
             user_id=user_id,
             credential_type=PASSWORD_CREDENTIAL_TYPE,
-            secret=hash_password(normalise_password(password)),
+            secret=security.hash_password(normalise_password(password)),
         )
     )
     return user
@@ -315,7 +320,6 @@ def token_from(sender: RecordingEmailSender, address: str = EMAIL) -> str:
     """The token out of the most recent link mailed to an address, read from the message body."""
     message = sender.last_for(address)
     assert message is not None, f"no message was sent to {address}"
-    from urllib.parse import parse_qs, urlsplit
 
     for line in message.text.splitlines():
         if line.startswith("http"):
@@ -387,8 +391,6 @@ def test_no_message_uses_an_em_dash_or_the_word_developer(settings: IdentitySett
 
 def test_the_identity_emails_use_the_branded_shell_with_the_configured_accent() -> None:
     """The shell carries the configured accent on the button, and the default accent when none is set."""
-    from webbpulse.email_layout import DEFAULT_ACCENT
-
     branded = make_settings(email_accent_color="#B8451A", logo_url="https://cdn.example.com/logo.png")
     plain = make_settings()
 
@@ -399,8 +401,6 @@ def test_the_identity_emails_use_the_branded_shell_with_the_configured_accent() 
 
 def test_the_identity_emails_use_the_configured_theme_and_dark_accent() -> None:
     """A product's theme and dark accent reach the identity emails, so they match its own messages."""
-    from webbpulse.email_layout import EmailPalette, EmailTheme
-
     light = EmailPalette(
         page="#f7f7f8",
         card="#ffffff",
@@ -1102,8 +1102,6 @@ def test_the_link_is_spent_even_when_the_new_password_is_refused(
     flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, sender: RecordingEmailSender
 ) -> None:
     """A password refused by policy still spends the link, and the old password keeps working."""
-    from webbpulse.identity import PasswordRejected
-
     seed_account(hooks, stores)
     sender.clear()
     flows.request_password_reset(EMAIL)
@@ -1199,8 +1197,6 @@ def client(
     sender: RecordingEmailSender,
 ) -> Iterator[TestClient]:
     """A `TestClient` over an app mounting the identity router with the limiter off."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -1393,13 +1389,6 @@ def test_a_request_with_no_email_field_is_still_a_200(client: TestClient) -> Non
 
 def test_the_rate_limits_match_section_5_1() -> None:
     """The reset and verification rate limit constants match the values the standard fixes."""
-    from webbpulse.identity import (
-        RESET_EMAIL_LIMIT,
-        RESET_IP_LIMIT,
-        VERIFY_EMAIL_LIMIT,
-        VERIFY_IP_LIMIT,
-    )
-
     assert RESET_EMAIL_LIMIT == (3, 3600)
     assert RESET_IP_LIMIT == (10, 3600)
     assert VERIFY_EMAIL_LIMIT == (3, 3600)
@@ -1441,8 +1430,6 @@ def failing_client(
     failing_sender: RecordingEmailSender,
 ) -> Iterator[TestClient]:
     """A `TestClient` over the identity router with a sender that cannot send."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -1605,8 +1592,6 @@ def registration_client(
     **overrides: Any,
 ) -> TestClient:
     """A `TestClient` over the identity router with these settings overrides and the limiter off."""
-    from webbpulse.http import register_error_handlers
-
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
     app.include_router(

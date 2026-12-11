@@ -387,7 +387,7 @@ class DynamoOAuthClientStore(OAuthClientStore):
         Conditional on the record existing and not being first party, so a concurrent
         reclaim does not resurrect a row and a settings-backed client never grows a TTL.
         """
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             self._repo.table.update_item(
@@ -505,7 +505,7 @@ class DynamoConsentStore(ConsentStore):
 
     def list_for_user(self, user_id: str) -> list[ConsentRecord]:
         """Every consent this user has granted, through the GSI."""
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         items = self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index)
         return [_consent_from_item(item) for item in items]
@@ -527,7 +527,7 @@ class DynamoConsentStore(ConsentStore):
         A revocation that lands first makes the condition fail, which is reported as
         `False` rather than raised, and nothing is written back.
         """
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             self._repo.table.update_item(

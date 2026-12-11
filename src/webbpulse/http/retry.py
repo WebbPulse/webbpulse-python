@@ -206,7 +206,7 @@ def send_with_retry(
         httpx.TransportError: The last connection error or timeout, when the attempts or the
             deadline run out on one.
     """
-    import httpx
+    import httpx  # noqa: PLC0415
 
     rules = policy or RetryPolicy()
     started = clock()

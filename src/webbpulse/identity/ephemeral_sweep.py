@@ -139,7 +139,7 @@ def ephemeral_candidates(hooks: Any, *, created_before: datetime) -> Iterable[Ma
                 "define no list_ephemeral_users, so its ephemeral users cannot be enumerated."
             )
             raise EphemeralSweepUnsupported(msg)
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         marker = f"@{EPHEMERAL_EMAIL_DOMAIN}"
         rows = source.iter_scan(filter_expression=Attr("email").contains(marker) | Attr("email_lower").contains(marker))

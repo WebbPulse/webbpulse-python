@@ -6,6 +6,7 @@ order of operations, the storage writes, and what a caller may learn from a fail
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import secrets
@@ -29,6 +30,7 @@ from webbpulse.identity.crypto import (
     SealedSecret,
     SecretMasterKeyCipher,
     TotpCipher,
+    resolve_totp_master_key,
 )
 from webbpulse.identity.oauth import AMR_OAUTH
 from webbpulse.identity.sso import AMR_SSO, SSO_CONNECTION_AMR_PREFIX
@@ -116,8 +118,6 @@ def hash_recovery_code(code: str) -> str:
 
 def _generate_recovery_code() -> str:
     """Generate one recovery code, grouped with hyphens for reading off paper."""
-    import base64
-
     raw = base64.b32encode(secrets.token_bytes(RECOVERY_CODE_BYTES)).decode("ascii").rstrip("=")
     return "-".join(raw[i : i + _RECOVERY_GROUP] for i in range(0, len(raw), _RECOVERY_GROUP))
 
@@ -213,10 +213,6 @@ class MfaService:
         Resolved on demand rather than at validation, because the app secret is read at
         runtime and must not be copied into the function's environment to get here.
         """
-        import base64
-
-        from webbpulse.identity.crypto import resolve_totp_master_key
-
         if self._settings.totp_master_key:
             return self._settings.totp_master_key_bytes
 
@@ -338,7 +334,7 @@ class MfaService:
 
     def _verified_ticket(self, ticket: str) -> dict[str, Any]:
         """The claims of a ticket whose signature, audience and type check, or `MfaRejected`."""
-        from webbpulse.identity.service import InvalidToken
+        from webbpulse.identity.service import InvalidToken  # noqa: PLC0415
 
         try:
             return self._tokens.verify_mfa_ticket(ticket)

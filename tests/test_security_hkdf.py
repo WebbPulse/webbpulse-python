@@ -11,7 +11,10 @@ import hashlib
 import hmac
 
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from webbpulse.identity.crypto import SecretMasterKeyCipher
 from webbpulse.security import HASH_LENGTH, derive_key, expand_key, extract_key
 
 A1_IKM = bytes.fromhex("0b" * 22)
@@ -145,8 +148,6 @@ def test_expand_only_matches_a_hand_rolled_product_shim() -> None:
 
 def test_the_totp_cipher_derives_through_the_shared_primitive() -> None:
     """`SecretMasterKeyCipher` opens what it seals, now that it derives through this module."""
-    from webbpulse.identity.crypto import SecretMasterKeyCipher
-
     cipher = SecretMasterKeyCipher(b"m" * 32)
     sealed = cipher.seal(b"JBSWY3DPEHPK3PXP", user_id="u-1")
     assert cipher.open(sealed, user_id="u-1") == b"JBSWY3DPEHPK3PXP"
@@ -158,9 +159,6 @@ def test_the_totp_cipher_still_matches_the_cryptography_hkdf() -> None:
     Derives the same key the `cryptography` HKDF produced for one salt and info, so a seed
     sealed before this change opens after it.
     """
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-
     master = b"m" * 32
     salt = b"s" * 16
     info = b"webbpulse-totp-seed-v1\x00purpose=totp\x00user_id=u-1"

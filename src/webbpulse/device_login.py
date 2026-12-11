@@ -150,7 +150,7 @@ def _default_keyring() -> KeyringBackend:
     `keyringrc.cfg` but not installed alongside this package, is refused the same way.
     """
     try:
-        import keyring
+        import keyring  # noqa: PLC0415
     except ImportError as exc:
         msg = "device login needs keyring; install webbpulse[device-login]"
         raise DeviceLoginError(msg) from exc
@@ -184,7 +184,7 @@ def _file_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with path.open("a+b") as handle:
         if sys.platform == "win32":
-            import msvcrt
+            import msvcrt  # noqa: PLC0415
 
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
@@ -194,7 +194,7 @@ def _file_lock(path: Path) -> Iterator[None]:
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         else:
-            import fcntl
+            import fcntl  # noqa: PLC0415
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
@@ -316,7 +316,7 @@ class DeviceLoginClient:
         Transport failures become a `DeviceLoginError` naming only the failure's type, so
         nothing from the request, which may hold a token, reaches the message.
         """
-        import httpx
+        import httpx  # noqa: PLC0415
 
         client = self._http or httpx.Client(timeout=30.0)
         try:

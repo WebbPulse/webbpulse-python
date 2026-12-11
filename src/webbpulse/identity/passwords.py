@@ -101,7 +101,7 @@ def _dummy_hash() -> str:
     """
     global _DUMMY_HASH
     if _DUMMY_HASH is None:
-        from webbpulse.security import hash_password
+        from webbpulse.security import hash_password  # noqa: PLC0415
 
         _DUMMY_HASH = hash_password(secrets.token_urlsafe(32))
     return _DUMMY_HASH
@@ -114,7 +114,7 @@ def equalise_password_timing(password: str = "") -> None:
     "wrong password" cost the same. Pass the real password to keep the work faithful. Never
     raises: a failure here must not turn a login into a 500.
     """
-    from webbpulse.security import verify_password
+    from webbpulse.security import verify_password  # noqa: PLC0415
 
     try:
         verify_password(password, _dummy_hash())

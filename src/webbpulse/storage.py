@@ -166,8 +166,8 @@ def _client(region_name: str | None, endpoint_url: str | None) -> S3Client:
     presigned URL signed with v2 is rejected outright by a bucket in a region that never
     supported it.
     """
-    import boto3
-    from botocore.config import Config
+    import boto3  # noqa: PLC0415
+    from botocore.config import Config  # noqa: PLC0415
 
     client: S3Client = boto3.client(
         "s3",

@@ -25,7 +25,7 @@ from webbpulse.e2e import (
     minted_subject,
     minted_token,
 )
-from webbpulse.e2e.identity import IdentitySession
+from webbpulse.e2e.identity import IdentitySession, decode_claims
 
 DURABLE_SUBJECT = "2f6c1a7e-6b5f-4a1f-9a8e-0d2b3c4d5e6f"
 
@@ -45,8 +45,6 @@ def access_token(subject: str) -> str:
 
 def session(subject: str) -> IdentitySession:
     """A signed-in durable user whose access token names `subject`."""
-    from webbpulse.e2e.identity import decode_claims
-
     token = access_token(subject)
     header, claims = decode_claims(token)
     return IdentitySession(

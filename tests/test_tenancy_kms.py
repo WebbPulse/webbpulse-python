@@ -12,6 +12,8 @@ import pytest
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
+import webbpulse.tenancy as tenancy
+from webbpulse.tenancy import core
 from webbpulse.tenancy.core import KmsClient
 from webbpulse.tenancy.kms import DataKeyKmsClient, SharedKmsKeyProvider, tenant_key_alias
 from webbpulse.tenancy.sealed import Envelope, EnvelopeOpenFailed, KeyProvider, open_, seal
@@ -284,9 +286,6 @@ def test_boto3_kms_client_satisfies_the_core_and_provider_seams(kms: KMSClient, 
 
 def test_package_exports_the_envelope_api_beside_the_core() -> None:
     """`webbpulse.tenancy` exports the envelope API and keeps the core's exports."""
-    import webbpulse.tenancy as tenancy
-    from webbpulse.tenancy import core
-
     assert set(core.__all__) <= set(tenancy.__all__)
     assert {"KeyProvider", "Envelope", "seal", "open_", "SharedKmsKeyProvider"} <= set(tenancy.__all__)
     assert tenancy.SharedKmsKeyProvider is SharedKmsKeyProvider

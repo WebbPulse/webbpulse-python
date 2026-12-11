@@ -14,6 +14,9 @@ import logging
 from typing import Any
 
 import pytest
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from webbpulse.identity.claims import (
     GATE_CLAIMS_KEY,
@@ -47,8 +50,6 @@ GATE_PAYLOAD = {
 
 def make_request(headers: dict[str, str]) -> Any:
     """Build a minimal Starlette GET request carrying the given headers."""
-    from starlette.requests import Request
-
     raw = [(name.lower().encode(), value.encode()) for name, value in headers.items()]
     return Request({"type": "http", "method": "GET", "path": "/", "headers": raw})
 
@@ -177,8 +178,6 @@ def test_the_subject_dependency_returns_the_verified_subject() -> None:
 
 def test_the_required_subject_dependency_refuses_an_unauthenticated_request() -> None:
     """A required subject that is absent is a 401 with the Bearer challenge."""
-    from fastapi import HTTPException
-
     with pytest.raises(HTTPException) as caught:
         asyncio.run(subject_dependency()(make_request({})))
     assert caught.value.status_code == 401
@@ -192,9 +191,6 @@ def test_an_optional_subject_dependency_answers_empty() -> None:
 
 def _mounted(dependency: Any, key: str = "subject") -> Any:
     """A one-route app whose only argument is `dependency`, returning a client for it."""
-    from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
-
     app = FastAPI()
 
     @app.get("/who")

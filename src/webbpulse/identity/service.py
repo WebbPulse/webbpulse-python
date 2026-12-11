@@ -138,7 +138,7 @@ class TokenService:
         `ttl` overrides `access_token_ttl` for one token and may not exceed
         `MAX_ACCESS_TOKEN_TTL`.
         """
-        from webbpulse.identity.settings import MAX_ACCESS_TOKEN_TTL
+        from webbpulse.identity.settings import MAX_ACCESS_TOKEN_TTL  # noqa: PLC0415
 
         issued_at = int(time.time()) if now is None else now
         lifetime = self._settings.access_token_ttl if ttl is None else ttl
@@ -229,7 +229,7 @@ class TokenService:
         Not the production path: behind API Gateway the authorizer has already checked this.
         Selects by the header `kid`; an unknown `kid` is rejected. Raises `InvalidToken`.
         """
-        import jwt
+        import jwt  # noqa: PLC0415
 
         try:
             header = jwt.get_unverified_header(token)

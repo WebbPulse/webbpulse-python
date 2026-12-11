@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from webbpulse.dynamodb import Repository
 from webbpulse.identity import (
     DESKTOP_HANDOFF_EXCHANGE_PATH,
     DESKTOP_HANDOFF_PATH,
@@ -35,7 +36,8 @@ from webbpulse.identity import (
 from webbpulse.identity.mfa import AMR_MFA, AMR_OTP, AMR_PASSWORD
 from webbpulse.identity.oauth import new_pkce_verifier, pkce_challenge
 from webbpulse.identity.sessions import SessionService
-from webbpulse.identity.storage import hash_token
+from webbpulse.identity.storage import DynamoIdentityTokenStore, hash_token
+from webbpulse.testing import create_table
 
 KEY_A = "arn:aws:kms:us-west-2:111122223333:key/aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa"
 ISSUER = "https://api.staging.example.com/api/auth"
@@ -554,10 +556,6 @@ class TestService:
 
 def test_the_dynamo_store_round_trips_the_attributes(dynamodb_resource: Any) -> None:
     """A handoff row keeps its attributes through DynamoDB, and the consume stays atomic."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoIdentityTokenStore
-    from webbpulse.testing import create_table
-
     create_table(dynamodb_resource, "identity-tokens", hash_key="token_hash", ttl_attribute="expires_at")
     store = DynamoIdentityTokenStore(Repository("identity-tokens", prefix="", region_name="us-west-2"))
     service = DesktopHandoffService(build_settings(), store)

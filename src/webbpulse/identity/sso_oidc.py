@@ -117,7 +117,7 @@ def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         The verdict of `webbpulse.http.safe_client.is_public_address`, which also judges every
         IPv4 address an IPv6 one carries.
     """
-    from webbpulse.http.safe_client import is_public_address
+    from webbpulse.http.safe_client import is_public_address  # noqa: PLC0415
 
     return is_public_address(address)
 
@@ -171,7 +171,7 @@ class PublicUrlGuard:
         connection goes to a literal address from that check while the `Host` header and TLS
         server name stay the original host. Needs `httpx`.
         """
-        from webbpulse.identity.pinned_transport import PinnedAddressTransport
+        from webbpulse.identity.pinned_transport import PinnedAddressTransport  # noqa: PLC0415
 
         return PinnedAddressTransport(self.addresses)
 
@@ -428,7 +428,7 @@ class OidcSsoClient:
         The algorithm must be asymmetric, advertised by the provider, and match the key. The
         nonce is compared after the signature and never before.
         """
-        import jwt
+        import jwt  # noqa: PLC0415
 
         config = _oidc_config(connection)
         try:
@@ -468,7 +468,7 @@ class OidcSsoClient:
         A JWKS with a single key accepts a token with no `kid`. A key whose own `alg`
         disagrees with the token's is refused.
         """
-        import jwt
+        import jwt  # noqa: PLC0415
 
         self._guard(metadata.jwks_uri)
         response = self._http.get_json(metadata.jwks_uri, headers={"accept": "application/json"})

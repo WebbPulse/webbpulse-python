@@ -301,7 +301,7 @@ def follow_run(
 ) -> dict[str, Any]:
     """Stream a phase's log until the run reaches a status in `until`, by default one that ends
     it, then return the run."""
-    from .client import TERMINAL_STATUSES
+    from .client import TERMINAL_STATUSES  # noqa: PLC0415
 
     stop = TERMINAL_STATUSES if until is None else until
     after: str | None = None
@@ -390,7 +390,7 @@ def _plan(
     sleep: Callable[[float], None],
 ) -> int:
     """Upload the directory, start a plan-only run and stream it."""
-    from .client import SUCCESS_STATUSES
+    from .client import SUCCESS_STATUSES  # noqa: PLC0415
 
     run_id, _ = _start_run(args, plane, host, stderr, plan_only=True)
     if args.no_follow:
@@ -453,7 +453,7 @@ def _confirm(
     Raises:
         ApiError: The plane refused, with a hint about the apply scope on a 403.
     """
-    from .client import CONFIRMABLE_STATUSES, ApiError
+    from .client import CONFIRMABLE_STATUSES, ApiError  # noqa: PLC0415
 
     attempt = 1
     while True:
@@ -512,7 +512,7 @@ def _apply(
 
     `main` has already refused a prompt that stdin could not answer.
     """
-    from .client import APPLY_STATUSES, CONFIRMABLE_STATUSES, DISCARDABLE_STATUSES, TERMINAL_STATUSES
+    from .client import APPLY_STATUSES, CONFIRMABLE_STATUSES, DISCARDABLE_STATUSES, TERMINAL_STATUSES  # noqa: PLC0415
 
     run_id, workspace = _start_run(args, plane, host, stderr, plan_only=False)
     try:
@@ -575,7 +575,7 @@ def _redacted(variable: Mapping[str, Any]) -> dict[str, Any]:
 
 def _variable_refusal(exc: ApiError, scope: str) -> ApiError | None:
     """A plane refusal of a variable call reworded to name the scope or sign-in it needs, or None."""
-    from .client import ApiError
+    from .client import ApiError  # noqa: PLC0415
 
     if exc.status == 403:
         hint = VARIABLE_SCOPES_HINT if scope == "variables:write" else f"run `wp-tf login --add-scope {scope}`"
@@ -604,7 +604,7 @@ def _set_value(args: argparse.Namespace, stdin: IO[str]) -> str:
 
 def _existing_variable(plane: ControlPlane, workspace_id: str, key: str) -> dict[str, Any] | None:
     """The stored variable, or None when the workspace has no variable by that key."""
-    from .client import ApiError
+    from .client import ApiError  # noqa: PLC0415
 
     try:
         return plane.get_variable(workspace_id, key)
@@ -618,7 +618,7 @@ def _var_command(
     args: argparse.Namespace, plane: ControlPlane, stdin: IO[str], stdout: IO[str], stderr: IO[str]
 ) -> int:
     """Run `var list`, `get`, `set` or `unset`. No sensitive value is ever printed."""
-    from .client import ApiError
+    from .client import ApiError  # noqa: PLC0415
 
     value = _set_value(args, stdin) if args.var_command == "set" else ""
     workspace = plane.resolve_workspace(args.workspace)
@@ -706,9 +706,9 @@ class _Endpoint:
     def api_url(self) -> str:
         """The https API origin, from `--api-url`, `WP_TF_API_URL` or the host's discovery document."""
         if self._api_url is None:
-            import httpx
+            import httpx  # noqa: PLC0415
 
-            from .client import check_api_url, discover_api_url
+            from .client import check_api_url, discover_api_url  # noqa: PLC0415
 
             explicit = (self._args.api_url or self._environ.get(API_URL_ENV) or "").strip()
             if explicit:
@@ -735,9 +735,9 @@ def _device_client(
     args: argparse.Namespace, environ: Mapping[str, str], api_url: str, gate: str, *, out: IO[str] | None = None
 ) -> DeviceLoginClient:
     """The device login client for this API origin, sending the gate header when there is one."""
-    from webbpulse.device_login import DeviceLoginClient
+    from webbpulse.device_login import DeviceLoginClient  # noqa: PLC0415
 
-    from .client import GATE_HEADER
+    from .client import GATE_HEADER  # noqa: PLC0415
 
     issuer = (getattr(args, "issuer", None) or environ.get(ISSUER_ENV) or f"{api_url.rstrip('/')}{ISSUER_PATH}").strip()
     if not _issuer_matches_api(issuer, api_url):
@@ -751,7 +751,7 @@ def _device_client(
 
 def _issuer_matches_api(issuer: str, api_url: str) -> bool:
     """Whether the issuer has exactly the API's origin: scheme, host and effective port."""
-    from urllib.parse import urlsplit
+    from urllib.parse import urlsplit  # noqa: PLC0415
 
     defaults = {"https": 443, "http": 80}
     try:
@@ -773,7 +773,7 @@ def _session_token(client: DeviceLoginClient) -> str | None:
     A keyring that cannot be read is the same as no session, so a machine without one falls
     through to the credentials file quietly; a session that fails to refresh says why.
     """
-    from webbpulse.device_login import DeviceLoginError
+    from webbpulse.device_login import DeviceLoginError  # noqa: PLC0415
 
     try:
         if client.stored() is None:
@@ -799,7 +799,7 @@ def _stored_session_token(args: argparse.Namespace, environ: Mapping[str, str], 
 
 def _connect(args: argparse.Namespace, environ: Mapping[str, str], home: Path | None) -> tuple[str, ControlPlane]:
     """The host and an authenticated client for it."""
-    from .client import ControlPlane
+    from .client import ControlPlane  # noqa: PLC0415
 
     endpoint = _Endpoint(args, environ, _host(args, environ))
     token = resolve_token(
@@ -871,14 +871,14 @@ def main(
         print(f"{PROG}: stdin is not a terminal, so no one can answer the prompt; pass --auto-approve", file=err)
         return EXIT_ERROR
     try:
-        import httpx
+        import httpx  # noqa: PLC0415
     except ImportError:
         print(f"{PROG}: needs httpx; install webbpulse[tf]", file=err)
         return EXIT_ERROR
 
-    from webbpulse.device_login import DeviceLoginError
+    from webbpulse.device_login import DeviceLoginError  # noqa: PLC0415
 
-    from .client import ApiError
+    from .client import ApiError  # noqa: PLC0415
 
     try:
         if args.command in ("login", "logout"):

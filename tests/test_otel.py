@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import atexit
+import builtins
 import logging
 import math
 import os
@@ -10,15 +13,46 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, cast
 
+import boto3
+import opentelemetry.exporter.otlp.common.http as upstream
 import pytest
+import requests
+from amazon.opentelemetry.distro.exporter.otlp.aws.common.aws_auth_session import AwsAuthSession
+from amazon.opentelemetry.distro.exporter.otlp.aws.traces.otlp_aws_span_exporter import OTLPAwsSpanExporter
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials, RefreshableCredentials
+from botocore.exceptions import NoCredentialsError
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from moto import mock_aws
+from opentelemetry import metrics, trace
 from opentelemetry import trace as trace_api
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import (
+    ALWAYS_ON,
+    Decision,
+    ParentBased,
+    Sampler,
+    SamplingResult,
+    TraceIdRatioBased,
+)
+from opentelemetry.trace import Status, StatusCode
 from pytest import MonkeyPatch
 
 from webbpulse import otel
+from webbpulse.http import create_app
 from webbpulse.otel import (
     OTEL_DISABLED_ENV,
     SAMPLE_RATIO_ENV,
@@ -29,6 +63,7 @@ from webbpulse.otel import (
     flush_metrics,
     flush_tracing,
     install_telemetry_flush,
+    instrument_fastapi,
     is_tracing_enabled,
     resolve_sample_ratio,
     resolve_shutdown_flush_timeout,
@@ -39,8 +74,6 @@ from webbpulse.otel import (
 
 def _clear_global_tracer_provider() -> None:
     """Reset the set-once global tracer provider so the next install actually takes effect."""
-    from opentelemetry import trace
-
     trace._TRACER_PROVIDER = None
     trace._TRACER_PROVIDER_SET_ONCE._done = False
 
@@ -137,9 +170,6 @@ def test_configure_tracing_installs_a_provider(monkeypatch: MonkeyPatch) -> None
 
     assert configure_tracing("posts", environment="staging") is True
 
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import TracerProvider
-
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
 
@@ -168,9 +198,6 @@ def test_lambda_resource_attributes_are_detected(monkeypatch: MonkeyPatch) -> No
 
     configure_tracing("posts")
 
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import TracerProvider
-
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
     assert provider.resource.attributes["faas.name"] == "webbpulse-staging-posts"
@@ -183,9 +210,6 @@ def test_custom_resource_attributes_win(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     configure_tracing("posts", resource_attributes={"service.version": "2.1.0"})
 
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import TracerProvider
-
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
     assert provider.resource.attributes["service.version"] == "2.1.0"
@@ -194,8 +218,6 @@ def test_custom_resource_attributes_win(monkeypatch: MonkeyPatch) -> None:
 
 def _without_adot_distro(monkeypatch: MonkeyPatch) -> None:
     """Make the ADOT distro import fail the way a minimal install does."""
-    import builtins
-
     real_import = builtins.__import__
 
     def fake_import(name: str, *args: object, **kwargs: object) -> object:
@@ -210,8 +232,6 @@ def _without_adot_distro(monkeypatch: MonkeyPatch) -> None:
 
 def test_an_unsigned_xray_export_warns(monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """Without the distro an X-Ray endpoint warns about SigV4 and still returns a usable exporter."""
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-
     _without_adot_distro(monkeypatch)
 
     with caplog.at_level("WARNING", logger="webbpulse.otel"):
@@ -224,10 +244,6 @@ def test_an_unsigned_xray_export_warns(monkeypatch: MonkeyPatch, caplog: pytest.
 
 def test_an_xray_endpoint_gets_the_signing_exporter() -> None:
     """The whole point of the extra: X-Ray must get the SigV4 subclass, not the plain one."""
-    from amazon.opentelemetry.distro.exporter.otlp.aws.traces.otlp_aws_span_exporter import (
-        OTLPAwsSpanExporter,
-    )
-
     exporter = otel._build_span_exporter("https://xray.eu-west-1.amazonaws.com/v1/traces", 1000)
 
     assert isinstance(exporter, OTLPAwsSpanExporter)
@@ -243,8 +259,6 @@ def test_no_warning_when_the_distro_is_present(caplog: pytest.LogCaptureFixture)
 
 def test_a_non_aws_endpoint_gets_the_plain_exporter(monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """A local collector needs no SigV4, so it must not be signed and must not warn."""
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-
     _without_adot_distro(monkeypatch)
 
     with caplog.at_level("WARNING", logger="webbpulse.otel"):
@@ -271,10 +285,6 @@ def test_the_signing_region_falls_back_to_the_environment(monkeypatch: MonkeyPat
 
 def test_instrumenting_an_app_does_not_break_it(monkeypatch: MonkeyPatch) -> None:
     """An instrumented app still serves `/health` normally."""
-    from fastapi.testclient import TestClient
-
-    from webbpulse.http import create_app
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     configure_tracing("posts")
     app = create_app(service_name="posts")
@@ -285,20 +295,12 @@ def test_instrumenting_an_app_does_not_break_it(monkeypatch: MonkeyPatch) -> Non
 
 def test_instrumenting_is_skipped_when_disabled(monkeypatch: MonkeyPatch) -> None:
     """`instrument_fastapi` neither raises nor installs anything when tracing is disabled."""
-    from fastapi import FastAPI
-
-    from webbpulse.otel import instrument_fastapi
-
     monkeypatch.setenv(OTEL_DISABLED_ENV, "1")
     instrument_fastapi(FastAPI())
 
 
 def _tail_harness(ratio: float, **kwargs: Any) -> tuple[Any, TailSamplingSpanProcessor, Any]:
     """An in-memory exporter, the processor under test, and a tracer feeding it."""
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
-
     exporter = InMemorySpanExporter()
     processor = TailSamplingSpanProcessor(exporter, sample_ratio=ratio, **kwargs)
     provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
@@ -308,8 +310,6 @@ def _tail_harness(ratio: float, **kwargs: Any) -> tuple[Any, TailSamplingSpanPro
 
 def test_an_error_trace_is_kept_even_at_ratio_zero() -> None:
     """The whole point of the tail step. At 0.0 a ratio decision keeps nothing."""
-    from opentelemetry.trace import Status, StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0)
 
     with tracer.start_as_current_span("failing") as span:
@@ -337,8 +337,6 @@ def test_an_exception_event_keeps_a_trace_without_an_error_status() -> None:
 
 def test_an_exception_event_alone_is_enough(monkeypatch: MonkeyPatch) -> None:
     """A span carrying only the event, with an unset status, still keeps its trace."""
-    from opentelemetry.trace import StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0)
 
     span = tracer.start_span("recorded")
@@ -378,8 +376,6 @@ def test_a_non_error_trace_is_kept_at_ratio_one() -> None:
 
 def test_an_error_keeps_every_span_in_its_trace() -> None:
     """A trace is kept or dropped whole. A root plus its children arrive together."""
-    from opentelemetry.trace import Status, StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0)
 
     with tracer.start_as_current_span("root"):
@@ -394,8 +390,6 @@ def test_an_error_keeps_every_span_in_its_trace() -> None:
 
 def test_errors_can_be_opted_out_of() -> None:
     """`always_sample_errors=False` reduces the processor to pure ratio sampling."""
-    from opentelemetry.trace import Status, StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0, always_sample_errors=False)
 
     with tracer.start_as_current_span("failing") as span:
@@ -420,16 +414,12 @@ def test_nothing_is_exported_before_a_flush() -> None:
 
 def test_the_bound_matches_the_sdk_sampler() -> None:
     """The tail decision has to agree with `TraceIdRatioBased` or it stops composing."""
-    from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
-
     for ratio in (0.0, 0.05, 0.1, 0.5, 1.0):
         assert otel._ratio_bound(ratio) == TraceIdRatioBased.get_bound_for_rate(ratio)
 
 
 def test_the_keep_decision_matches_the_sdk_sampler() -> None:
     """Same arithmetic, span by span, across a spread of trace ids."""
-    from opentelemetry.sdk.trace.sampling import Decision, TraceIdRatioBased
-
     sampler = TraceIdRatioBased(0.5)
     bound = otel._ratio_bound(0.5)
 
@@ -529,8 +519,6 @@ def test_traces_are_decided_independently() -> None:
 
 def test_the_constructor_rejects_nonsense() -> None:
     """Out of range ratio, zero span cap and an unknown overflow mode each raise ValueError."""
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
     exporter = InMemorySpanExporter()
     with pytest.raises(ValueError, match="sample_ratio"):
         TailSamplingSpanProcessor(exporter, sample_ratio=1.5)
@@ -553,9 +541,6 @@ def test_shutdown_flushes_what_is_buffered() -> None:
 
 def test_an_exporter_that_raises_does_not_break_the_request() -> None:
     """A failing exporter must never surface as a 500 on the request that produced the span."""
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.export import SpanExporter
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
 
     class Exploding(SpanExporter):
         """A span exporter whose `export` always raises."""
@@ -651,10 +636,6 @@ def test_configure_tracing_installs_an_always_on_sampler(monkeypatch: MonkeyPatc
 
     assert configure_tracing("posts") is True
 
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.sampling import Decision, ParentBased
-
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
     assert isinstance(provider.sampler, ParentBased)
@@ -685,9 +666,6 @@ def test_configure_tracing_registers_exactly_one_processor(monkeypatch: MonkeyPa
 
     configure_tracing("posts")
 
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import TracerProvider
-
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
     processors = provider._active_span_processor._span_processors
@@ -715,15 +693,6 @@ def test_flush_tracing_drives_the_installed_processor(monkeypatch: MonkeyPatch) 
 
 def test_a_record_only_span_is_still_tail_sampled() -> None:
     """A RECORD_ONLY span with the sampled flag clear is still kept when its trace errors."""
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-    from opentelemetry.sdk.trace.sampling import (
-        Decision,
-        Sampler,
-        SamplingResult,
-        TraceIdRatioBased,
-    )
-    from opentelemetry.trace import Status, StatusCode
 
     class AlwaysRecord(Sampler):
         """The distro's wrapper: DROP becomes RECORD_ONLY, everything else passes through."""
@@ -779,10 +748,6 @@ def _recording_flush(calls: list[int]) -> Any:
 
 def _app_with_flush_middleware(*, flush_per_request: bool | None = True) -> Any:
     """A minimal FastAPI app carrying the flush middleware, with tracing configured."""
-    from fastapi import FastAPI
-
-    from webbpulse.otel import instrument_fastapi
-
     configure_tracing("posts", endpoint="http://localhost:4318/v1/traces")
     app = FastAPI()
 
@@ -797,8 +762,6 @@ def _app_with_flush_middleware(*, flush_per_request: bool | None = True) -> Any:
 
 def test_the_middleware_flushes_before_returning_the_response(monkeypatch: MonkeyPatch) -> None:
     """The flush runs while the request is still in flight, with the per-request budget."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     calls: list[int] = []
     monkeypatch.setattr(otel, "flush_tracing", _recording_flush(calls))
@@ -814,8 +777,6 @@ def test_the_middleware_flushes_before_returning_the_response(monkeypatch: Monke
 
 def test_a_flush_failure_does_not_change_the_response(monkeypatch: MonkeyPatch) -> None:
     """Telemetry must never turn a healthy 200 into a 500."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
 
     def boom(timeout_millis: int = 30000) -> bool:
@@ -836,8 +797,6 @@ def test_a_flush_failure_does_not_change_the_response(monkeypatch: MonkeyPatch) 
 
 def test_the_flush_middleware_is_off_outside_lambda(monkeypatch: MonkeyPatch) -> None:
     """A long-lived server flushes on its own schedule and should not pay per request."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
     calls: list[int] = []
@@ -853,8 +812,6 @@ def test_the_flush_middleware_is_off_outside_lambda(monkeypatch: MonkeyPatch) ->
 
 def test_the_flush_middleware_is_on_under_lambda(monkeypatch: MonkeyPatch) -> None:
     """Under Lambda the middleware defaults on and flushes once per request."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "webbpulse-staging-posts")
     calls: list[int] = []
@@ -870,14 +827,6 @@ def test_the_flush_middleware_is_on_under_lambda(monkeypatch: MonkeyPatch) -> No
 
 def _real_pipeline_app(ratio: float) -> tuple[Any, Any]:
     """A real FastAPI app whose tail processor exports into memory, wired end to end."""
-    from fastapi import FastAPI
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
-
-    from webbpulse.otel import instrument_fastapi
-
     exporter = InMemorySpanExporter()
     processor = TailSamplingSpanProcessor(exporter, sample_ratio=ratio)
     provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
@@ -904,8 +853,6 @@ def _real_pipeline_app(ratio: float) -> tuple[Any, Any]:
 
 def test_the_request_own_server_span_is_exported_before_the_response_returns() -> None:
     """The flush must run outside the OTel middleware so the request's own span is exported."""
-    from fastapi.testclient import TestClient
-
     app, exporter = _real_pipeline_app(1.0)
     with TestClient(app) as client:
         assert client.get("/thing").status_code == 200
@@ -918,8 +865,6 @@ def test_the_request_own_server_span_is_exported_before_the_response_returns() -
 
 def test_an_error_trace_is_exported_at_ratio_zero_through_the_real_stack() -> None:
     """At ratio 0.0 a 500's trace is still exported through the real FastAPI stack."""
-    from fastapi.testclient import TestClient
-
     app, exporter = _real_pipeline_app(0.0)
     with TestClient(app, raise_server_exceptions=False) as client:
         assert client.get("/boom").status_code == 500
@@ -931,8 +876,6 @@ def test_an_error_trace_is_exported_at_ratio_zero_through_the_real_stack() -> No
 
 def test_a_non_error_request_exports_nothing_at_ratio_zero() -> None:
     """The other half: the flush firing must not mean the trace is kept regardless."""
-    from fastapi.testclient import TestClient
-
     app, exporter = _real_pipeline_app(0.0)
     with TestClient(app) as client:
         assert client.get("/thing").status_code == 200
@@ -943,8 +886,6 @@ def test_a_non_error_request_exports_nothing_at_ratio_zero() -> None:
 
 def test_a_flush_leaves_a_concurrent_in_flight_trace_alone() -> None:
     """One request's flush must not judge another request's half-built trace."""
-    from opentelemetry.trace import Status, StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0)
 
     a_root = tracer.start_span("a-root")
@@ -980,8 +921,6 @@ def test_a_flush_still_exports_traces_that_are_complete() -> None:
 
 def test_shutdown_resolves_a_trace_that_is_still_in_flight() -> None:
     """Shutdown judges an open trace on what it has rather than discarding it silently."""
-    from opentelemetry.trace import Status, StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0)
 
     root = tracer.start_span("dangling")
@@ -1017,8 +956,6 @@ def test_too_many_buffered_traces_evicts_the_oldest() -> None:
 
 def test_eviction_still_honours_the_error_rule() -> None:
     """An evicted trace is judged, not dumped, so an error survives eviction at ratio 0."""
-    from opentelemetry.trace import Status, StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0, max_buffered_traces=1)
 
     with tracer.start_as_current_span("failing") as span:
@@ -1073,10 +1010,6 @@ def test_a_flush_does_not_reset_an_open_traces_overflow_decision() -> None:
 
 def test_an_export_does_not_hold_the_lock() -> None:
     """`export` is an HTTP round trip, so the processor lock must not be held across it."""
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.export import SpanExportResult
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
-
     seen: list[int] = []
 
     class ReentrantExporter:
@@ -1184,8 +1117,6 @@ def test_traces_that_never_complete_are_reclaimed_by_age() -> None:
 
 def test_age_eviction_still_honours_the_error_rule() -> None:
     """Evicting by age judges the trace, so a stale error trace is exported, not binned."""
-    from opentelemetry.trace import Status, StatusCode
-
     exporter, processor, tracer = _tail_harness(0.0, max_trace_age_seconds=0.05)
 
     root = tracer.start_span("stale-failing")
@@ -1251,8 +1182,6 @@ def _drive_flush_middleware(
     monkeypatch: MonkeyPatch, app: Any, scope_type: str = "http"
 ) -> tuple[list[str], BaseException | None]:
     """Run the flush middleware around `app` and return the ordered send and flush events."""
-    import asyncio
-
     events: list[str] = []
 
     def flush(timeout_millis: int = 30000) -> bool:
@@ -1368,8 +1297,6 @@ def test_non_http_scopes_are_passed_through_without_a_flush(monkeypatch: MonkeyP
 
 def test_a_fastapi_response_body_arrives_after_the_flush(monkeypatch: MonkeyPatch) -> None:
     """End to end through FastAPI, the body is intact and the flush ran first."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     order: list[str] = []
 
@@ -1391,12 +1318,6 @@ def test_a_fastapi_response_body_arrives_after_the_flush(monkeypatch: MonkeyPatc
 
 def test_a_slow_export_does_not_stall_the_whole_event_loop() -> None:
     """The synchronous flush runs off the event loop, so other coroutines keep making progress."""
-    import asyncio
-
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.export import SpanExportResult
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
-
     release_export = threading.Event()
 
     class BlockingExporter:
@@ -1465,10 +1386,6 @@ def test_a_slow_export_does_not_stall_the_whole_event_loop() -> None:
 
 def test_the_flush_wrapper_is_installed_only_once() -> None:
     """Two instrument_fastapi calls must not nest two flush layers and flush twice."""
-    from fastapi import FastAPI
-
-    from webbpulse.otel import instrument_fastapi
-
     configure_tracing("posts", endpoint="http://localhost:4318/v1/traces")
     app = FastAPI()
 
@@ -1494,10 +1411,6 @@ def test_instrumenting_a_started_app_warns_that_there_will_be_no_spans(
     monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An app whose middleware stack is already built warns that it cannot be instrumented."""
-    from fastapi import FastAPI
-
-    from webbpulse.otel import instrument_fastapi
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     configure_tracing("posts", endpoint="http://localhost:4318/v1/traces")
     app = FastAPI()
@@ -1533,8 +1446,6 @@ def _lambda_style_env(monkeypatch: MonkeyPatch, access_key: str) -> None:
 
 def _signing_probe(monkeypatch: MonkeyPatch, exporter: Any) -> tuple[Any, list[str]]:
     """A callable that posts once through the exporter's signing session, and the keys it used."""
-    import requests
-
     signed: list[str] = []
     auth_session = exporter._client._transport._session._session
 
@@ -1592,8 +1503,6 @@ def test_unchanged_credentials_still_sign_consistently(monkeypatch: MonkeyPatch)
 
 def test_refreshable_credentials_are_left_to_refresh_themselves() -> None:
     """`RefreshableCredentials` are returned as they are, without re-running the resolver chain."""
-    from botocore.credentials import RefreshableCredentials
-
     refreshable = RefreshableCredentials(
         "AKIAREFRESHABLE",
         "secret",
@@ -1622,7 +1531,6 @@ def test_refreshable_credentials_are_left_to_refresh_themselves() -> None:
 
 def test_missing_credentials_raise_rather_than_sign_unsigned() -> None:
     """With no credentials resolvable, freezing them raises `NoCredentialsError`."""
-    from botocore.exceptions import NoCredentialsError
 
     class _Session:
         """A botocore session stand-in that resolves no credentials."""
@@ -1641,9 +1549,7 @@ def test_missing_credentials_raise_rather_than_sign_unsigned() -> None:
 
 def _far_future() -> Any:
     """An expiry far enough out that `RefreshableCredentials` never tries to refresh."""
-    import datetime
-
-    return datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=365)
+    return datetime.now(UTC) + timedelta(days=365)
 
 
 @pytest.mark.parametrize(
@@ -1668,8 +1574,6 @@ def test_both_halves_of_a_connect_read_timeout_are_clamped() -> None:
 
 def test_a_frozen_then_thawed_export_does_not_raise(monkeypatch: MonkeyPatch) -> None:
     """A clock jump past the exporter's deadline still yields a positive timeout and no raise."""
-    import opentelemetry.exporter.otlp.common.http as upstream
-
     exporter = otel._build_span_exporter("http://localhost:4318/v1/traces", 1000)
 
     seen: list[Any] = []
@@ -1716,8 +1620,6 @@ def test_a_frozen_then_thawed_export_does_not_raise(monkeypatch: MonkeyPatch) ->
 
 def test_the_signing_transport_pins_and_clamps_around_the_auth_session() -> None:
     """The wrappers sit on the session the exporter really sends through, not on a stale one."""
-    from amazon.opentelemetry.distro.exporter.otlp.aws.common.aws_auth_session import AwsAuthSession
-
     exporter = otel._build_span_exporter("https://xray.us-west-2.amazonaws.com/v1/traces", 1000)
 
     guarded = cast("Any", exporter)._client._transport._session
@@ -1900,16 +1802,6 @@ def _app_with_lifespan(ratio: float = 1.0, *, record_on_shutdown: list[str] | No
     The explicit `lifespan=` is the point: it is what every service in this estate passes, and
     it is what makes `router.on_shutdown` unusable as a hook.
     """
-    from contextlib import asynccontextmanager
-
-    from fastapi import FastAPI
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
-
-    from webbpulse.otel import instrument_fastapi
-
     exporter = InMemorySpanExporter()
     processor = TailSamplingSpanProcessor(exporter, sample_ratio=ratio)
     provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
@@ -1944,8 +1836,6 @@ def test_a_span_recorded_just_before_shutdown_is_exported() -> None:
     `flush_per_request=False` is what leaves the request's own trace buffered, which is the
     same state a trace with a still-open span is in when the response returns.
     """
-    from fastapi.testclient import TestClient
-
     app, exporter = _app_with_lifespan()
 
     with TestClient(app) as client:
@@ -1959,8 +1849,6 @@ def test_a_span_recorded_just_before_shutdown_is_exported() -> None:
 
 def test_the_shutdown_flush_runs_after_the_apps_own_lifespan_shutdown() -> None:
     """A span recorded while the app closes its own resources still gets exported."""
-    from fastapi.testclient import TestClient
-
     order: list[str] = []
     app, exporter = _app_with_lifespan(record_on_shutdown=order)
 
@@ -1974,10 +1862,6 @@ def test_the_shutdown_flush_runs_after_the_apps_own_lifespan_shutdown() -> None:
 
 def test_the_lifespan_wrapper_is_installed_only_once() -> None:
     """Wrapping twice would flush twice, and the second flush has nothing left to export."""
-    from fastapi import FastAPI
-
-    from webbpulse.otel import instrument_fastapi
-
     configure_tracing("posts", endpoint="http://localhost:4318/v1/traces")
     app = FastAPI()
     first = app.router.lifespan_context
@@ -1993,10 +1877,6 @@ def test_the_lifespan_wrapper_is_installed_only_once() -> None:
 
 def test_the_lifespan_wrapper_can_be_turned_off() -> None:
     """A consumer owning its own shutdown path must be able to opt out."""
-    from fastapi import FastAPI
-
-    from webbpulse.otel import instrument_fastapi
-
     configure_tracing("posts", endpoint="http://localhost:4318/v1/traces")
     app = FastAPI()
     first = app.router.lifespan_context
@@ -2011,8 +1891,6 @@ def test_a_shutdown_flush_failure_does_not_break_the_shutdown(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """An export that fails on the way out must not turn into a failed container shutdown."""
-    from fastapi.testclient import TestClient
-
     app, _ = _app_with_lifespan()
 
     def boom(spans: Any) -> None:
@@ -2191,8 +2069,6 @@ class _AlternatingCredentialSession:
 
     def get_credentials(self) -> Any:
         """Resolve a credential set, alternating values so a mix is detectable."""
-        from botocore.credentials import Credentials
-
         if self._credentials is None:
             with self._lock:
                 self._resolutions += 1
@@ -2213,9 +2089,6 @@ def test_pinned_credentials_keep_one_signature_internally_consistent() -> None:
     concurrent re-resolution can stamp one resolution's key id beside another's signature.
     X-Ray rejects that with 403, which is the intermittent failure this guards.
     """
-    from botocore.auth import SigV4Auth
-    from botocore.awsrequest import AWSRequest
-
     credentials = otel._ReresolvingCredentials(_AlternatingCredentialSession())
     mixed: list[str] = []
     barrier = threading.Barrier(8)
@@ -2306,7 +2179,6 @@ def test_pinned_scopes_in_different_threads_do_not_share_a_snapshot() -> None:
 
 def test_no_credentials_inside_a_pinned_scope_raises() -> None:
     """A session resolving nothing must fail loudly rather than sign with empty values."""
-    from botocore.exceptions import NoCredentialsError
 
     class _EmptySession:
         """A session that never resolves credentials."""
@@ -2388,9 +2260,6 @@ def test_exports_are_single_flight_across_threads() -> None:
 
         def shutdown(self) -> None:
             """Shut down without complaint."""
-
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
 
     processor = TailSamplingSpanProcessor(cast("Any", _OverlapDetectingExporter()), sample_ratio=1.0)
     provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
@@ -2683,8 +2552,6 @@ def test_an_export_failure_after_a_shutdown_signal_is_demoted(
 
 def test_the_lifespan_shutdown_opens_the_demotion_window_before_the_flush() -> None:
     """The flag has to be set by the time the shutdown flush reaches the exporter."""
-    from fastapi.testclient import TestClient
-
     seen: list[bool] = []
 
     app, _ = _app_with_lifespan()
@@ -2746,9 +2613,6 @@ def test_the_provider_is_not_shut_down_twice() -> None:
             """Record the shutdown, as the real exporter's warning would."""
             shutdowns.append("shutdown")
 
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-
     processor = TailSamplingSpanProcessor(cast("Any", _CountingExporter()), sample_ratio=1.0)
     provider = TracerProvider(shutdown_on_exit=False)
     provider.add_span_processor(cast("SpanProcessor", processor))
@@ -2766,8 +2630,6 @@ def test_the_provider_is_not_shut_down_twice() -> None:
 def test_configure_tracing_turns_the_sdk_atexit_hook_off(monkeypatch: MonkeyPatch) -> None:
     """Owning the hook is what keeps the SDK from shutting the provider down a second time."""
     captured: dict[str, Any] = {}
-
-    from opentelemetry.sdk.trace import TracerProvider
 
     real_init = TracerProvider.__init__
 
@@ -2787,8 +2649,6 @@ def test_configure_tracing_turns_the_sdk_atexit_hook_off(monkeypatch: MonkeyPatc
 def test_the_atexit_net_is_registered_once_and_is_idempotent(monkeypatch: MonkeyPatch) -> None:
     """A process that never ran a lifespan still flushes, and one that did is untouched."""
     registered: list[Any] = []
-
-    import atexit
 
     def register(fn: Any) -> Any:
         """Record the hook instead of letting the interpreter hold it."""
@@ -2994,8 +2854,6 @@ def _endpoint_with_freezes(monkeypatch: MonkeyPatch, freezes: int) -> list[str]:
     the signature and the endpoint's check, and the endpoint applies the five minute limit to
     the `X-Amz-Date` it receives. Returns the timestamp of every request that arrived.
     """
-    import requests
-
     clock = [datetime(2026, 11, 1, 7, 34, 18)]
     arrived: list[str] = []
 
@@ -3019,8 +2877,6 @@ def test_a_signature_expired_by_a_freeze_is_signed_again_and_delivered(
     monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The batch survives, with a new signature, and the healthy sandbox logs no ERROR."""
-    from opentelemetry.sdk.trace.export import SpanExportResult
-
     _lambda_style_env(monkeypatch, "AKIAFIRST")
     arrived = _endpoint_with_freezes(monkeypatch, freezes=1)
     exporter = otel._build_span_exporter(_XRAY_ENDPOINT, 1000)
@@ -3038,8 +2894,6 @@ def test_a_resend_that_also_expires_is_not_sent_a_third_time(
     monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """One resend is the limit, and a second rejection fails loudly as it always did."""
-    from opentelemetry.sdk.trace.export import SpanExportResult
-
     _lambda_style_env(monkeypatch, "AKIAFIRST")
     arrived = _endpoint_with_freezes(monkeypatch, freezes=2)
     exporter = otel._build_span_exporter(_XRAY_ENDPOINT, 1000)
@@ -3055,9 +2909,6 @@ def test_a_resend_that_also_expires_is_not_sent_a_third_time(
 
 def test_any_other_403_is_not_sent_again(monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """A permissions or clock problem keeps today's single attempt and ERROR line."""
-    import requests
-    from opentelemetry.sdk.trace.export import SpanExportResult
-
     _lambda_style_env(monkeypatch, "AKIAFIRST")
     sends: list[Any] = []
 
@@ -3145,8 +2996,6 @@ class _RecordingMeterProvider:
 
 def test_flush_metrics_flushes_the_global_meter_provider(monkeypatch: MonkeyPatch) -> None:
     """An SDK meter provider's `force_flush` runs with the given timeout."""
-    from opentelemetry import metrics
-
     provider = _RecordingMeterProvider()
     monkeypatch.setattr(metrics, "get_meter_provider", lambda: provider)
 
@@ -3156,8 +3005,6 @@ def test_flush_metrics_flushes_the_global_meter_provider(monkeypatch: MonkeyPatc
 
 def test_flush_metrics_is_a_no_op_without_an_sdk_provider(monkeypatch: MonkeyPatch) -> None:
     """The API's default provider has no `force_flush`, so nothing is flushed."""
-    from opentelemetry import metrics
-
     monkeypatch.setattr(metrics, "get_meter_provider", lambda: object())
 
     assert flush_metrics() is False
@@ -3165,10 +3012,6 @@ def test_flush_metrics_is_a_no_op_without_an_sdk_provider(monkeypatch: MonkeyPat
 
 def test_flush_metrics_drives_a_real_sdk_meter_provider(monkeypatch: MonkeyPatch) -> None:
     """A real SDK `MeterProvider` is flushed through its readers."""
-    from opentelemetry import metrics
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-
     reader = InMemoryMetricReader()
     provider = MeterProvider(metric_readers=[reader])
     provider.get_meter("test").create_counter("requests").add(1)
@@ -3182,8 +3025,6 @@ def test_flush_metrics_drives_a_real_sdk_meter_provider(monkeypatch: MonkeyPatch
 
 def _metrics_app() -> Any:
     """A plain FastAPI app with no tracing instrumentation."""
-    from fastapi import FastAPI
-
     app = FastAPI()
 
     @app.get("/thing")
@@ -3196,8 +3037,6 @@ def _metrics_app() -> Any:
 
 def test_instrumented_apps_flush_metrics_per_request_under_lambda(monkeypatch: MonkeyPatch) -> None:
     """`instrument_fastapi` on Lambda flushes the meter provider once per request too."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "webbpulse-staging-posts")
     monkeypatch.setattr(otel, "flush_tracing", lambda timeout_millis=30000: True)
@@ -3215,8 +3054,6 @@ def test_instrumented_apps_flush_metrics_per_request_under_lambda(monkeypatch: M
 
 def test_a_metrics_flush_failure_does_not_change_the_response(monkeypatch: MonkeyPatch) -> None:
     """A meter provider that raises is logged, and the span flush and the 200 still happen."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     span_calls: list[int] = []
     monkeypatch.setattr(otel, "flush_tracing", _recording_flush(span_calls))
@@ -3240,8 +3077,6 @@ def test_a_metrics_flush_failure_does_not_change_the_response(monkeypatch: Monke
 
 def test_install_telemetry_flush_flushes_an_uninstrumented_app_under_lambda(monkeypatch: MonkeyPatch) -> None:
     """An app that exports only metrics still gets the per-request flush on Lambda."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "webbpulse-staging-posts")
     calls: list[int] = []
     monkeypatch.setattr(otel, "flush_metrics", _recording_flush(calls))
@@ -3257,8 +3092,6 @@ def test_install_telemetry_flush_flushes_an_uninstrumented_app_under_lambda(monk
 
 def test_install_telemetry_flush_is_off_outside_lambda(monkeypatch: MonkeyPatch) -> None:
     """A long-lived server is left alone unless the flush is forced on."""
-    from fastapi.testclient import TestClient
-
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
     calls: list[int] = []
     monkeypatch.setattr(otel, "flush_metrics", _recording_flush(calls))
@@ -3293,8 +3126,6 @@ def test_install_telemetry_flush_beside_instrument_fastapi_wraps_once(monkeypatc
 
 def test_the_middleware_passes_through_when_disabled(monkeypatch: MonkeyPatch) -> None:
     """Off Lambda with no override, the middleware neither flushes nor holds the body."""
-    import asyncio
-
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
     calls: list[int] = []
     monkeypatch.setattr(otel, "flush_metrics", _recording_flush(calls))
@@ -3357,8 +3188,6 @@ class _ChunkRecordingExporter:
         Returns:
             `SpanExportResult.SUCCESS`.
         """
-        from opentelemetry.sdk.trace.export import SpanExportResult
-
         self.calls.append(len(spans))
         if self._clock is not None:
             self._clock.now += self._seconds_per_call
@@ -3390,9 +3219,6 @@ def _chunk_harness(exporter: _ChunkRecordingExporter, **kwargs: Any) -> tuple[Ta
     Returns:
         The processor and the tracer.
     """
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
-
     processor = TailSamplingSpanProcessor(cast("Any", exporter), sample_ratio=1.0, **kwargs)
     provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
     provider.add_span_processor(cast("SpanProcessor", processor))
@@ -3492,8 +3318,6 @@ def test_shutdown_reports_spans_its_deadline_left_unsent(caplog: pytest.LogCaptu
 
 def test_the_export_batch_size_and_queue_size_are_validated() -> None:
     """A zero batch, or a queue smaller than one batch, is refused at construction."""
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
     with pytest.raises(ValueError, match="max_export_batch_size"):
         TailSamplingSpanProcessor(InMemorySpanExporter(), max_export_batch_size=0)
     with pytest.raises(ValueError, match="max_queue_size"):
@@ -3502,10 +3326,6 @@ def test_the_export_batch_size_and_queue_size_are_validated() -> None:
 
 def test_a_cold_start_backlog_does_not_hold_the_response_past_the_budget() -> None:
     """With a thousand traces queued and an exporter that hangs, the body still goes out on budget."""
-    import asyncio
-
-    from opentelemetry.sdk.trace.export import SpanExportResult
-
     release = threading.Event()
     calls: list[int] = []
 
@@ -3577,9 +3397,6 @@ def test_a_cold_start_backlog_does_not_hold_the_response_past_the_budget() -> No
 
 def test_the_root_sampler_drops_a_parentless_aws_call_only_once_requests_own_the_traces() -> None:
     """A parentless AWS SDK span is dropped while the flag is on; one under a request never is."""
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.sampling import ParentBased
-
     provider = TracerProvider(sampler=ParentBased(root=otel._parentless_aws_call_sampler()))
     tracer = provider.get_tracer("test")
     aws = {"rpc.system": "aws-api", "rpc.service": "DynamoDB", "rpc.method": "PutItem"}
@@ -3605,13 +3422,6 @@ def _dynamodb_app(*, record_parentless_aws_calls: bool = False) -> Any:
     Returns:
         The FastAPI application.
     """
-    from collections.abc import AsyncIterator
-    from contextlib import asynccontextmanager
-
-    import boto3
-    from fastapi import FastAPI
-
-    from webbpulse.otel import instrument_fastapi
 
     def client() -> Any:
         """A DynamoDB client against moto.
@@ -3637,8 +3447,6 @@ def _dynamodb_app(*, record_parentless_aws_calls: bool = False) -> Any:
         await asyncio.to_thread(dynamodb.describe_table, TableName="cars")
         yield
 
-    import asyncio
-
     app = FastAPI(lifespan=lifespan)
 
     @app.get("/thing")
@@ -3662,9 +3470,6 @@ def _instrumented_botocore(monkeypatch: MonkeyPatch) -> Any:
     The instrumentor is a process-wide singleton that binds its tracer when it instruments, so
     it is taken off first and `configure_tracing` puts it back against the new provider.
     """
-    from moto import mock_aws
-    from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
-
     monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
     for name, value in (
@@ -3705,8 +3510,6 @@ def _buffered_span_names(processor: TailSamplingSpanProcessor) -> list[list[str]
 @pytest.mark.usefixtures("_instrumented_botocore")
 def test_lifespan_aws_calls_produce_no_buffered_traces() -> None:
     """The seed's calls, on the loop and in a worker thread, leave nothing behind to flush."""
-    from fastapi.testclient import TestClient
-
     app = _dynamodb_app()
     processor = otel._PROCESSOR
     assert processor is not None
@@ -3725,8 +3528,6 @@ def test_lifespan_aws_calls_produce_no_buffered_traces() -> None:
 @pytest.mark.usefixtures("_instrumented_botocore")
 def test_parentless_aws_calls_can_still_be_recorded_on_request() -> None:
     """`record_parentless_aws_calls=True` keeps the old behaviour: one root trace per call."""
-    from fastapi.testclient import TestClient
-
     app = _dynamodb_app(record_parentless_aws_calls=True)
     processor = otel._PROCESSOR
     assert processor is not None
@@ -3756,8 +3557,6 @@ class _HungExporter:
         Returns:
             `SpanExportResult.SUCCESS`.
         """
-        from opentelemetry.sdk.trace.export import SpanExportResult
-
         self.calls.append(len(spans))
         self.entered.set()
         self.release.wait(timeout=10)
@@ -3832,8 +3631,6 @@ def test_overflow_eviction_is_not_blocked_by_an_export_in_flight() -> None:
 
 def test_concurrent_overflow_and_flushes_export_every_span_once_or_count_it_dropped() -> None:
     """Under contention every kept span is exported exactly once or counted in `dropped_spans`."""
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
     exporter = InMemorySpanExporter()
     processor, tracer = _chunk_harness(
         cast("Any", exporter), max_export_batch_size=8, max_queue_size=16, max_buffered_traces=4

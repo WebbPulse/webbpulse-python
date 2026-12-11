@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
+import threading
 from collections.abc import Sequence
 from typing import Any
 
 import pytest
 from botocore.exceptions import ClientError
 from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
 
 from webbpulse import ratelimit
+from webbpulse.identity.api_keys import is_api_key
 from webbpulse.messages import rate_limited
 from webbpulse.ratelimit import (
     FAILED_OPEN_METRIC,
@@ -24,6 +29,7 @@ from webbpulse.ratelimit import (
     rate_limit_headers,
     rate_limit_middleware,
 )
+from webbpulse.testing import make_request_context_headers
 
 _NOW = 1_000.0
 
@@ -369,8 +375,6 @@ def test_the_dependency_accepts_an_async_key_function(limiter: RateLimiter, test
 
 def test_the_dependency_does_not_block_the_event_loop(limiter: RateLimiter, test_client: Any) -> None:
     """The blocking `check` call runs in a worker thread, not on the thread running the route."""
-    import threading
-
     loop_thread = threading.get_ident()
     seen: dict[str, int] = {}
     original = limiter.check
@@ -841,8 +845,6 @@ def test_a_renderer_replaces_the_429_body(rate_limit_table: Any, test_client: An
 
     def carmodpicker_429(decision: RateLimitDecision) -> Any:
         """CarModPicker's current 429 body and headers, unchanged."""
-        from fastapi.responses import JSONResponse
-
         retry_after = decision.reset_after or 60
         return JSONResponse(
             status_code=429,
@@ -1166,8 +1168,6 @@ def test_a_failing_emitter_does_not_break_a_failed_clear(
 
 def _principal_headers(source_ip: str, *, sub: str | None = None, bearer: str | None = None) -> dict[str, str]:
     """Request context headers for one caller, with verified claims when `sub` is given."""
-    from webbpulse.testing import make_request_context_headers
-
     extra = {"authorizer": {"jwt": {"claims": {"sub": sub, "exp": 4102444800}}}} if sub else None
     headers = make_request_context_headers(source_ip, extra=extra)
     if bearer:
@@ -1189,8 +1189,6 @@ def test_identity_from_principal_keys_a_verified_user_by_sub() -> None:
 
 def test_identity_from_principal_ignores_expired_claims() -> None:
     """A cached authorizer result past its `exp` keys on the IP, not the stale user."""
-    from webbpulse.testing import make_request_context_headers
-
     headers = make_request_context_headers(
         "198.51.100.72",
         extra={"authorizer": {"jwt": {"claims": {"sub": "user-1", "exp": 1_600_000_000}}}},
@@ -1200,10 +1198,6 @@ def test_identity_from_principal_ignores_expired_claims() -> None:
 
 def test_identity_from_principal_keeps_a_key_shaped_bearer_on_the_ip() -> None:
     """An unverified key-shaped bearer, random each time, never escapes the IP bucket."""
-    import secrets
-
-    from webbpulse.identity.api_keys import is_api_key
-
     for _ in range(3):
         key = "wpk_" + secrets.token_urlsafe(32)
         assert is_api_key(key)
@@ -1228,8 +1222,6 @@ def test_principal_identity_uses_the_given_fallback() -> None:
 
 def test_middleware_gives_two_users_behind_one_ip_separate_buckets(rate_limit_table: Any) -> None:
     """Two signed-in users sharing an address each get the full allowance; anonymous shares the IP."""
-    from fastapi.testclient import TestClient
-
     assert rate_limit_table is not None
     classes = [LimitClass(name="get", limit=2, window_seconds=60, methods=("GET",))]
     client = TestClient(_middleware_app(classes, identity_fn=ratelimit.identity_from_principal))
@@ -1247,10 +1239,6 @@ def test_middleware_gives_two_users_behind_one_ip_separate_buckets(rate_limit_ta
 
 def test_middleware_keeps_random_key_shaped_bearers_in_one_ip_bucket(rate_limit_table: Any) -> None:
     """A fresh forged API key per request does not buy a fresh bucket."""
-    import secrets
-
-    from fastapi.testclient import TestClient
-
     assert rate_limit_table is not None
     classes = [LimitClass(name="get", limit=2, window_seconds=60, methods=("GET",))]
     client = TestClient(_middleware_app(classes, identity_fn=ratelimit.identity_from_principal))

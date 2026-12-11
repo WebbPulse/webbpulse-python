@@ -6,8 +6,15 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import jwt
 import pytest
+from starlette.requests import Request
 
+import webbpulse.identity.passwords as passwords
+import webbpulse.ratelimit as ratelimit
+import webbpulse.security as security
+from webbpulse.dynamodb import Repository
+from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
     AuthenticationRefused,
     BaseIdentityHooks,
@@ -43,7 +50,22 @@ from webbpulse.identity.flows import (
     LoginRejected,
     RateLimited,
 )
-from webbpulse.identity.storage import CredentialRecord
+from webbpulse.identity.oauth_server_storage import ConsentRecord, DynamoConsentStore
+from webbpulse.identity.router import (
+    LOGIN_EMAIL_LIMIT,
+    LOGIN_IP_LIMIT,
+    REFRESH_IP_LIMIT,
+    REFRESH_PATH,
+    REGISTER_IP_LIMIT,
+)
+from webbpulse.identity.storage import (
+    REFRESH_USER_INDEX_ENV,
+    CredentialRecord,
+    DynamoRefreshTokenStore,
+    RefreshTokenRecord,
+)
+from webbpulse.identity.tokens import DISCOVERY_PATH
+from webbpulse.ratelimit import RateLimitDecision
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Iterator, Mapping
@@ -106,8 +128,6 @@ USER_ID = "user-0001"
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin bcrypt to its minimum cost of 4 rounds for every test in this module."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
     real_needs = security.needs_rehash
 
@@ -121,7 +141,6 @@ def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr(security, "hash_password", cheap)
     monkeypatch.setattr(security, "needs_rehash", needs)
-    import webbpulse.identity.passwords as passwords
 
     monkeypatch.setattr(passwords, "_DUMMY_HASH", None)
     yield
@@ -252,14 +271,12 @@ def seed_account(
     **attributes: Any,
 ) -> dict[str, Any]:
     """An existing account with a stored bcrypt password, as a login would have left it."""
-    from webbpulse.security import hash_password
-
     user = hooks.add(email, user_id=user_id, **attributes)
     stores.require_credentials().put(
         CredentialRecord(
             user_id=user_id,
             credential_type=PASSWORD_CREDENTIAL_TYPE,
-            secret=hash_password(normalise_password(password)),
+            secret=security.hash_password(normalise_password(password)),
         )
     )
     return user
@@ -429,9 +446,8 @@ def test_register_with_a_taken_email_is_indistinguishable(
     assert flows.register(email=EMAIL, password=OTHER_PASSWORD) is None
     credential = stores.require_credentials().get(USER_ID, PASSWORD_CREDENTIAL_TYPE)
     assert credential is not None
-    from webbpulse.security import verify_password
 
-    assert verify_password(PASSWORD, credential.secret)
+    assert security.verify_password(PASSWORD, credential.secret)
 
 
 def test_register_rejects_a_policy_violation_before_looking_the_email_up(
@@ -518,8 +534,6 @@ def test_email_unverified_is_true_only_for_an_explicit_false(claims: dict[str, A
 
 def _request_for(path: str) -> Any:
     """A real Starlette request for one path."""
-    from starlette.requests import Request
-
     return Request({"type": "http", "method": "GET", "path": path, "headers": [], "query_string": b""})
 
 
@@ -646,8 +660,6 @@ def test_both_login_failure_paths_spend_a_bcrypt_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both the wrong password and unknown email paths run one real bcrypt verification."""
-    import webbpulse.security as security
-
     calls: list[str] = []
     real = security.verify_password
 
@@ -761,8 +773,6 @@ def test_login_upgrades_a_weak_cost_factor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A successful login rehashes a stored password whose cost factor is below the policy."""
-    import webbpulse.security as security
-
     user = seed_account(hooks, stores)
     stored = stores.require_credentials().get(str(user["id"]), PASSWORD_CREDENTIAL_TYPE)
     assert stored is not None
@@ -894,8 +904,6 @@ def test_a_family_started_without_amr_rotates_with_none(sessions: SessionService
 
 def test_refresh_keeps_the_sign_in_amr(flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores) -> None:
     """A refreshed access token reports the `amr` its family was started with."""
-    import jwt
-
     user = seed_account(hooks, stores)
     issued = flows.sessions.start_family(USER_ID, amr=["oauth", "github"])
     refreshed = flows.refresh(issued.token)
@@ -909,10 +917,6 @@ def test_refresh_of_a_family_without_amr_reports_a_password(
     flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """A family row written before `amr` existed refreshes with `["pwd"]`, as it always did."""
-    import jwt
-
-    from webbpulse.identity.storage import RefreshTokenRecord, hash_token
-
     seed_account(hooks, stores)
     stores.require_refresh_tokens().put(
         RefreshTokenRecord(
@@ -938,8 +942,6 @@ def test_password_login_records_pwd_on_the_family(
     flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """The family a password login starts records `pwd`."""
-    from webbpulse.identity.storage import hash_token
-
     seed_account(hooks, stores)
     login = flows.login(email=EMAIL, password=PASSWORD)
     record = stores.require_refresh_tokens().get(hash_token(login.refresh_token))
@@ -949,7 +951,6 @@ def test_password_login_records_pwd_on_the_family(
 
 def test_a_store_without_family_updates_leaves_refresh_working(stores: IdentityStores) -> None:
     """A store that cannot record a step-up is skipped, and rotation carries the login time."""
-    from webbpulse.identity.storage import InMemoryRefreshTokenStore
 
     class Legacy(InMemoryRefreshTokenStore):
         """A store predating `set_family_auth_time`."""
@@ -1270,8 +1271,6 @@ def test_change_password_route_answers_changed_on_a_store_with_no_user_index(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The route answers `{"changed": true}` rather than 500, and keeps the caller signed in."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -1339,8 +1338,6 @@ def client(
     attempts: InMemoryLoginAttemptStore,
 ) -> Iterator[TestClient]:
     """Return a test client over an app mounting the identity router, with the limiter off."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -1434,10 +1431,8 @@ def test_an_origin_issuer_mounts_every_route_at_the_origin(
 )
 def test_the_advertised_jwks_uri_resolves_to_the_served_jwks(issuer: str, kms: FakeKms) -> None:
     """The `jwks_uri` the served discovery document advertises resolves to a served JWKS."""
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from webbpulse.identity.tokens import DISCOVERY_PATH
+    from fastapi import FastAPI  # noqa: PLC0415
+    from fastapi.testclient import TestClient  # noqa: PLC0415
 
     settings = make_settings(issuer=issuer)
     app = FastAPI()
@@ -1486,8 +1481,6 @@ def test_the_flow_routes_sit_under_the_same_prefix_as_the_documents(
 
 def test_the_flow_prefix_matches_the_cookie_path() -> None:
     """The mount prefix equals `cookie_path`, so the refresh route sits under the cookie scope."""
-    from webbpulse.identity.router import REFRESH_PATH, identity_prefix
-
     settings = make_settings()
     prefix = identity_prefix(settings)
     assert prefix == "/api/auth"
@@ -1533,8 +1526,6 @@ def test_staging_ignores_a_production_cookie_on_the_shared_parent_domain(
     kms: FakeKms, hooks: FakeHooks, stores: IdentityStores, attempts: InMemoryLoginAttemptStore
 ) -> None:
     """A staging refresh reads its own cookie, so a production cookie sent alongside it is ignored."""
-    from webbpulse.http import register_error_handlers
-
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
     app.include_router(
@@ -1633,8 +1624,6 @@ def verifying_client(
     attempts: InMemoryLoginAttemptStore,
 ) -> Iterator[TestClient]:
     """Return a test client whose identity router requires email verification before a session."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings(email_verification_required=True, unverified_sessions=False)
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -1675,11 +1664,9 @@ def test_register_hashes_the_password_for_a_taken_address(
     verifying_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A taken address spends the same password hash a new registration does, then discards it."""
-    import webbpulse.security
-
     verifying_client.post("/api/auth/register", json={"email": EMAIL, "password": PASSWORD})
     hashed: list[str] = []
-    real_hash = webbpulse.security.hash_password
+    real_hash = security.hash_password
 
     def counting_hash(password: str, *, rounds: int | None = None) -> str:
         """Record the password and delegate to the real hasher.
@@ -1694,7 +1681,7 @@ def test_register_hashes_the_password_for_a_taken_address(
         hashed.append(password)
         return real_hash(password, rounds=rounds)
 
-    monkeypatch.setattr(webbpulse.security, "hash_password", counting_hash)
+    monkeypatch.setattr(security, "hash_password", counting_hash)
     verifying_client.post("/api/auth/register", json={"email": EMAIL, "password": OTHER_PASSWORD})
 
     assert hashed == [OTHER_PASSWORD]
@@ -1822,13 +1809,6 @@ def test_a_forged_bearer_token_is_not_accepted(client: TestClient) -> None:
 
 def test_the_rate_limits_match_the_table_in_section_five_one() -> None:
     """The login, refresh and register rate limit constants hold their expected values."""
-    from webbpulse.identity.router import (
-        LOGIN_EMAIL_LIMIT,
-        LOGIN_IP_LIMIT,
-        REFRESH_IP_LIMIT,
-        REGISTER_IP_LIMIT,
-    )
-
     assert LOGIN_IP_LIMIT == (20, 900)
     assert LOGIN_EMAIL_LIMIT == (10, 900)
     assert REFRESH_IP_LIMIT == (120, 900)
@@ -1839,8 +1819,6 @@ def test_a_rate_limited_login_answers_429_with_retry_after(
     kms: FakeKms, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """The login route carries the limiter dependency, answering 429 with `Retry-After`."""
-    from webbpulse.http import register_error_handlers
-    from webbpulse.ratelimit import RateLimitDecision
 
     class AlwaysLimited:
         """A rate limiter that refuses every request."""
@@ -1859,8 +1837,6 @@ def test_a_rate_limited_login_answers_429_with_retry_after(
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
-
-    import webbpulse.ratelimit as ratelimit
 
     original = ratelimit.RateLimiter
     ratelimit.RateLimiter = lambda **_: AlwaysLimited()  # type: ignore[assignment, misc]
@@ -1914,8 +1890,6 @@ def no_user_index_client(
     attempts: InMemoryLoginAttemptStore,
 ) -> Iterator[TestClient]:
     """The router over a refresh store with no user index."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -2021,17 +1995,12 @@ def _create_refresh_tokens_table(resource: Any, name: str, *, user_index: bool =
 @pytest.fixture
 def dynamo_refresh_store(dynamodb_resource: Any) -> Any:
     """A `DynamoRefreshTokenStore` over a moto-backed table carrying the user index."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     _create_refresh_tokens_table(dynamodb_resource, "refresh-tokens")
     return DynamoRefreshTokenStore(Repository("refresh-tokens", prefix="", region_name="us-west-2"))
 
 
 def _seed_family(store: Any, *, user_id: str, family_id: str, generations: int = 1) -> list[str]:
     """Write `generations` records of one family and return their token hashes."""
-    from webbpulse.identity.storage import RefreshTokenRecord
-
     hashes = []
     for generation in range(generations):
         token_hash = f"{family_id}-gen{generation}"
@@ -2063,8 +2032,6 @@ def test_the_dynamo_store_records_a_reauthentication_on_every_live_row(dynamo_re
 
 def test_the_dynamo_store_round_trips_auth_time(dynamo_refresh_store: Any) -> None:
     """A row written with an `auth_time` reads back with it."""
-    from webbpulse.identity.storage import RefreshTokenRecord
-
     dynamo_refresh_store.put(
         RefreshTokenRecord(
             token_hash="t",
@@ -2082,8 +2049,6 @@ def test_the_dynamo_store_round_trips_auth_time(dynamo_refresh_store: Any) -> No
 
 def test_the_dynamo_store_round_trips_amr(dynamo_refresh_store: Any) -> None:
     """A row written with an `amr` reads back with it, in order."""
-    from webbpulse.identity.storage import RefreshTokenRecord
-
     dynamo_refresh_store.put(
         RefreshTokenRecord(
             token_hash="t",
@@ -2164,9 +2129,6 @@ def test_the_store_reads_the_index_name_from_the_environment(
     dynamodb_resource: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`IDENTITY_REFRESH_USER_INDEX` names the index, which is what the module sets."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import REFRESH_USER_INDEX_ENV, DynamoRefreshTokenStore
-
     _create_refresh_tokens_table(dynamodb_resource, "refresh-tokens")
     monkeypatch.setenv(REFRESH_USER_INDEX_ENV, "user_id-family_id-index")
     store = DynamoRefreshTokenStore(Repository("refresh-tokens", prefix="", region_name="us-west-2"))
@@ -2181,9 +2143,6 @@ def test_a_store_built_with_no_index_still_raises_not_implemented(dynamodb_resou
     `SessionService.revoke_all_for_user` turns this into nothing revoked and a warning,
     rather than a 500 on a password change.
     """
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     _create_refresh_tokens_table(dynamodb_resource, "refresh-tokens", user_index=False)
     store = DynamoRefreshTokenStore(Repository("refresh-tokens", prefix="", region_name="us-west-2"), user_index="")
 
@@ -2195,9 +2154,6 @@ def test_the_session_service_reports_nothing_revoked_for_a_store_with_no_index(
     dynamodb_resource: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The graceful path survives: no index means a warning and zero, never an exception."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     _create_refresh_tokens_table(dynamodb_resource, "refresh-tokens", user_index=False)
     store = DynamoRefreshTokenStore(Repository("refresh-tokens", prefix="", region_name="us-west-2"), user_index="")
     sessions = SessionService(make_settings(), store)
@@ -2219,8 +2175,6 @@ def test_the_session_service_revokes_through_the_index_when_there_is_one(dynamo_
 
 def _seed_device_family(store: Any, *, user_id: str, family_id: str, device: str, generations: int = 1) -> None:
     """Write `generations` records of one family, all labelled with `device`."""
-    from webbpulse.identity.storage import RefreshTokenRecord
-
     for generation in range(generations):
         store.put(
             RefreshTokenRecord(
@@ -2249,9 +2203,6 @@ def test_revoke_all_for_device_revokes_only_the_matching_families(dynamo_refresh
 
 def test_revoke_all_for_device_raises_without_a_user_index(dynamodb_resource: Any) -> None:
     """A store with no user index cannot enumerate families, so it says so."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     _create_refresh_tokens_table(dynamodb_resource, "refresh-tokens", user_index=False)
     store = DynamoRefreshTokenStore(Repository("refresh-tokens", prefix="", region_name="us-west-2"), user_index="")
 
@@ -2272,9 +2223,6 @@ def test_the_session_service_reports_nothing_revoked_by_device_without_an_index(
     dynamodb_resource: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """No index means a warning and zero, never an exception."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     _create_refresh_tokens_table(dynamodb_resource, "refresh-tokens", user_index=False)
     store = DynamoRefreshTokenStore(Repository("refresh-tokens", prefix="", region_name="us-west-2"), user_index="")
 
@@ -2335,9 +2283,6 @@ class TestLimitsFollowTheEnvironmentConvention:
 
 def test_the_dynamo_consent_store_stamps_only_a_present_row(dynamodb_resource: Any) -> None:
     """The conditional update never writes a revoked consent back."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.oauth_server_storage import ConsentRecord, DynamoConsentStore
-
     dynamodb_resource.create_table(
         TableName="oauth-consents",
         KeySchema=[{"AttributeName": "consent_id", "KeyType": "HASH"}],

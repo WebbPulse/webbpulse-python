@@ -3,21 +3,32 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
+import logging
+import secrets
 import time
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
+import jwt
 import pytest
 
+import webbpulse.identity.oauth as oauth_module
+import webbpulse.identity.passwords as passwords
+import webbpulse.security as security
+from webbpulse.dynamodb import Repository, ttl_in
 from webbpulse.identity import (
     OAUTH_APPLE_NOTIFICATIONS_PATH,
     OAUTH_LINK_USER_INDEX,
     OAUTH_LINKS_TABLE,
     OAUTH_STATE_TTL_SECONDS,
     OAUTH_STATES_TABLE,
+    PROVIDER_TOKEN_PURPOSE,
     PROVIDERS,
+    AppleNotifications,
     AuthenticationRefused,
     BaseIdentityHooks,
     CredentialRecord,
@@ -49,7 +60,10 @@ from webbpulse.identity import (
     pkce_challenge,
     provider_account_key,
 )
+from webbpulse.identity import totp as totp_module
+from webbpulse.identity.crypto import SecretMasterKeyCipher
 from webbpulse.identity.flows import PASSWORD_CREDENTIAL_TYPE, IdentityFlows, MfaChallengeRequired
+from webbpulse.identity.mfa import MfaChallenge
 from webbpulse.identity.oauth import (
     AMR_OAUTH,
     APPLE_CLIENT_SECRET_TTL_SECONDS,
@@ -57,7 +71,22 @@ from webbpulse.identity.oauth import (
     APPLE_PROVIDER,
     GITHUB_PROVIDER,
     GOOGLE_PROVIDER,
+    OAUTH_LINK_BINDING_COOKIE,
+    HttpxClient,
+    OAuthLinkRecord,
+    _as_bool,
+    link_binding_matches,
+    new_link_binding,
 )
+from webbpulse.identity.oauth_routes import (
+    OAUTH_CALLBACK_PATH,
+    OAUTH_LINK_PATH,
+    OAUTH_LINKS_PATH,
+    OAUTH_PROVIDERS_CACHE_CONTROL,
+    OAUTH_START_PATH,
+    _with_fragment,
+)
+from webbpulse.testing import create_table
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -123,8 +152,6 @@ class FakeKms:
         self, *, KeyId: str, NumberOfBytes: int, EncryptionContext: Mapping[str, str]
     ) -> dict[str, Any]:
         """Envelope encryption, for the MFA path an OAuth login has to honour."""
-        import secrets
-
         plaintext = secrets.token_bytes(NumberOfBytes)
         blob = base64.b64encode(plaintext) + b"|" + _context_bytes(EncryptionContext)
         return {"KeyId": KeyId, "Plaintext": plaintext, "CiphertextBlob": blob}
@@ -199,8 +226,6 @@ class FakeProvider:
 
     def id_token(self, *, nonce: str, **overrides: Any) -> str:
         """A genuinely signed Google ID token."""
-        import jwt
-
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": "https://accounts.google.com",
@@ -219,8 +244,6 @@ class FakeProvider:
 
     def apple_id_token(self) -> str:
         """A genuinely signed Apple ID token, with Apple's string booleans and no name."""
-        import jwt
-
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": APPLE_ISSUER,
@@ -256,8 +279,6 @@ class FakeProvider:
             return httpx.Response(200, json=body)
 
         if url == PROVIDERS[APPLE_PROVIDER].revoke_url:
-            from urllib.parse import parse_qsl
-
             self.apple_revocations.append(dict(parse_qsl(request.content.decode())))
             return httpx.Response(self.apple_revoke_status, json={"error": "invalid_client"})
 
@@ -289,23 +310,17 @@ class FakeProvider:
 
     def client(self) -> Any:
         """An HTTP client wired to this fake's mock transport."""
-        from webbpulse.identity.oauth import HttpxClient
-
         return HttpxClient(client=httpx.Client(transport=httpx.MockTransport(self.handler)))
 
 
 def _parse_form(request: httpx.Request) -> dict[str, str]:
     """The form-encoded body of a request, as a dict."""
-    from urllib.parse import parse_qsl
-
     return dict(parse_qsl(request.content.decode()))
 
 
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin bcrypt to its minimum cost for the whole module."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
     real_needs = security.needs_rehash
 
@@ -319,7 +334,6 @@ def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr(security, "hash_password", cheap)
     monkeypatch.setattr(security, "needs_rehash", needs)
-    import webbpulse.identity.passwords as passwords
 
     monkeypatch.setattr(passwords, "_DUMMY_HASH", None)
     yield
@@ -510,8 +524,6 @@ def test_provider_account_key_namespaces_the_subject_by_provider() -> None:
 
 def test_start_builds_a_google_url_with_pkce_and_a_nonce(oauth: OAuthService) -> None:
     """The Google authorization URL carries the client id, S256 challenge, state, nonce and openid scope."""
-    from urllib.parse import parse_qs, urlsplit
-
     authorization = oauth.start(GOOGLE_PROVIDER)
     parts = urlsplit(authorization.authorization_url)
     params = {key: value[0] for key, value in parse_qs(parts.query).items()}
@@ -527,8 +539,6 @@ def test_start_builds_a_google_url_with_pkce_and_a_nonce(oauth: OAuthService) ->
 
 def test_start_sends_the_challenge_and_never_the_verifier(oauth: OAuthService) -> None:
     """The verifier is the one value that must not reach the browser."""
-    from urllib.parse import parse_qs, urlsplit
-
     authorization = oauth.start(GOOGLE_PROVIDER)
     params = {k: v[0] for k, v in parse_qs(urlsplit(authorization.authorization_url).query).items()}
     record = oauth.consume_state(authorization.state)
@@ -736,8 +746,6 @@ def test_an_id_token_signed_by_the_wrong_key_is_refused(
     oauth: OAuthService, provider: FakeProvider, module_key: rsa.RSAPrivateKey
 ) -> None:
     """The single most important assertion in this file."""
-    import jwt
-
     authorization = oauth.start(GOOGLE_PROVIDER)
     record = oauth.consume_state(authorization.state)
     now = int(time.time())
@@ -849,8 +857,6 @@ def test_the_client_secret_never_appears_in_a_log_record(
     oauth: OAuthService, provider: FakeProvider, caplog: pytest.LogCaptureFixture
 ) -> None:
     """`never logged` is a requirement, so it gets an assertion rather than a convention."""
-    import logging
-
     caplog.set_level(logging.DEBUG, logger="webbpulse.identity.oauth")
     provider.token_error = "invalid_grant"
     provider.token_status = 400
@@ -1121,8 +1127,6 @@ def test_list_links_returns_only_this_users_links(
 
 def test_no_provider_tokens_are_stored(oauth: OAuthService, provider: FakeProvider, hooks: FakeHooks) -> None:
     """Google and GitHub stay identity sources, so only Apple's revocable token is ever kept."""
-    import dataclasses
-
     user = hooks.add(EMAIL, email_verified=True)
     identity = run_google_callback(oauth, provider)
     record = oauth.link(identity, user_id=str(user["id"]))
@@ -1288,8 +1292,6 @@ def test_an_oauth_login_respects_may_authenticate(hooks: FakeHooks, stores: Iden
 
 def _totp_now(seed: str) -> str:
     """The current TOTP code for a seed, using the package's own generator."""
-    from webbpulse.identity import totp as totp_module
-
     return totp_module.generate_code(seed, step=totp_module.current_step())
 
 
@@ -1312,13 +1314,6 @@ def client(hooks: FakeHooks, stores: IdentityStores, kms: FakeKms, provider: Fak
 
 def _oauth_route_paths(router: Any) -> set[str]:
     """The mounted paths that belong to this module, read off the router."""
-    from webbpulse.identity.oauth_routes import (
-        OAUTH_CALLBACK_PATH,
-        OAUTH_LINK_PATH,
-        OAUTH_LINKS_PATH,
-        OAUTH_START_PATH,
-    )
-
     ours = {OAUTH_START_PATH, OAUTH_CALLBACK_PATH, OAUTH_LINK_PATH, OAUTH_LINKS_PATH}
     prefix = identity_prefix(make_settings())
     mounted = {getattr(route, "path", "") for route in router.routes}
@@ -1388,7 +1383,6 @@ def test_a_cancelled_consent_screen_redirects_without_an_error_page(link_client:
     """A callback carrying `error=access_denied` redirects with `oauth_error=OAUTH_CANCELLED`."""
     prefix = identity_prefix(make_settings())
     start = link_client.get(f"{prefix}/oauth/google/start")
-    from urllib.parse import parse_qs, urlsplit
 
     state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
 
@@ -1408,8 +1402,6 @@ def test_the_table_names_match_the_estate_convention() -> None:
 @pytest.fixture
 def oauth_tables(dynamodb_resource: Any) -> dict[str, Any]:
     """The two OAuth tables, shaped as the Terraform module must create them."""
-    from webbpulse.testing import create_table
-
     states = create_table(dynamodb_resource, "test-oauth-states", hash_key="state", ttl_attribute="expires_at")
     links = dynamodb_resource.create_table(
         TableName="test-oauth-links",
@@ -1462,8 +1454,6 @@ def test_the_links_table_has_no_ttl(oauth_tables: dict[str, Any]) -> None:
 
 def test_the_dynamo_state_store_spends_a_row_once(oauth_tables: dict[str, Any]) -> None:
     """Against moto, so the conditional delete is the real one DynamoDB performs."""
-    from webbpulse.dynamodb import Repository, ttl_in
-
     store = DynamoOAuthStateStore(Repository("oauth-states", prefix="test"))
     record = OAuthStateRecord(
         state="state-value",
@@ -1484,8 +1474,6 @@ def test_the_dynamo_state_store_spends_a_row_once(oauth_tables: dict[str, Any]) 
 
 def test_the_dynamo_state_store_refuses_an_expired_row(oauth_tables: dict[str, Any]) -> None:
     """moto does not expire on TTL and neither does DynamoDB promptly, which is the point."""
-    from webbpulse.dynamodb import Repository
-
     store = DynamoOAuthStateStore(Repository("oauth-states", prefix="test"))
     store.put(
         OAuthStateRecord(
@@ -1503,9 +1491,6 @@ def test_the_dynamo_link_store_claims_an_identity_exactly_once(
     oauth_tables: dict[str, Any],
 ) -> None:
     """The conditional write is the security control, not a nicety."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.oauth import OAuthLinkRecord
-
     store = DynamoOAuthLinkStore(Repository("oauth-links", prefix="test"))
 
     def record_for(user_id: str) -> OAuthLinkRecord:
@@ -1530,9 +1515,6 @@ def test_the_dynamo_link_store_lists_by_user_through_the_index(
     oauth_tables: dict[str, Any],
 ) -> None:
     """Listing by user returns that user's links through the index and nobody else's."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.oauth import OAuthLinkRecord
-
     store = DynamoOAuthLinkStore(Repository("oauth-links", prefix="test"))
     for provider_name, subject in ((GOOGLE_PROVIDER, "g1"), (GITHUB_PROVIDER, "h1")):
         store.put(
@@ -1563,9 +1545,6 @@ def test_the_dynamo_link_store_lists_by_user_through_the_index(
 
 def test_the_dynamo_link_store_round_trips_every_field(oauth_tables: dict[str, Any]) -> None:
     """A field that does not survive the round trip is a field the settings page loses."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.oauth import OAuthLinkRecord
-
     store = DynamoOAuthLinkStore(Repository("oauth-links", prefix="test"))
     record = OAuthLinkRecord(
         provider_subject=provider_account_key(GOOGLE_PROVIDER, GOOGLE_SUB),
@@ -1583,8 +1562,6 @@ def test_the_dynamo_link_store_round_trips_every_field(oauth_tables: dict[str, A
 
 def test_the_dynamo_link_store_delete_is_idempotent(oauth_tables: dict[str, Any]) -> None:
     """Deleting a link that does not exist is a no-op."""
-    from webbpulse.dynamodb import Repository
-
     store = DynamoOAuthLinkStore(Repository("oauth-links", prefix="test"))
     store.delete("google#never-existed")
     assert store.get("google#never-existed") is None
@@ -1592,7 +1569,6 @@ def test_the_dynamo_link_store_delete_is_idempotent(oauth_tables: dict[str, Any]
 
 def test_a_non_json_provider_response_becomes_a_refusal_not_a_crash(hooks: FakeHooks, stores: IdentityStores) -> None:
     """A provider answering an HTML error page is a real condition, not an exception."""
-    from webbpulse.identity.oauth import HttpxClient
 
     def handler(request: httpx.Request) -> httpx.Response:
         """Answer every request with a non-JSON 502."""
@@ -1636,8 +1612,6 @@ def test_http_response_reports_success_by_status_class() -> None:
 )
 def test_a_provider_boolean_is_read_in_both_spellings(raw: object, expected: bool) -> None:
     """`bool("false")` is `True`, which is why this is a function and not a `bool()` call."""
-    from webbpulse.identity.oauth import _as_bool
-
     assert _as_bool(raw) is expected
 
 
@@ -1786,8 +1760,6 @@ def test_discovery_carries_the_same_cache_policy_as_the_jwks(
     hooks: FakeHooks, stores: IdentityStores, kms: FakeKms
 ) -> None:
     """Five minutes: turning a provider on is exactly when somebody is watching for it."""
-    from webbpulse.identity.oauth_routes import OAUTH_PROVIDERS_CACHE_CONTROL
-
     client = _providers_client(
         _providers_router(
             hooks,
@@ -1872,8 +1844,6 @@ def test_discovery_appears_in_the_openapi_document_under_an_oauth_tag(kms: FakeK
 
 def _claims_header(user_id: str, *, auth_time: int | None) -> dict[str, str]:
     """An API Gateway authorizer context carrying `sub` and, when given, `auth_time`."""
-    import json
-
     claims: dict[str, Any] = {"sub": user_id}
     if auth_time is not None:
         claims["auth_time"] = auth_time
@@ -1883,8 +1853,6 @@ def _claims_header(user_id: str, *, auth_time: int | None) -> dict[str, str]:
 @pytest.fixture
 def link_stores(stores: IdentityStores) -> IdentityStores:
     """The in-memory stores plus a passkey store, sharing the same OAuth tables."""
-    import dataclasses
-
     return dataclasses.replace(stores, passkeys=InMemoryPasskeyStore())
 
 
@@ -1897,8 +1865,6 @@ def link_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Any:
     """An HTTPS `TestClient` whose OAuth service talks to the provider fake."""
-    import webbpulse.identity.oauth as oauth_module
-
     fake_http = provider.client()
     monkeypatch.setattr(oauth_module, "HttpxClient", lambda: fake_http)
     app = FastAPI()
@@ -1917,8 +1883,6 @@ def link_client(
 
 def _state_of(url: str) -> str:
     """The `state` query parameter of an authorization URL."""
-    from urllib.parse import parse_qs, urlsplit
-
     return parse_qs(urlsplit(url).query)["state"][0]
 
 
@@ -1936,8 +1900,6 @@ def test_a_link_start_sets_an_httponly_binding_cookie_and_stores_only_its_digest
     link_client: Any, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """The browser holds the secret; the state row holds only its hash."""
-    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE
-
     user = hooks.add(EMAIL, email_verified=True)
     response = _start_github_link(link_client, str(user["id"]))
     assert response.status_code == 200
@@ -1957,8 +1919,6 @@ def test_a_login_start_sets_a_binding_cookie_and_stores_only_its_digest(
     link_client: Any, stores: IdentityStores
 ) -> None:
     """A login binds its state to the starting browser just as a link does."""
-    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE
-
     response = link_client.get(f"{identity_prefix(make_settings())}/oauth/github/start")
     assert response.status_code == 302
     cookie = response.headers["set-cookie"]
@@ -1984,8 +1944,6 @@ def _link_github_then_start_login(link_client: Any, hooks: FakeHooks) -> str:
 
 def test_a_login_completes_in_the_browser_that_started_it(link_client: Any, hooks: FakeHooks) -> None:
     """The matching cookie signs the user in and is cleared alongside the refresh cookie."""
-    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE
-
     settings = make_settings()
     state = _link_github_then_start_login(link_client, hooks)
 
@@ -2001,9 +1959,6 @@ def test_an_mfa_ticket_travels_in_the_fragment_not_the_query(
     link_client: Any, hooks: FakeHooks, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The ticket never reaches a server log, a proxy or a Referer header."""
-    from urllib.parse import parse_qs, urlsplit
-
-    from webbpulse.identity.mfa import MfaChallenge
 
     def challenge(self: IdentityFlows, *args: Any, **kwargs: Any) -> Any:
         """Answer the login with a second-factor challenge."""
@@ -2033,8 +1988,6 @@ def test_an_mfa_ticket_travels_in_the_fragment_not_the_query(
 )
 def test_with_fragment_appends_to_the_fragment(target: str, expected: str) -> None:
     """The query is left alone and any existing fragment is kept."""
-    from webbpulse.identity.oauth_routes import _with_fragment
-
     assert _with_fragment(target, "mfa_ticket", "a/b") == expected
 
 
@@ -2053,8 +2006,6 @@ def test_a_login_completed_in_another_browser_is_refused(link_client: Any, hooks
 
 def test_a_login_with_a_forged_binding_cookie_is_refused(link_client: Any, hooks: FakeHooks) -> None:
     """A cookie that does not hash to the stored digest signs nobody in."""
-    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE
-
     settings = make_settings()
     prefix = identity_prefix(settings)
     state = _link_github_then_start_login(link_client, hooks)
@@ -2088,8 +2039,6 @@ def test_a_link_completes_in_the_browser_that_started_it(
     link_client: Any, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """The happy path links the account, records the GitHub login and clears the cookie."""
-    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE
-
     user = hooks.add("someone-else@example.com", email_verified=True)
     prefix = identity_prefix(make_settings())
     state = _state_of(_start_github_link(link_client, str(user["id"])).json()["authorization_url"])
@@ -2126,8 +2075,6 @@ def test_a_link_with_a_forged_binding_cookie_is_refused(
     link_client: Any, hooks: FakeHooks, stores: IdentityStores
 ) -> None:
     """A cookie that does not hash to the stored digest is no binding at all."""
-    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE
-
     user = hooks.add(EMAIL, email_verified=True)
     prefix = identity_prefix(make_settings())
     state = _state_of(_start_github_link(link_client, str(user["id"])).json()["authorization_url"])
@@ -2198,8 +2145,6 @@ def test_link_and_unlink_need_a_recent_sign_in(
 
 def test_a_zero_link_window_turns_the_step_up_off(hooks: FakeHooks, stores: IdentityStores, kms: FakeKms) -> None:
     """`oauth_link_max_auth_age=0` lets any signed-in caller start a link."""
-    from datetime import timedelta
-
     user = hooks.add(EMAIL, email_verified=True)
     settings = make_settings(oauth_link_max_auth_age=timedelta(0))
     app = FastAPI()
@@ -2223,8 +2168,6 @@ def test_a_zero_link_window_turns_the_step_up_off(hooks: FakeHooks, stores: Iden
 
 def test_a_negative_link_window_is_refused() -> None:
     """A negative window is a configuration mistake, not a way to turn the check off."""
-    from datetime import timedelta
-
     with pytest.raises(ValueError, match="oauth_link_max_auth_age"):
         make_settings(oauth_link_max_auth_age=timedelta(seconds=-1))
 
@@ -2322,8 +2265,6 @@ def test_the_github_login_is_kept_on_the_link(oauth: OAuthService, provider: Fak
 
 def test_link_binding_matches_only_the_secret_it_was_made_from() -> None:
     """The digest check accepts its own secret and nothing else, and unbound rows pass."""
-    from webbpulse.identity.oauth import link_binding_matches, new_link_binding
-
     secret, digest = new_link_binding()
     bound = OAuthStateRecord(
         state="s", provider=GITHUB_PROVIDER, mode="link", created_at="", expires_at=0, binding=digest
@@ -2337,9 +2278,6 @@ def test_link_binding_matches_only_the_secret_it_was_made_from() -> None:
 
 def test_the_dynamo_stores_round_trip_the_binding_and_the_login(oauth_tables: dict[str, Any]) -> None:
     """Both new fields survive DynamoDB, so the callback and the settings page can read them."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.oauth import OAuthLinkRecord
-
     links = DynamoOAuthLinkStore(Repository("oauth-links", prefix="test"))
     record = OAuthLinkRecord(
         provider_subject=provider_account_key(GITHUB_PROVIDER, GITHUB_SUB),
@@ -2410,8 +2348,6 @@ def apple_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Any:
     """An HTTPS `TestClient` for a product with Apple fully configured."""
-    import webbpulse.identity.oauth as oauth_module
-
     fake_http = provider.client()
     monkeypatch.setattr(oauth_module, "HttpxClient", lambda: fake_http)
     app = FastAPI()
@@ -2423,8 +2359,6 @@ def apple_client(
 
 def _start_apple(client: Any, provider: FakeProvider) -> str:
     """Start an Apple sign-in, have the fake echo its nonce, and return the state."""
-    from urllib.parse import parse_qs, urlsplit
-
     start = client.get(f"{identity_prefix(make_settings())}/oauth/apple/start")
     assert start.status_code == 302
     query = parse_qs(urlsplit(start.headers["location"]).query)
@@ -2510,8 +2444,6 @@ def test_the_apple_authorize_url_asks_for_a_form_post_and_a_nonce_without_pkce(
     apple_client: Any,
 ) -> None:
     """Apple requires `form_post` for name and email, and does not do PKCE."""
-    from urllib.parse import parse_qs, urlsplit
-
     start = apple_client.get(f"{identity_prefix(make_settings())}/oauth/apple/start")
     assert "scope=name%20email" in start.headers["location"]
     url = urlsplit(start.headers["location"])
@@ -2587,8 +2519,6 @@ def test_the_exchange_presents_a_signed_apple_client_secret(
     apple_client: Any, provider: FakeProvider, apple_key: ec.EllipticCurvePrivateKey
 ) -> None:
     """The JWT verifies against the key and carries the claims Apple documents."""
-    import jwt
-
     state = _start_apple(apple_client, provider)
     apple_client.get(_post_apple(apple_client, {"state": state, "code": "abc"}).headers["location"])
 
@@ -2751,8 +2681,6 @@ def test_the_form_post_route_is_rate_limited(hooks: FakeHooks, stores: IdentityS
 
 def test_the_profile_name_round_trips_through_dynamodb(oauth_tables: dict[str, Any]) -> None:
     """The name waits on the state row between the form post and the callback."""
-    from webbpulse.dynamodb import Repository
-
     states = DynamoOAuthStateStore(Repository("oauth-states", prefix="test"))
     states.put(
         OAuthStateRecord(
@@ -2791,8 +2719,6 @@ def sealing_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Any:
     """An HTTPS `TestClient` for a product with Apple configured and a key to seal tokens with."""
-    import webbpulse.identity.oauth as oauth_module
-
     fake_http = provider.client()
     monkeypatch.setattr(oauth_module, "HttpxClient", lambda: fake_http)
     app = FastAPI()
@@ -2829,8 +2755,6 @@ def _apple_identity(token: str = APPLE_REFRESH_TOKEN) -> OAuthIdentity:
 
 def _seed_apple_link(stores: IdentityStores, **overrides: Any) -> Any:
     """Write the Apple link the notifications act on, and return it."""
-    from webbpulse.identity.oauth import OAuthLinkRecord
-
     fields: dict[str, Any] = {
         "provider_subject": APPLE_LINK_KEY,
         "provider": APPLE_PROVIDER,
@@ -2856,8 +2780,6 @@ def _apple_notification(
     **claims: Any,
 ) -> str:
     """A genuinely signed notification, with per-test changes to its claims and events."""
-    import jwt
-
     now = int(time.time())
     body: dict[str, Any] = {
         "iss": APPLE_ISSUER,
@@ -2934,8 +2856,6 @@ def test_a_notification_signed_with_another_key_is_refused(
     sealing_client: Any, provider: FakeProvider, link_stores: IdentityStores
 ) -> None:
     """A valid shape under the published `kid` is worth nothing without Apple's signature."""
-    import jwt
-
     record = _seed_apple_link(link_stores)
     now = int(time.time())
     forged = jwt.encode(
@@ -2957,8 +2877,6 @@ def test_a_notification_signed_with_another_key_is_refused(
 
 def test_a_symmetric_notification_is_refused_without_a_key_fetch(sealing_client: Any, provider: FakeProvider) -> None:
     """RS256 is pinned, so an attacker's choice of algorithm never reaches verification."""
-    import jwt
-
     forged = jwt.encode(
         {"iss": APPLE_ISSUER, "aud": APPLE_CLIENT_ID, "iat": int(time.time()), "events": {}},
         "a-shared-secret-long-enough-to-pass-the-minimum-key-length-check",
@@ -2989,8 +2907,6 @@ def test_a_notification_with_bad_claims_is_refused(
 
 def test_an_unpublished_kid_is_refused(sealing_client: Any, provider: FakeProvider) -> None:
     """A signature under a key Apple does not publish cannot be checked, so it fails."""
-    import jwt
-
     forged = jwt.encode(
         {"iss": APPLE_ISSUER, "aud": APPLE_CLIENT_ID, "iat": int(time.time()), "events": {}},
         provider.key,
@@ -3029,8 +2945,6 @@ def test_the_audience_allow_list_replaces_the_client_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Notifications registered on another App ID verify once that App ID is listed."""
-    import webbpulse.identity.oauth as oauth_module
-
     fake_http = provider.client()
     monkeypatch.setattr(oauth_module, "HttpxClient", lambda: fake_http)
     router = _providers_router(
@@ -3077,9 +2991,6 @@ def test_consent_revoked_ends_sessions_and_drops_the_token_but_keeps_the_link(
     sealing_client: Any, provider: FakeProvider, link_stores: IdentityStores
 ) -> None:
     """A returning user lands on the same account, and Apple has already killed the token."""
-    from webbpulse.identity import PROVIDER_TOKEN_PURPOSE
-    from webbpulse.identity.crypto import SecretMasterKeyCipher
-
     sealed = SecretMasterKeyCipher(base64.b64decode(APPLE_TOKEN_MASTER_KEY)).seal(
         APPLE_REFRESH_TOKEN.encode(), user_id=APPLE_USER_ID, purpose=PROVIDER_TOKEN_PURPOSE
     )
@@ -3124,8 +3035,6 @@ def test_a_failed_session_revocation_keeps_the_link_for_the_redelivery(
     hooks: FakeHooks, link_stores: IdentityStores, provider: FakeProvider, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Sessions end first, so a failure there leaves something for the next delivery to find."""
-    from webbpulse.identity import AppleNotifications
-
     record = _seed_apple_link(link_stores)
 
     def fail(user_id: str) -> None:
@@ -3304,8 +3213,6 @@ def test_a_notification_never_logs_the_jws_subject_or_email(
     sealing_client: Any, provider: FakeProvider, link_stores: IdentityStores, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The log line carries the event type, the outcome and the user id, and nothing Apple sent."""
-    import logging
-
     caplog.set_level(logging.DEBUG, logger="webbpulse.identity")
     _seed_apple_link(link_stores)
     payload = _apple_notification(provider, "email-disabled", events={"email": APPLE_RELAY_EMAIL})
@@ -3393,8 +3300,6 @@ def test_revoking_presents_the_token_and_a_minted_client_secret(
     stores: IdentityStores, provider: FakeProvider, apple_key: ec.EllipticCurvePrivateKey
 ) -> None:
     """The request is Apple's documented form, and the token is opened only to send it."""
-    import jwt
-
     tokens = _provider_tokens(stores, provider, apple_key)
     sealed = tokens.seal(_apple_identity(), APPLE_USER_ID)
     record = _seed_apple_link(stores, provider_token=sealed)
@@ -3428,7 +3333,6 @@ def test_a_network_failure_on_revoke_does_not_raise(
     stores: IdentityStores, provider: FakeProvider, apple_key: ec.EllipticCurvePrivateKey
 ) -> None:
     """A provider that cannot be reached is the same as one that refused."""
-    from webbpulse.identity.oauth import HttpxClient
 
     def unreachable(request: httpx.Request) -> httpx.Response:
         """Fail the way a blocked egress path does."""
@@ -3494,8 +3398,6 @@ def test_the_dynamo_link_store_round_trips_the_token_and_the_flag(
     oauth_tables: dict[str, Any], stores: IdentityStores, provider: FakeProvider, apple_key: ec.EllipticCurvePrivateKey
 ) -> None:
     """A sealed token and a disabled address survive the table, and absent ones stay absent."""
-    from webbpulse.dynamodb import Repository
-
     links = DynamoOAuthLinkStore(Repository("oauth-links", prefix="test"))
     sealed = _provider_tokens(stores, provider, apple_key).seal(_apple_identity(), APPLE_USER_ID)
     record = _seed_apple_link(stores, provider_token=sealed, provider_email_disabled=True)

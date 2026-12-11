@@ -76,8 +76,8 @@ def resolve_gate(
         return ""
 
     try:
-        import boto3
-        from botocore.exceptions import BotoCoreError, ClientError
+        import boto3  # noqa: PLC0415
+        from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
     except ImportError:
         return skipped("boto3 is not installed") if named else ""
     try:

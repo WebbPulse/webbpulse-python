@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Annotated, Any, Final, Literal, TypedDict, final
 
+import boto3
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from webbpulse.log_context import bind_context
@@ -156,8 +157,6 @@ def _runtime() -> StatusPage:
     Returns:
         The configured `StatusPage` with real boto3 clients.
     """
-    import boto3
-
     configure_logging(service="status-page")
     config = StatusPageConfig.from_environ(os.environ)
     regional: dict[str, AlarmReader] = {}

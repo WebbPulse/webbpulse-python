@@ -13,6 +13,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
+import fastapi.dependencies.models as models
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
@@ -46,8 +47,6 @@ def _serve_with_override() -> tuple[weakref.ref[Callable[[], Any]], FastAPI]:
 
 def _fastapi_pins_callables() -> bool:
     """Report whether this FastAPI version keeps overrides alive in an `lru_cache`."""
-    import fastapi.dependencies.models as models
-
     return any(
         hasattr(getattr(models, name, None), "cache_info")
         for name in ("_is_coroutine_callable_cached", "_is_gen_callable_cached", "_is_async_gen_callable_cached")

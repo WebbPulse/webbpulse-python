@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+import boto3
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 from pytest import MonkeyPatch
 
 from webbpulse.identity import (
@@ -73,9 +76,6 @@ def test_a_different_key_id_is_a_different_key(signer: LocalSigner) -> None:
 
 def test_the_key_is_rsa_2048(signer: LocalSigner) -> None:
     """The authorizer supports only RSA, and the standard pins the size."""
-    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-    from cryptography.hazmat.primitives.serialization import load_der_public_key
-
     key = load_der_public_key(signer.der_for(KEY_A))
     assert isinstance(key, RSAPublicKey)
     assert key.key_size == LOCAL_KEY_BITS == 2048
@@ -165,8 +165,6 @@ def test_signing_client_builds_the_local_signer() -> None:
 
 def test_signing_client_builds_a_kms_client(monkeypatch: MonkeyPatch) -> None:
     """`kms` goes to boto3, which is what every deployed environment does."""
-    import boto3
-
     built: list[str] = []
 
     def fake_client(name: str) -> object:

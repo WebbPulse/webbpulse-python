@@ -32,7 +32,7 @@ def _register_assert_rewrite() -> None:
     """
     if "pytest" not in sys.modules:
         return
-    import pytest
+    import pytest  # noqa: PLC0415
 
     pytest.register_assert_rewrite(*_ASSERT_REWRITE_MODULES)
 

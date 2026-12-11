@@ -24,6 +24,8 @@ from webbpulse.http.safe_client import (
     safe_client,
     vet_url,
 )
+from webbpulse.identity import PublicUrlGuard, SsoRejected
+from webbpulse.identity.pinned_transport import PinnedAddressTransport as FromIdentity
 
 PUBLIC = "93.184.216.34"
 SECOND_PUBLIC = "93.184.216.35"
@@ -725,15 +727,11 @@ def test_responses_classify_by_status() -> None:
 
 def test_identity_keeps_importing_the_shared_transport() -> None:
     """`webbpulse.identity.pinned_transport` re-exports the one transport."""
-    from webbpulse.identity.pinned_transport import PinnedAddressTransport as FromIdentity
-
     assert FromIdentity is PinnedAddressTransport
 
 
 def test_the_sso_guard_uses_the_shared_rule() -> None:
     """SSO now refuses the embedded forms its own copy let through, such as Teredo."""
-    from webbpulse.identity import PublicUrlGuard, SsoRejected
-
     guard = PublicUrlGuard(resolver=lambda host: [teredo(PUBLIC, METADATA)])
     with pytest.raises(SsoRejected):
         guard.addresses("https://idp.example.test/")

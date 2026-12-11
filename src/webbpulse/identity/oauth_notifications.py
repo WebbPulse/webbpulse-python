@@ -130,7 +130,7 @@ class AppleNotifications:
         RS256 is pinned rather than read from the header, which is what stops an algorithm
         confusion. The header is read first so a junk body costs no JWKS fetch.
         """
-        import jwt
+        import jwt  # noqa: PLC0415
 
         try:
             header = jwt.get_unverified_header(payload)

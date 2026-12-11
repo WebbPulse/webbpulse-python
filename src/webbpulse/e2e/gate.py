@@ -77,8 +77,8 @@ def sign_gate_policy(private_key_pem: str, domain: str, expires: int) -> tuple[s
     safe-base64 signature, in that order. The PEM never appears in a return value or a
     raised message.
     """
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.hazmat.primitives import hashes, serialization  # noqa: PLC0415
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa  # noqa: PLC0415
 
     key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
     if not isinstance(key, rsa.RSAPrivateKey):

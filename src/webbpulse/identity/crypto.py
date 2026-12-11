@@ -341,7 +341,7 @@ class EnvelopeCipher:
         One `GenerateDataKey` per call: a data key is never reused across secrets, and the
         plaintext key does not outlive the call.
         """
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
         context = encryption_context(user_id, purpose=purpose)
         response = self._client.generate_data_key(
@@ -366,7 +366,7 @@ class EnvelopeCipher:
         The encryption context is rebuilt from the caller's `user_id`, never from the row, so
         a ciphertext moved to another user's row fails to open. Every failure is one type.
         """
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
         if sealed.scheme != SCHEME_KMS_ENVELOPE:
             msg = f"stored secret uses scheme {sealed.scheme!r}, which this cipher cannot open"
@@ -563,7 +563,7 @@ class PurposeKey:
         Returns:
             The 32 byte root key.
         """
-        from webbpulse.security import derive_key
+        from webbpulse.security import derive_key  # noqa: PLC0415
 
         return derive_key(master.get_secret_value().encode("utf-8"), self.info, AES_KEY_BYTES)
 
@@ -609,7 +609,7 @@ class LegacyExpandedKey:
         Returns:
             The 32 byte root key the builder handed to `SecretMasterKeyCipher`.
         """
-        from webbpulse.security import expand_key
+        from webbpulse.security import expand_key  # noqa: PLC0415
 
         digest = hashlib.sha256(master.get_secret_value().encode()).digest()
         return expand_key(digest, self.key_info, AES_KEY_BYTES)
@@ -856,7 +856,7 @@ def _per_secret_key(root_key: bytes, salt: bytes, info: bytes) -> bytes:
     Returns:
         The 32 byte AES key.
     """
-    from webbpulse.security import expand_key, extract_key
+    from webbpulse.security import expand_key, extract_key  # noqa: PLC0415
 
     return expand_key(extract_key(root_key, salt), info, AES_KEY_BYTES)
 
@@ -873,7 +873,7 @@ def _seal_hkdf(root_key: bytes, info: bytes, plaintext: bytes, scheme: str) -> S
     Returns:
         The sealed secret, its salt in `wrapped_key`.
     """
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
     salt = os.urandom(HKDF_SALT_BYTES)
     nonce = os.urandom(GCM_NONCE_BYTES)
@@ -901,7 +901,7 @@ def _open_hkdf(root_key: bytes, info: bytes, sealed: SealedSecret) -> bytes:
         EnvelopeDecryptionFailed: When a field is not base64, the salt is the wrong
             length, or the ciphertext does not authenticate.
     """
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
 
     try:
         salt = _unb64(sealed.wrapped_key)
@@ -951,9 +951,7 @@ def resolve_totp_master_key(
     Returns an empty string when no source has it, which lets a caller in `kms` mode skip the
     lookup entirely and a misconfigured `secret` mode fail settings validation by name.
     """
-    import os
-
-    from webbpulse.security import app_secrets
+    from webbpulse.security import app_secrets  # noqa: PLC0415
 
     if configured:
         return configured

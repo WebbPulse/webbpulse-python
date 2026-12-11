@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from webbpulse.config import BaseServiceSettings
 from webbpulse.http import (
     DOMAIN_HEADER,
     DYNAMODB_RETRY_AFTER_SECONDS,
@@ -43,6 +44,7 @@ from webbpulse.http import (
     route_key,
     user_id_dependency,
 )
+from webbpulse.log_context import UNSET, set_user_id, user_id_var
 from webbpulse.logging import configure_logging
 
 
@@ -485,8 +487,6 @@ def test_wildcard_origins_with_credentials_are_rejected() -> None:
 
 def test_settings_supply_the_cors_configuration() -> None:
     """`BaseServiceSettings` supplies the CORS origins when no list is passed."""
-    from webbpulse.config import BaseServiceSettings
-
     settings = BaseServiceSettings(cors_allow_origins=["https://a.example"])
     app = create_app(settings=settings)
     response = TestClient(app).get("/health", headers={"Origin": "https://a.example"})
@@ -1218,8 +1218,6 @@ def _user_id_app(current_user: Any) -> FastAPI:
     The response body is what the handler sees, and the emitted log line is what
     `JsonFormatter` merged in, so the two readings can be compared.
     """
-    from webbpulse.log_context import user_id_var
-
     router = APIRouter()
 
     @router.get("/me")
@@ -1248,7 +1246,6 @@ def test_set_user_id_in_a_sync_dependency_never_reaches_the_handler_or_the_log(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """`set_user_id` in a `def` dependency leaves the placeholder, silently."""
-    from webbpulse.log_context import UNSET, set_user_id
 
     def current_user() -> _User:
         """Resolve the user and bind its id from a `def` dependency."""
@@ -1296,7 +1293,6 @@ def test_an_async_dependency_that_awaits_bind_user_id_works_too(
 
 def test_bind_user_id_returns_the_cleaned_value() -> None:
     """The coercion is `set_user_id`'s, and the return saves the caller repeating it."""
-    from webbpulse.log_context import user_id_var
 
     async def run() -> str:
         """Bind a value that needs cleaning and return what `bind_user_id` gave back."""
@@ -1335,8 +1331,6 @@ def test_user_id_dependency_wraps_an_async_resolver_too() -> None:
     @router.get("/me")
     async def me(user: Any = Depends(user_id_dependency(current_user))) -> dict[str, str]:
         """Report the bound user id."""
-        from webbpulse.log_context import user_id_var
-
         return {"user_id": user_id_var.get()}
 
     assert TestClient(create_app([router], instrument=False)).get("/me").json()["user_id"] == "u-9"
@@ -1354,8 +1348,6 @@ def test_user_id_dependency_keeps_the_wrapped_dependencys_own_dependencies() -> 
     @router.get("/me")
     async def me(user: Any = Depends(user_id_dependency(current_user))) -> dict[str, str]:
         """Report the bound user id."""
-        from webbpulse.log_context import user_id_var
-
         return {"user_id": user_id_var.get()}
 
     response = TestClient(create_app([router], instrument=False)).get("/me", headers={"x-test-user": "u-hdr"})
@@ -1364,15 +1356,11 @@ def test_user_id_dependency_keeps_the_wrapped_dependencys_own_dependencies() -> 
 
 def test_user_id_dependency_binds_nothing_when_the_resolver_returns_none() -> None:
     """Optional authentication must leave the placeholder, not bind the string 'None'."""
-    from webbpulse.log_context import UNSET
-
     router = APIRouter()
 
     @router.get("/me")
     async def me(user: Any = Depends(user_id_dependency(lambda: None))) -> dict[str, Any]:
         """Report the bound user id and whether the resolver returned `None`."""
-        from webbpulse.log_context import user_id_var
-
         return {"user_id": user_id_var.get(), "user_is_none": user is None}
 
     body = TestClient(create_app([router], instrument=False)).get("/me").json()
@@ -1381,7 +1369,6 @@ def test_user_id_dependency_binds_nothing_when_the_resolver_returns_none() -> No
 
 def test_user_id_dependency_binds_nothing_when_the_attribute_is_missing() -> None:
     """A missing id logs without one rather than failing a request that would have worked."""
-    from webbpulse.log_context import UNSET
 
     class _NoId:
         """A resolved object with no id attribute."""
@@ -1391,8 +1378,6 @@ def test_user_id_dependency_binds_nothing_when_the_attribute_is_missing() -> Non
     @router.get("/me")
     async def me(user: Any = Depends(user_id_dependency(_NoId))) -> dict[str, str]:
         """Report the bound user id."""
-        from webbpulse.log_context import user_id_var
-
         return {"user_id": user_id_var.get()}
 
     assert TestClient(create_app([router], instrument=False)).get("/me").json()["user_id"] == UNSET
@@ -1413,8 +1398,6 @@ def test_user_id_dependency_honours_a_custom_attribute_name() -> None:
         user: Any = Depends(user_id_dependency(_Principal, attribute="sub")),
     ) -> dict[str, str]:
         """Report the bound user id."""
-        from webbpulse.log_context import user_id_var
-
         return {"user_id": user_id_var.get()}
 
     body = TestClient(create_app([router], instrument=False)).get("/me").json()
@@ -1432,8 +1415,6 @@ def test_user_id_dependency_honours_an_extract_callable() -> None:
     @router.get("/me")
     async def me(user: Any = Depends(dependency)) -> dict[str, str]:
         """Report the bound user id."""
-        from webbpulse.log_context import user_id_var
-
         return {"user_id": user_id_var.get()}
 
     assert TestClient(create_app([router], instrument=False)).get("/me").json()["user_id"] == "claim-7"

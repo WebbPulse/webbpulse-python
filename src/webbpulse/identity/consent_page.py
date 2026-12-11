@@ -310,7 +310,7 @@ def consent_security_policy(context: ConsentContext, theme: ConsentTheme, nonce:
 
 def render_consent_page(context: ConsentContext, theme: ConsentTheme) -> Any:
     """Render the consent screen as one self-contained, framing-proof HTML response."""
-    from fastapi.responses import HTMLResponse
+    from fastapi.responses import HTMLResponse  # noqa: PLC0415
 
     nonce = secrets.token_urlsafe(18)
     body = _page(context, theme, nonce)

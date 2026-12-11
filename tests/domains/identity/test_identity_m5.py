@@ -6,12 +6,17 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import struct
 import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from fastapi.routing import APIRoute
 
+import webbpulse.identity.passwords as passwords
+import webbpulse.security as security
+from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
     LOGIN_PATH,
     LOGIN_TOTP_PATH,
@@ -273,7 +278,6 @@ class FakeKms:
                 "EncryptionContext": dict(EncryptionContext),
             }
         )
-        import secrets
 
         plaintext = secrets.token_bytes(NumberOfBytes)
         blob = base64.b64encode(plaintext) + b"|" + _context_bytes(EncryptionContext)
@@ -305,8 +309,6 @@ def _context_bytes(context: Mapping[str, str]) -> bytes:
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin bcrypt to its minimum cost for the whole module."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
     real_needs = security.needs_rehash
 
@@ -320,7 +322,6 @@ def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr(security, "hash_password", cheap)
     monkeypatch.setattr(security, "needs_rehash", needs)
-    import webbpulse.identity.passwords as passwords
 
     monkeypatch.setattr(passwords, "_DUMMY_HASH", None)
     yield
@@ -467,8 +468,6 @@ def client(
     attempts: InMemoryLoginAttemptStore,
 ) -> Iterator[TestClient]:
     """A `TestClient` over an app with the full identity router mounted."""
-    from webbpulse.http import register_error_handlers
-
     settings = make_settings()
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
@@ -501,15 +500,13 @@ def seed_account(
     **attributes: Any,
 ) -> dict[str, Any]:
     """An account, with a stored bcrypt password unless `password` is `None`."""
-    from webbpulse.security import hash_password
-
     user = hooks.add(email, user_id=user_id, **attributes)
     if password is not None:
         stores.require_credentials().put(
             CredentialRecord(
                 user_id=user_id,
                 credential_type=PASSWORD_CREDENTIAL_TYPE,
-                secret=hash_password(normalise_password(password)),
+                secret=security.hash_password(normalise_password(password)),
             )
         )
     return user
@@ -969,8 +966,6 @@ class TestFlowRules:
         kms: FakeKms,
     ) -> None:
         """With `passkeys_passwordless` false there is no way into an account here."""
-        from webbpulse.identity.flows import LoginRejected
-
         settings = make_settings(passkeys_passwordless=False)
         flows = IdentityFlows(settings, hooks, stores, TokenService(settings, kms))
         assert flows.passkeys is not None
@@ -1164,8 +1159,6 @@ class TestStores:
 
 def _far_future() -> int:
     """A TTL timestamp an hour from now."""
-    import time
-
     return int(time.time()) + 3600
 
 
@@ -1596,8 +1589,6 @@ class TestDeclaredResponses:
     @staticmethod
     def _responses(router: APIRouter, method: str, path: str) -> set[int | str]:
         """The statuses one route declares, found by method and unprefixed path."""
-        from fastapi.routing import APIRoute
-
         base = prefix()
         for route in router.routes:
             if not isinstance(route, APIRoute):
@@ -1664,8 +1655,6 @@ class TestDeclaredResponses:
 
     def test_an_unmounted_group_declares_nothing(self, hooks: FakeHooks, kms: FakeKms) -> None:
         """A deployment with no passkey stores has no passkey route to declare."""
-        from fastapi.routing import APIRoute
-
         bare = IdentityStores(
             credentials=InMemoryCredentialStore(),
             refresh_tokens=InMemoryRefreshTokenStore(),
@@ -1676,8 +1665,6 @@ class TestDeclaredResponses:
 
     def test_a_description_is_attached_to_each_declared_status(self, router: APIRouter) -> None:
         """Every declared status carries a short description, not a bare entry."""
-        from fastapi.routing import APIRoute
-
         base = prefix()
         for route in router.routes:
             if not isinstance(route, APIRoute) or not route.path.startswith(base):
@@ -2103,8 +2090,6 @@ class TestStepUpRoutes:
 
     def test_the_options_route_is_absent_without_the_stores(self, hooks: FakeHooks, kms: FakeKms) -> None:
         """A deployment with no passkey tables never declares the route."""
-        from fastapi.routing import APIRoute
-
         bare = IdentityStores(
             credentials=InMemoryCredentialStore(),
             refresh_tokens=InMemoryRefreshTokenStore(),
@@ -2117,8 +2102,6 @@ class TestStepUpRoutes:
         self, hooks: FakeHooks, stores: IdentityStores, kms: FakeKms
     ) -> None:
         """The new route's declared statuses are the ones its own code returns."""
-        from fastapi.routing import APIRoute
-
         built = build_identity_router(make_settings(), hooks, stores, kms_client=kms, limiter_enabled=False)
         declared = {
             status
@@ -2132,8 +2115,6 @@ class TestStepUpRoutes:
         self, hooks: FakeHooks, stores: IdentityStores, kms: FakeKms
     ) -> None:
         """`POST /step-up` says it can answer 501 to a passkey body on a deployment with passkeys off."""
-        from fastapi.routing import APIRoute
-
         built = build_identity_router(make_settings(), hooks, stores, kms_client=kms, limiter_enabled=False)
         declared = {
             status
@@ -2418,8 +2399,6 @@ class TestFirstFactorAmr:
 
 def _second_factor_client(hooks: FakeHooks, stores: IdentityStores, kms: FakeKms, *, enabled: bool) -> TestClient:
     """A `TestClient` over the full identity router with `passkeys_second_factor` as given."""
-    from webbpulse.http import register_error_handlers
-
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
     app.include_router(
@@ -2450,8 +2429,6 @@ class TestPasskeySecondFactorRoutes:
         self, hooks: FakeHooks, stores: IdentityStores, kms: FakeKms
     ) -> None:
         """With the setting on both routes mount with their declared refusals."""
-        from fastapi.routing import APIRoute
-
         built = build_identity_router(
             make_settings(passkeys_second_factor=True), hooks, stores, kms_client=kms, limiter_enabled=False
         )

@@ -10,6 +10,7 @@ that would make the check fail on a runner with no credentials.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -28,9 +29,12 @@ from webbpulse.e2e.gateway import (
     LOCAL_AUTHORIZER_ID,
     LOCAL_TARGET,
     Route,
+    matching_route,
     operations_from_openapi,
+    route_key_is_expressible,
     routes_from_openapi,
 )
+from webbpulse.e2e.suite import CollectionInputs
 
 pytest_plugins = ["pytester"]
 
@@ -208,16 +212,12 @@ class TestRouteSynthesis:
 
     def test_every_operation_resolves_to_one_of_them(self) -> None:
         """This is what makes the degraded coverage group pass: the document against itself."""
-        from webbpulse.e2e.gateway import matching_route
-
         routes = routes_from_openapi(DOCUMENT)
         for operation in operations_from_openapi(DOCUMENT):
             assert matching_route(operation, routes) is not None, operation.label
 
     def test_every_synthesized_key_is_expressible(self) -> None:
         """A synthesized table must not trip the route cut group's own legality rule."""
-        from webbpulse.e2e.gateway import route_key_is_expressible
-
         assert all(route_key_is_expressible(route.route_key) for route in routes_from_openapi(DOCUMENT))
 
     def test_an_empty_document_synthesizes_nothing(self) -> None:
@@ -263,10 +263,6 @@ class TestFixturesMakeNoAwsCall:
 
     def test_collection_inputs_imports_no_boto3(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The one place that used to call `apigatewayv2 get-routes` at collection time."""
-        import sys
-
-        from webbpulse.e2e.suite import CollectionInputs
-
         monkeypatch.setitem(sys.modules, "boto3", ExplodingBoto3)
         for name, value in LOCAL.items():
             monkeypatch.setenv(name, value)

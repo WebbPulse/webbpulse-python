@@ -17,6 +17,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
+from httpx import HTTPError
+
 __all__ = [
     "ABSENT_ID",
     "GATE_AUTHORIZER_SUFFIX",
@@ -411,8 +414,7 @@ def gate_identity_route_keys(
     gates = [authorizer for authorizer in authorizers if authorizer.is_gate]
     if not gates:
         return IdentityRouteKeys(None, f"{IDENTITY_ROUTE_KEYS_VARIABLE} is unset and the API has no access gate")
-    from botocore.exceptions import BotoCoreError, ClientError
-    from httpx import HTTPError
+    from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
 
     keys: set[str] = set()
     sources: list[str] = []
@@ -458,8 +460,6 @@ def download_package(url: str) -> bytes:
     Raises:
         httpx.HTTPError: The request failed or answered an error status.
     """
-    import httpx
-
     response = httpx.get(url, timeout=30.0)
     response.raise_for_status()
     return response.content

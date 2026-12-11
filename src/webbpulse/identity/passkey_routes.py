@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Final
 
 from webbpulse.identity.router import (
+    _mfa_refused,
     _subject_from_request,
     run_sync,
 )
@@ -44,11 +45,11 @@ def _bind_fastapi_request() -> None:
     """
     global _FastAPIRequest, JSONResponse
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
     if JSONResponse is None:
-        from fastapi.responses import JSONResponse as _Response
+        from fastapi.responses import JSONResponse as _Response  # noqa: PLC0415
 
         JSONResponse = _Response  # type: ignore[misc]
 
@@ -107,7 +108,7 @@ def register_passkey_availability(
     Anonymous and unrated, answering `{"enabled": ..., "passwordless": ...}` from settings.
     `passwordless` is false whenever `enabled` is false.
     """
-    from fastapi.responses import JSONResponse as _JSONResponse
+    from fastapi.responses import JSONResponse as _JSONResponse  # noqa: PLC0415
 
     enabled = bool(settings.passkeys_enabled)
     passwordless = enabled and bool(settings.passkeys_passwordless)
@@ -150,13 +151,13 @@ def register_passkey_routes(
     can actually do; the two MFA passkey routes are gated here on
     `flows.passkey_second_factor_enabled` for the same reason.
     """
-    from fastapi import Body
-    from fastapi.responses import JSONResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
     _bind_fastapi_request()
 
-    from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired
-    from webbpulse.identity.passkeys import (
+    from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired  # noqa: PLC0415
+    from webbpulse.identity.passkeys import (  # noqa: PLC0415
         PasskeyRejected,
         passkey_summaries,
         passkey_summary,
@@ -164,7 +165,7 @@ def register_passkey_routes(
 
     def passkey_refused(request: Request, exc: PasskeyRejected) -> JSONResponse:
         """Render a passkey refusal in the shared envelope."""
-        from webbpulse.http import error_body
+        from webbpulse.http import error_body  # noqa: PLC0415
 
         return JSONResponse(
             error_body(exc.status_code, exc.message, request, error_code=exc.error_code),
@@ -391,13 +392,12 @@ def _mount_mfa_passkey(
     Both carry the `mfa_ticket` from the challenge body and sit outside the gateway
     authorizer, like `login/totp`. Options does not spend the ticket; verify does.
     """
-    from fastapi import Body
-    from fastapi.responses import JSONResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import LoginRejected
-    from webbpulse.identity.mfa import MfaRejected
-    from webbpulse.identity.passkeys import PasskeyRejected
-    from webbpulse.identity.router import _mfa_refused
+    from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.mfa import MfaRejected  # noqa: PLC0415
+    from webbpulse.identity.passkeys import PasskeyRejected  # noqa: PLC0415
 
     @router.post(
         f"{prefix}{LOGIN_MFA_PASSKEY_OPTIONS_PATH}",

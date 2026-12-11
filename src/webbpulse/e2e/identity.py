@@ -478,7 +478,7 @@ def mint(
     skipped when `E2E_MINT_ENABLED` is unset; `environment` is still passed through, so the
     package's independent refusal remains the second check.
     """
-    from webbpulse.identity.tokens import KmsSigner, mint_test_token
+    from webbpulse.identity.tokens import KmsSigner, mint_test_token  # noqa: PLC0415
 
     signer = KmsSigner(kms_client, key_id)
     return mint_test_token(
