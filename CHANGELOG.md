@@ -5,6 +5,20 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.160.0
+
+### Changed
+
+- `webbpulse.e2e.isolation` discovers routes itself. `check_app_isolation(app, tenants, seed, overrides=())` walks every route and method the app registers, included routers, mounts and routes left out of the OpenAPI document too, so a route added later is covered with no change. The product supplies one seeding hook per org that answers `{path_param_name: id}`; each route is filled with org A's ids and sent as org B, and, where the path names an org and a resource, again under org B's own org with org A's ids. A probe passes only on 403 or 404 with none of org A's identifiers in the body: its org id, slug and name, and every seeded id the request did not itself send. A route with no path parameter cannot name another org, so only its body is judged. A path parameter with no seeded value fails and names the parameter. Two orgs seeded with the same id, or an override for a route that is not served, raise `IsolationTableError`. Reads run first and deletes last (PLAT-357).
+- Exemptions are declared on the route: `openapi_extra=isolation_public()` or `openapi_extra=isolation_exempt("<reason>")`, which refuses a blank reason. The pytest terminal summary lists every exemption with its reason, under xdist too (PLAT-357).
+- The plugin adds the `isolation_app`, `isolation_seed`, `isolation_overrides` and `isolation_report` fixtures. A product overrides `isolation_app`, `isolation_seed`, `isolation_directory` and `isolation_requester`, then asserts `assert_isolated(isolation_report)` (PLAT-357).
+- A POST, PUT or PATCH probe sent with the kit's placeholder body `{}` that answers 422 stopped at request validation before any data was read. It does not fail; `IsolationReport.unexercised` and the terminal summary name the route and path variant, and an `IsolationCase` with a valid body exercises it. A 422 to a body the product supplied still fails (PLAT-357).
+- `IsolationCase` is now an optional per-route override: its `seed` adds to the hook's ids, its `body` replaces the default (`{}` for POST, PUT and PATCH), and `denied` and `owner_statuses` work as before (PLAT-357).
+
+### Removed
+
+- `isolation_coverage`, `assert_routes_covered` and `IsolationCoverage`, the meta-test for a hand-written case table. Auto-discovery leaves nothing uncovered to check. No product consumed them (PLAT-357).
+
 ## 0.155.0
 
 ### Added
