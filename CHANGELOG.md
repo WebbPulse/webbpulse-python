@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.155.0
+
+### Added
+
+- `webbpulse.billing.fastapi.require_writable(source, *, context_dependency)` makes a lapsed org read-only. It refuses a write (any method outside `SAFE_METHODS`) with 402 `billing_lapsed` when the org's entitlement state is `lapsed`, and lets `entitled`, `grace` and `none` (never subscribed, on the free plan) write. Reads never read billing state, and neither do writes that `allows_suspended_write` admits (read-only `POST` routes, `billing:manage` routes and routes marked `allow_when_suspended`), so a lapsed org can still query, pay and revoke credentials. It covers a `past_due` subscription running past grace, which fires no webhook and leaves the org `active` (PLAT-568).
+- `BILLING_LAPSED_ERROR_CODE` (`billing_lapsed`) and `BILLING_LAPSED_RESPONSES`, the OpenAPI `responses` entry for guarded routes, from `webbpulse.billing.fastapi`; the code and its message are also exported from `webbpulse.tenancy.fastapi` (PLAT-568).
+
+### Changed
+
+- `org_context_dependency` refuses a write to an org suspended with cause `billing` with 402 `billing_lapsed`, not 403 `org_suspended`, so a product answers one code for a lapsed subscription whether or not the webhook has suspended the org yet. `abuse` and `operator` suspensions, and suspensions recorded without a cause, keep 403 `org_suspended`. Reads and the suspended-org exemptions are unchanged (PLAT-568).
+- Consumers: bump the pin. A client that keyed on 403 `org_suspended` for a billing suspension should handle 402 `billing_lapsed`. A product with its own lapsed-write guard can replace it with `require_writable`; Flagvane's `backend/app/write_guard.py` (FLAG-62) is the first (PLAT-568).
+
 ## 0.154.0
 
 ### Changed
