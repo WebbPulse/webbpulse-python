@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.161.0
+
+### Added
+
+- The `webbpulse.e2e` browser fixture reads `E2E_BROWSER_CHANNEL` and passes it to Playwright's `launch(channel=...)`, so a run can launch `chromium` (Chrome for Testing) or an installed `chrome` instead of the headless shell. Unset, the launch is unchanged. `E2EEnvironment.browser_channel` carries the value, lowercased, and the parse refuses a channel alongside an `E2E_BROWSER` other than `chromium` (PLAT-575).
+- `browser_is_available(..., channel=)` checks the full Chromium build for the `chromium` channel, headless or not, and skips the cache check for a channel installed outside Playwright, such as `chrome`. The default `""` changes nothing (PLAT-575).
+
 ## 0.154.0
 
 ### Changed
