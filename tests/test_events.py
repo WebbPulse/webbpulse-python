@@ -10,6 +10,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from webbpulse.events import (
     APP_EVENTS_PATH_ENV,
@@ -307,7 +308,6 @@ def test_the_primitive_mounts_on_an_existing_router() -> None:
 
 def test_middleware_is_added_in_order() -> None:
     """A product's own middleware still applies, without hand-building the app."""
-    from starlette.middleware.base import BaseHTTPMiddleware
 
     class StampMiddleware(BaseHTTPMiddleware):
         """Stamp a header so the test can see the middleware ran."""

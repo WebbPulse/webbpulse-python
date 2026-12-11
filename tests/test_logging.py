@@ -16,7 +16,10 @@ from datetime import datetime
 from typing import Any, NoReturn
 from unittest import mock
 
+import httpx
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
 
 from webbpulse.logging import (
     MIN_REDACTABLE_LENGTH,
@@ -117,8 +120,6 @@ def test_exceptions_use_lambdas_own_key_names() -> None:
     try:
         _raise(ValueError("boom"))
     except ValueError:
-        import sys
-
         payload = _format(_record(level=logging.ERROR, exc_info=sys.exc_info()))
 
     assert payload["errorType"] == "ValueError"
@@ -194,8 +195,6 @@ def test_http_client_loggers_are_held_at_warning(name: str) -> None:
 
 def test_an_httpx_request_does_not_log_its_url() -> None:
     """A webhook URL carries its secret, so a request must not put the URL in any record."""
-    import httpx
-
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.NOTSET)
     configure_logging(level="DEBUG", force=True)
@@ -232,9 +231,6 @@ def test_configured_logging_emits_parseable_json(capsys: pytest.CaptureFixture[s
 
 def test_trace_ids_are_merged_when_a_span_is_recording() -> None:
     """Inside a recording span, the record carries 32 and 16 character hex trace ids."""
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import TracerProvider
-
     provider = TracerProvider()
     tracer = provider.get_tracer(__name__)
 

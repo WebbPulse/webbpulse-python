@@ -7,11 +7,15 @@ value, and a key never authorizes more than its minter currently holds.
 from __future__ import annotations
 
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
 
+from webbpulse.dynamodb import Repository
 from webbpulse.identity.api_keys import (
     ACTOR_API_KEY,
     ACTOR_CLAIM,
@@ -21,7 +25,9 @@ from webbpulse.identity.api_keys import (
     PREFIX_DISPLAY_LENGTH,
     TENANT_CLAIM,
     ApiKeyRecord,
+    DynamoApiKeyStore,
     FakeApiKeyStore,
+    KeyFormat,
     claims_for_key,
     effective_scopes,
     hash_key,
@@ -29,6 +35,7 @@ from webbpulse.identity.api_keys import (
     mint,
     new_key,
     new_key_id,
+    resolve,
     revoke,
     revoke_by_id,
     verify,
@@ -45,9 +52,6 @@ from webbpulse.identity.scopes import (
     require_scopes,
 )
 from webbpulse.testing import assert_api_key_store_contract
-
-if TYPE_CHECKING:  # pragma: no cover
-    from fastapi.testclient import TestClient
 
 
 @pytest.fixture
@@ -245,9 +249,6 @@ def test_missing_scopes_requires_every_one() -> None:
 
 def _app(**kwargs: Any) -> TestClient:
     """A one-route app guarded by `require_scopes`, returning a client for it."""
-    from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
-
     app = FastAPI()
     guard = require_scopes("issues:write", claims_dependency=claims_or_api_key(**kwargs))
 
@@ -272,8 +273,6 @@ def test_a_key_with_the_scope_reaches_the_route() -> None:
 
 def _gateway_headers(claims: dict[str, Any]) -> dict[str, str]:
     """The request-context header a JWT authorizer produces for exactly `claims`."""
-    import json
-
     return {"x-amzn-request-context": json.dumps({"authorizer": {"jwt": {"claims": claims}}})}
 
 
@@ -522,9 +521,6 @@ def test_the_in_memory_store_satisfies_the_api_key_contract(store: FakeApiKeySto
 
 def test_the_dynamo_key_store_answers_the_new_methods(dynamodb_resource: Any) -> None:
     """Id lookup, revoke by id and the counted query against a real DynamoDB, moto backed."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.api_keys import DynamoApiKeyStore
-
     dynamodb_resource.meta.client.create_table(**API_KEY_TABLE.create_table_request("wp-local"))
     store = DynamoApiKeyStore(Repository(API_KEY_TABLE.logical_name, prefix="wp-local"))
 
@@ -533,9 +529,6 @@ def test_the_dynamo_key_store_answers_the_new_methods(dynamodb_resource: Any) ->
 
 def test_the_dynamo_key_store_touches_a_read_only_table_without_raising(dynamodb_resource: Any) -> None:
     """A read-only repository refuses the stamp the way AWS does, so `touch` stays best effort."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.api_keys import DynamoApiKeyStore
-
     dynamodb_resource.meta.client.create_table(**API_KEY_TABLE.create_table_request("wp-local"))
     writable = DynamoApiKeyStore(Repository(API_KEY_TABLE.logical_name, prefix="wp-local"))
     minted = mint(user_id="u1", tenant_id="t1", scopes=[], store=writable)
@@ -551,9 +544,6 @@ def test_the_dynamo_key_store_touches_a_read_only_table_without_raising(dynamodb
 
 def test_the_dynamo_key_store_counts_past_one_page(dynamodb_resource: Any) -> None:
     """The counted query follows `LastEvaluatedKey`, so a cap cannot be walked past."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.api_keys import DynamoApiKeyStore
-
     dynamodb_resource.meta.client.create_table(**API_KEY_TABLE.create_table_request("wp-local"))
     store = DynamoApiKeyStore(Repository(API_KEY_TABLE.logical_name, prefix="wp-local"))
 
@@ -566,9 +556,6 @@ def test_the_dynamo_key_store_counts_past_one_page(dynamodb_resource: Any) -> No
 
 def test_the_dynamo_key_store_round_trips_hex32_owner_and_supersede(dynamodb_resource: Any) -> None:
     """A hex key bound to an owner verifies, resolves, and supersedes exactly once, moto backed."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.api_keys import DynamoApiKeyStore, KeyFormat, resolve
-
     dynamodb_resource.meta.client.create_table(**API_KEY_TABLE.create_table_request("wp-local"))
     store = DynamoApiKeyStore(Repository(API_KEY_TABLE.logical_name, prefix="wp-local"))
     hex_only = frozenset({KeyFormat.HEX32})
@@ -598,8 +585,6 @@ def test_the_dynamo_key_store_round_trips_hex32_owner_and_supersede(dynamodb_res
 
 def test_revoke_accepts_a_hex32_plaintext(store: FakeApiKeyStore) -> None:
     """A hex key's plaintext is hashed before revoking, as a prefixed key's is."""
-    from webbpulse.identity.api_keys import KeyFormat
-
     minted = mint(user_id="u1", tenant_id="t1", scopes=[], store=store, key_format=KeyFormat.HEX32)
     assert revoke(minted.plaintext, store) is not None
     assert verify(minted.plaintext, store, formats=frozenset(KeyFormat)) is None
@@ -607,8 +592,6 @@ def test_revoke_accepts_a_hex32_plaintext(store: FakeApiKeyStore) -> None:
 
 def test_a_record_with_no_display_prefix_reads_as_prefixed() -> None:
     """Only a four-character hex prefix marks a hex key; anything else falls back to the default."""
-    from webbpulse.identity.api_keys import ApiKeyRecord, KeyFormat
-
     assert ApiKeyRecord(key_hash="h", user_id="u", tenant_id="t", prefix="").key_format is KeyFormat.PREFIXED
     assert ApiKeyRecord(key_hash="h", user_id="u", tenant_id="t", prefix="abc").key_format is KeyFormat.PREFIXED
     assert ApiKeyRecord(key_hash="h", user_id="u", tenant_id="t", prefix="0a9f").key_format is KeyFormat.HEX32

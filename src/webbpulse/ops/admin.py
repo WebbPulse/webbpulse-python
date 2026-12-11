@@ -188,7 +188,7 @@ class AdminStore:
 
     def admins(self) -> list[tuple[str, str]]:
         """Every admin as `(user_id, masked_email)`, sorted by id."""
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         rows = self._users.repository.iter_scan(filter_expression=Attr("is_admin").eq(True))
         return sorted((str(row.get("id", "")), mask_email(str(row.get("email", "")))) for row in rows)
@@ -218,7 +218,7 @@ class AdminStore:
         The condition requires the row and the opposite state, so a lost race with another
         operator making the same change reads back as a no-op and a deleted row as missing.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         granted, revoked = (GRANTED_BY, GRANTED_AT), (REVOKED_BY, REVOKED_AT)
         (set_by, set_at), (clear_by, clear_at) = (granted, revoked) if want else (revoked, granted)
@@ -299,7 +299,7 @@ def _session(profile: str | None, region: str | None) -> Any:
         msg = f"pass --profile; {PROG} never uses default credentials"
         raise UsageError(msg)
     try:
-        import boto3
+        import boto3  # noqa: PLC0415
     except ImportError:
         msg = f"{PROG} needs boto3; install webbpulse[dynamodb]"
         raise AdminToolError(msg) from None
@@ -349,7 +349,7 @@ def main(
     stderr = stderr if stderr is not None else sys.stderr
     args = build_parser().parse_args(argv)
     try:
-        from botocore.exceptions import BotoCoreError, ClientError
+        from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
     except ImportError:
         print(f"{PROG}: needs boto3; install webbpulse[dynamodb]", file=stderr)
         return EXIT_AWS_ERROR

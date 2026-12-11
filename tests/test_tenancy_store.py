@@ -8,12 +8,16 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from boto3.dynamodb.conditions import Attr
 
 from webbpulse.dynamodb import (
     TRANSACTION_RETRY_ATTEMPTS,
     ConditionFailed,
+    IndexSpec,
     InvalidStartKey,
+    KeyAttribute,
     Repository,
+    TableSpec,
     TransactionCanceled,
     create_tables,
 )
@@ -126,8 +130,6 @@ def test_index_projections_are_keys_only_or_include() -> None:
 
 def test_from_spec_refuses_an_all_projection() -> None:
     """A table whose index copies every attribute cannot back an org-scoped repository."""
-    from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec
-
     spec = TableSpec(
         logical_name="x",
         partition_key=KeyAttribute("pk"),
@@ -140,8 +142,6 @@ def test_from_spec_refuses_an_all_projection() -> None:
 
 def test_from_spec_refuses_a_hash_only_table(dynamodb_resource: Any) -> None:
     """An org-scoped repository needs a sort key."""
-    from webbpulse.dynamodb import TableSpec
-
     with pytest.raises(ValueError):
         OrgScopedRepository.from_spec(Repository("x", prefix=""), TableSpec(logical_name="x"))
 
@@ -188,8 +188,6 @@ def test_put_refuses_key_attributes_and_foreign_index_partitions(stores: Stores)
 
 def test_put_with_a_typed_condition_writes_only_the_version_read(stores: Stores) -> None:
     """A versioned write lands when the stored version matches and raises on a stale one."""
-    from boto3.dynamodb.conditions import Attr
-
     ctx = context(make_org(stores, "alpha"))
     run(stores.data.put(ctx, "FLAG", "f1", {"version": 1}, condition=Attr("pk").not_exists()))
     run(stores.data.put(ctx, "FLAG", "f1", {"version": 2}, condition=Attr("version").eq(1)))
@@ -202,8 +200,6 @@ def test_put_with_a_typed_condition_writes_only_the_version_read(stores: Stores)
 
 def test_put_with_a_typed_condition_never_matches_another_orgs_item(stores: Stores) -> None:
     """A condition tests only the item at the caller's own key, never one under another org."""
-    from boto3.dynamodb.conditions import Attr
-
     org_a, org_b = make_org(stores, "alpha"), make_org(stores, "bravo")
     run(stores.data.put(context(org_a), "FLAG", "f1", {"version": 1}))
     with pytest.raises(ConditionFailed):

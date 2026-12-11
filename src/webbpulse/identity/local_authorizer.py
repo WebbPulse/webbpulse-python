@@ -50,14 +50,14 @@ class InProcessKeyClient:
 
     def __init__(self, jwks: dict[str, Any]) -> None:
         """Index the key set by `kid`, ignoring any key that carries none."""
-        from jwt import PyJWK
+        from jwt import PyJWK  # noqa: PLC0415
 
         keys = jwks.get("keys") or []
         self._keys = {key["kid"]: PyJWK(key) for key in keys if key.get("kid")}
 
     def get_signing_key_from_jwt(self, token: str) -> Any:
         """The key whose `kid` matches this token's header, raising when none does."""
-        import jwt
+        import jwt  # noqa: PLC0415
 
         kid = jwt.get_unverified_header(token).get("kid")
         if kid not in self._keys:
@@ -114,9 +114,9 @@ class LocalAuthorizerMiddleware:
         Built lazily: deriving the local signing key is not free, and a stack that never
         sees an authorized request should not pay for it at import time.
         """
-        from webbpulse.identity.local_signer import signing_client
-        from webbpulse.identity.service import TokenService
-        from webbpulse.identity.verifier import JwksVerifier
+        from webbpulse.identity.local_signer import signing_client  # noqa: PLC0415
+        from webbpulse.identity.service import TokenService  # noqa: PLC0415
+        from webbpulse.identity.verifier import JwksVerifier  # noqa: PLC0415
 
         jwks = TokenService(self._settings, signing_client(self._settings)).jwks()
         return JwksVerifier.from_settings(
@@ -125,7 +125,7 @@ class LocalAuthorizerMiddleware:
 
     def _verify(self, token: str) -> dict[str, Any] | None:
         """This token's claims, or `None` when it is not one this issuer signed."""
-        from webbpulse.identity.service import InvalidToken
+        from webbpulse.identity.service import InvalidToken  # noqa: PLC0415
 
         if self._verifier is None:
             self._verifier = self._build_verifier()

@@ -75,7 +75,7 @@ def derive_rsa_key(seed: str, *, key_id: str = "") -> RSAPrivateKey:
                 out += hashlib.sha512(self._counter.to_bytes(64, "big")).digest()
             return bytes(out[:size])
 
-    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateNumbers, RSAPublicNumbers
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateNumbers, RSAPublicNumbers  # noqa: PLC0415
 
     source = _SeededRandom(state)
     p = _derive_prime(source)
@@ -199,7 +199,7 @@ class LocalSigner:
 
     def der_for(self, key_id: str) -> bytes:
         """The DER SubjectPublicKeyInfo for `key_id`, which `kid_for_der` hashes."""
-        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives import serialization  # noqa: PLC0415
 
         public_bytes: bytes = (
             self._key_for(key_id)
@@ -213,7 +213,7 @@ class LocalSigner:
 
     def get_public_key(self, *, KeyId: str) -> dict[str, Any]:
         """Answer the `kms:GetPublicKey` shape for `KeyId`, DER bytes included."""
-        from webbpulse.identity.tokens import KMS_KEY_SPEC, KMS_SIGNING_ALGORITHM
+        from webbpulse.identity.tokens import KMS_KEY_SPEC, KMS_SIGNING_ALGORITHM  # noqa: PLC0415
 
         return {
             "KeyId": KeyId,
@@ -229,10 +229,10 @@ class LocalSigner:
         `MessageType` and `SigningAlgorithm` are checked rather than ignored, so a caller
         that would have been rejected by KMS is rejected here too.
         """
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding, utils
+        from cryptography.hazmat.primitives import hashes  # noqa: PLC0415
+        from cryptography.hazmat.primitives.asymmetric import padding, utils  # noqa: PLC0415
 
-        from webbpulse.identity.tokens import DIGEST_MESSAGE_TYPE, KMS_SIGNING_ALGORITHM
+        from webbpulse.identity.tokens import DIGEST_MESSAGE_TYPE, KMS_SIGNING_ALGORITHM  # noqa: PLC0415
 
         if MessageType != DIGEST_MESSAGE_TYPE:
             msg = f"LocalSigner signs prehashed digests only, got MessageType {MessageType!r}."
@@ -256,6 +256,6 @@ def signing_client(settings: IdentitySettings) -> KmsClient:
     """
     if settings.signer == "local":
         return LocalSigner(seed=settings.local_signer_seed_value, environment=settings.environment)
-    import boto3
+    import boto3  # noqa: PLC0415
 
     return cast("KmsClient", boto3.client("kms"))

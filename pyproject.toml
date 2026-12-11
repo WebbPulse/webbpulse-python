@@ -106,6 +106,7 @@ select = [
   "RUF",
   "EM",
   "TRY",
+  "PLC0415",
 ]
 ignore = [
   "B008",

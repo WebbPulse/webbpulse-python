@@ -7,15 +7,18 @@ both sides of the rename: the wire moves to the plural key and `page.items` does
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
+import webbpulse.http
 from webbpulse.http import (
     CursorPage,
     InvalidCursor,
@@ -213,7 +216,7 @@ def test_an_exhausted_page_issues_no_cursor(last_key: Any) -> None:
 def test_a_page_bridges_the_data_layer_page() -> None:
     """`Page.last_evaluated_key` goes straight in, and the key shape never reaches a client."""
     pytest.importorskip("boto3")
-    from webbpulse.dynamodb import Page
+    from webbpulse.dynamodb import Page  # noqa: PLC0415
 
     data_page = Page(items=[{"id": "p-1"}], last_evaluated_key={"pk": "ws-1"}, count=1, scanned_count=1)
 
@@ -241,11 +244,6 @@ def test_http_does_not_import_dynamodb() -> None:
     function that installs them, so importing `webbpulse.http` never needs the extra. It is
     the module-level import graph the test pins.
     """
-    import ast
-    import inspect
-
-    import webbpulse.http
-
     tree = ast.parse(inspect.getsource(webbpulse.http))
     imported: set[str] = set()
     for node in tree.body:
@@ -368,8 +366,8 @@ def test_a_route_serves_the_plural_key_and_documents_it() -> None:
     a generated client wrong rather than merely ugly.
     """
     pytest.importorskip("fastapi")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+    from fastapi import FastAPI  # noqa: PLC0415
+    from fastapi.testclient import TestClient  # noqa: PLC0415
 
     model = cursor_page(_Issue, "issues", model_name="IssuesPage")
     app = FastAPI()

@@ -11,10 +11,12 @@ from typing import Any
 import boto3
 import httpx
 import pytest
+from botocore.exceptions import MissingDependencyException
 from moto import mock_aws
 from pytest import MonkeyPatch
 
 from webbpulse.tf import cli
+from webbpulse.tf import client as tf_client
 from webbpulse.tf.client import GATE_HEADER
 from webbpulse.tf.gate import GateError, gate_parameter_name, resolve_gate
 
@@ -132,8 +134,6 @@ def test_cli_sends_the_ssm_gate_and_never_prints_it(
     aws: Any, tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`wp-tf` reads the gate from SSM for the host, sends it to the API and prints it nowhere."""
-    from webbpulse.tf import client as tf_client
-
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -179,7 +179,6 @@ def test_parser_takes_gate_prefix() -> None:
 
 def test_a_failing_credential_provider_warns_and_goes_on() -> None:
     """A credential provider that raises, such as one missing an optional dependency, is a skipped read."""
-    from botocore.exceptions import MissingDependencyException
 
     class Broken:
         """A session whose credential chain cannot load."""

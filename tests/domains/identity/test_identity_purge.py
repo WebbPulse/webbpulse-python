@@ -6,6 +6,7 @@ store methods in memory and against moto, and the DynamoDB Streams pass-through 
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
 import logging
@@ -13,8 +14,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+import webbpulse.identity.oauth as oauth_module
+from webbpulse.dynamodb import Repository
+from webbpulse.http import LAMBDA_CONTEXT_HEADER, REQUEST_CONTEXT_HEADER
 from webbpulse.identity import (
     OAUTH_LINK_USER_INDEX,
+    PROVIDER_TOKEN_PURPOSE,
     ApiKeyRecord,
     AuthenticationRefused,
     BaseIdentityHooks,
@@ -45,6 +50,7 @@ from webbpulse.identity import (
     events_path,
     users_key_attribute,
 )
+from webbpulse.identity.crypto import SecretMasterKeyCipher
 from webbpulse.identity.events import (
     DEFAULT_EVENTS_PATH,
     DEFAULT_USERS_KEY_ATTRIBUTE,
@@ -54,6 +60,15 @@ from webbpulse.identity.events import (
     UserPurge,
 )
 from webbpulse.identity.flows import IdentityFlows
+from webbpulse.identity.oauth import DynamoOAuthLinkStore
+from webbpulse.identity.storage import (
+    DynamoCredentialStore,
+    DynamoIdentityTokenStore,
+    DynamoPasskeyStore,
+    DynamoRecoveryCodeStore,
+    DynamoRefreshTokenStore,
+    DynamoWebAuthnChallengeStore,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Iterator, Mapping
@@ -525,9 +540,6 @@ def _create_table(resource: Any, name: str, **kwargs: Any) -> Any:
 @pytest.fixture
 def dynamo_credentials(dynamodb_resource: Any) -> Any:
     """A `DynamoCredentialStore` over a moto-backed `credentials` table."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoCredentialStore
-
     _create_table(
         dynamodb_resource,
         "credentials",
@@ -546,9 +558,6 @@ def dynamo_credentials(dynamodb_resource: Any) -> Any:
 @pytest.fixture
 def dynamo_refresh(dynamodb_resource: Any) -> Any:
     """A `DynamoRefreshTokenStore` over a moto-backed table carrying the user index."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     _create_table(
         dynamodb_resource,
         "refresh-tokens",
@@ -575,9 +584,6 @@ def dynamo_refresh(dynamodb_resource: Any) -> Any:
 @pytest.fixture
 def dynamo_passkeys(dynamodb_resource: Any) -> Any:
     """A `DynamoPasskeyStore` over a moto-backed `passkeys` table."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoPasskeyStore
-
     _create_table(
         dynamodb_resource,
         "passkeys",
@@ -596,9 +602,6 @@ def dynamo_passkeys(dynamodb_resource: Any) -> Any:
 @pytest.fixture
 def dynamo_recovery_codes(dynamodb_resource: Any) -> Any:
     """A `DynamoRecoveryCodeStore` over a moto-backed `recovery-codes` table."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRecoveryCodeStore
-
     _create_table(
         dynamodb_resource,
         "recovery-codes",
@@ -617,9 +620,6 @@ def dynamo_recovery_codes(dynamodb_resource: Any) -> Any:
 @pytest.fixture
 def dynamo_oauth_links(dynamodb_resource: Any) -> Any:
     """A `DynamoOAuthLinkStore` over a moto-backed `oauth-links` table with its GSI."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.oauth import DynamoOAuthLinkStore
-
     _create_table(
         dynamodb_resource,
         "oauth-links",
@@ -701,9 +701,6 @@ def test_dynamo_refresh_pages_through_a_large_result(dynamo_refresh: Any) -> Non
 
 def test_dynamo_refresh_without_an_index_says_so(dynamodb_resource: Any) -> None:
     """A table provisioned before the user index cannot enumerate, and says so rather than guessing."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoRefreshTokenStore
-
     _create_table(
         dynamodb_resource,
         "refresh-tokens",
@@ -772,9 +769,6 @@ def test_dynamo_oauth_links_delete_every_provider_for_one_user(dynamo_oauth_link
 
 def test_dynamo_identity_tokens_and_challenges_report_no_index(dynamodb_resource: Any) -> None:
     """Neither table carries a user index, and both leave the purge to their TTL rather than scanning."""
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoIdentityTokenStore, DynamoWebAuthnChallengeStore
-
     tokens = DynamoIdentityTokenStore(Repository("identity-tokens", prefix="", region_name="us-west-2"))
     challenges = DynamoWebAuthnChallengeStore(Repository("webauthn-challenges", prefix="", region_name="us-west-2"))
 
@@ -791,9 +785,6 @@ def _ttl_table_flows(kms: FakeKms) -> tuple[IdentityFlows, IdentityStores]:
     Both raise before touching the table, so no table is created; the other stores are in
     memory so the purge has real rows to delete alongside them.
     """
-    from webbpulse.dynamodb import Repository
-    from webbpulse.identity.storage import DynamoIdentityTokenStore, DynamoWebAuthnChallengeStore
-
     stores = IdentityStores(
         credentials=InMemoryCredentialStore(),
         refresh_tokens=InMemoryRefreshTokenStore(),
@@ -862,8 +853,6 @@ def test_user_purge_still_warns_for_a_table_missing_its_index(
 
 def test_repository_delete_many_tolerates_an_empty_key_list(dynamo_passkeys: Any) -> None:
     """Nothing to delete is not a batch write at all."""
-    from webbpulse.dynamodb import Repository
-
     repo = Repository("passkeys", prefix="", region_name="us-west-2")
     assert repo.delete_many([]) == 0
 
@@ -972,8 +961,6 @@ def test_a_failing_record_is_reported_and_the_rest_still_purge(
 
 def test_a_gateway_originated_request_is_refused(events_client: tuple[TestClient, IdentityStores]) -> None:
     """The route is reachable only through the adapter's pass-through, so a gateway call gets a 404."""
-    from webbpulse.http import REQUEST_CONTEXT_HEADER
-
     client, stores = events_client
     seed_every_table(stores)
     body = {"Records": [remove_record(USER_ID)]}
@@ -992,8 +979,6 @@ def test_a_gateway_originated_request_is_refused(events_client: tuple[TestClient
 
 def test_the_adapters_pass_through_headers_are_admitted(events_client: tuple[TestClient, IdentityStores]) -> None:
     """A pass-through carries a `null` request context, a Lambda context and a request id, and is admitted."""
-    from webbpulse.http import LAMBDA_CONTEXT_HEADER, REQUEST_CONTEXT_HEADER
-
     client, stores = events_client
     seed_every_table(stores)
 
@@ -1055,7 +1040,7 @@ APPLE_LINK_KEY = "apple#apple-subject"
 
 def _apple_private_key() -> str:
     """A throwaway `.p8`, as PKCS#8 PEM text."""
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric import ec  # noqa: PLC0415
 
     return (
         ec.generate_private_key(ec.SECP256R1())
@@ -1072,10 +1057,6 @@ def _apple_flows(
     kms: FakeKms, stores: IdentityStores, monkeypatch: pytest.MonkeyPatch, http: Any, *, secrets: bool = True
 ) -> IdentityFlows:
     """`IdentityFlows` with Apple configured, a master key, and this HTTP client for revokes."""
-    import base64
-
-    import webbpulse.identity.oauth as oauth_module
-
     monkeypatch.setattr(oauth_module, "HttpxClient", lambda: http)
     settings = make_settings(
         apple_client_id="com.example.web",
@@ -1095,9 +1076,6 @@ def _apple_flows(
 
 def _seed_apple_link(stores: IdentityStores, *, with_token: bool = True) -> None:
     """Link an Apple account to the user, holding a sealed refresh token when asked to."""
-    from webbpulse.identity import PROVIDER_TOKEN_PURPOSE
-    from webbpulse.identity.crypto import SecretMasterKeyCipher
-
     sealed = SecretMasterKeyCipher(APPLE_MASTER_KEY).seal(
         b"apple-refresh-token", user_id=USER_ID, purpose=PROVIDER_TOKEN_PURPOSE
     )

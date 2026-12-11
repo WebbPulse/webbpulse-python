@@ -659,7 +659,7 @@ class DynamoAuditLogStore:
 
     def append(self, event: AuditEvent) -> AuditEvent:
         """Store a new event with a conditional put, so a row is never overwritten."""
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.put(self._to_item(event), condition=Attr(self._names.event_id).not_exists())
@@ -677,8 +677,8 @@ class DynamoAuditLogStore:
         cursor: str | None = None,
     ) -> AuditPage:
         """One page newest first, reading on through filtered reads up to `MAX_ROUNDS`."""
-        from boto3.dynamodb.conditions import Attr
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         _check_listing(tenant_id, limit)
         wanted = query or AuditQuery()
@@ -739,7 +739,7 @@ class DynamoAuditLogStore:
 
     def purge_tenant(self, tenant_id: str) -> int:
         """Delete the tenant's partition a page at a time, so a retried purge deletes only what is left."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         if not tenant_id:
             return 0
@@ -1193,7 +1193,7 @@ def _session_target(record: RefreshTokenRecord) -> AuditTarget:
 
 def _sign_in_method(identity_key: str) -> str:
     """`password` or `second_factor` for an address or second-factor key, empty for any other."""
-    from webbpulse.identity.lockout import email_key, mfa_key
+    from webbpulse.identity.lockout import email_key, mfa_key  # noqa: PLC0415
 
     if identity_key.startswith(email_key("")):
         return "password"

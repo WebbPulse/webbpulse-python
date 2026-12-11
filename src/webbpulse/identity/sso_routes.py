@@ -48,7 +48,7 @@ def _bind_fastapi_request() -> None:
     """Put `fastapi.Request` in this module's globals, so FastAPI can resolve the annotation."""
     global _FastAPIRequest
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
 
@@ -69,19 +69,19 @@ def register_sso_routes(
     typed an address; it also sets the cookie binding the state to this browser. The
     callback and the assertion consumer always answer a 303 back to the frontend.
     """
-    from fastapi import Body
-    from fastapi.responses import JSONResponse, RedirectResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse, RedirectResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired
-    from webbpulse.identity.oauth import (
+    from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired  # noqa: PLC0415
+    from webbpulse.identity.oauth import (  # noqa: PLC0415
         OAUTH_LINK_BINDING_COOKIE,
         OAUTH_STATE_TTL_SECONDS,
         OAuthRejected,
         link_binding_matches,
         new_link_binding,
     )
-    from webbpulse.identity.oauth_routes import _with_flag, _with_fragment
-    from webbpulse.identity.sso import SSO_PROTOCOL_OIDC, SSO_PROTOCOL_SAML, SsoRejected
+    from webbpulse.identity.oauth_routes import _with_flag, _with_fragment  # noqa: PLC0415
+    from webbpulse.identity.sso import SSO_PROTOCOL_OIDC, SSO_PROTOCOL_SAML, SsoRejected  # noqa: PLC0415
 
     _bind_fastapi_request()
 
@@ -125,7 +125,7 @@ def register_sso_routes(
 
     def refused(request: Request, exc: OAuthRejected) -> JSONResponse:
         """Render a start refusal in the shared error envelope."""
-        from webbpulse.http import error_body
+        from webbpulse.http import error_body  # noqa: PLC0415
 
         return JSONResponse(
             error_body(exc.status_code, exc.message, request, error_code=exc.error_code),
@@ -151,7 +151,7 @@ def register_sso_routes(
         connection answers 404 `SSO_CONNECTION_NOT_FOUND`, which the sign-in page reads as
         "use your password".
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         secret, digest = new_link_binding()
         try:
@@ -187,7 +187,7 @@ def register_sso_routes(
         sets the refresh cookie and redirects with `sso=1`; an MFA challenge puts its ticket
         in the URL fragment.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         ip, user_agent = context(request)
         try:
@@ -238,7 +238,7 @@ def register_sso_routes(
         come back to the browser that started it. Success sets the refresh cookie and
         redirects with `sso=1`; an MFA challenge puts its ticket in the URL fragment.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         state = request.query_params.get("state", "")
         try:
@@ -293,12 +293,12 @@ def _register_saml_routes(
     The assertion consumer reads the raw form body itself, so no multipart parser is
     needed, and refuses one that is not URL-encoded or is over the size limit.
     """
-    from urllib.parse import parse_qs
+    from urllib.parse import parse_qs  # noqa: PLC0415
 
-    from fastapi.responses import Response
+    from fastapi.responses import Response  # noqa: PLC0415
 
-    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE, OAuthRejected, link_binding_matches
-    from webbpulse.identity.sso import SSO_PROTOCOL_SAML, SsoRejected
+    from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE, OAuthRejected, link_binding_matches  # noqa: PLC0415
+    from webbpulse.identity.sso import SSO_PROTOCOL_SAML, SsoRejected  # noqa: PLC0415
 
     def malformed() -> SsoRejected:
         """The refusal for a post that is not a SAML HTTP-POST binding form."""
@@ -307,7 +307,7 @@ def _register_saml_routes(
     @router.get(f"{prefix}{SSO_SAML_METADATA_PATH}")
     async def sso_saml_metadata(request: _FastAPIRequest, connection_id: str) -> Any:
         """The connection's service provider metadata, for the identity provider to import."""
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         try:
             document = await run_sync(lambda: sso.saml_metadata(sso.connection(connection_id)))
@@ -322,7 +322,7 @@ def _register_saml_routes(
         The state is spent before the response is verified, must belong to this connection
         and must come back to the browser that started it.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type != "application/x-www-form-urlencoded":

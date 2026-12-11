@@ -525,7 +525,7 @@ def main(
         print(f"{PROG}: {GH_EXECUTABLE} is not on PATH; install the GitHub CLI", file=err)
         return EXIT_FAILURE
     try:
-        from botocore.exceptions import BotoCoreError, ClientError
+        from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
     except ImportError:
         print(f"{PROG}: needs boto3; install webbpulse[gh-token]", file=err)
         return EXIT_FAILURE

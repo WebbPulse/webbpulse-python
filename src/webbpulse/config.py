@@ -423,7 +423,7 @@ class BaseServiceSettings(BaseSettings):
         arn = self.app_secrets_arn or os.environ.get(APP_SECRETS_ARN_ENV, "")
         if not arn:
             return None
-        from webbpulse.security import app_secrets
+        from webbpulse.security import app_secrets  # noqa: PLC0415
 
         return app_secrets(arn, region_name=self.aws_region).get(name) or None
 
@@ -491,7 +491,7 @@ class BaseServiceSettings(BaseSettings):
 @lru_cache(maxsize=1)
 def _secrets_client(region_name: str | None) -> SecretsManagerClient:
     """Create the Secrets Manager client once per process, keyed on region."""
-    import boto3
+    import boto3  # noqa: PLC0415
 
     client: SecretsManagerClient = boto3.client("secretsmanager", region_name=region_name)
     return client

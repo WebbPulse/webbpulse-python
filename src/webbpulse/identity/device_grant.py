@@ -25,6 +25,9 @@ derived from the environment's `mfa_master_key`, and the grant refuses to run wi
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import logging
 import secrets
 import time
@@ -32,8 +35,9 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
+from webbpulse.identity.crypto import MASTER_KEY_BYTES, resolve_totp_master_key
 from webbpulse.identity.device_grant_storage import (
     DeviceCodeRecord,
     DeviceGrantRecord,
@@ -120,7 +124,7 @@ def _bind_fastapi_request() -> None:
     """Put `fastapi.Request` in this module's globals, so FastAPI can resolve route annotations."""
     global _FastAPIRequest, Request
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
         Request = _Request  # type: ignore[misc]
@@ -244,10 +248,6 @@ def device_grant_master_key(settings: IdentitySettings) -> bytes:
     entry of the app secret, resolved at runtime as `MfaService` does. There is no fallback:
     with none of them the grant raises rather than key an HMAC on something public.
     """
-    import base64
-
-    from webbpulse.identity.crypto import MASTER_KEY_BYTES, resolve_totp_master_key
-
     if settings.totp_master_key:
         return settings.totp_master_key_bytes
     resolved = resolve_totp_master_key()
@@ -302,7 +302,7 @@ class DeviceGrantService:
     def _derived_keys(self) -> tuple[bytes, bytes]:
         """The approval and refresh keys, derived once from the master key."""
         if self._keys is None:
-            from webbpulse.security import derive_key
+            from webbpulse.security import derive_key  # noqa: PLC0415
 
             master = device_grant_master_key(self._settings)
             self._keys = (derive_key(master, _APPROVAL_KEY_INFO), derive_key(master, _REFRESH_KEY_INFO))
@@ -315,10 +315,6 @@ class DeviceGrantService:
         can present the previous token again inside the grace window and be handed the same
         pair, with nothing extra stored.
         """
-        import base64
-        import hashlib
-        import hmac
-
         digest = hmac.new(self._derived_keys()[1], f"{grant_id}|{presented_hash}".encode(), hashlib.sha256).digest()
         return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
@@ -386,7 +382,7 @@ class DeviceGrantService:
 
     def held_scopes(self, user: Mapping[str, Any]) -> tuple[str, ...] | None:
         """The scopes the product's claims give this user, or `None` when it carries no scope model."""
-        from webbpulse.identity.scopes import claims_scopes
+        from webbpulse.identity.scopes import claims_scopes  # noqa: PLC0415
 
         claims = self._hooks.claims_for(user)
         if "scope" not in claims and "scopes" not in claims:
@@ -430,9 +426,6 @@ class DeviceGrantService:
         Keyed on a key derived from the master key for this purpose alone, never on anything
         public such as the issuer, so no one can forge a form for another person's code.
         """
-        import hashlib
-        import hmac
-
         material = "|".join(
             (
                 "device-approval",
@@ -627,7 +620,7 @@ class DeviceGrantService:
 
     def _load_permitted(self, user_id: str) -> Mapping[str, Any] | None:
         """The user, when they exist and `may_authenticate` lets them in."""
-        from webbpulse.identity.hooks import AuthenticationRefused
+        from webbpulse.identity.hooks import AuthenticationRefused  # noqa: PLC0415
 
         user = self._hooks.load_user_by_id(user_id)
         if user is None:
@@ -644,7 +637,7 @@ class DeviceGrantService:
         """The token response for a grant: an access token bound to its scopes and a refresh token."""
         held = self.held_scopes(user)
         scopes = grant.scopes if held is None else tuple(scope for scope in grant.scopes if scope in set(held))
-        from webbpulse.identity.claims import stamp_email_verified
+        from webbpulse.identity.claims import stamp_email_verified  # noqa: PLC0415
 
         product = {key: value for key, value in self._hooks.claims_for(user).items() if key not in ("scope", "scopes")}
         claims = stamp_email_verified(product, user)
@@ -696,8 +689,8 @@ def build_device_grant_router(
     `frontend_base_url`'s, so no other site can drive either through an ambient cookie.
     Raises `DeviceGrantKeyMissing` at build time when no master key can be resolved.
     """
-    from fastapi import APIRouter
-    from fastapi.responses import JSONResponse, RedirectResponse, Response
+    from fastapi import APIRouter  # noqa: PLC0415
+    from fastapi.responses import JSONResponse, RedirectResponse, Response  # noqa: PLC0415
 
     _bind_fastapi_request()
     service = DeviceGrantService(settings, hooks, stores, tokens)
@@ -745,7 +738,7 @@ def build_device_grant_router(
         token by audience and by its `grant` and `client_id` claims; the second check here
         keeps that true should a product pass its own resolver.
         """
-        from webbpulse.identity.claims import identity_claims, is_browser_session
+        from webbpulse.identity.claims import identity_claims, is_browser_session  # noqa: PLC0415
 
         try:
             gateway = identity_claims(request)
@@ -966,8 +959,6 @@ def build_device_grant_router(
 
 def _origin_of(url: str) -> str:
     """The `scheme://host[:port]` origin of a URL, lower-cased, as a browser sends it in `Origin`."""
-    from urllib.parse import urlsplit
-
     parts = urlsplit(url)
     return f"{parts.scheme}://{parts.netloc}".lower()
 
@@ -990,12 +981,12 @@ def _render_page(
     settings: IdentitySettings, theme: ConsentTheme | None, title: str, body: str, *, status: int = 200
 ) -> Any:
     """Wrap device page markup in the consent screen's shell, styles and security headers."""
-    from fastapi.responses import HTMLResponse
+    from fastapi.responses import HTMLResponse  # noqa: PLC0415
 
-    from webbpulse.identity.consent_page import (
+    from webbpulse.identity.consent_page import (  # noqa: PLC0415
         ConsentTheme as _Theme,
     )
-    from webbpulse.identity.consent_page import (
+    from webbpulse.identity.consent_page import (  # noqa: PLC0415
         _escape,
         _product_tile,
         _stylesheet,
@@ -1016,7 +1007,7 @@ def _render_page(
 <div class="marks" aria-hidden="true">{_product_tile(product, resolved)}</div>
 {body}
 </div></main></body></html>"""
-    from webbpulse.identity.consent_page import _DATA_FONT, _DATA_IMAGE, _asset_source, _logos
+    from webbpulse.identity.consent_page import _DATA_FONT, _DATA_IMAGE, _asset_source, _logos  # noqa: PLC0415
 
     images = sorted({_asset_source(url, data_pattern=_DATA_IMAGE, what="logo") for url in _logos(resolved)})
     fonts = sorted({_asset_source(face.src, data_pattern=_DATA_FONT, what="font") for face in resolved.font_faces})
@@ -1041,7 +1032,7 @@ def _render_page(
 
 def _entry_markup(action: str, product_name: str, error: str) -> str:
     """The code entry form."""
-    from webbpulse.identity.consent_page import _escape
+    from webbpulse.identity.consent_page import _escape  # noqa: PLC0415
 
     product = product_name or "this app"
     problem = f'<p class="error" role="alert">{_escape(error)}</p>' if error else ""
@@ -1056,7 +1047,7 @@ def _entry_markup(action: str, product_name: str, error: str) -> str:
 
 def _message_markup(title: str, message: str) -> str:
     """A result page's heading and message."""
-    from webbpulse.identity.consent_page import _escape
+    from webbpulse.identity.consent_page import _escape  # noqa: PLC0415
 
     return f'<h1>{_escape(title)}</h1><p class="lede">{_escape(message)}</p>'
 
@@ -1071,7 +1062,7 @@ def _approval_markup(
     theme: ConsentTheme | None,
 ) -> str:
     """The approval form: the code to compare, the account, the scopes and the two buttons."""
-    from webbpulse.identity.consent_page import _escape, describe_scopes
+    from webbpulse.identity.consent_page import _escape, describe_scopes  # noqa: PLC0415
 
     labels = theme.scope_labels if theme is not None else None
     rows = _scope_rows(describe_scopes(approval.scopes, labels))
@@ -1097,7 +1088,7 @@ otherwise act as you in {_escape(product or "this app")}.{revoke}</p>
 
 def _scope_rows(groups: Iterable[Any]) -> str:
     """The grouped scope list, in the consent screen's markup."""
-    from webbpulse.identity.consent_page import _READ_ICON, _WRITE_ICON, _escape
+    from webbpulse.identity.consent_page import _READ_ICON, _WRITE_ICON, _escape  # noqa: PLC0415
 
     parts: list[str] = []
     for group in groups:

@@ -5,18 +5,24 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
+import dns.exception
+import dns.resolver
 import httpx
+import jwt
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import webbpulse.security as security
 from webbpulse.identity import (
     AMR_SSO,
     SSO_CONNECTION_CLAIM,
@@ -56,6 +62,7 @@ from webbpulse.identity import (
     strip_sso_markers,
     valid_connection_id,
 )
+from webbpulse.identity import totp as totp_module
 from webbpulse.identity.flows import E2E_USER_ATTRIBUTE, IdentityFlows, MfaChallengeRequired
 from webbpulse.identity.mfa import access_token_amr
 from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE, HttpxClient
@@ -180,8 +187,6 @@ class FakeOidcProvider:
 
     def id_token(self) -> str:
         """A genuinely signed ID token for the configured person and nonce."""
-        import jwt
-
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": self.issuer,
@@ -318,8 +323,6 @@ class FakeSsoHooks(SsoHooks):
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin bcrypt to its minimum cost for the whole module."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
 
     def cheap(password: str, *, rounds: int = 4) -> str:
@@ -744,8 +747,6 @@ def test_a_symmetric_or_unsigned_id_token_is_refused(
     service: SsoService, provider: FakeOidcProvider, algorithm: str
 ) -> None:
     """The client secret is never accepted as a signing key, and `none` never at all."""
-    import jwt
-
     now = int(time.time())
     claims = {"iss": IDP_ISSUER, "aud": CLIENT_ID, "sub": SUBJECT, "iat": now, "exp": now + 300}
     key: Any = CLIENT_SECRET * 2 if algorithm == "HS256" else None
@@ -979,8 +980,6 @@ def test_a_hook_cannot_forge_the_connection_claim(flows: IdentityFlows, hooks: F
 
 def test_an_sso_sign_in_honours_mfa(hooks: FakeHooks, stores: IdentityStores, kms: FakeKms) -> None:
     """The identity provider proving who someone is does not satisfy a local second factor."""
-    from webbpulse.identity import totp as totp_module
-
     mfa_stores = IdentityStores(
         credentials=stores.credentials,
         refresh_tokens=stores.refresh_tokens,
@@ -1232,9 +1231,6 @@ class _Rdata:
 
 def test_the_dnspython_resolver_joins_strings_and_maps_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     """Split strings are joined; no such name is empty; a timeout is unavailable."""
-    import dns.exception
-    import dns.resolver
-
     outcome: dict[str, Any] = {"answer": [_Rdata(b"example-veri", b"fication=tok-1")]}
 
     def fake_resolve(self: Any, name: str, rdtype: str, lifetime: float = 0) -> Any:
@@ -1257,9 +1253,6 @@ def test_the_dnspython_resolver_joins_strings_and_maps_failures(monkeypatch: pyt
 
 def test_importing_identity_pulls_in_no_sso_dependency() -> None:
     """CarModPicker and Portfolio install no `sso` extra, so nothing may import it eagerly."""
-    import subprocess
-    import sys
-
     script = "import sys, webbpulse.identity; print(sorted({'dns', 'httpx', 'jwt'} & set(sys.modules)))"
     output = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True).stdout
     assert "dns" not in output

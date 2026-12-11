@@ -17,13 +17,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from pydantic import BaseModel, Field
 
-from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec
+from webbpulse.dynamodb import IndexSpec, KeyAttribute, Repository, TableSpec
 from webbpulse.identity.storage import USERS_TABLE
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Mapping, Sequence
 
-    from webbpulse.dynamodb import Repository
 
 __all__ = [
     "EMAIL_INDEX",
@@ -148,7 +147,7 @@ class DynamoUsersRepository[UserT: User]:
 
         Queries `email_lower-index`, so casing and surrounding space never matter.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         normalized = email.strip().lower()
         if not normalized:
@@ -287,8 +286,6 @@ def users_repository(
     caller reading it sees the logical name. Otherwise the estate's `<prefix>-users` rule
     applies.
     """
-    from webbpulse.dynamodb import Repository
-
     if table_name:
         repository = Repository(
             table_name,

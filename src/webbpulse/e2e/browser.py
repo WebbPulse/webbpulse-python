@@ -17,11 +17,17 @@ reason when it or its browser binary is absent.
 
 from __future__ import annotations
 
+import json
 import os
+import pathlib
 import re
+import sys
+import tempfile
+import zipfile
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -91,7 +97,6 @@ def is_session_probe(url: str, status: int, api_base_url: str) -> bool:
         return False
     if not url.startswith(api_base_url):
         return False
-    from urllib.parse import urlsplit
 
     return urlsplit(url).path == SESSION_PROBE_PATH
 
@@ -118,8 +123,8 @@ def browser_is_available(browser_name: str, headless: bool = True) -> str:
     if browser_name not in ("chromium", "firefox", "webkit"):
         return f"playwright has no browser named {browser_name!r}"
     try:
-        from playwright._impl._driver import compute_driver_executable  # noqa: F401
-        from playwright._repo_version import version  # noqa: F401
+        from playwright._impl._driver import compute_driver_executable  # noqa: PLC0415, F401
+        from playwright._repo_version import version  # noqa: PLC0415, F401
     except ImportError:
         return "playwright is not installed, so no browser case can run"
     package_dir = _playwright_package_dir()
@@ -139,7 +144,7 @@ def browser_is_available(browser_name: str, headless: bool = True) -> str:
 def _playwright_package_dir() -> str | None:
     """The bundled driver package directory of the installed Playwright, or None."""
     try:
-        import playwright
+        import playwright  # noqa: PLC0415
     except ImportError:
         return None
     location = getattr(playwright, "__file__", None)
@@ -170,8 +175,6 @@ def playwright_browsers_root(package_dir: str | None = None) -> str:
 
 def _platform_cache_dir() -> str:
     """The per-user cache directory Playwright uses on this platform."""
-    import sys
-
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
         return os.path.join(home, "Library", "Caches")
@@ -212,8 +215,6 @@ def expected_browser_dirs(
 
 def _read_browsers_json(package_dir: str | None) -> list[Any] | None:
     """The `browsers` list from Playwright's `browsers.json`, or None when unreadable."""
-    import json
-
     if not package_dir:
         return None
     try:
@@ -380,8 +381,6 @@ class FailedRequests:
 @pytest.fixture(scope="session")
 def browser_artifacts_dir(e2e_env: Any) -> Any:
     """The directory traces and screenshots are written to, created on first use."""
-    import pathlib
-
     path = pathlib.Path(e2e_env.browser_artifacts_dir or DEFAULT_ARTIFACTS_DIR)
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -393,7 +392,7 @@ def playwright(e2e_env: Any) -> Iterator[Any]:
     reason = browser_is_available(e2e_env.browser_name, headless=e2e_env.headless)
     if reason:
         pytest.skip(reason)
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
 
     with sync_playwright() as driver:
         yield driver
@@ -460,9 +459,6 @@ def _stop_tracing_redacted(instance: Any, destination: Any, secret: str) -> None
     and only then moved into the artifacts directory, so a secret never exists at the path
     CI collects.
     """
-    import pathlib
-    import tempfile
-
     target = pathlib.Path(destination)
     if not secret:
         instance.tracing.stop(path=str(target))
@@ -486,9 +482,6 @@ def redact_zip(source: Any, destination: Any, secret: str, marker: bytes = TRACE
 
     Returns the number of entries that were changed, so a caller can assert on it.
     """
-    import pathlib
-    import zipfile
-
     needle = secret.encode()
     changed = 0
     source_path = pathlib.Path(source)
@@ -510,8 +503,6 @@ def _copied_info(info: Any) -> Any:
 
     The size is deliberately left to be recomputed, because redaction changes it.
     """
-    import zipfile
-
     copied = zipfile.ZipInfo(info.filename, date_time=info.date_time)
     copied.compress_type = zipfile.ZIP_DEFLATED
     copied.external_attr = info.external_attr

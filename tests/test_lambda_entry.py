@@ -9,11 +9,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+import uvicorn
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from opentelemetry import trace
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
 from opentelemetry.trace import SpanKind
 from pytest import LogCaptureFixture, MonkeyPatch
 
 from webbpulse import lambda_entry, otel
+from webbpulse.events import APP_EVENTS_PATH_ENV, EVENTS_PATH_ENV, LWA_PASS_THROUGH_PATH_ENV, stream_consumer_app
 from webbpulse.lambda_entry import (
     ADAPTER_IMAGE,
     AWS_LWA_PORT_ENV,
@@ -22,12 +29,11 @@ from webbpulse.lambda_entry import (
     resolve_port,
     run_uvicorn,
 )
-from webbpulse.otel import TailSamplingSpanProcessor, shutdown_tracing
+from webbpulse.otel import TailSamplingSpanProcessor, instrument_fastapi, shutdown_tracing
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Iterator, Mapping, Sequence
 
-    from fastapi import FastAPI
     from opentelemetry.sdk.trace import ReadableSpan
     from starlette.types import ASGIApp
 
@@ -109,8 +115,6 @@ def test_run_uvicorn_binds_the_resolved_port(monkeypatch: MonkeyPatch) -> None:
         captured["app"] = app
         captured.update(kwargs)
 
-    import uvicorn
-
     monkeypatch.setattr(uvicorn, "run", fake_run)
     monkeypatch.setenv(AWS_LWA_PORT_ENV, "9100")
 
@@ -130,8 +134,6 @@ def test_run_uvicorn_accepts_an_explicit_port_and_extra_kwargs(monkeypatch: Monk
     def fake_run(app: Any, **kwargs: Any) -> None:
         """Record the keyword arguments `run_uvicorn` passes to uvicorn."""
         captured.update(kwargs)
-
-    import uvicorn
 
     monkeypatch.setattr(uvicorn, "run", fake_run)
     monkeypatch.setenv(AWS_LWA_PORT_ENV, "9100")
@@ -157,10 +159,6 @@ def tail_pipeline() -> Iterator[tuple[InMemorySpanExporter, TailSamplingSpanProc
     Yields:
         The in-memory exporter and the processor `flush_tracing` drains.
     """
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
-
     exporter = InMemorySpanExporter()
     processor = TailSamplingSpanProcessor(exporter, sample_ratio=1.0)
     provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
@@ -175,8 +173,6 @@ def tail_pipeline() -> Iterator[tuple[InMemorySpanExporter, TailSamplingSpanProc
 
 def _reset_tracing() -> None:
     """Return the process-global tracer provider and this package's tracing state to cold start."""
-    from opentelemetry import trace
-
     otel._CONFIGURED = False
     otel._PROCESSOR = None
     otel._DROP_PARENTLESS_AWS_CALLS.clear()
@@ -195,8 +191,6 @@ def _serve(monkeypatch: MonkeyPatch, app: FastAPI) -> ASGIApp:
     Returns:
         The ASGI application uvicorn was asked to serve.
     """
-    import uvicorn
-
     served: list[ASGIApp] = []
 
     def fake_run(target: ASGIApp, **kwargs: object) -> None:
@@ -233,9 +227,6 @@ def _consumer_recording_a_span(span_name: str) -> FastAPI:
     Returns:
         The consumer application, built the way a worker builds it: without `instrument_fastapi`.
     """
-    from opentelemetry import trace
-
-    from webbpulse.events import stream_consumer_app
 
     def handle(record: Mapping[str, object]) -> None:
         """Record one span for the record, standing in for the consumer's DynamoDB write."""
@@ -261,8 +252,6 @@ def _trace_ids(spans: Sequence[ReadableSpan]) -> set[int]:
 @pytest.fixture
 def _default_events_path(monkeypatch: MonkeyPatch) -> None:
     """Mount the consumer at the adapter's default pass-through path, `/events`."""
-    from webbpulse.events import APP_EVENTS_PATH_ENV, EVENTS_PATH_ENV, LWA_PASS_THROUGH_PATH_ENV
-
     for name in (EVENTS_PATH_ENV, APP_EVENTS_PATH_ENV, LWA_PASS_THROUGH_PATH_ENV):
         monkeypatch.delenv(name, raising=False)
 
@@ -273,8 +262,6 @@ def test_a_pass_through_batch_flushes_its_trace_before_the_response_on_lambda(
     tail_pipeline: tuple[InMemorySpanExporter, TailSamplingSpanProcessor],
 ) -> None:
     """A finished worker batch is exported by its own request, not left for the age bound to evict."""
-    from fastapi.testclient import TestClient
-
     exporter, processor = tail_pipeline
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "carmodpicker-staging-worker")
     served = _serve(monkeypatch, _consumer_recording_a_span("dynamodb.put_item"))
@@ -299,8 +286,6 @@ def test_every_pass_through_batch_flushes_its_own_trace(
     tail_pipeline: tuple[InMemorySpanExporter, TailSamplingSpanProcessor],
 ) -> None:
     """Each batch's request ends in a flush, so traces never pile up across warm invocations."""
-    from fastapi.testclient import TestClient
-
     exporter, _ = tail_pipeline
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "carmodpicker-staging-worker")
     served = _serve(monkeypatch, _consumer_recording_a_span("sqs.batch"))
@@ -317,8 +302,6 @@ def test_a_pass_through_batch_is_not_flushed_per_request_off_lambda(
     tail_pipeline: tuple[InMemorySpanExporter, TailSamplingSpanProcessor],
 ) -> None:
     """A long-lived server exports on its own schedule, so serving it adds no per-request flush."""
-    from fastapi.testclient import TestClient
-
     exporter, _ = tail_pipeline
     served = _serve(monkeypatch, _consumer_recording_a_span("dynamodb.put_item"))
 
@@ -332,11 +315,6 @@ def test_an_instrumented_app_is_flushed_once_per_request_and_keeps_its_server_sp
     tail_pipeline: tuple[InMemorySpanExporter, TailSamplingSpanProcessor],
 ) -> None:
     """Serving an app `instrument_fastapi` already wrapped neither doubles the flush nor drops the server span."""
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from webbpulse.otel import instrument_fastapi
-
     exporter, _ = tail_pipeline
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "carmodpicker-staging-api")
     app = FastAPI()

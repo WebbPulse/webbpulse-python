@@ -528,7 +528,7 @@ def bind_repositories[B: RepositoryBundle](
         bundle = bundle.scoped(scope.names, name=scope.name, read_only=scope.read_only)
     setattr(app.state, REPOSITORY_BUNDLE_STATE, bundle)
     if dependency is not None:
-        from webbpulse.dynamodb._bundle_request import repositories_for as request_dependency
+        from webbpulse.dynamodb._bundle_request import repositories_for as request_dependency  # noqa: PLC0415
 
         app.dependency_overrides[dependency] = request_dependency
     return bundle
@@ -568,7 +568,7 @@ def __getattr__(name: str) -> object:
         AttributeError: Any other missing name.
     """
     if name == "repositories_for":
-        from webbpulse.dynamodb._bundle_request import repositories_for as request_dependency
+        from webbpulse.dynamodb._bundle_request import repositories_for as request_dependency  # noqa: PLC0415
 
         return request_dependency
     msg = f"module {__name__!r} has no attribute {name!r}"

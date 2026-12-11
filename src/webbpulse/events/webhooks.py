@@ -155,7 +155,7 @@ class HttpxWebhookSender:
     def _require(self, timeout: float) -> Any:
         """Build the `httpx` client on first use, and return it thereafter."""
         if self._client is None:
-            import httpx
+            import httpx  # noqa: PLC0415
 
             self._client = httpx.Client(timeout=timeout, follow_redirects=False)
         return self._client
@@ -178,8 +178,8 @@ class UrllibWebhookSender:
 
     def post(self, url: str, *, body: bytes, headers: Mapping[str, str], timeout: float) -> WebhookResponse:
         """Post the signed body through the standard library."""
-        import urllib.error
-        import urllib.request
+        import urllib.error  # noqa: PLC0415
+        import urllib.request  # noqa: PLC0415
 
         request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
         try:

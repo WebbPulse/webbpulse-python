@@ -22,7 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec
+from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec, TransactionCanceled, retry_transaction
 from webbpulse.identity.event_sink import deliver
 from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, is_expired
 
@@ -396,9 +396,7 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
 
         A transaction cancelled only by contention is retried with bounded backoff.
         """
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import TransactionCanceled, retry_transaction
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         now = int(time.time())
         vacant = Attr("device_code_hash").not_exists() | Attr(IDENTITY_TTL_ATTRIBUTE).lt(now)
@@ -430,7 +428,7 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
 
     def find_by_user_code(self, user_code_hash: str) -> DeviceCodeRecord | None:
         """The live request a user code names, read back consistently from the table."""
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         for item in self._repo.iter_query(Key("user_code_hash").eq(user_code_hash), index_name=self._index):
             record = self.get(str(item["device_code_hash"]))
@@ -466,7 +464,7 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
             },
         )
         if decided and user_id:
-            from webbpulse.identity.settings import MAX_DEVICE_CODE_TTL
+            from webbpulse.identity.settings import MAX_DEVICE_CODE_TTL  # noqa: PLC0415
 
             self._repo.table.update_item(
                 Key={"device_code_hash": f"{_OWNER_PREFIX}{user_id}"},
@@ -502,7 +500,7 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
 
     def consume(self, device_code_hash: str, *, now: int | None = None) -> DeviceCodeRecord | None:
         """Delete a decided request, one `DeleteItem` conditioned on it being decided and unexpired."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         moment = int(time.time()) if now is None else now
         try:
@@ -577,7 +575,7 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
         missing_ok: bool = False,
     ) -> bool:
         """Run one conditional update, answering whether its condition held."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         exists = "attribute_exists(device_code_hash)"
         kwargs: dict[str, Any] = {
@@ -650,7 +648,7 @@ class DynamoDeviceGrantStore(DeviceGrantStore):
         self, grant_id: str, *, presented_hash: str, successor_hash: str, used_at: str, rotated_at: int = 0
     ) -> bool:
         """Swap the refresh hash with one update conditioned on the presented hash being current."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             self._repo.table.update_item(
@@ -677,7 +675,7 @@ class DynamoDeviceGrantStore(DeviceGrantStore):
 
     def revoke(self, grant_id: str) -> bool:
         """Mark a grant revoked with an update conditioned on the row existing."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             self._repo.table.update_item(
@@ -699,7 +697,7 @@ class DynamoDeviceGrantStore(DeviceGrantStore):
 
     def list_for_user(self, user_id: str) -> list[DeviceGrantRecord]:
         """Every grant this user holds, through the GSI."""
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         items = self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index)
         return [_grant_from_item(item) for item in items]

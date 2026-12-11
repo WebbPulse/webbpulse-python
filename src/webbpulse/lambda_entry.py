@@ -87,11 +87,11 @@ def run_uvicorn(
         log_config: uvicorn's logging configuration; `None` leaves logging alone.
         **uvicorn_kwargs: Passed through to `uvicorn.run`.
     """
-    import uvicorn
+    import uvicorn  # noqa: PLC0415
 
     served: FastAPI | TelemetryFlushMiddleware | str = app
     if is_lambda() and not isinstance(app, str):
-        from webbpulse.otel import TelemetryFlushMiddleware
+        from webbpulse.otel import TelemetryFlushMiddleware  # noqa: PLC0415
 
         served = TelemetryFlushMiddleware(app, enabled=True)
 

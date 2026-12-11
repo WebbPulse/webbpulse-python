@@ -8,6 +8,7 @@ test either mocks Secrets Manager with moto or injects a stub client.
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import boto3
@@ -16,7 +17,7 @@ from moto import mock_aws
 from pydantic import ValidationError
 from pytest import MonkeyPatch
 
-from webbpulse.config import BaseServiceSettings, SecretNotJsonObjectError
+from webbpulse.config import BaseServiceSettings, SecretNotJsonObjectError, load_json_secret
 from webbpulse.security import (
     app_secrets,
     apply_app_secrets,
@@ -173,7 +174,6 @@ def test_load_app_secrets_exports_every_key(monkeypatch: MonkeyPatch) -> None:
     """A consumer reading straight from the environment gets the whole secret there."""
     monkeypatch.delenv("SECRET_KEY", raising=False)
     applied = load_app_secrets("arn:x", client=StubSecrets({"SECRET_KEY": "k", "MAX_ITEMS": 3}))
-    import os
 
     assert applied == {"SECRET_KEY": "k", "MAX_ITEMS": "3"}
     assert os.environ["SECRET_KEY"] == "k"
@@ -186,7 +186,6 @@ def test_override_false_leaves_a_local_value_alone(monkeypatch: MonkeyPatch) -> 
     """A value set for a local run wins over the deployed secret when override is off."""
     monkeypatch.setenv("SECRET_KEY", "local")
     load_app_secrets("arn:x", client=StubSecrets({"SECRET_KEY": "deployed"}), override=False)
-    import os
 
     assert os.environ["SECRET_KEY"] == "local"
 
@@ -195,7 +194,6 @@ def test_override_true_replaces_an_existing_value(monkeypatch: MonkeyPatch) -> N
     """By default the secret is the authority, since that is what deployment relies on."""
     monkeypatch.setenv("SECRET_KEY", "local")
     load_app_secrets("arn:x", client=StubSecrets({"SECRET_KEY": "deployed"}))
-    import os
 
     assert os.environ["SECRET_KEY"] == "deployed"
 
@@ -228,7 +226,6 @@ def test_a_key_with_no_field_reaches_the_environment_only(monkeypatch: MonkeyPat
     monkeypatch.delenv("OTHER_CONSUMER", raising=False)
     settings = Settings()
     applied = apply_app_secrets(settings, "arn:x", client=StubSecrets({"OTHER_CONSUMER": "v"}))
-    import os
 
     assert applied == {"OTHER_CONSUMER": "v"}
     assert os.environ["OTHER_CONSUMER"] == "v"
@@ -244,8 +241,6 @@ def test_a_malformed_value_fails_at_apply_not_at_first_use(monkeypatch: MonkeyPa
 
 def test_reset_clears_both_caches(monkeypatch: MonkeyPatch) -> None:
     """The flat map here is derived from the shared parse, so one reset clears both."""
-    from webbpulse.config import load_json_secret
-
     with mock_aws():
         client = boto3.client("secretsmanager", region_name="us-west-2")
         arn = client.create_secret(Name="svc/app", SecretString='{"A": "1"}')["ARN"]

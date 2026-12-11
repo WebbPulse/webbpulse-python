@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from opentelemetry import trace
 
 from webbpulse.http import RequestIdMiddleware, request_id
 from webbpulse.log_context import (
@@ -323,8 +324,6 @@ def test_span_attributes_use_the_names_the_http_middleware_already_uses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The span attributes are `webbpulse.request_id` and `webbpulse.user_id`."""
-    from opentelemetry import trace
-
     span = _FakeSpan()
     monkeypatch.setattr(trace, "get_current_span", lambda: span)
     set_request_id("r1")
@@ -338,8 +337,6 @@ def test_span_attributes_use_the_names_the_http_middleware_already_uses(
 
 def test_span_attributes_skip_an_unbound_field(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unbound field is not set as a span attribute."""
-    from opentelemetry import trace
-
     span = _FakeSpan()
     monkeypatch.setattr(trace, "get_current_span", lambda: span)
     set_request_id("r1")
@@ -351,8 +348,6 @@ def test_span_attributes_are_a_no_op_without_a_recording_span(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With an invalid span context, no attributes are set."""
-    from opentelemetry import trace
-
     span = _FakeSpan(valid=False)
     monkeypatch.setattr(trace, "get_current_span", lambda: span)
     set_request_id("r1")

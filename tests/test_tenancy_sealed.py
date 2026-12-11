@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from webbpulse.tenancy import sealed
 from webbpulse.tenancy.sealed import (
@@ -247,8 +248,6 @@ def test_local_wrap_binds_the_whole_context() -> None:
 
 def test_local_wrap_is_the_sealed_secret_v1_wk_format() -> None:
     """The wrapped key is nonce, GCM ciphertext and tag under the wrapping key, with the canonical context as AAD."""
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
     data_key = LocalKeyProvider(VECTOR_KEY).generate_data_key(ORG, CONTEXT)
     assert len(data_key.wrapped) == 12 + DATA_KEY_BYTES + 16
     nonce, body = data_key.wrapped[:12], data_key.wrapped[12:]

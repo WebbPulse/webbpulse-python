@@ -161,7 +161,7 @@ def _trace_context() -> dict[str, str]:
     lower-case hex of the OpenTelemetry width, not the X-Ray form.
     """
     try:
-        from opentelemetry import trace
+        from opentelemetry import trace  # noqa: PLC0415
     except ImportError:
         return {}
 
@@ -181,7 +181,7 @@ def _request_context() -> dict[str, str]:
     Merged into a record only where a key is still absent, so an explicit `extra=` value at
     the call site wins over the ambient one.
     """
-    from webbpulse.log_context import current_context
+    from webbpulse.log_context import current_context  # noqa: PLC0415
 
     return current_context()
 

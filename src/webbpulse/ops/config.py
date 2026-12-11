@@ -260,7 +260,7 @@ class SecretStore:
 
     def current_version(self) -> str | None:
         """Return the version id staged AWSCURRENT, or `None` when the secret has no value yet."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             described = self._client.describe_secret(SecretId=self.secret_id)
@@ -276,7 +276,7 @@ class SecretStore:
 
     def _read(self) -> tuple[str | None, JsonObject]:
         """Return the id and decoded object of AWSCURRENT from one call, so the two always belong together."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             response = self._client.get_secret_value(SecretId=self.secret_id, VersionStage=CURRENT_STAGE)
@@ -295,7 +295,7 @@ class SecretStore:
 
         Returns the new version id, or `None` when AWSCURRENT is elsewhere, so the caller re-reads.
         """
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             response = self._client.put_secret_value(
@@ -332,7 +332,7 @@ class SecretStore:
 
     def _release_pending(self, version: str) -> None:
         """Take the pending label off `version`, ignoring a failure since the outcome is already decided."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         with contextlib.suppress(ClientError):
             self._client.update_secret_version_stage(
@@ -393,7 +393,7 @@ class ConfigStore:
 
     def _read(self) -> tuple[str | None, JsonObject]:
         """Return the parameter version and its decoded object."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             response = self._client.get_parameter(Name=self.parameter_name)
@@ -411,7 +411,7 @@ class ConfigStore:
 
     def _write(self, value: JsonObject) -> str:
         """Overwrite the parameter value and return the new version."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             response = self._client.put_parameter(
@@ -423,7 +423,7 @@ class ConfigStore:
 
     def _create(self, value: JsonObject) -> WriteResult | None:
         """Create the parameter holding `value`, or return `None` when another writer created it first."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             response = self._client.put_parameter(
@@ -546,7 +546,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _session(profile: str | None, region: str | None) -> Any:
     """Open a boto3 session on the operator's profile and resolved region."""
     try:
-        import boto3
+        import boto3  # noqa: PLC0415
     except ImportError:
         msg = f"{PROG} needs boto3; install webbpulse[dynamodb]"
         raise ConfigToolError(msg) from None
@@ -636,7 +636,7 @@ def main(
     args = build_parser().parse_args(argv)
     target = resolve_target(args.prefix, args.secret_id, args.parameter_name)
     try:
-        from botocore.exceptions import BotoCoreError
+        from botocore.exceptions import BotoCoreError  # noqa: PLC0415
     except ImportError:
         print(f"{PROG}: needs boto3; install webbpulse[dynamodb]", file=stderr)
         return EXIT_AWS_ERROR

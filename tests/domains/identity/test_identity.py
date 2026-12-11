@@ -113,7 +113,7 @@ def test_a_tampered_payload_fails_verification(fake_kms: FakeKms) -> None:
 def test_sign_sends_a_digest_with_the_pkcs1_algorithm(der_spki: bytes) -> None:
     """`kms:Sign` is called with the SHA-256 digest, `DIGEST` and the PKCS1 algorithm."""
     boto3 = pytest.importorskip("boto3")
-    from botocore.stub import Stubber
+    from botocore.stub import Stubber  # noqa: PLC0415
 
     session = boto3.session.Session(
         aws_access_key_id="testing",
@@ -237,7 +237,7 @@ def test_a_trailing_slash_on_the_issuer_is_normalised_away() -> None:
 def test_router_serves_both_documents_at_the_origin(fake_kms: FakeKms) -> None:
     """The router serves the JWKS and discovery documents at their well-known paths."""
     fastapi = pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
+    from fastapi.testclient import TestClient  # noqa: PLC0415
 
     jwk = public_jwk_from_kms(fake_kms, KEY_ID)
     app = fastapi.FastAPI()
@@ -263,7 +263,7 @@ def test_router_rejects_a_non_callable_jwks() -> None:
 def test_the_jwks_callable_is_read_per_request(fake_kms: FakeKms) -> None:
     """A rotation that adds a key changes the document without rebuilding the router."""
     fastapi = pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
+    from fastapi.testclient import TestClient  # noqa: PLC0415
 
     keys: list[dict[str, str]] = []
     app = fastapi.FastAPI()

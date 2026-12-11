@@ -327,7 +327,7 @@ class SsoService:
         self._states = states
         self._links = links
         if oidc_client is None:
-            from webbpulse.identity.sso_oidc import OidcSsoClient as _OidcSsoClient
+            from webbpulse.identity.sso_oidc import OidcSsoClient as _OidcSsoClient  # noqa: PLC0415
 
             oidc_client = _OidcSsoClient(
                 cipher=cipher,
@@ -337,7 +337,7 @@ class SsoService:
             )
         self._oidc = oidc_client
         if saml_client is None and saml_replay is not None:
-            from webbpulse.identity.sso_saml import SamlSsoClient as _SamlSsoClient
+            from webbpulse.identity.sso_saml import SamlSsoClient as _SamlSsoClient  # noqa: PLC0415
 
             saml_client = _SamlSsoClient(replay=saml_replay, leeway=settings.clock_skew_leeway)
         self._saml = saml_client

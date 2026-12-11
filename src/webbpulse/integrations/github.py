@@ -348,7 +348,7 @@ def load_github_app_settings(
     only the environment is read. Raises `GitHubNotConfigured` naming the missing or invalid
     keys, never their values.
     """
-    from webbpulse.security import app_secrets
+    from webbpulse.security import app_secrets  # noqa: PLC0415
 
     merged = _present(app_secrets(secret_arn, client=client, region_name=region_name))
     merged.update(_present(os.environ if environ is None else environ))

@@ -61,7 +61,7 @@ def _bind_fastapi_request() -> None:
     """
     global Request
     if Request is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         Request = _Request  # type: ignore[misc]
 
@@ -179,7 +179,7 @@ class AuthorizerClaims(Mapping[str, Any]):
 
 def _request_context_header() -> str:
     """The header the Lambda Web Adapter injects, imported late to keep FastAPI optional."""
-    from webbpulse.http import REQUEST_CONTEXT_HEADER
+    from webbpulse.http import REQUEST_CONTEXT_HEADER  # noqa: PLC0415
 
     return REQUEST_CONTEXT_HEADER
 
@@ -215,7 +215,7 @@ def _scope_event(request: HeaderCarrier) -> Mapping[str, Any] | None:
 
 def _mangum_event_scope_key() -> str:
     """The ASGI scope key Mangum stores the raw event under, imported late like the header."""
-    from webbpulse.http import MANGUM_EVENT_SCOPE_KEY
+    from webbpulse.http import MANGUM_EVENT_SCOPE_KEY  # noqa: PLC0415
 
     return MANGUM_EVENT_SCOPE_KEY
 
@@ -419,7 +419,7 @@ def require_verified_email(request: Request, claims: Mapping[str, Any], *, allow
         if trimmed and (path == trimmed or path.startswith(f"{trimmed}/")):
             return
 
-    from fastapi import HTTPException
+    from fastapi import HTTPException  # noqa: PLC0415
 
     raise HTTPException(status_code=403, detail=dict(EMAIL_NOT_VERIFIED_DETAIL))
 
@@ -516,7 +516,7 @@ def authorizer_claims(
             at construction, so it fails at import of the service's router rather than on
             the first request that needed it.
     """
-    from fastapi import HTTPException
+    from fastapi import HTTPException  # noqa: PLC0415
 
     _bind_fastapi_request()
 
@@ -677,7 +677,7 @@ def subject_dependency(*, required: bool = True) -> Any:
     Returns:
         An `async def` dependency suitable for `Depends`.
     """
-    from fastapi import HTTPException
+    from fastapi import HTTPException  # noqa: PLC0415
 
     _bind_fastapi_request()
 

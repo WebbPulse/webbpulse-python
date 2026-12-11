@@ -12,12 +12,15 @@ untested by every run that uses this.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from webbpulse.e2e.ephemeral import is_application_refusal
+from webbpulse.http import REQUEST_CONTEXT_HEADER
 from webbpulse.identity import (
     AuthenticationRefused,
     BaseIdentityHooks,
@@ -31,13 +34,16 @@ from webbpulse.identity import (
     InMemoryRefreshTokenStore,
     InMemoryTotpFactorStore,
     InMemoryWebAuthnChallengeStore,
+    RecordingEmailSender,
     TokenService,
+    build_identity_router,
 )
 from webbpulse.identity.ephemeral_routes import (
     EPHEMERAL_USER_ITEM_PATH,
     EPHEMERAL_USER_VERIFICATION_LINK_PATH,
     EPHEMERAL_USERS_PATH,
     EPHEMERAL_USERS_SWEEP_PATH,
+    caller_is_admin,
 )
 from webbpulse.identity.ephemeral_sweep import (
     EPHEMERAL_SWEEP_DEFAULT_AGE,
@@ -344,8 +350,6 @@ class TestEphemeralRouteMounting:
     @staticmethod
     def mounted_paths(module_key: rsa.RSAPrivateKey, **overrides: Any) -> set[str]:
         """Every path a router built with these settings declares."""
-        from webbpulse.identity import build_identity_router
-
         settings = make_settings(**overrides)
         router = build_identity_router(
             settings,
@@ -475,10 +479,6 @@ class TestCallerIsAdmin:
         The Lambda Web Adapter injects the gateway request context as a JSON header, so that
         is where the resolver looks rather than in the ASGI scope.
         """
-        import json
-
-        from webbpulse.http import REQUEST_CONTEXT_HEADER
-
         headers: dict[str, str] = {}
         if claims is not None:
             headers[REQUEST_CONTEXT_HEADER] = json.dumps(
@@ -496,32 +496,22 @@ class TestCallerIsAdmin:
 
     def test_a_roles_list_carrying_admin_passes(self) -> None:
         """The ordinary minted admin token shape."""
-        from webbpulse.identity.ephemeral_routes import caller_is_admin
-
         assert caller_is_admin(self.request_with({"sub": "s", "roles": ["admin", "user"]})) is True
 
     def test_a_roles_list_without_admin_is_refused(self) -> None:
         """A signed-in non-admin, which is CarModPicker's durable e2e user."""
-        from webbpulse.identity.ephemeral_routes import caller_is_admin
-
         assert caller_is_admin(self.request_with({"sub": "s", "roles": ["user"]})) is False
 
     def test_no_claims_at_all_is_refused(self) -> None:
         """An anonymous caller."""
-        from webbpulse.identity.ephemeral_routes import caller_is_admin
-
         assert caller_is_admin(self.request_with(None)) is False
 
     def test_an_expired_admin_token_is_refused(self) -> None:
         """A cached authorizer result that outlived the admin's token grants nothing."""
-        from webbpulse.identity.ephemeral_routes import caller_is_admin
-
         assert caller_is_admin(self.request_with({"sub": "s", "roles": ["admin"], "exp": 1_600_000_000})) is False
 
     def test_a_bare_admin_string_passes(self) -> None:
         """Some gateways flatten a single-element array claim to a string."""
-        from webbpulse.identity.ephemeral_routes import caller_is_admin
-
         assert caller_is_admin(self.request_with({"sub": "s", "roles": "admin"})) is True
 
 
@@ -536,10 +526,8 @@ class TestEphemeralRoutesOverHttp:
     @staticmethod
     def client(module_key: rsa.RSAPrivateKey, hooks: FakeHooks, **overrides: Any) -> Any:
         """A test client over an app mounting the router with these settings."""
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from webbpulse.identity import build_identity_router
+        from fastapi import FastAPI  # noqa: PLC0415
+        from fastapi.testclient import TestClient  # noqa: PLC0415
 
         settings = make_settings(ephemeral_users_enabled=True, environment="staging", **overrides)
         router = build_identity_router(
@@ -568,10 +556,6 @@ class TestEphemeralRoutesOverHttp:
     @staticmethod
     def headers_for(claims: Mapping[str, Any] | None) -> dict[str, str]:
         """The request context header the Lambda Web Adapter injects behind API Gateway."""
-        import json
-
-        from webbpulse.http import REQUEST_CONTEXT_HEADER
-
         if claims is None:
             return {}
         return {REQUEST_CONTEXT_HEADER: json.dumps({"authorizer": {"jwt": {"claims": {"exp": 4102444800, **claims}}}})}
@@ -716,8 +700,6 @@ class TestUnverifiedEphemeralUsers:
     @pytest.fixture
     def sender(self) -> Any:
         """A sender that records instead of sending, so a test can prove nothing was mailed."""
-        from webbpulse.identity import RecordingEmailSender
-
         return RecordingEmailSender()
 
     def test_verified_false_creates_the_user_unverified(self, hooks: FakeHooks, module_key: rsa.RSAPrivateKey) -> None:
@@ -816,10 +798,8 @@ class TestUnverifiedEphemeralUsers:
         self, hooks: FakeHooks, module_key: rsa.RSAPrivateKey, sender: Any
     ) -> None:
         """Over HTTP: `verified: false` on create, then the admin-only link route answers 201."""
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from webbpulse.identity import build_identity_router
+        from fastapi import FastAPI  # noqa: PLC0415
+        from fastapi.testclient import TestClient  # noqa: PLC0415
 
         settings = make_settings(
             ephemeral_users_enabled=True,
@@ -862,11 +842,8 @@ class TestUnverifiedEphemeralUsers:
         self, hooks: FakeHooks, module_key: rsa.RSAPrivateKey, sender: Any
     ) -> None:
         """The body the route really sends is one `issue_verification_token` will not retry."""
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from webbpulse.e2e.ephemeral import is_application_refusal
-        from webbpulse.identity import build_identity_router
+        from fastapi import FastAPI  # noqa: PLC0415
+        from fastapi.testclient import TestClient  # noqa: PLC0415
 
         settings = make_settings(
             ephemeral_users_enabled=True,

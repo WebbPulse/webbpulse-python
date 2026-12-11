@@ -369,7 +369,7 @@ class OrgScopedRepository(OrgScopedTable):
                 has no sort key and `sk_prefix` was given.
             webbpulse.dynamodb.InvalidStartKey: When `cursor` was not minted for this query.
         """
-        from boto3.dynamodb.conditions import ConditionBase, Key
+        from boto3.dynamodb.conditions import ConditionBase, Key  # noqa: PLC0415
 
         if not 0 < limit <= MAX_QUERY_LIMIT:
             msg = f"limit must be between 1 and {MAX_QUERY_LIMIT}, got {limit}."
@@ -574,7 +574,7 @@ class DynamoOrgDirectory(OrgDirectory):
             SlugUnavailable: When any org, live or deleted, has ever held the slug.
             ValueError: When `name` or `owner_user_id` is empty.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         validate_slug(slug)
         if not name.strip():
@@ -656,7 +656,7 @@ class DynamoOrgDirectory(OrgDirectory):
             OrgNotFound: When the org is absent or deleted.
             ExternalIdConflict: When the id is already linked to another org.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         org_id = parse_org_id(org_id)
         org_key = self._org_key(org_id)
@@ -711,7 +711,7 @@ class DynamoOrgDirectory(OrgDirectory):
         Returns:
             The memberships, ordered by org id.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         condition = Key(_PK).eq(f"USER#{user_id}") & Key(_SK).begins_with("ORG#")
         items = await asyncio.to_thread(lambda: list(self.directory.iter_query(condition)))
@@ -739,7 +739,7 @@ class DynamoOrgDirectory(OrgDirectory):
         Returns:
             The memberships, ordered by user id.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         condition = Key(_PK).eq(partition_key(parse_org_id(org_id), MEMBER_ENTITY))
         items = await asyncio.to_thread(lambda: list(self.members.iter_query(condition, consistent=True)))
@@ -777,7 +777,7 @@ class DynamoOrgDirectory(OrgDirectory):
             OrgNotFound: When the org is absent, already deleted, not in `expected`, or held
                 by a suspension cause outside `releasable_causes`.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         if cause is not None and status != _SUSPENDED:
             msg = "A suspension cause is recorded only when suspending."
@@ -831,7 +831,7 @@ class DynamoOrgDirectory(OrgDirectory):
             ValueError: When `version` is below 1.
             OrgNotFound: When the org is absent or deleted.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         if version < 1:
             msg = "A KEK version starts at 1."
@@ -855,7 +855,7 @@ class DynamoOrgDirectory(OrgDirectory):
 
     def _version_action(self, org_id: OrgId, org_item: Mapping[str, Any]) -> dict[str, Any]:
         """The transaction action bumping the org's membership version, conditioned on the one read."""
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         seen = int(org_item.get(_MEMBER_VERSION, 0))
         guard = Attr(_MEMBER_VERSION).eq(seen) if seen else Attr(_MEMBER_VERSION).not_exists()
@@ -983,7 +983,7 @@ class DynamoOrgDirectory(OrgDirectory):
         Raises:
             OrgNotFound: When the org is absent or deleted.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         org_id = parse_org_id(org_id)
         created = _iso(event_created)
@@ -1027,7 +1027,7 @@ class DynamoOrgDirectory(OrgDirectory):
         Raises:
             OrgNotFound: When adding an org that is absent or deleted.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         org_id = parse_org_id(org_id)
         if not metered:
@@ -1053,7 +1053,7 @@ class DynamoOrgDirectory(OrgDirectory):
         Returns:
             The org ids, in order.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         items = await asyncio.to_thread(lambda: list(self.directory.iter_query(Key(_PK).eq(_METERED_PK))))
         return tuple(parse_org_id(item[_SK]) for item in items)
@@ -1133,7 +1133,7 @@ class DynamoWebhookEventStore:
         Raises:
             ValueError: When `provider` or `event_id` is empty.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         if not provider or not event_id:
             msg = "A webhook claim needs a provider and an event id."
@@ -1217,7 +1217,7 @@ class DynamoKekStore(KekStore):
             OrgShredded: When `version` is `None` and the org has been shredded.
             ValueError: When `version` is out of range.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         pk = self._pk(org_id)
         if version is not None:
@@ -1248,7 +1248,7 @@ class DynamoKekStore(KekStore):
             OrgShredded: When the org has been shredded.
             ValueError: When the version is out of range.
         """
-        from boto3.dynamodb.conditions import Attr
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         pk = self._pk(kek.org_id)
         item: OrgItem = {
@@ -1289,7 +1289,7 @@ class DynamoKekStore(KekStore):
         Raises:
             InvalidOrgId: When `org_id` is not a canonical ULID.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         pk = self._pk(org_id)
         tombstone: OrgItem = {_PK: pk, _SK: _SHREDDED_SK, "shredded_at": _iso(datetime.now(UTC))}

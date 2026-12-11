@@ -14,13 +14,15 @@ one path that did not reach the other would fail here.
 from __future__ import annotations
 
 import json
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from webbpulse.e2e import RUN_WIDE_GROUPS, runwide
+import webbpulse.e2e as plugin
+from webbpulse.e2e import RUN_WIDE_GROUPS, runwide, suite
 from webbpulse.e2e.access_log import AccessLogEntry, parse_entry
 from webbpulse.e2e.client import RequestRecord, recorded_path
 from webbpulse.e2e.coverage import measure_coverage
@@ -287,10 +289,6 @@ class TestTheWorkerWarnings:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The worker's session finish hands it over, and the controller prints it."""
-        import tempfile
-
-        import webbpulse.e2e as plugin
-
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
         monkeypatch.setenv("E2E_RUN_ID", "run-77")
         monkeypatch.delenv("E2E_ENVIRONMENT", raising=False)
@@ -309,8 +307,6 @@ class TestTheWorkerWarnings:
 
     def test_a_run_without_fallbacks_prints_no_section(self) -> None:
         """A clean run's summary is unchanged."""
-        import webbpulse.e2e as plugin
-
         reporter = FakeReporter(FakeConfig())
         plugin.pytest_terminal_summary(reporter)
         assert reporter.lines == []
@@ -529,8 +525,6 @@ class TestTheTwoModesCannotDrift:
         takes it from the `expected_unavailable` fixture; a path that stopped passing it
         would fail the run on the 503s the other path excuses.
         """
-        from webbpulse.e2e import suite
-
         entries = [unavailable_entry()]
         declared = unavailable_declaration()
         requests = [record()]
@@ -546,8 +540,6 @@ class TestTheTwoModesCannotDrift:
 
     def test_both_consumers_still_fail_an_undeclared_503(self) -> None:
         """The excuse is the declaration's alone, in both modes."""
-        from webbpulse.e2e import suite
-
         entries = [unavailable_entry(route_key=CALLBACK_KEY)]
         declared = unavailable_declaration()
         requests = [record()]
@@ -619,8 +611,6 @@ class TestTheDiagnosticLine:
 
     def test_the_suite_methods_call_the_shared_checks(self) -> None:
         """The test methods assert on the same functions, so a message cannot fork."""
-        from webbpulse.e2e import suite
-
         with pytest.raises(AssertionError, match="answered 5xx"):
             suite.TestAccessLogHealth().test_no_request_was_answered_with_a_server_error([entry(status=502)], {})
         with pytest.raises(AssertionError, match="POST /api/issues"):

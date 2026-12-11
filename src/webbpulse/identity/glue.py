@@ -59,13 +59,13 @@ def dynamo_stores(
 
     Constructing these makes no AWS call: each repository resolves its table on first use.
     """
-    from webbpulse.identity.oauth import (
+    from webbpulse.identity.oauth import (  # noqa: PLC0415
         OAUTH_LINKS_TABLE,
         OAUTH_STATES_TABLE,
         DynamoOAuthLinkStore,
         DynamoOAuthStateStore,
     )
-    from webbpulse.identity.storage import (
+    from webbpulse.identity.storage import (  # noqa: PLC0415
         CREDENTIALS_TABLE,
         IDENTITY_TOKENS_TABLE,
         PASSKEYS_TABLE,
@@ -103,7 +103,7 @@ def dynamo_stores(
 
 def _api_key_store(repository: Any) -> Any:
     """The `api-keys` store over this prefix's table."""
-    from webbpulse.identity.api_keys import API_KEYS_TABLE, DynamoApiKeyStore
+    from webbpulse.identity.api_keys import API_KEYS_TABLE, DynamoApiKeyStore  # noqa: PLC0415
 
     return DynamoApiKeyStore(repository(API_KEYS_TABLE))
 
@@ -119,7 +119,7 @@ def dynamo_login_attempts(
     Separate from `dynamo_stores` because `build_identity_router` takes it as its own
     argument rather than as a field of `IdentityStores`.
     """
-    from webbpulse.identity.lockout import LOGIN_ATTEMPTS_TABLE, DynamoLoginAttemptStore
+    from webbpulse.identity.lockout import LOGIN_ATTEMPTS_TABLE, DynamoLoginAttemptStore  # noqa: PLC0415
 
     return DynamoLoginAttemptStore(
         _repository(LOGIN_ATTEMPTS_TABLE, prefix=prefix, region_name=region_name, endpoint_url=endpoint_url)
@@ -133,7 +133,7 @@ def dynamo_device_grant_stores(
     endpoint_url: str | None = None,
 ) -> DeviceGrantStores:
     """The device grant's two stores, over the `device-codes` and `device-grants` tables under `prefix`."""
-    from webbpulse.identity.device_grant_storage import (
+    from webbpulse.identity.device_grant_storage import (  # noqa: PLC0415
         DEVICE_CODES_TABLE,
         DEVICE_GRANTS_TABLE,
         DeviceGrantStores,
@@ -188,8 +188,8 @@ def build_dynamo_router(
 
     `api_keys` is `dynamo_stores`'s, and is ignored when `stores` is given.
     """
-    from webbpulse.identity.local_signer import signing_client
-    from webbpulse.identity.router import build_identity_router
+    from webbpulse.identity.local_signer import signing_client  # noqa: PLC0415
+    from webbpulse.identity.router import build_identity_router  # noqa: PLC0415
 
     resolved_stores = (
         stores
@@ -254,9 +254,9 @@ def create_identity_tables(
     Returns:
         The physical names created, in creation order, omitting any that were skipped.
     """
-    from webbpulse.dynamodb import ensure_time_to_live
-    from webbpulse.identity.storage import TABLES
-    from webbpulse.identity.users import USERS_TABLE_SPEC
+    from webbpulse.dynamodb import ensure_time_to_live  # noqa: PLC0415
+    from webbpulse.identity.storage import TABLES  # noqa: PLC0415
+    from webbpulse.identity.users import USERS_TABLE_SPEC  # noqa: PLC0415
 
     specs = (*TABLES, USERS_TABLE_SPEC) if include_users else TABLES
     existing: set[str] = set()
@@ -287,7 +287,7 @@ def _repository(
     Explicit rather than environment-resolved so a product's glue reads the same settings
     object as the rest of its backend.
     """
-    from webbpulse.dynamodb import Repository
+    from webbpulse.dynamodb import Repository  # noqa: PLC0415
 
     return Repository(
         logical_name,

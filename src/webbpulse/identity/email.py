@@ -514,7 +514,7 @@ def build_email_sender(
     if not settings.email_from:
         return None
     if client is None:
-        import boto3
+        import boto3  # noqa: PLC0415
 
         client = boto3.client("sesv2", region_name=region_name)
     sender: EmailSender = SesV2EmailSender.from_settings(settings, client)

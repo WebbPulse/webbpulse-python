@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import io
 import json
 import logging
@@ -10,11 +11,14 @@ from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
+import keyring
 import pytest
 
+import webbpulse.device_login as device_login
 from webbpulse.device_login import (
     DEFAULT_KEYRING_SERVICE,
     DEVICE_CODE_GRANT_TYPE,
+    KEYRING_ENTRY_BUDGET,
     DeviceLoginClient,
     DeviceLoginError,
     StoredSession,
@@ -448,8 +452,6 @@ def test_the_default_keyring_is_the_keyring_module(monkeypatch: pytest.MonkeyPat
 
 def test_a_missing_keyring_package_names_the_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without keyring installed the error says which extra to install."""
-    import builtins
-
     real_import: Callable[..., Any] = builtins.__import__
 
     def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -467,17 +469,12 @@ class TestKeyringSafety:
 
     def test_a_plaintext_backend_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A backend on the refused list raises instead of holding tokens."""
-        import webbpulse.device_login as device_login
-
         monkeypatch.setattr(device_login, "_REFUSED_KEYRINGS", frozenset({"keyring.backends.null.Keyring"}))
         with pytest.raises(DeviceLoginError, match="not safe for tokens"):
             device_login._default_keyring()
 
     def test_an_unloadable_configured_backend_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A `keyringrc.cfg` backend that is not installed raises `DeviceLoginError`, not `ImportError`."""
-        import keyring
-
-        import webbpulse.device_login as device_login
 
         def missing_backend() -> object:
             msg = "No module named 'keyrings'"
@@ -489,10 +486,6 @@ class TestKeyringSafety:
 
     def test_the_codeartifact_backend_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The CodeArtifact credential backend cannot hold tokens, so it is refused."""
-        import keyring
-
-        import webbpulse.device_login as device_login
-
         backend_class = type("CodeArtifactBackend", (), {"__module__": "keyrings.codeartifact"})
         monkeypatch.setattr(keyring, "get_keyring", backend_class)
         with pytest.raises(DeviceLoginError, match="not safe for tokens"):
@@ -500,8 +493,6 @@ class TestKeyringSafety:
 
     def test_an_oversized_entry_drops_the_access_token(self) -> None:
         """When the pair would not fit, only the refresh token is kept and the access token is minted again."""
-        from webbpulse.device_login import KEYRING_ENTRY_BUDGET
-
         ring = FakeKeyring()
         client = DeviceLoginClient(ISSUER, CLIENT, keyring_backend=ring)
         client._save(
@@ -522,8 +513,6 @@ class TestKeyringSafety:
 
     def test_an_entry_too_large_even_without_the_access_token_is_refused(self) -> None:
         """A refresh token that alone breaks the budget is an error, not a truncated write."""
-        from webbpulse.device_login import KEYRING_ENTRY_BUDGET
-
         ring = FakeKeyring()
         client = DeviceLoginClient(ISSUER, CLIENT, keyring_backend=ring)
         with pytest.raises(DeviceLoginError, match="too large"):

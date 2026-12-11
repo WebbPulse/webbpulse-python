@@ -181,7 +181,7 @@ def assume_org_session(
     Raises:
         TypeError: When the response carries no `Credentials` mapping.
     """
-    import boto3
+    import boto3  # noqa: PLC0415
 
     response = sts.assume_role(
         RoleArn=role_arn,

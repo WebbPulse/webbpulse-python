@@ -192,7 +192,7 @@ def hash_password(password: str, *, rounds: int | None = None) -> str:
     if not isinstance(password, str):
         msg = "password must be a string"
         raise TypeError(msg)
-    import bcrypt
+    import bcrypt  # noqa: PLC0415
 
     cost = DEFAULT_ROUNDS if rounds is None else rounds
     return bcrypt.hashpw(_truncate(password), bcrypt.gensalt(rounds=cost)).decode("utf-8")
@@ -206,7 +206,7 @@ def verify_password(password: str, hashed: str | None) -> bool:
     """
     if not hashed or not isinstance(password, str):
         return False
-    import bcrypt
+    import bcrypt  # noqa: PLC0415
 
     try:
         return bcrypt.checkpw(_truncate(password), hashed.encode("utf-8"))
@@ -243,7 +243,7 @@ def create_token(
     `iat` is always set; `expires_in`, `issuer` and `audience` set `exp`, `iss` and `aud`.
     A claim passed in `claims` wins over the generated one, and `now` pins the clock.
     """
-    import jwt
+    import jwt  # noqa: PLC0415
 
     issued_at = now if now is not None else datetime.now(UTC)
     payload: dict[str, Any] = {"iat": issued_at}
@@ -273,7 +273,7 @@ def decode_token(
     `algorithms` defaults to `[DEFAULT_ALGORITHM]` and is always passed explicitly, so the
     token's own `alg` header never decides how it is verified.
     """
-    import jwt
+    import jwt  # noqa: PLC0415
 
     try:
         return dict(
@@ -311,8 +311,8 @@ def bearer_claims(
     the service's job. Failure raises a 401 carrying `TOKEN_EXPIRED` or `INVALID_TOKEN` and
     a `WWW-Authenticate` challenge, unless `auto_error` is off, when it returns `None`.
     """
-    from fastapi import Depends, HTTPException
-    from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+    from fastapi import Depends, HTTPException  # noqa: PLC0415
+    from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer  # noqa: PLC0415
 
     scheme = HTTPBearer(auto_error=False)
 
@@ -397,7 +397,7 @@ def app_secrets(
         SecretNotJsonObjectError: When the secret holds binary data, is not valid JSON, or
             parses as something other than an object.
     """
-    from webbpulse.config import APP_SECRETS_ARN_ENV, load_json_secret, read_json_secret
+    from webbpulse.config import APP_SECRETS_ARN_ENV, load_json_secret, read_json_secret  # noqa: PLC0415
 
     arn = secret_arn if secret_arn is not None else os.environ.get(APP_SECRETS_ARN_ENV, "")
     if not arn:
@@ -540,7 +540,7 @@ def apply_app_secrets(
     Matching is case-insensitive, since pydantic-settings resolves environment variables
     that way and a secret written in either case should behave the same.
     """
-    from pydantic import TypeAdapter
+    from pydantic import TypeAdapter  # noqa: PLC0415
 
     applied = load_app_secrets(secret_arn, client=client, region_name=region_name)
     fields = getattr(type(settings), "model_fields", {})
@@ -559,7 +559,7 @@ def reset_secret_cache() -> None:
     Both halves: this map is derived from the shared parse, so clearing only one would
     refill it from the other's stale copy.
     """
-    from webbpulse.config import reset_secret_cache as reset_shared
+    from webbpulse.config import reset_secret_cache as reset_shared  # noqa: PLC0415
 
     _SECRET_CACHE.clear()
     reset_shared()

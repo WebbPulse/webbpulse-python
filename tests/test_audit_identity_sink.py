@@ -17,6 +17,7 @@ from webbpulse.audit import (
     IdentityAuditSink,
     InMemoryAuditLogStore,
 )
+from webbpulse.dynamodb import Repository
 from webbpulse.identity import (
     DEVICE_GRANT_TABLES,
     DEVICE_GRANTS_TABLE,
@@ -275,8 +276,6 @@ def test_an_uncatalogued_action_never_fails_the_store_write(
     dynamodb_resource: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Wired into a store, a recorder refusal is logged by the store and the grant stands."""
-    from webbpulse.dynamodb import Repository
-
     spec = next(spec for spec in DEVICE_GRANT_TABLES if spec.logical_name == DEVICE_GRANTS_TABLE)
     dynamodb_resource.meta.client.create_table(**spec.create_table_request())
     store = DynamoDeviceGrantStore(

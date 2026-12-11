@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
+from webbpulse.device_login import DeviceLoginError, LogoutResult, StoredSession
 from webbpulse.tf import cli
 from webbpulse.tf.client import GATE_HEADER, ApiError, ControlPlane, check_api_url, discover_api_url
 
@@ -367,8 +368,6 @@ class FakeDevice:
         self, *, session: bool = True, fail: BaseException | None = None, token: str = TOKEN, revoked: bool = True
     ) -> None:
         """Script whether a session exists, whether the server confirms its revocation, and what login does."""
-        from webbpulse.device_login import StoredSession
-
         self.session = StoredSession("https://api.example.test/api/auth", "wp-tf", token, "wpdr_x.y", 9e9, 9e9, "")
         self.has_session = session
         self.fail = fail
@@ -378,8 +377,6 @@ class FakeDevice:
 
     def login(self, scopes: list[str]) -> Any:
         """Record the scopes, then succeed or fail as scripted."""
-        from webbpulse.device_login import StoredSession
-
         self.scopes = scopes
         if self.fail is not None:
             raise self.fail
@@ -389,8 +386,6 @@ class FakeDevice:
 
     def logout(self) -> Any:
         """Sign out when there is a session."""
-        from webbpulse.device_login import LogoutResult
-
         self.logged_out = self.has_session
         return LogoutResult(had_session=self.has_session, revoked=self.has_session and self.revoked)
 
@@ -456,8 +451,6 @@ def test_login_without_scopes_asks_for_the_default_set() -> None:
 
 def test_a_failed_login_exits_one_with_the_reason() -> None:
     """A denial is reported on stderr and exits 1."""
-    from webbpulse.device_login import DeviceLoginError
-
     code, _, err = _session(["login"], FakeDevice(fail=DeviceLoginError("the login was denied in the browser")))
     assert code == 1
     assert "denied" in err
@@ -554,8 +547,6 @@ def test_commands_use_the_login_session_when_no_key_is_set(tmp_path: Path, monke
 
 def test_an_ended_session_falls_through_with_a_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A session that cannot refresh says why, then the usual missing-key error follows."""
-    from webbpulse.device_login import DeviceLoginError
-
     failing = FakeDevice(fail=DeviceLoginError("the device login was revoked or has ended; run login again"))
     monkeypatch.setattr(cli, "_device_client", lambda *args, **kwargs: failing)
     err = io.StringIO()
@@ -572,8 +563,6 @@ def test_an_ended_session_falls_through_with_a_warning(tmp_path: Path, monkeypat
 
 def test_an_unreadable_keyring_is_quiet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A machine with no usable keyring falls through to the credentials file without a warning."""
-    from webbpulse.device_login import DeviceLoginError
-
     broken = FakeDevice()
     broken.stored = lambda: (_ for _ in ()).throw(DeviceLoginError("could not read the keyring: NoKeyringError"))  # type: ignore[method-assign]
     stderr = io.StringIO()

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import pytest
 
+from webbpulse.e2e import suite
+
 pytest_plugins = ["pytester"]
 
 E2E_NAMES = (
@@ -292,8 +294,6 @@ class TestSuiteReExport:
         missing `live_route` fixture, which reads as a broken plugin rather than a missing
         export.
         """
-        from webbpulse.e2e import suite
-
         assert "pytest_generate_tests" in suite.__all__
 
     def test_a_star_import_lands_the_hook_and_the_groups(self) -> None:
@@ -314,7 +314,5 @@ class TestSuiteReExport:
 
     def test_every_name_in_all_actually_exists(self) -> None:
         """An `__all__` entry with no attribute behind it makes the star import raise."""
-        from webbpulse.e2e import suite
-
         for name in suite.__all__:
             assert hasattr(suite, name), name

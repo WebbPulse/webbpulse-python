@@ -136,8 +136,8 @@ class DnsPythonTxtResolver:
 
     def txt_records(self, name: str) -> list[str]:
         """Every TXT record at `name`; no such name or no TXT answers as empty."""
-        import dns.exception
-        import dns.resolver
+        import dns.exception  # noqa: PLC0415
+        import dns.resolver  # noqa: PLC0415
 
         resolver = dns.resolver.Resolver()
         if self._nameservers:

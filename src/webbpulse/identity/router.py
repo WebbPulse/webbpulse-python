@@ -6,6 +6,8 @@ session, email, MFA, passkey and OAuth flows when their collaborators are suppli
 
 from __future__ import annotations
 
+import dataclasses
+import json
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit
 
@@ -149,11 +151,11 @@ def _bind_fastapi_request() -> None:
     """
     global _FastAPIRequest, JSONResponse
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
     if JSONResponse is None:
-        from fastapi.responses import JSONResponse as _Response
+        from fastapi.responses import JSONResponse as _Response  # noqa: PLC0415
 
         JSONResponse = _Response  # type: ignore[misc]
 
@@ -201,10 +203,10 @@ def build_identity_router(
     `sso` mounts the single sign-on start and callback routes, and needs the flows mounted.
     `refresh_guard` is asked before each MCP refresh rotates its token.
     """
-    from fastapi import APIRouter
-    from fastapi.responses import JSONResponse
+    from fastapi import APIRouter  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-    from webbpulse.config import rate_limits_apply
+    from webbpulse.config import rate_limits_apply  # noqa: PLC0415
 
     if limiter_enabled is None:
         limiter_enabled = rate_limits_apply(settings.environment)
@@ -216,7 +218,7 @@ def build_identity_router(
                 "client as `kms_client` to build one from."
             )
             raise ValueError(msg)
-        from webbpulse.identity.service import TokenService as _TokenService
+        from webbpulse.identity.service import TokenService as _TokenService  # noqa: PLC0415
 
         tokens = _TokenService(settings, kms_client)
 
@@ -229,8 +231,6 @@ def build_identity_router(
         raise ValueError(msg)
     device_stores = device_grant_stores if settings.device_grant_enabled else None
     if device_stores is not None and (resolved_stores.device_grants is None or resolved_stores.device_codes is None):
-        import dataclasses
-
         resolved_stores = dataclasses.replace(
             resolved_stores,
             device_grants=resolved_stores.device_grants or device_stores.grants,
@@ -250,11 +250,11 @@ def build_identity_router(
 
     discovery_body = tokens.discovery()
     if settings.mcp_oauth_enabled:
-        from webbpulse.identity.oauth_server import extend_discovery_document
+        from webbpulse.identity.oauth_server import extend_discovery_document  # noqa: PLC0415
 
         discovery_body = extend_discovery_document(discovery_body, settings)
     if settings.device_grant_enabled:
-        from webbpulse.identity.device_grant import DEVICE_CODE_PATH
+        from webbpulse.identity.device_grant import DEVICE_CODE_PATH  # noqa: PLC0415
 
         discovery_body = {
             **discovery_body,
@@ -293,7 +293,7 @@ def build_identity_router(
         oauth_client_secrets=oauth_client_secrets,
     )
 
-    from webbpulse.identity.passkey_routes import register_passkey_availability
+    from webbpulse.identity.passkey_routes import register_passkey_availability  # noqa: PLC0415
 
     register_passkey_availability(router, prefix=prefix, settings=settings)
 
@@ -379,7 +379,7 @@ def _mount_oauth_server(
     absent: a deployment that advertises an authorization server in its discovery document
     and then answers 404 on `/authorize` is worse than one that fails at startup.
     """
-    from webbpulse.identity.oauth_server import build_oauth_server_router
+    from webbpulse.identity.oauth_server import build_oauth_server_router  # noqa: PLC0415
 
     if oauth_server_stores is None:
         msg = (
@@ -432,7 +432,7 @@ def _mount_device_grant(
     consent_theme: ConsentTheme | None,
 ) -> None:
     """Mount the RFC 8628 device authorization grant, behind `device_grant_enabled`."""
-    from webbpulse.identity.device_grant import build_device_grant_router
+    from webbpulse.identity.device_grant import build_device_grant_router  # noqa: PLC0415
 
     flows = _resolver_flows(
         settings, hooks, stores, tokens, attempts=attempts, email_sender=email_sender, kms_client=kms_client
@@ -462,9 +462,9 @@ def _ip_limits(limiter_enabled: bool) -> Callable[..., list[Any]]:
         """
         if not limiter_enabled:
             return []
-        from fastapi import Depends
+        from fastapi import Depends  # noqa: PLC0415
 
-        from webbpulse.ratelimit import identity_from_ip, identity_from_ip_prefix, rate_limit
+        from webbpulse.ratelimit import identity_from_ip, identity_from_ip_prefix, rate_limit  # noqa: PLC0415
 
         keys = {"ip": identity_from_ip, "ip64": identity_from_ip_prefix}
         return [
@@ -490,7 +490,7 @@ def _resolver_flows(
     """The `IdentityFlows` a browser subject resolver peeks sessions through, or `None` without stores."""
     if hooks is None or stores.credentials is None or stores.refresh_tokens is None:
         return None
-    from webbpulse.identity.flows import IdentityFlows
+    from webbpulse.identity.flows import IdentityFlows  # noqa: PLC0415
 
     return IdentityFlows(
         settings,
@@ -510,7 +510,7 @@ def _authorization_subject_resolver(
     tokens: TokenService,
 ) -> Callable[[Request], AuthorizationSubject | None]:
     """The resolver for the signed-in person behind a browser page, shared by OAuth and the device grant."""
-    from webbpulse.identity.oauth_server import AuthorizationSubject
+    from webbpulse.identity.oauth_server import AuthorizationSubject  # noqa: PLC0415
 
     def subject_resolver(request: Request) -> AuthorizationSubject | None:
         """The signed-in user for an authorization request.
@@ -522,9 +522,9 @@ def _authorization_subject_resolver(
         A request presenting a token that is not a browser session, such as a device or MCP
         access token, resolves to no one, with no fallback to the cookie.
         """
-        from webbpulse.identity.claims import is_browser_session
-        from webbpulse.identity.hooks import AuthenticationRefused
-        from webbpulse.identity.mfa import AMR_PASSWORD, access_token_amr
+        from webbpulse.identity.claims import is_browser_session  # noqa: PLC0415
+        from webbpulse.identity.hooks import AuthenticationRefused  # noqa: PLC0415
+        from webbpulse.identity.mfa import AMR_PASSWORD, access_token_amr  # noqa: PLC0415
 
         presented = _presented_claims(request, tokens)
         if presented is not None and not is_browser_session(presented, settings.audience):
@@ -574,10 +574,10 @@ def _declare_identity_responses(router: APIRouter, prefix: str) -> None:
     Applied once at the end, so a route declared in any of the three modules is covered and
     a route this deployment did not mount is simply absent.
     """
-    from webbpulse.identity.ephemeral_routes import EPHEMERAL_ROUTE_RESPONSES
-    from webbpulse.identity.oauth_routes import OAUTH_ROUTE_RESPONSES
-    from webbpulse.identity.passkey_routes import PASSKEY_ROUTE_RESPONSES
-    from webbpulse.identity.sso_routes import SSO_ROUTE_RESPONSES
+    from webbpulse.identity.ephemeral_routes import EPHEMERAL_ROUTE_RESPONSES  # noqa: PLC0415
+    from webbpulse.identity.oauth_routes import OAUTH_ROUTE_RESPONSES  # noqa: PLC0415
+    from webbpulse.identity.passkey_routes import PASSKEY_ROUTE_RESPONSES  # noqa: PLC0415
+    from webbpulse.identity.sso_routes import SSO_ROUTE_RESPONSES  # noqa: PLC0415
 
     for table in (
         IDENTITY_ROUTE_RESPONSES,
@@ -603,11 +603,11 @@ def _mount_oauth_discovery(
     The route mounts either way; without both OAuth stores and hooks it answers an empty
     provider list.
     """
-    from webbpulse.identity.oauth_routes import register_oauth_provider_discovery
+    from webbpulse.identity.oauth_routes import register_oauth_provider_discovery  # noqa: PLC0415
 
     oauth_service = None
     if hooks is not None and stores.oauth_states is not None and stores.oauth_links is not None:
-        from webbpulse.identity.oauth import OAuthService
+        from webbpulse.identity.oauth import OAuthService  # noqa: PLC0415
 
         oauth_service = OAuthService(
             settings,
@@ -644,16 +644,16 @@ def _mount_flows(
     are present.
     Every route returns an explicit `JSONResponse`.
     """
-    from fastapi import Body, Depends
-    from fastapi.responses import JSONResponse
+    from fastapi import Body, Depends  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import (
+    from webbpulse.identity.flows import (  # noqa: PLC0415
         IdentityFlows,
         LoginRejected,
         MfaChallengeRequired,
         RateLimited,
     )
-    from webbpulse.identity.passwords import PasswordRejected
+    from webbpulse.identity.passwords import PasswordRejected  # noqa: PLC0415
 
     _bind_fastapi_request()
 
@@ -668,7 +668,7 @@ def _mount_flows(
         oauth_client_secrets=oauth_client_secrets,
     )
 
-    from webbpulse.identity.events import register_user_purge_events
+    from webbpulse.identity.events import register_user_purge_events  # noqa: PLC0415
 
     register_user_purge_events(router, flows)
 
@@ -676,7 +676,7 @@ def _mount_flows(
         """Build the rate limit dependencies for one route, or none when disabled."""
         if not limiter_enabled:
             return []
-        from webbpulse.ratelimit import identity_from_ip, rate_limit
+        from webbpulse.ratelimit import identity_from_ip, rate_limit  # noqa: PLC0415
 
         built: list[Any] = []
         for namespace, (limit, window), key in specs:
@@ -723,7 +723,7 @@ def _mount_flows(
 
     def rejected(request: Request, exc: LoginRejected) -> JSONResponse:
         """Render any flow refusal in the shared error envelope."""
-        from webbpulse.http import error_body
+        from webbpulse.http import error_body  # noqa: PLC0415
 
         headers = {}
         if isinstance(exc, RateLimited):
@@ -736,7 +736,7 @@ def _mount_flows(
 
     def policy_rejected(request: Request, exc: PasswordRejected) -> JSONResponse:
         """Render a password policy refusal as a 422 in the shared error envelope."""
-        from webbpulse.http import error_body
+        from webbpulse.http import error_body  # noqa: PLC0415
 
         return JSONResponse(
             error_body(422, exc.message, request, error_code=exc.error_code),
@@ -745,7 +745,7 @@ def _mount_flows(
 
     def context(request: Request) -> tuple[str, str]:
         """The IP and user agent every flow method wants, read once per request."""
-        from webbpulse.http import client_ip
+        from webbpulse.http import client_ip  # noqa: PLC0415
 
         return client_ip(request), request.headers.get("user-agent", "")
 
@@ -1055,8 +1055,8 @@ def _mount_flows(
         )
 
     if stores.oauth_states is not None and stores.oauth_links is not None:
-        from webbpulse.identity.oauth import OAuthService
-        from webbpulse.identity.oauth_routes import register_oauth_routes
+        from webbpulse.identity.oauth import OAuthService  # noqa: PLC0415
+        from webbpulse.identity.oauth_routes import register_oauth_routes  # noqa: PLC0415
 
         oauth_service = OAuthService(
             settings,
@@ -1084,7 +1084,7 @@ def _mount_flows(
             )
 
     if sso is not None:
-        from webbpulse.identity.sso_routes import register_sso_routes
+        from webbpulse.identity.sso_routes import register_sso_routes  # noqa: PLC0415
 
         register_sso_routes(
             router,
@@ -1097,7 +1097,7 @@ def _mount_flows(
         )
 
     if flows.passkeys is not None:
-        from webbpulse.identity.passkey_routes import register_passkey_routes
+        from webbpulse.identity.passkey_routes import register_passkey_routes  # noqa: PLC0415
 
         register_passkey_routes(
             router,
@@ -1111,7 +1111,7 @@ def _mount_flows(
             set_refresh_cookie=set_refresh_cookie,
         )
 
-    from webbpulse.identity.ephemeral_routes import register_ephemeral_routes
+    from webbpulse.identity.ephemeral_routes import register_ephemeral_routes  # noqa: PLC0415
 
     register_ephemeral_routes(
         router,
@@ -1125,7 +1125,7 @@ def _mount_flows(
     if not flows.email_enabled:
         return
 
-    from webbpulse.identity.verification import ConfirmationFailed
+    from webbpulse.identity.verification import ConfirmationFailed  # noqa: PLC0415
 
     def link_refused(request: Request, exc: ConfirmationFailed) -> JSONResponse:
         """Render a refused verification or reset link.
@@ -1133,7 +1133,7 @@ def _mount_flows(
         `exc.reason` is never rendered: whether a token was unknown, expired or already
         spent is information about somebody else's link.
         """
-        from webbpulse.http import error_body
+        from webbpulse.http import error_body  # noqa: PLC0415
 
         return JSONResponse(
             error_body(exc.status_code, exc.message, request, error_code=exc.error_code),
@@ -1210,9 +1210,9 @@ def _mount_flows(
         max_age = int(settings.email_change_max_age.total_seconds())
         if max_age <= 0:
             return None
-        from webbpulse.http import error_body
-        from webbpulse.identity import recent_auth
-        from webbpulse.identity.scopes import (
+        from webbpulse.http import error_body  # noqa: PLC0415
+        from webbpulse.identity import recent_auth  # noqa: PLC0415
+        from webbpulse.identity.scopes import (  # noqa: PLC0415
             STEP_UP_REQUIRED_ERROR_CODE,
             STEP_UP_REQUIRED_MESSAGE,
             step_up_challenge,
@@ -1307,11 +1307,11 @@ def _mount_mfa(
     audienced to `<issuer>/mfa`; the other four sit behind it. Step-up is mounted by
     `_mount_step_up`, since a password step-up needs no MFA.
     """
-    from fastapi import Body
-    from fastapi.responses import JSONResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import LoginRejected
-    from webbpulse.identity.mfa import MfaRejected
+    from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.mfa import MfaRejected  # noqa: PLC0415
 
     def require_subject(request: Request) -> str:
         """The verified subject of the request, or a `LoginRejected` when there is none."""
@@ -1438,11 +1438,11 @@ def _mount_step_up(
     success_body: Callable[[Any], dict[str, Any]],
 ) -> None:
     """Add the step-up route, mounted whenever the flows are, since a password needs no MFA."""
-    from fastapi import Body
-    from fastapi.responses import JSONResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import LoginRejected
-    from webbpulse.identity.mfa import MfaRejected
+    from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.mfa import MfaRejected  # noqa: PLC0415
 
     @router.post(
         f"{prefix}{STEP_UP_PATH}",
@@ -1501,7 +1501,7 @@ def _mount_step_up(
                 return rejected(request, exc)
             return JSONResponse(success_body(result))
 
-        from webbpulse.identity.passkeys import PasskeyRejected
+        from webbpulse.identity.passkeys import PasskeyRejected  # noqa: PLC0415
 
         try:
             result = await run_sync(
@@ -1532,10 +1532,10 @@ def _mount_desktop_handoff(
     set_refresh_cookie: Callable[[JSONResponse, str], JSONResponse],
 ) -> None:
     """Add the browser to desktop handoff routes, mounted only when a scheme is allowlisted."""
-    from fastapi import Body
-    from fastapi.responses import JSONResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import LoginRejected
+    from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
 
     @router.post(
         f"{prefix}{DESKTOP_HANDOFF_PATH}",
@@ -1613,9 +1613,9 @@ def _mount_desktop_handoff(
 
 def _mfa_refused(request: Request, exc: MfaRejected) -> JSONResponse:
     """Render an MFA refusal in the shared envelope."""
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-    from webbpulse.http import error_body
+    from webbpulse.http import error_body  # noqa: PLC0415
 
     return JSONResponse(
         error_body(exc.status_code, exc.message, request, error_code=exc.error_code),
@@ -1628,7 +1628,7 @@ def _step_up_password(payload: Mapping[str, Any]) -> str | None:
 
     A blank password, or one sent alongside a code or a credential, is a 422.
     """
-    from fastapi.exceptions import RequestValidationError
+    from fastapi.exceptions import RequestValidationError  # noqa: PLC0415
 
     if "password" not in payload:
         return None
@@ -1655,7 +1655,7 @@ def _step_up_credential(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     A body carrying both a code and a credential is a 422 rather than a silent preference
     for one of them, since a client that sent both does not know which factor it proved.
     """
-    from fastapi.exceptions import RequestValidationError
+    from fastapi.exceptions import RequestValidationError  # noqa: PLC0415
 
     credential = payload.get("credential")
     code = payload.get("code")
@@ -1677,7 +1677,7 @@ def _step_up_credential(payload: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def _passkey_refused(request: Request, exc: PasskeyRejected) -> JSONResponse:
     """Render a passkey refusal in the shared envelope, as the passkey routes do."""
-    from webbpulse.http import error_body
+    from webbpulse.http import error_body  # noqa: PLC0415
 
     return JSONResponse(
         error_body(exc.status_code, exc.message, request, error_code=exc.error_code),
@@ -1691,7 +1691,7 @@ def _required_code(payload: Mapping[str, Any]) -> str:
     Raised as a `RequestValidationError` so a client that omitted the field is told so
     rather than being told its code was wrong. A blank string is the same case.
     """
-    from fastapi.exceptions import RequestValidationError
+    from fastapi.exceptions import RequestValidationError  # noqa: PLC0415
 
     value = payload.get("code")
     if not isinstance(value, str) or not value.strip():
@@ -1726,7 +1726,7 @@ async def run_sync[T](work: Callable[[], T]) -> T:
     Every flow method is synchronous, and bcrypt and boto3 would otherwise stall the
     worker for the whole call. Uses Starlette's threadpool.
     """
-    from starlette.concurrency import run_in_threadpool
+    from starlette.concurrency import run_in_threadpool  # noqa: PLC0415
 
     return await run_in_threadpool(work)
 
@@ -1737,9 +1737,7 @@ async def _email_key_fn(request: _FastAPIRequest) -> str:
     Reads the buffered request body, which does not consume the stream the route handler
     later parses. A malformed body is limited by IP under a different namespace.
     """
-    import json
-
-    from webbpulse.http import client_ip
+    from webbpulse.http import client_ip  # noqa: PLC0415
 
     try:
         raw = await request.body()
@@ -1779,7 +1777,7 @@ def _int_claim(value: str) -> int:
 
 def _amr_claim(claims: Mapping[str, Any]) -> tuple[str, ...]:
     """The `amr` of verified claims as a tuple, whether it arrived as a list or the gateway's string."""
-    from webbpulse.identity.claims import coerce_claims
+    from webbpulse.identity.claims import coerce_claims  # noqa: PLC0415
 
     value = coerce_claims(claims).get("amr")
     if isinstance(value, list):
@@ -1805,7 +1803,7 @@ def _claims_from_request(request: Request, tokens: TokenService) -> dict[str, st
     which is also the answer for any token that is not a browser session: a client's grant
     (`client_id` or `grant`) or a token for another audience, such as a device login's.
     """
-    from webbpulse.identity.claims import is_browser_session
+    from webbpulse.identity.claims import is_browser_session  # noqa: PLC0415
 
     claims = _presented_claims(request, tokens)
     if claims is None or not is_browser_session(claims, tokens.settings.audience):
@@ -1820,7 +1818,7 @@ def _presented_claims(request: Request, tokens: TokenService) -> dict[str, Any] 
     and device audiences, so a device token is recognised as one rather than read as no
     token at all. `None` when nothing verifiable was presented.
     """
-    from webbpulse.identity.claims import ClaimsUnavailable, read_authorizer_claims
+    from webbpulse.identity.claims import ClaimsUnavailable, read_authorizer_claims  # noqa: PLC0415
 
     try:
         return read_authorizer_claims(request).raw
@@ -1937,7 +1935,7 @@ def _declare_route_responses(router: APIRouter, prefix: str, table: Mapping[tupl
     Keyed by unprefixed path so one table serves every deployment whatever issuer path the
     settings give it. A status a route already describes keeps its own description.
     """
-    from fastapi.routing import APIRoute
+    from fastapi.routing import APIRoute  # noqa: PLC0415
 
     for route in router.routes:
         if not isinstance(route, APIRoute):

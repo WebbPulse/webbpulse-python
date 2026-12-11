@@ -19,6 +19,8 @@ from typing import Final
 
 import pytest
 
+from webbpulse.e2e import suite, suite_fixtures
+
 pytest_plugins = ["pytester"]
 
 LOCAL: Final[Mapping[str, str]] = {
@@ -148,8 +150,6 @@ class TestSuiteFixtures:
 
     def test_the_names_stay_importable_from_the_suite(self) -> None:
         """Products that re-export the fixtures by name keep importing them from `suite`."""
-        from webbpulse.e2e import suite, suite_fixtures
-
         for name in (*SUITE_FIXTURES, "RouteProbe", "probe_every_route"):
             assert getattr(suite, name) is getattr(suite_fixtures, name)
             assert name in suite.__all__

@@ -6,6 +6,7 @@ Kept apart from `router.py` so each milestone mounts its own routes, and apart f
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -69,11 +70,11 @@ def _bind_fastapi_request() -> None:
     """
     global _FastAPIRequest, JSONResponse
     if _FastAPIRequest is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         _FastAPIRequest = _Request
     if JSONResponse is None:
-        from fastapi.responses import JSONResponse as _Response
+        from fastapi.responses import JSONResponse as _Response  # noqa: PLC0415
 
         JSONResponse = _Response  # type: ignore[misc]
 
@@ -89,7 +90,7 @@ def register_oauth_provider_discovery(
     Anonymous and unrated, answering an empty list when OAuth is unconfigured so the
     frontend never has to infer availability from a 404 or a probe.
     """
-    from fastapi.responses import JSONResponse as _JSONResponse
+    from fastapi.responses import JSONResponse as _JSONResponse  # noqa: PLC0415
 
     @router.get(
         f"{prefix}{OAUTH_PROVIDERS_PATH}",
@@ -133,11 +134,11 @@ def register_oauth_routes(
     post callback and Apple's notifications route only with Apple enabled, so a deployment
     without it gains no route its gateway would have to carry.
     """
-    from fastapi import Body
-    from fastapi.responses import JSONResponse, RedirectResponse
+    from fastapi import Body  # noqa: PLC0415
+    from fastapi.responses import JSONResponse, RedirectResponse  # noqa: PLC0415
 
-    from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired
-    from webbpulse.identity.oauth import (
+    from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired  # noqa: PLC0415
+    from webbpulse.identity.oauth import (  # noqa: PLC0415
         APPLE_PROVIDER,
         OAUTH_LINK_BINDING_COOKIE,
         OAUTH_STATE_TTL_SECONDS,
@@ -194,10 +195,10 @@ def register_oauth_routes(
         """
         if link_max_age <= 0:
             return None
-        from webbpulse.http import error_body
-        from webbpulse.identity import recent_auth
-        from webbpulse.identity.router import _claims_from_request
-        from webbpulse.identity.scopes import (
+        from webbpulse.http import error_body  # noqa: PLC0415
+        from webbpulse.identity import recent_auth  # noqa: PLC0415
+        from webbpulse.identity.router import _claims_from_request  # noqa: PLC0415
+        from webbpulse.identity.scopes import (  # noqa: PLC0415
             STEP_UP_REQUIRED_ERROR_CODE,
             STEP_UP_REQUIRED_MESSAGE,
             step_up_challenge,
@@ -222,7 +223,7 @@ def register_oauth_routes(
 
     def oauth_refused(request: Request, exc: OAuthRejected) -> JSONResponse:
         """Render an OAuth refusal in the shared error envelope."""
-        from webbpulse.http import error_body
+        from webbpulse.http import error_body  # noqa: PLC0415
 
         return JSONResponse(
             error_body(exc.status_code, exc.message, request, error_code=exc.error_code),
@@ -234,7 +235,7 @@ def register_oauth_routes(
 
         Only this module's own error codes reach the URL, never a provider string.
         """
-        from urllib.parse import quote
+        from urllib.parse import quote  # noqa: PLC0415
 
         target = return_to or settings.frontend_base_url or "/"
         separator = "&" if "?" in target else "?"
@@ -242,7 +243,7 @@ def register_oauth_routes(
 
     def require_subject(request: Request) -> str:
         """Read the verified subject claim off the request, or an empty string."""
-        from webbpulse.identity.router import _subject_from_request
+        from webbpulse.identity.router import _subject_from_request  # noqa: PLC0415
 
         return _subject_from_request(request, tokens)
 
@@ -256,7 +257,7 @@ def register_oauth_routes(
         `mode` defaults to `login`; a `link` start requires a bearer token and records the
         verified user id on the state row. Either mode binds the state to this browser.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         mode_param = request.query_params.get("mode", "login")
         mode: Any = "link" if mode_param == "link" else "login"
@@ -292,7 +293,7 @@ def register_oauth_routes(
         comes from the state row rather than the URL. Both modes must come back to the
         browser that started them, and every outcome clears the binding cookie.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         state = request.query_params.get("state", "")
         code = request.query_params.get("code", "")
@@ -384,9 +385,9 @@ def register_oauth_routes(
             it on the GET this redirects to, so all the checks stay on the one GET path. Only
             `state`, `code` and `error` go into the URL.
             """
-            from urllib.parse import urlencode
+            from urllib.parse import urlencode  # noqa: PLC0415
 
-            from webbpulse.identity.router import run_sync
+            from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
             form = _callback_form(await request.body())
             state = form.get("state", "")
@@ -410,7 +411,7 @@ def register_oauth_routes(
             Answers 200 once verified, whether or not the event meant anything here, 400 when
             it cannot be verified, and 503 when it should be delivered again.
             """
-            from webbpulse.identity.router import run_sync
+            from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
             payload = _notification_payload(await request.body())
             try:
@@ -430,7 +431,7 @@ def register_oauth_routes(
         Answers JSON rather than a redirect because the settings page calls it over `fetch`.
         Needs a recent sign-in, and sets the cookie binding the state to this browser.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         subject = require_subject(request)
         if not subject:
@@ -469,7 +470,7 @@ def register_oauth_routes(
 
         The provider `subject` is deliberately omitted from the response.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         subject = require_subject(request)
         if not subject:
@@ -504,7 +505,7 @@ def register_oauth_routes(
 
         The refusal is a 409 carrying `OAUTH_LAST_SIGN_IN_METHOD`. Needs a recent sign-in.
         """
-        from webbpulse.identity.router import run_sync
+        from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
         subject = require_subject(request)
         if not subject:
@@ -534,7 +535,7 @@ def _callback_form(body: bytes) -> dict[str, str]:
     Decoded here rather than through `request.form()`, which needs `python-multipart`. An
     empty form then fails on the callback's ordinary missing-state path.
     """
-    from urllib.parse import parse_qsl
+    from urllib.parse import parse_qsl  # noqa: PLC0415
 
     if len(body) > OAUTH_FORM_POST_MAX_BYTES:
         return {}
@@ -550,8 +551,6 @@ def _notification_payload(body: bytes) -> str:
     Apple's sample is a JSON object. Its delivery encoding is not otherwise documented, so a
     form-encoded `payload` is read too.
     """
-    import json
-
     if len(body) > OAUTH_FORM_POST_MAX_BYTES:
         return ""
     try:
@@ -564,7 +563,7 @@ def _notification_payload(body: bytes) -> str:
 
 def _with_flag(target: str, key: str, value: str = "1") -> str:
     """Append a query parameter to a frontend URL that may already have some."""
-    from urllib.parse import quote
+    from urllib.parse import quote  # noqa: PLC0415
 
     base = target or "/"
     separator = "&" if "?" in base else "?"
@@ -577,7 +576,7 @@ def _with_fragment(target: str, key: str, value: str) -> str:
     Used for the MFA ticket so it stays out of server logs, proxies and the Referer header.
     The frontend reads it from `location.hash`.
     """
-    from urllib.parse import quote
+    from urllib.parse import quote  # noqa: PLC0415
 
     base, hash_mark, fragment = (target or "/").partition("#")
     pair = f"{key}={quote(value, safe='')}"

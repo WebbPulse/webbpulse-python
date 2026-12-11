@@ -97,6 +97,7 @@ credential or signature can reach the logs.
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import threading
@@ -236,7 +237,7 @@ def _install_sigterm_hook() -> None:
     """
     global _SIGTERM_HOOK
 
-    import signal
+    import signal  # noqa: PLC0415
 
     if threading.current_thread() is not threading.main_thread():
         return
@@ -389,7 +390,7 @@ def _span_signals_error(span: ReadableSpan) -> bool:
     Two signals, since instrumentations use both: `StatusCode.ERROR` and an `exception`
     event, which does not always set the status.
     """
-    from opentelemetry.trace import StatusCode
+    from opentelemetry.trace import StatusCode  # noqa: PLC0415
 
     if span.status.status_code is StatusCode.ERROR:
         return True
@@ -966,7 +967,7 @@ def _xray_region(endpoint: str) -> str | None:
     Recognises the public, FIPS and interface VPC endpoint host shapes exactly, since a
     looser match would sign requests that should not be signed.
     """
-    from urllib.parse import urlparse
+    from urllib.parse import urlparse  # noqa: PLC0415
 
     parsed = urlparse(endpoint)
     if not parsed.path.startswith("/v1/traces"):
@@ -1037,7 +1038,7 @@ class _ReresolvingCredentials:
 
         Called with `_lock` held, since the non-refreshable branch mutates session state.
         """
-        from botocore.credentials import RefreshableCredentials
+        from botocore.credentials import RefreshableCredentials  # noqa: PLC0415
 
         credentials = self._session.get_credentials()
         if isinstance(credentials, RefreshableCredentials):
@@ -1052,7 +1053,7 @@ class _ReresolvingCredentials:
         with self._lock:
             credentials = self._current()
             if credentials is None:
-                from botocore.exceptions import NoCredentialsError
+                from botocore.exceptions import NoCredentialsError  # noqa: PLC0415
 
                 raise NoCredentialsError()
             return credentials.get_frozen_credentials()
@@ -1317,7 +1318,7 @@ def _build_span_exporter(endpoint: str, timeout_millis: int) -> SpanExporter:
     Signing comes from `aws-opentelemetry-distro`; without it this warns and falls back to
     the unsigned exporter. `timeout_millis` is the deadline that bounds an in-request flush.
     """
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter  # noqa: PLC0415
 
     timeout_seconds = max(1, round(timeout_millis / 1000))
 
@@ -1328,8 +1329,8 @@ def _build_span_exporter(endpoint: str, timeout_millis: int) -> SpanExporter:
         return exporter
 
     try:
-        import botocore.session
-        from amazon.opentelemetry.distro.exporter.otlp.aws.traces.otlp_aws_span_exporter import (
+        import botocore.session  # noqa: PLC0415
+        from amazon.opentelemetry.distro.exporter.otlp.aws.traces.otlp_aws_span_exporter import (  # noqa: PLC0415
             OTLPAwsSpanExporter,
         )
     except ImportError:
@@ -1439,10 +1440,10 @@ def configure_tracing(
         return False
 
     try:
-        from opentelemetry import trace
-        from opentelemetry.sdk.resources import Resource
-        from opentelemetry.sdk.trace import TracerProvider
-        from opentelemetry.sdk.trace.sampling import ParentBased
+        from opentelemetry import trace  # noqa: PLC0415
+        from opentelemetry.sdk.resources import Resource  # noqa: PLC0415
+        from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415
+        from opentelemetry.sdk.trace.sampling import ParentBased  # noqa: PLC0415
     except ImportError:
         _log.debug("OpenTelemetry SDK not installed; install webbpulse[otel] to enable tracing.")
         return False
@@ -1508,7 +1509,7 @@ def _parentless_aws_call_sampler() -> Sampler:
     `ParentBased` only consults it for a span with no parent, so an AWS call made inside a
     request, under its server span, never reaches it.
     """
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, Decision, Sampler, SamplingResult
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, Decision, Sampler, SamplingResult  # noqa: PLC0415
 
     class ParentlessAwsCallSampler(Sampler):
         """Drops a parentless AWS SDK span while `_DROP_PARENTLESS_AWS_CALLS` is set.
@@ -1580,8 +1581,6 @@ def _register_shutdown_atexit() -> None:
     if _ATEXIT_REGISTERED:
         return
 
-    import atexit
-
     def run() -> None:
         """Shut tracing down unless the app already did."""
         if _PROCESSOR is None and not _CONFIGURED:
@@ -1602,7 +1601,7 @@ def _register_shutdown_atexit() -> None:
 def _instrument_botocore() -> None:
     """Instrument boto3 and botocore so DynamoDB and Secrets Manager calls become spans."""
     try:
-        from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
+        from opentelemetry.instrumentation.botocore import BotocoreInstrumentor  # noqa: PLC0415
     except ImportError:
         return
     instrumentor = BotocoreInstrumentor()  # type: ignore[no-untyped-call]
@@ -1687,7 +1686,7 @@ class TelemetryFlushMiddleware:
         running when the budget is spent is left to finish in its thread rather than cancelled,
         since a worker thread cannot be interrupted mid-call.
         """
-        import asyncio
+        import asyncio  # noqa: PLC0415
 
         flush = asyncio.get_running_loop().run_in_executor(None, self._flush)
         try:
@@ -1800,7 +1799,7 @@ def instrument_fastapi(
     if not is_tracing_enabled():
         return
     try:
-        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: PLC0415
     except ImportError:
         return
 
@@ -1895,7 +1894,7 @@ def _wrap_lifespan_with_shutdown_flush(app: FastAPI, timeout_millis: int) -> Non
 
 async def _shutdown_tracing_async(timeout_millis: int) -> None:
     """Shut tracing down off the event loop, since the final export is synchronous HTTP."""
-    import asyncio
+    import asyncio  # noqa: PLC0415
 
     def run() -> None:
         """Shut tracing down, swallowing whatever the exporter does on the way out."""
@@ -1919,7 +1918,7 @@ def flush_tracing(timeout_millis: int = 30000) -> bool:
     if _PROCESSOR is not None:
         return _PROCESSOR.force_flush(timeout_millis)
     try:
-        from opentelemetry import trace
+        from opentelemetry import trace  # noqa: PLC0415
     except ImportError:
         return False
     provider_flush = getattr(trace.get_tracer_provider(), "force_flush", None)
@@ -1943,7 +1942,7 @@ def flush_metrics(timeout_millis: int = 30000) -> bool:
         Whether a meter provider with `force_flush` was found and flushed.
     """
     try:
-        from opentelemetry import metrics
+        from opentelemetry import metrics  # noqa: PLC0415
     except ImportError:
         return False
     provider_flush = getattr(metrics.get_meter_provider(), "force_flush", None)
@@ -1972,7 +1971,7 @@ def shutdown_tracing(timeout_millis: int | None = None) -> None:
     """
     global _CONFIGURED, _PROCESSOR
     try:
-        from opentelemetry import trace
+        from opentelemetry import trace  # noqa: PLC0415
     except ImportError:
         return
 

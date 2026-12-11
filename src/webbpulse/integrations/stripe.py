@@ -218,7 +218,7 @@ def load_stripe_settings(
     only the environment is read. Raises `StripeNotConfigured` naming the missing or invalid
     keys, never their values.
     """
-    from webbpulse.security import app_secrets
+    from webbpulse.security import app_secrets  # noqa: PLC0415
 
     merged = _present(app_secrets(secret_arn, client=client, region_name=region_name))
     merged.update(_present(os.environ if environ is None else environ))
@@ -241,7 +241,7 @@ def stripe_client(settings: StripeSettings, *, http_client: stripe.HTTPClient | 
     requests without the network; left unset, Stripe's default client is used. It needs
     the `stripe` extra.
     """
-    import stripe
+    import stripe  # noqa: PLC0415
 
     return stripe.StripeClient(
         settings.api_key.get_secret_value(),
@@ -284,7 +284,7 @@ def verify_webhook_event(
     if not signature_header:
         msg = "the webhook delivery carries no Stripe-Signature header"
         raise StripeSignatureError(msg)
-    import stripe
+    import stripe  # noqa: PLC0415
 
     bound = client if client is not None else stripe_client(settings)
     try:
@@ -674,7 +674,7 @@ class StripeGateway:
         create used different parameters, such as a changed email, the owner's customer is
         looked up again; `StripeCustomerConflict` is raised only when none is found.
         """
-        import stripe
+        import stripe  # noqa: PLC0415
 
         if customer_id:
             return customer_id
@@ -751,7 +751,7 @@ class StripeGateway:
                 `checkout_line_items` checks, or when `trial_period_days` is below 1.
             stripe.StripeError: When Stripe refuses the session or answers it without a URL.
         """
-        import stripe
+        import stripe  # noqa: PLC0415
 
         items = checkout_line_items(price_id=price_id, quantity=quantity, line_items=line_items)
         tags = dict(metadata or {})
@@ -810,7 +810,7 @@ class StripeGateway:
         the delete cascade is a no-op. Each cancel carries the idempotency key
         `webbpulse-cancel-v1-<subscription id>`.
         """
-        import stripe
+        import stripe  # noqa: PLC0415
 
         listing = self.client.v1.subscriptions.list(params={"customer": customer_id, "status": "all", "limit": 100})
         cancelled: list[str] = []

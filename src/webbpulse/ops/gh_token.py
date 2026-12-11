@@ -119,7 +119,7 @@ def read_app_settings(secrets: SecretReader, secret_id: str) -> GitHubAppSetting
             valid `GITHUB_APP_ID` or `GITHUB_PRIVATE_KEY`. The message names keys, never values.
         ClientError: Secrets Manager refused the read for another reason.
     """
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import ClientError  # noqa: PLC0415
 
     try:
         response = secrets.get_secret_value(SecretId=secret_id)
@@ -274,7 +274,7 @@ def safe_keyring(platform: str = sys.platform) -> KeyringBackend | None:
         return None
     module_name, class_name = location
     try:
-        from keyring.backend import KeyringBackend as Backend
+        from keyring.backend import KeyringBackend as Backend  # noqa: PLC0415
 
         backend_class: object = getattr(importlib.import_module(module_name), class_name)
     except (ImportError, AttributeError):
@@ -300,7 +300,7 @@ def _secrets_client(profile: str | None, region: str) -> SecretReader:
         TokenMintError: boto3 is not installed.
     """
     try:
-        import boto3
+        import boto3  # noqa: PLC0415
     except ImportError:
         msg = f"{PROG} needs boto3; install webbpulse[gh-token]"
         raise TokenMintError(msg) from None
@@ -401,7 +401,7 @@ def main(
         print(f'{PROG}: refusing to write a token to a terminal; use export GH_TOKEN="$({PROG})"', file=err)
         return EXIT_USAGE
     try:
-        from botocore.exceptions import BotoCoreError, ClientError
+        from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
     except ImportError:
         print(f"{PROG}: needs boto3; install webbpulse[gh-token]", file=err)
         return EXIT_FAILURE

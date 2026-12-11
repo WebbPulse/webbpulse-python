@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, urlparse
 from pydantic import Field, InstanceOf, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from webbpulse.email_layout import EmailTheme
+from webbpulse.email_layout import EmailTheme, normalise_hex
 
 __all__ = [
     "DEFAULT_COOKIE_NAME",
@@ -563,8 +563,6 @@ class IdentitySettings(BaseSettings):
     @classmethod
     def _check_email_accent(cls, value: str, info: ValidationInfo) -> str:
         """Normalise an accent to `#rrggbb`, refusing a value that is not a colour at startup."""
-        from webbpulse.email_layout import normalise_hex
-
         if not value.strip():
             return ""
         normalised = normalise_hex(value)
@@ -624,7 +622,7 @@ class IdentitySettings(BaseSettings):
         if self.totp_cipher != "secret":
             return self
 
-        from webbpulse.identity.crypto import MASTER_KEY_BYTES
+        from webbpulse.identity.crypto import MASTER_KEY_BYTES  # noqa: PLC0415
 
         if not self.totp_master_key:
             return self
@@ -802,7 +800,7 @@ class IdentitySettings(BaseSettings):
             )
             raise ValueError(msg)
         if self.totp_master_key:
-            from webbpulse.identity.crypto import MASTER_KEY_BYTES
+            from webbpulse.identity.crypto import MASTER_KEY_BYTES  # noqa: PLC0415
 
             try:
                 raw = base64.b64decode(self.totp_master_key.encode("ascii"), validate=True)
@@ -1031,7 +1029,7 @@ class IdentitySettings(BaseSettings):
     @property
     def local_signer_seed_value(self) -> str:
         """The seed to build a `LocalSigner` with, defaulting when none was configured."""
-        from webbpulse.identity.local_signer import DEFAULT_LOCAL_SEED
+        from webbpulse.identity.local_signer import DEFAULT_LOCAL_SEED  # noqa: PLC0415
 
         return self.local_signer_seed or DEFAULT_LOCAL_SEED
 
@@ -1048,14 +1046,14 @@ class IdentitySettings(BaseSettings):
     @property
     def discovery_url(self) -> str:
         """The exact URL API Gateway builds from the issuer at `CreateAuthorizer` time."""
-        from webbpulse.identity.tokens import DISCOVERY_PATH
+        from webbpulse.identity.tokens import DISCOVERY_PATH  # noqa: PLC0415
 
         return f"{self.issuer}{DISCOVERY_PATH}"
 
     @property
     def jwks_url(self) -> str:
         """The `jwks_uri` the discovery document advertises."""
-        from webbpulse.identity.tokens import JWKS_PATH
+        from webbpulse.identity.tokens import JWKS_PATH  # noqa: PLC0415
 
         return f"{self.issuer}{JWKS_PATH}"
 

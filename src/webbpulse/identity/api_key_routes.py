@@ -363,7 +363,7 @@ def principal_from_org_context(
         A principal in the context's org, acting as its user, holding its role's permissions
         and its role's scopes.
     """
-    from webbpulse.tenancy.core import ROLE_PERMISSIONS
+    from webbpulse.tenancy.core import ROLE_PERMISSIONS  # noqa: PLC0415
 
     return ApiKeyPrincipal(
         tenant_id=str(ctx.org_id),

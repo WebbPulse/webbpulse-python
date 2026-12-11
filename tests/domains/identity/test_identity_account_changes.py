@@ -7,9 +7,14 @@ machine, the recent sign-in gate, the uniqueness checks and the notices both add
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+import webbpulse.identity.passwords as passwords
+import webbpulse.identity.recent_auth as recent_auth
+import webbpulse.security as security
+from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
     EMAIL_CHANGE_CONFIRM_PATH,
     EMAIL_CHANGE_LINK_PATH,
@@ -95,8 +100,6 @@ class FakeKms:
 @pytest.fixture(autouse=True)
 def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin bcrypt to its minimum cost for the whole module, so hashing does not dominate."""
-    import webbpulse.security as security
-
     real_hash = security.hash_password
     real_needs = security.needs_rehash
 
@@ -110,7 +113,6 @@ def cheap_bcrypt(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr(security, "hash_password", cheap)
     monkeypatch.setattr(security, "needs_rehash", needs)
-    import webbpulse.identity.passwords as passwords
 
     monkeypatch.setattr(passwords, "_DUMMY_HASH", None)
     yield
@@ -213,8 +215,6 @@ def hooks() -> FakeHooks:
 @pytest.fixture
 def stores() -> IdentityStores:
     """In-memory credential, refresh token and identity token stores, with both passwords set."""
-    from webbpulse.security import hash_password
-
     built = IdentityStores(
         credentials=InMemoryCredentialStore(),
         refresh_tokens=InMemoryRefreshTokenStore(),
@@ -225,7 +225,7 @@ def stores() -> IdentityStores:
             CredentialRecord(
                 user_id=user_id,
                 credential_type=PASSWORD_CREDENTIAL_TYPE,
-                secret=hash_password(normalise_password(PASSWORD)),
+                secret=security.hash_password(normalise_password(PASSWORD)),
             )
         )
     return built
@@ -260,7 +260,6 @@ def token_from(sender: RecordingEmailSender, address: str) -> str:
     """The token out of the most recent link mailed to an address, read from the message body."""
     message = sender.last_for(address)
     assert message is not None, f"no message was sent to {address}"
-    from urllib.parse import parse_qs, urlsplit
 
     for line in message.text.splitlines():
         if line.startswith("http"):
@@ -486,8 +485,6 @@ def client(
     kms: FakeKms, hooks: FakeHooks, stores: IdentityStores, sender: RecordingEmailSender
 ) -> Iterator[TestClient]:
     """A `TestClient` over an app mounting the identity router with the limiter off."""
-    from webbpulse.http import register_error_handlers
-
     app = FastAPI()
     register_error_handlers(app, error_codes=True)
     app.include_router(
@@ -666,7 +663,6 @@ def test_an_email_change_needs_a_bearer_and_a_recent_sign_in(
     assert client.post(url(EMAIL_CHANGE_PATH), json={"email": NEW_EMAIL}).status_code == 401
 
     access = sign_in(client)
-    import webbpulse.identity.recent_auth as recent_auth
 
     monkeypatch.setattr(recent_auth, "auth_time_of", lambda claims: 1)
     response = client.post(url(EMAIL_CHANGE_PATH), json={"email": NEW_EMAIL}, headers=bearer(access))
@@ -708,8 +704,6 @@ def test_the_address_binding_kills_old_links_where_the_store_cannot_revoke(
     kms: FakeKms, hooks: FakeHooks, sender: RecordingEmailSender
 ) -> None:
     """With no user index, the address each link was mailed to still refuses a stale reset or verification."""
-    from webbpulse.security import hash_password
-
     stores = IdentityStores(
         credentials=InMemoryCredentialStore(),
         refresh_tokens=InMemoryRefreshTokenStore(),
@@ -719,7 +713,7 @@ def test_the_address_binding_kills_old_links_where_the_store_cannot_revoke(
         CredentialRecord(
             user_id=USER_ID,
             credential_type=PASSWORD_CREDENTIAL_TYPE,
-            secret=hash_password(normalise_password(PASSWORD)),
+            secret=security.hash_password(normalise_password(PASSWORD)),
         )
     )
     flows = build_flows(kms, hooks, stores, sender)

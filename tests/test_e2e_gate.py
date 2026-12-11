@@ -18,7 +18,7 @@ import re
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
 from webbpulse.e2e.gate import (
     COOKIE_NAMES,
@@ -154,8 +154,6 @@ class TestSignature:
 
     def test_a_non_rsa_key_is_refused_without_naming_the_key(self) -> None:
         """An EC key cannot sign a CloudFront cookie, and the refusal quotes no key material."""
-        from cryptography.hazmat.primitives.asymmetric import ec
-
         pem = (
             ec.generate_private_key(ec.SECP256R1())
             .private_bytes(

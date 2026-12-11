@@ -240,7 +240,7 @@ class DynamoLoginAttemptStore(LoginAttemptStore):
 
     def recent(self, identity_key: str, *, limit: int = 50) -> list[LoginAttempt]:
         """Query one key's most recent attempts, newest first."""
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         page = self._repo.query(
             Key("identity_key").eq(identity_key),

@@ -27,15 +27,28 @@ reads back as if it never happened. It does nothing when moto is absent.
 from __future__ import annotations
 
 import copy
+import dataclasses
+import hashlib
+import hmac
 import json
 import os
+import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+import boto3
+import botocore.session
 import pytest
+from botocore.exceptions import BotoCoreError, ClientError
+from botocore.handlers import BUILTIN_HANDLERS
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import FastAPI
@@ -127,7 +140,7 @@ def serve_current_secret_version(monkeypatch: pytest.MonkeyPatch) -> bool:
         Whether the wrap was installed, which it is not when moto cannot be imported.
     """
     try:
-        from moto.secretsmanager.models import FakeSecret, SecretsManagerBackend
+        from moto.secretsmanager.models import FakeSecret, SecretsManagerBackend  # noqa: PLC0415
     except ImportError:
         return False
 
@@ -225,10 +238,9 @@ def dynamodb_resource(aws_credentials: None, dynamodb_reset_hooks: list[Callable
     The cached resource in `webbpulse.dynamodb` is cleared on both sides, along with every
     callable `dynamodb_reset_hooks` yields, so no client leaks into or out of the mock.
     """
-    import boto3
-    from moto import mock_aws
+    from moto import mock_aws  # noqa: PLC0415
 
-    from webbpulse.dynamodb import reset_resource_cache
+    from webbpulse.dynamodb import reset_resource_cache  # noqa: PLC0415
 
     def reset() -> None:
         """Clear the package's cached resource and then every caller-supplied cache."""
@@ -320,7 +332,7 @@ def rate_limit_table(dynamodb_resource: Any) -> Table:
     Neither moto nor DynamoDB expires items promptly, so assert on the window key changing
     rather than on an old item having gone.
     """
-    from webbpulse.ratelimit import TTL_ATTRIBUTE
+    from webbpulse.ratelimit import TTL_ATTRIBUTE  # noqa: PLC0415
 
     return create_table(dynamodb_resource, _RATE_LIMIT_TABLE, ttl_attribute=TTL_ATTRIBUTE)
 
@@ -333,7 +345,7 @@ def identity_tables(dynamodb_resource: Any) -> Any:
     same schema a deployed service does. Yields the DynamoDB client they were created with,
     for a test that needs a second call against it.
     """
-    from webbpulse.identity.glue import create_identity_tables
+    from webbpulse.identity.glue import create_identity_tables  # noqa: PLC0415
 
     client = dynamodb_resource.meta.client
     create_identity_tables(client, "")
@@ -379,7 +391,7 @@ def _keys_in_request(operation: str, params: Mapping[str, Any]) -> Iterator[tupl
 
 def _moto_is_mocking() -> bool:
     """Whether a moto mock is intercepting botocore requests right now."""
-    from moto.core.models import botocore_stubber
+    from moto.core.models import botocore_stubber  # noqa: PLC0415
 
     return bool(getattr(botocore_stubber, "enabled", False))
 
@@ -388,9 +400,6 @@ def _table_key_names(region: str, table: str, *, refresh: bool = False) -> froze
     """The attribute names of `table`'s primary key, or `None` when it cannot be described."""
     cached = (region, table)
     if refresh or cached not in _guard_schemas:
-        import botocore.session
-        from botocore.exceptions import BotoCoreError, ClientError
-
         client: Any = _guard_clients.get(region)
         if client is None:
             client = botocore.session.get_session().create_client("dynamodb", region_name=region)
@@ -407,7 +416,6 @@ def _check_primary_keys(params: Mapping[str, Any], model: Any, context: Mapping[
     """The botocore handler that refuses a key which is not exactly its table's primary key."""
     if not _guard_recorders or not _moto_is_mocking():
         return
-    from botocore.exceptions import ClientError
 
     operation = model.name
     region = context.get("client_region") or os.environ.get("AWS_DEFAULT_REGION", "us-west-2")
@@ -430,9 +438,6 @@ def _check_primary_keys(params: Mapping[str, Any], model: Any, context: Mapping[
 
 def _install_primary_key_guard() -> None:
     """Register the inert guard handler on every botocore session, present and future."""
-    import boto3
-    from botocore.handlers import BUILTIN_HANDLERS
-
     if (_GUARD_EVENT, _check_primary_keys) not in BUILTIN_HANDLERS:
         BUILTIN_HANDLERS.append((_GUARD_EVENT, _check_primary_keys))
     if boto3.DEFAULT_SESSION is not None:
@@ -502,7 +507,7 @@ def assert_users_repository_contract(repository: Any, *, email: str = "Someone@E
     `repository` is anything with `webbpulse.identity.DynamoUsersRepository`'s methods, so a
     product's own class qualifies without importing this package's model.
     """
-    from webbpulse.identity.users import User
+    from webbpulse.identity.users import User  # noqa: PLC0415
 
     stored = repository.create(User(id="contract-1", email=email, display_name="Someone"))
     assert stored.id == "contract-1"
@@ -557,9 +562,7 @@ def assert_api_key_store_contract(store: Any, *, tenant_id: str = "contract-tena
     The store must be empty of `tenant_id` when this is called, because the contract asserts
     exact counts.
     """
-    import dataclasses
-
-    from webbpulse.identity.api_keys import ApiKeyRecord, hash_key, mint, verify
+    from webbpulse.identity.api_keys import ApiKeyRecord, hash_key, mint, verify  # noqa: PLC0415
 
     assert store.count_for_tenant(tenant_id) == 0, "A tenant with no keys must count zero."
     assert store.list_for_tenant(tenant_id) == [], "A tenant with no keys must list empty."
@@ -645,7 +648,7 @@ def assert_share_token_store_contract(store: Any, *, tenant_id: str = "contract-
     The store must be empty of `tenant_id` when this is called, because the contract asserts
     exact listings.
     """
-    from webbpulse.identity.share_tokens import ShareTarget, mint_share_token, verify_share_token
+    from webbpulse.identity.share_tokens import ShareTarget, mint_share_token, verify_share_token  # noqa: PLC0415
 
     issue = ShareTarget(type="issue", id="i1")
     other = ShareTarget(type="issue", id="i2")
@@ -720,9 +723,7 @@ def assert_audit_log_contract(store: Any, *, tenant_id: str = "contract-tenant")
     nothing for `tenant_id` or `<tenant_id>-other` when this is called, because the contract
     asserts exact listings.
     """
-    from datetime import UTC, datetime, timedelta
-
-    from webbpulse.audit import (
+    from webbpulse.audit import (  # noqa: PLC0415
         REDACTED,
         AuditActor,
         AuditCatalogue,
@@ -733,8 +734,8 @@ def assert_audit_log_contract(store: Any, *, tenant_id: str = "contract-tenant")
         AuditTarget,
         iter_events,
     )
-    from webbpulse.dynamodb import InvalidStartKey
-    from webbpulse.identity.api_keys import display_prefix, new_key
+    from webbpulse.dynamodb import InvalidStartKey  # noqa: PLC0415
+    from webbpulse.identity.api_keys import display_prefix, new_key  # noqa: PLC0415
 
     other_tenant = f"{tenant_id}-other"
     start = datetime(2026, 1, 1, tzinfo=UTC)
@@ -903,7 +904,7 @@ def make_request_context_headers(
     if extra:
         context.update(extra)
 
-    from webbpulse.http import REQUEST_CONTEXT_HEADER
+    from webbpulse.http import REQUEST_CONTEXT_HEADER  # noqa: PLC0415
 
     return {REQUEST_CONTEXT_HEADER: json.dumps(context)}
 
@@ -915,7 +916,7 @@ def test_client() -> Iterator[Any]:
     The default headers make `client_ip` return the given `source_ip` rather than falling
     back to the testserver peer. Every client the factory builds is closed at teardown.
     """
-    from fastapi.testclient import TestClient
+    from fastapi.testclient import TestClient  # noqa: PLC0415
 
     clients: list[TestClient] = []
 
@@ -1013,7 +1014,6 @@ class FakeKms:
         """
         if self._single is not None and self._der is not None:
             return self._der
-        from cryptography.hazmat.primitives import serialization
 
         public_bytes: bytes = (
             self._key_for(key_id)
@@ -1036,7 +1036,7 @@ class FakeKms:
             msg = f"NotFoundException: key {KeyId} does not exist"
             raise RuntimeError(msg)
 
-        from webbpulse.identity import KMS_SIGNING_ALGORITHM
+        from webbpulse.identity import KMS_SIGNING_ALGORITHM  # noqa: PLC0415
 
         return {
             "KeyId": KeyId,
@@ -1053,9 +1053,6 @@ class FakeKms:
         token service asked for `DIGEST` and `RSASSA_PKCS1_V1_5_SHA_256` rather than
         trusting that it did.
         """
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding, utils
-
         self.sign_calls.append(
             {
                 "KeyId": KeyId,
@@ -1081,8 +1078,6 @@ def fake_kms(rsa_key: Any) -> FakeKms:
 @pytest.fixture(scope="module")
 def rsa_key() -> Any:
     """One 2048-bit RSA key for the module. Generation is slow enough to be worth sharing."""
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
@@ -1106,8 +1101,6 @@ class FakeIdempotencyStore:
             now: A zero-argument callable returning seconds as a float, defaulting to
                 `time.monotonic`. Pass one to drive expiry forward without sleeping.
         """
-        import time
-
         self._now = now if now is not None else time.monotonic
         self._deadlines: dict[str, float] = {}
         self.claims: list[str] = []
@@ -1142,10 +1135,6 @@ def sign_stripe_payload(payload: bytes, secret: str, *, timestamp: int | None = 
     the `stripe` package. `timestamp` defaults to now; pass an old one to exercise the
     tolerance check.
     """
-    import hashlib
-    import hmac
-    import time
-
     moment = int(time.time()) if timestamp is None else int(timestamp)
     digest = hmac.new(secret.encode("utf-8"), f"{moment}.".encode() + bytes(payload), hashlib.sha256).hexdigest()
     return f"t={moment},v1={digest}"
@@ -1165,8 +1154,6 @@ class FakeStripeGateway:
 
     def __init__(self, *, prices: Mapping[str, str] | None = None, webhook_secret: str | None = None) -> None:
         """Start with the given prices and nothing else."""
-        import threading
-
         self.prices = dict(prices or {})
         self.webhook_secret = webhook_secret
         self.customers: dict[str, dict[str, Any]] = {}
@@ -1192,7 +1179,7 @@ class FakeStripeGateway:
 
     def find_customer_ids(self, owner_key: str, owner_id: str) -> list[str]:
         """The ids of every customer whose metadata names the owner, oldest first."""
-        from webbpulse.integrations.stripe import customer_search_query
+        from webbpulse.integrations.stripe import customer_search_query  # noqa: PLC0415
 
         customer_search_query(owner_key, owner_id)
         with self._lock:
@@ -1273,7 +1260,7 @@ class FakeStripeGateway:
             ValueError: When the prices are not exactly one of `price_id` or `line_items`, or
                 `trial_period_days` is below 1.
         """
-        from webbpulse.integrations.stripe import checkout_line_items
+        from webbpulse.integrations.stripe import checkout_line_items  # noqa: PLC0415
 
         items = checkout_line_items(price_id=price_id, quantity=quantity, line_items=line_items)
         if trial_period_days is not None and trial_period_days < 1:
@@ -1365,7 +1352,7 @@ class FakeStripeGateway:
 
     def cancel_subscriptions(self, customer_id: str) -> list[str]:
         """Cancel the customer's live subscriptions, answering the ids cancelled."""
-        from webbpulse.integrations.stripe import ENDED_SUBSCRIPTION_STATUSES
+        from webbpulse.integrations.stripe import ENDED_SUBSCRIPTION_STATUSES  # noqa: PLC0415
 
         cancelled: list[str] = []
         with self._lock:
@@ -1392,11 +1379,7 @@ class FakeStripeGateway:
         for a missing, wrong or stale signature or a body that is not an event, as
         `StripeGateway.verify_webhook` does.
         """
-        import hashlib
-        import hmac
-        import time
-
-        from webbpulse.integrations.stripe import (
+        from webbpulse.integrations.stripe import (  # noqa: PLC0415
             DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
             StripeEvent,
             StripeNotConfigured,
@@ -1541,7 +1524,7 @@ class FakeWebhookSender:
             default: What to answer once `responses` is exhausted. A 200 when omitted, so a
                 fake with no script always delivers.
         """
-        from webbpulse.events.webhooks import WebhookResponse
+        from webbpulse.events.webhooks import WebhookResponse  # noqa: PLC0415
 
         self.calls: list[dict[str, Any]] = []
         self._scripted = [_as_webhook_response(item) for item in responses]
@@ -1567,7 +1550,7 @@ class FakeWebhookSender:
 
 def _as_webhook_response(item: Any) -> Any:
     """Read a scripted entry as a `WebhookResponse`, accepting a bare status code."""
-    from webbpulse.events.webhooks import WebhookResponse
+    from webbpulse.events.webhooks import WebhookResponse  # noqa: PLC0415
 
     return WebhookResponse(status_code=item) if isinstance(item, int) else item
 
@@ -1620,9 +1603,6 @@ def entrypoint_imports(
     reported as foreign; everything else still is. Raises `AssertionError` when the child
     fails, with its stderr.
     """
-    import subprocess  # nosec B404
-    import sys
-
     program = _ENTRYPOINT_PROBE.format(module=module, root=package_root)
     environment = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),

@@ -7,6 +7,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError
 
@@ -337,8 +338,6 @@ def test_build_email_sender_puts_the_gate_outside_the_cap(rate_limit_table: Any)
 
 def test_build_email_sender_builds_a_client_when_none_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
     """With no client, one SES v2 client is built on the call, in the region asked for."""
-    import boto3
-
     built: list[tuple[str, str | None]] = []
     client = CapturingSesClient()
 

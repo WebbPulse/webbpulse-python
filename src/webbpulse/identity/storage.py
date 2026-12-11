@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
-from webbpulse.dynamodb import DEFAULT_BILLING_MODE, IndexSpec, KeyAttribute, TableSpec, now_iso
+from webbpulse.dynamodb import DEFAULT_BILLING_MODE, ConditionFailed, IndexSpec, KeyAttribute, TableSpec, now_iso
 from webbpulse.identity.crypto import SCHEME_KMS_ENVELOPE
 from webbpulse.identity.event_sink import deliver
 
@@ -1075,7 +1075,7 @@ class DynamoCredentialStore(CredentialStore):
         The partition is the user, so the enumeration is one query on the primary key with
         no index, and the deletes go out as a batch.
         """
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         keys = [
             {"user_id": user_id, "credential_type": str(item["credential_type"])}
@@ -1159,9 +1159,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         self, token_hash: str, *, successor_hash: str, consumed_at: str | None = None
     ) -> RefreshTokenRecord | None:
         """Atomically mark this token consumed, returning the record **as it was before**."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             old = self._repo.update(
@@ -1182,7 +1180,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
 
     def revoke_family(self, family_id: str) -> int:
         """Revoke every generation of a family. Returns how many were revoked."""
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         events = self._events
         before = self._live_newest(family_id) if events is not None else None
@@ -1202,7 +1200,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         Best effort: a failed read is logged and answers `None`, so the revocation it
         precedes still runs and only its event is lost.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         try:
             page = self._repo.query(
@@ -1235,9 +1233,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         Queries the family index for the keys, then makes one conditional point update per
         row, so a row that already carries a later `auth_time` or has gone is left alone.
         """
-        from boto3.dynamodb.conditions import Attr, Key
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr, Key  # noqa: PLC0415
 
         count = 0
         for item in self._repo.iter_query(Key("family_id").eq(family_id), index_name=REFRESH_FAMILY_INDEX):
@@ -1260,7 +1256,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         Reads the family index, falling back to a consistent read of the first row's key
         when the index does not project `amr`.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         first_hash = ""
         for item in self._repo.iter_query(Key("family_id").eq(family_id), index_name=REFRESH_FAMILY_INDEX):
@@ -1282,7 +1278,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         `NotImplementedError` when the store was built with no index, which
         `SessionService.revoke_all_for_user` reports as nothing revoked.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         if not self._user_index:
             msg = (
@@ -1311,7 +1307,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         index for each family's highest generation and reads that row consistently. Raises
         `NotImplementedError` when the store was built with no user index.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         if not self._user_index:
             msg = (
@@ -1349,7 +1345,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         label, which every generation of a family carries unchanged. Raises
         `NotImplementedError` when the store was built with no index.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         if not self._user_index:
             msg = (
@@ -1376,7 +1372,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         already carries `token_hash`, and batches the deletes. Raises `NotImplementedError`
         when the store was built with no index, which `purge_user` reports as nothing deleted.
         """
-        from boto3.dynamodb.conditions import Key
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         if not self._user_index:
             msg = (
@@ -1399,9 +1395,7 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         `ConditionalCheckFailedException` means another caller got there first and is not
         counted. The count is therefore how many this call changed, not how many it saw.
         """
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         count = 0
         for item in items:
@@ -1448,9 +1442,7 @@ class DynamoIdentityTokenStore(IdentityTokenStore):
 
     def consume(self, token_hash: str, *, consumed_at: str | None = None) -> IdentityTokenRecord | None:
         """Atomically mark a link used, returning it as it was, or `None` if already used."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             old = self._repo.update(
@@ -1528,9 +1520,7 @@ class DynamoTotpFactorStore(TotpFactorStore):
 
     def activate(self, user_id: str, *, step: int, activated_at: str | None = None) -> bool:
         """Confirm a pending factor with its first verified code."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.update(
@@ -1547,9 +1537,7 @@ class DynamoTotpFactorStore(TotpFactorStore):
 
     def record_use(self, user_id: str, *, step: int) -> bool:
         """Advance the replay watermark, refusing anything not strictly newer."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.update(
@@ -1592,7 +1580,7 @@ class DynamoRecoveryCodeStore(RecoveryCodeStore):
 
     def list_for_user(self, user_id: str) -> list[RecoveryCodeRecord]:
         """Every code for a user, spent ones included, so remaining can be counted."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         return [
             _recovery_code_from_item(item)
@@ -1601,9 +1589,7 @@ class DynamoRecoveryCodeStore(RecoveryCodeStore):
 
     def consume(self, user_id: str, code_hash: str, *, used_at: str | None = None) -> bool:
         """Atomically spend one code, returning `False` if unknown or already spent."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.update(
@@ -1618,7 +1604,7 @@ class DynamoRecoveryCodeStore(RecoveryCodeStore):
 
     def delete_for_user(self, user_id: str) -> int:
         """Remove every code for a user, for regeneration or for disabling MFA."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         hashes = [
             str(item["code_hash"])
@@ -1646,7 +1632,7 @@ class DynamoPasskeyStore(PasskeyStore):
 
     def find_by_credential_id(self, credential_id: str) -> PasskeyRecord | None:
         """The passkey with this credential id, whoever owns it, or `None`."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         page = self._repo.query(
             KeyCondition("credential_id").eq(credential_id),
@@ -1657,7 +1643,7 @@ class DynamoPasskeyStore(PasskeyStore):
 
     def list_for_user(self, user_id: str) -> list[PasskeyRecord]:
         """Every passkey a user has, for the management list and for `exclude_credentials`."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         return [
             _passkey_from_item(item)
@@ -1666,9 +1652,7 @@ class DynamoPasskeyStore(PasskeyStore):
 
     def put(self, record: PasskeyRecord) -> None:
         """Write a new passkey, refusing a credential id already registered to anyone."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.put(
@@ -1702,9 +1686,7 @@ class DynamoPasskeyStore(PasskeyStore):
 
     def delete(self, user_id: str, credential_id: str) -> bool:
         """Remove one passkey, returning `False` if it was not there."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.delete(
@@ -1717,9 +1699,7 @@ class DynamoPasskeyStore(PasskeyStore):
 
     def rename(self, user_id: str, credential_id: str, *, name: str) -> bool:
         """Set the label on one passkey, returning `False` if it was not there."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             self._repo.update(
@@ -1739,7 +1719,7 @@ class DynamoPasskeyStore(PasskeyStore):
         The user is the partition, so the enumeration is one query on the primary key and
         the deletes go out as a batch.
         """
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         keys = [
             {"user_id": user_id, "credential_id": str(item["credential_id"])}
@@ -1953,10 +1933,10 @@ def _build_tables() -> tuple[TableSpec, ...]:
     The API key, OAuth and lockout table names live in sibling modules that import this one,
     so they are resolved here rather than at import time.
     """
-    from webbpulse.identity.api_keys import API_KEY_TABLE
-    from webbpulse.identity.lockout import LOGIN_ATTEMPTS_TABLE
-    from webbpulse.identity.oauth import OAUTH_LINK_USER_INDEX, OAUTH_LINKS_TABLE, OAUTH_STATES_TABLE
-    from webbpulse.identity.share_tokens import SHARE_TOKEN_TABLE
+    from webbpulse.identity.api_keys import API_KEY_TABLE  # noqa: PLC0415
+    from webbpulse.identity.lockout import LOGIN_ATTEMPTS_TABLE  # noqa: PLC0415
+    from webbpulse.identity.oauth import OAUTH_LINK_USER_INDEX, OAUTH_LINKS_TABLE, OAUTH_STATES_TABLE  # noqa: PLC0415
+    from webbpulse.identity.share_tokens import SHARE_TOKEN_TABLE  # noqa: PLC0415
 
     return (
         TableSpec(

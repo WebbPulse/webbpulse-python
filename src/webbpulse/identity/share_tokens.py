@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
-from webbpulse.dynamodb import IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
+from webbpulse.dynamodb import ConditionFailed, IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.storage import (
     IDENTITY_TTL_ATTRIBUTE,
@@ -504,7 +504,7 @@ class DynamoShareTokenStore(ShareTokenStore):
 
     def list_for_tenant(self, tenant_id: str) -> list[ShareTokenRecord]:
         """Every token of one tenant, from the GSI, so the read may be slightly stale."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         return [
             _record_from_item(item)
@@ -515,9 +515,7 @@ class DynamoShareTokenStore(ShareTokenStore):
 
     def revoke(self, token_hash: str, *, revoked_at: str | None = None) -> ShareTokenRecord | None:
         """Atomically mark a token revoked, returning it as it was, or `None` if already revoked."""
-        from boto3.dynamodb.conditions import Attr
-
-        from webbpulse.dynamodb import ConditionFailed
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         try:
             old = self._repo.update(
@@ -541,8 +539,8 @@ class DynamoShareTokenStore(ShareTokenStore):
         domain holding this table read-only behaves locally as it does in AWS, where the same
         write comes back as an `AccessDeniedException`.
         """
-        from boto3.dynamodb.conditions import Attr
-        from botocore.exceptions import ClientError
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
+        from botocore.exceptions import ClientError  # noqa: PLC0415
 
         try:
             self._repo.update(
@@ -556,7 +554,7 @@ class DynamoShareTokenStore(ShareTokenStore):
 
     def delete_all_for_tenant(self, tenant_id: str) -> int:
         """Delete every share token of one tenant, enumerating through the GSI."""
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         keys = [
             {"token_hash": str(item["token_hash"])}
@@ -582,7 +580,7 @@ class DynamoShareTokenStore(ShareTokenStore):
         than creation order. One target's links are few by construction, so sorting them in
         memory costs nothing and the ordering stays the same as every other listing's.
         """
-        from boto3.dynamodb.conditions import Key as KeyCondition
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
         wanted = _coerce_target(target)
         if not tenant_id or not wanted:
@@ -738,7 +736,7 @@ def claims_for_share_token(record: ShareTokenRecord) -> AuthorizerClaims:
     Returns:
         Claims carrying the fixed subject, the tenant, the capability and `actor_kind`.
     """
-    from webbpulse.identity.api_keys import ACTOR_CLAIM, TENANT_CLAIM
+    from webbpulse.identity.api_keys import ACTOR_CLAIM, TENANT_CLAIM  # noqa: PLC0415
 
     return AuthorizerClaims(
         {
@@ -767,7 +765,7 @@ def is_share_token_actor(claims: Mapping[str, Any]) -> bool:
     a share token is read-only by construction, and that is enforced by the routes it may
     reach rather than by the token.
     """
-    from webbpulse.identity.api_keys import ACTOR_CLAIM
+    from webbpulse.identity.api_keys import ACTOR_CLAIM  # noqa: PLC0415
 
     return str(claims.get(ACTOR_CLAIM, "")) == ACTOR_SHARE_TOKEN
 
@@ -779,7 +777,7 @@ def share_token_credential(request: Request, *, path_param: str = "token") -> st
     header. The header is tried first so a machine caller presenting one is not overridden by
     a path segment that happens to be named the same.
     """
-    from webbpulse.identity.scopes import bearer_credential
+    from webbpulse.identity.scopes import bearer_credential  # noqa: PLC0415
 
     presented = bearer_credential(request)
     if presented and is_share_token(presented):
@@ -839,9 +837,9 @@ def claims_or_credential(
     Returns:
         An `async def` dependency suitable for `Depends`.
     """
-    from fastapi import HTTPException
+    from fastapi import HTTPException  # noqa: PLC0415
 
-    from webbpulse.identity.scopes import claims_or_api_key
+    from webbpulse.identity.scopes import claims_or_api_key  # noqa: PLC0415
 
     inner = claims_dependency if claims_dependency is not None else claims_or_api_key(**kwargs)
 
@@ -876,7 +874,7 @@ def _bind_request() -> None:
     """
     global Request
     if globals().get("Request") is None:
-        from fastapi import Request as _Request
+        from fastapi import Request as _Request  # noqa: PLC0415
 
         globals()["Request"] = _Request
 
