@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import logging
 import secrets
 from dataclasses import dataclass, field
@@ -38,7 +39,6 @@ from webbpulse.identity.storage import (
     IdentityTokenRecord,
     RecoveryCodeRecord,
     TotpFactorRecord,
-    hash_token,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -84,6 +84,8 @@ RECOVERY_CODE_COUNT: Final = 10
 RECOVERY_CODE_BYTES: Final = 12
 
 _RECOVERY_GROUP: Final = 5
+
+_TICKET_JTI_KEY_INFO: Final = "webbpulse.identity.mfa-ticket-jti.v1"
 
 
 def access_token_amr(amr: Sequence[str]) -> tuple[str, ...]:
@@ -206,6 +208,7 @@ class MfaService:
         self._stores = stores
         self._tokens = tokens
         self._kms = kms_client
+        self._jti_key: bytes | None = None
 
     def _master_key(self) -> bytes:
         """The decoded master key, from settings where set and the app secret otherwise.
@@ -219,7 +222,7 @@ class MfaService:
         resolved = resolve_totp_master_key()
         if not resolved:
             msg = (
-                "totp_cipher='secret' but no master key was found. Set "
+                "no MFA master key was found. Set "
                 "IDENTITY_TOTP_MASTER_KEY, or put mfa_master_key in the app secret this "
                 "function reads through APP_SECRETS_ARN."
             )
@@ -230,6 +233,28 @@ class MfaService:
             msg = f"the TOTP master key is not valid base64: {exc}"
             raise ValueError(msg) from exc
         return raw
+
+    def _ticket_hash(self, jti: str) -> str:
+        """The key an MFA ticket's row is stored under: HMAC-SHA256 of its `jti`.
+
+        Keyed by an HKDF derivation of the MFA master key, so the row cannot be matched to a
+        ticket without that key. There is no unkeyed fallback: with no master key this
+        raises rather than store the `jti` under a public hash.
+
+        Args:
+            jti: The ticket's `jti` claim.
+
+        Returns:
+            The hex digest the identity token store is keyed by.
+
+        Raises:
+            ValueError: No master key was found, or it is not valid base64.
+        """
+        if self._jti_key is None:
+            from webbpulse.security import derive_key  # noqa: PLC0415
+
+            self._jti_key = derive_key(self._master_key(), _TICKET_JTI_KEY_INFO)
+        return hmac.new(self._jti_key, f"mfa-ticket:{jti}".encode(), hashlib.sha256).hexdigest()
 
     @property
     def cipher(self) -> TotpCipher:
@@ -286,11 +311,12 @@ class MfaService:
         factor's, carried in the signed ticket for `redeem_ticket` to hand back.
         """
         jti = secrets.token_urlsafe(24)
+        token_hash = self._ticket_hash(jti)
         ticket = self._tokens.mint_mfa_ticket(user_id, factors=list(amr) or [AMR_PASSWORD], jti=jti)
         ttl_seconds = int(self._settings.mfa_ticket_ttl.total_seconds())
         self._stores.require_identity_tokens().put(
             IdentityTokenRecord(
-                token_hash=hash_token(jti),
+                token_hash=token_hash,
                 purpose="mfa_ticket",
                 user_id=user_id,
                 created_at=now_iso(),
@@ -320,7 +346,7 @@ class MfaService:
         no readable `amr` reports `pwd`, which is what every ticket carried before.
         """
         claims = self._verified_ticket(ticket)
-        record = self._stores.require_identity_tokens().consume(hash_token(str(claims["jti"])))
+        record = self._stores.require_identity_tokens().consume(self._ticket_hash(str(claims["jti"])))
         if record is None or record.purpose != "mfa_ticket":
             _log.warning("mfa ticket replay refused for %s", claims.get("sub"))
             msg = "That sign-in attempt has expired. Start again."

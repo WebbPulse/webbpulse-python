@@ -19,6 +19,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## 0.154.0
 
+### Security
+
+- `MfaService` stores and looks up an MFA ticket's single-use row under HMAC-SHA256 of its `jti`, keyed by an HKDF derivation of the MFA master key (label `webbpulse.identity.mfa-ticket-jti.v1`), not under unkeyed SHA-256. The `jti` is 192 random bits, so this closes CodeQL alert #15 by changing the flagged flow rather than dismissing it. `hash_token` itself is unchanged and still hashes the other 256-bit tokens. There is no fallback: with no master key (`totp_master_key`, `IDENTITY_TOTP_MASTER_KEY` or `mfa_master_key` in the app secret), `issue_challenge` raises `ValueError` and writes no row, so a product that challenges for MFA must have the key, as Standupless, CarModPicker and WebbPulse Terraform already do (PLAT-567).
+- Consumers: bump the pin; no code or configuration change is needed. An MFA ticket issued before the deploy and not yet redeemed stops redeeming once the new version serves the second leg of the login, and that person signs in again. Tickets live `mfa_ticket_ttl` (5 minutes by default), so nothing needs migrating (PLAT-567).
+
 ### Changed
 
 - `webbpulse.tenancy.fastapi.org_context_dependency` lets a write reach a suspended org when every permission the route declares through `require_org_permission` is one the caller's role keeps while suspended (`SUSPENDED_ORG_PERMISSIONS`). Read-only `POST` routes, whose declared permissions are all reads such as `data:read`, now answer in a suspended org instead of 403 `org_suspended`, so a query or evaluate route keeps working; `billing:manage` routes pass as before. A route declaring nothing, or any permission a suspended org drops, is still refused (PLAT-569).
