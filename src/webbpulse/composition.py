@@ -30,23 +30,30 @@ from __future__ import annotations
 import logging
 import os
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 if TYPE_CHECKING:  # pragma: no cover
+    from contextlib import AbstractAsyncContextManager
+
     from fastapi import APIRouter, FastAPI
+
+    from webbpulse.http import Readiness
 
 __all__ = [
     "OTLP_ENDPOINT_ENV",
     "AppConfigurer",
+    "BundleRegistry",
     "Domain",
     "DomainRegistry",
     "RepositoryScope",
     "RouterSpec",
     "SecretsChecker",
     "SettingsLike",
+    "StartupHook",
     "build_domain_app",
+    "bundle_for",
     "check_secrets",
     "configure_logging",
     "configure_tracing",
@@ -68,6 +75,10 @@ A bare router mounts under the domain's `router_prefix` with the domain's `route
 triple mounts under `router_prefix` plus its own suffix, with its own tags when it names
 any, which is how one domain serves several path families.
 """
+
+
+type StartupHook = "Callable[[Sequence[Domain]], object]"
+"""Work the default lifespan runs once at startup, given the served domains."""
 
 
 class SettingsLike(Protocol):
@@ -443,6 +454,33 @@ def scope_for(domains: Sequence[Domain]) -> RepositoryScope:
     )
 
 
+class BundleRegistry[B](Protocol):
+    """What `bundle_for` builds a bundle from: a `RepositoryRegistry`, or a product's own."""
+
+    def bundle(self, names: Iterable[str] | None = None, *, name: str = ..., read_only: Iterable[str] = ...) -> B:
+        """A new bundle carrying `names`, building nothing yet."""
+        ...
+
+
+def bundle_for[B](domains: Sequence[Domain], registry: BundleRegistry[B]) -> B:
+    """The bundle carrying exactly the repositories these domains declare.
+
+    The scope is `scope_for(domains)`: its label names the bundle, and the repositories no
+    served domain writes are built read only, the way the function's `read_tables` grant
+    is. Building the bundle constructs no repository, so an image's import graph stays
+    proportional to the routes it serves.
+
+    Args:
+        domains: The served domains.
+        registry: The registry to build the bundle from.
+
+    Returns:
+        Whatever bundle type the registry builds.
+    """
+    scope = scope_for(domains)
+    return registry.bundle(scope.names, name=scope.name, read_only=scope.read_only)
+
+
 class AppConfigurer(Protocol):
     """A hook `build_domain_app` runs against the application it built."""
 
@@ -460,6 +498,11 @@ def build_domain_app(
     configure: Iterable[AppConfigurer] = (),
     after_routers: Iterable[AppConfigurer] = (),
     instrument: bool = False,
+    telemetry_flush: bool = False,
+    readiness: Readiness | None = None,
+    include_root: bool = False,
+    startup_check: StartupHook | bool = False,
+    startup: Iterable[StartupHook] = (),
     **create_app_kwargs: Any,
 ) -> FastAPI:
     """Build one application from one domain or many. The one builder both roots go through.
@@ -482,7 +525,21 @@ def build_domain_app(
 
     `instrument` is `False` because `configure_tracing` runs in `main` before the app is
     built, and this function instruments the finished application itself, after the product's
-    own middleware is on rather than underneath it.
+    own middleware is on rather than underneath it. `telemetry_flush` adds
+    `install_telemetry_flush` after it, for a function exporting metrics with tracing off.
+
+    `readiness` and `include_root` add `/ready` and `/` beside `/health`, with the bodies
+    `webbpulse.http.health_router` documents. A product's `TableResolver.check_ready` bound
+    to its tables is the usual probe. They go in ahead of every domain router, so the Lambda
+    adapter's first probe does not build every route's request model during init. The CORS
+    extensions, `cors_extra_allow_headers` and `cors_extra_expose_headers`, pass through to
+    `create_app` like any other keyword.
+
+    `startup_check` and `startup` install a lifespan. `startup_check=True` runs
+    `check_secrets(domains, settings)` at startup, and a callable runs in its place, given the
+    served domains, for a product whose check is stricter; `startup` hooks run after it, in
+    order. With neither, no lifespan is installed, and passing `lifespan` as well raises
+    `ValueError` rather than dropping one of the two.
     """
     from webbpulse.http import create_app  # noqa: PLC0415
 
@@ -499,6 +556,17 @@ def build_domain_app(
         create_app_kwargs.setdefault("service_name", single.service_name)
     if settings is not None:
         create_app_kwargs.setdefault("settings", settings)
+
+    lifespan = _startup_lifespan(resolved, settings, startup_check, tuple(startup))
+    if lifespan is not None:
+        if "lifespan" in create_app_kwargs:
+            msg = "build_domain_app takes `startup_check` and `startup`, or `lifespan`, not both."
+            raise ValueError(msg)
+        create_app_kwargs["lifespan"] = lifespan
+    if readiness is not None:
+        create_app_kwargs["readiness"] = readiness
+    if include_root:
+        create_app_kwargs["include_root"] = True
 
     extras = {key: value for domain in resolved for key, value in domain.extra.items()}
     app = create_app(instrument=False, **{**extras, **create_app_kwargs})
@@ -526,8 +594,57 @@ def build_domain_app(
         from webbpulse.otel import instrument_fastapi  # noqa: PLC0415
 
         instrument_fastapi(app)
+        if telemetry_flush:
+            from webbpulse.otel import install_telemetry_flush  # noqa: PLC0415
+
+            install_telemetry_flush(app)
 
     return app
+
+
+def _startup_lifespan(
+    domains: Sequence[Domain],
+    settings: Any,
+    check: StartupHook | bool,
+    hooks: tuple[StartupHook, ...],
+) -> Callable[[FastAPI], AbstractAsyncContextManager[None]] | None:
+    """The lifespan running the startup check and then each hook, or `None` when there are none.
+
+    Args:
+        domains: The served domains, handed to the check and to each hook.
+        settings: The settings `check_secrets` reads when `check` is `True`.
+        check: `True` for `check_secrets`, a callable to run in its place, or `False`.
+        hooks: The startup hooks, in order.
+
+    Returns:
+        The lifespan, or `None` when there is nothing to run.
+
+    Raises:
+        ValueError: When `check` is `True` but `settings` is `None`.
+    """
+    if check is False and not hooks:
+        return None
+    if check is True and settings is None:
+        msg = "build_domain_app(startup_check=True) needs `settings` for check_secrets."
+        raise ValueError(msg)
+
+    from contextlib import asynccontextmanager  # noqa: PLC0415
+
+    def run_check(served: Sequence[Domain]) -> object:
+        """`check_secrets` over the served domains, against the builder's settings."""
+        return check_secrets(served, settings)
+
+    first: StartupHook | None = run_check if check is True else (check or None)
+    steps = (first, *hooks) if first is not None else hooks
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Run the startup check and hooks, in order, before the first request."""
+        for step in steps:
+            step(domains)
+        yield
+
+    return lifespan
 
 
 def _unpack_router(spec: RouterSpec, domain: Domain) -> tuple[APIRouter, str, tuple[str, ...]]:

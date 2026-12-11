@@ -70,6 +70,7 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = [
     "CONDITIONAL_CACHE_CONTROL",
     "DEFAULT_CORS_ALLOW_HEADERS",
+    "DEFAULT_CORS_EXPOSE_HEADERS",
     "DEFAULT_ERROR_STATUSES",
     "DEFAULT_RETRY_STATUSES",
     "DOMAIN_HEADER",
@@ -101,6 +102,7 @@ __all__ = [
     "ExceptionMap",
     "GitHubSignatureMiddleware",
     "InvalidCursor",
+    "Readiness",
     "RequestIdMiddleware",
     "RequestLoggingMiddleware",
     "RetryPolicy",
@@ -173,6 +175,35 @@ DEFAULT_CORS_ALLOW_HEADERS: Final = (
     REQUEST_ID_HEADER,
     RETRY_ATTEMPT_HEADER,
 )
+
+DEFAULT_CORS_EXPOSE_HEADERS: Final = (
+    REQUEST_ID_HEADER,
+    "ETag",
+    "RateLimit",
+    "RateLimit-Policy",
+    "Retry-After",
+    "X-RateLimit-Limit",
+    "X-RateLimit-Remaining",
+    "X-RateLimit-Reset",
+)
+"""The response headers a browser client may read: the request id, the ETag and the rate limit set."""
+
+type Readiness = Callable[[], bool | None]
+"""A readiness probe: not ready when it returns `False` or raises, ready otherwise.
+
+Both shapes a product has are covered: a `TableResolver.check_ready` bound to its tables,
+which answers a bool, and a check that raises on the first dependency it cannot reach.
+"""
+
+_READY_BODY: Final[Mapping[str, str]] = {"status": "ready", "database": "up"}
+
+_NOT_READY_BODY: Final[Mapping[str, object]] = {
+    "success": False,
+    "message": "Service starting; database not ready. Please retry.",
+    "error_code": "SERVICE_UNAVAILABLE",
+}
+
+_NOT_READY_RETRY_AFTER: Final = "2"
 
 _REQUEST_ID_STATE: Final = "webbpulse_request_id"
 
@@ -869,21 +900,85 @@ def guard_exception_groups(app: FastAPI, *, logger: logging.Logger | None = None
         app.middleware_stack = _guard_beneath_server_errors(app.middleware_stack, logger)
 
 
-def health_router(*, service: str, version: str, checks: Mapping[str, Any] | None = None) -> APIRouter:
-    """A router exposing `GET /health`.
+def health_router(
+    *,
+    service: str,
+    version: str,
+    checks: Mapping[str, Any] | None = None,
+    readiness: Readiness | None = None,
+    include_root: bool = False,
+) -> APIRouter:
+    """A router exposing `GET /health`, and `GET /ready` and `GET /` when asked.
 
-    Liveness only: it always returns 200 and touches no dependency, because the Lambda Web
-    Adapter polls this path on every cold start.
+    `/health` is liveness only: it always returns 200 and touches no dependency, because the
+    Lambda Web Adapter polls this path on every cold start.
+
+    `/ready` is added when `readiness` is given. It answers 200 with
+    `{"status": "ready", "database": "up"}` when the probe passes, and 503 with the standard
+    envelope, `error_code` `SERVICE_UNAVAILABLE` and `Retry-After: 2` when it returns `False` or
+    raises. The route is a plain function, so a blocking probe such as a DynamoDB
+    `DescribeTable` runs in the threadpool rather than on the event loop.
+
+    `include_root` adds `/`, naming the service and version and pointing at the docs and the
+    liveness probe. None of the three is published in the OpenAPI document.
+
+    Args:
+        service: The service name `/health` and `/` report.
+        version: The version `/health` and `/` report.
+        checks: Static fields merged into the `/health` body.
+        readiness: The probe `/ready` runs on every request, or `None` for no `/ready`.
+        include_root: Whether to serve `/`.
+
+    Returns:
+        The router.
     """
     router = APIRouter(tags=["health"])
     static: dict[str, Any] = dict(checks or {})
+
+    if include_root:
+
+        @router.get("/", include_in_schema=False)
+        async def root() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+            """Name, version and the two probe paths, for a bare hit on the root."""
+            return {"name": service, "version": version, "status": "running", "docs": "/docs", "health": "/health"}
 
     @router.get("/health", include_in_schema=False)
     async def health() -> dict[str, Any]:
         """Report the service as live, with its name, version and any static checks."""
         return {"status": "healthy", "service": service, "version": version, **static}
 
+    if readiness is not None:
+        probe = readiness
+
+        @router.get("/ready", response_model=None, include_in_schema=False)
+        def ready() -> dict[str, str] | JSONResponse:  # pyright: ignore[reportUnusedFunction]
+            """Return 200 when the probe passes and 503 otherwise."""
+            if _probe_passes(probe):
+                return dict(_READY_BODY)
+            return JSONResponse(
+                status_code=503,
+                content=dict(_NOT_READY_BODY),
+                headers={"Retry-After": _NOT_READY_RETRY_AFTER},
+            )
+
     return router
+
+
+def _probe_passes(probe: Readiness) -> bool:
+    """Run one readiness probe, reading a raised exception as not ready.
+
+    Args:
+        probe: The probe to run.
+
+    Returns:
+        False when the probe returned `False` or raised, True otherwise.
+    """
+    try:
+        result = probe()
+    except Exception:
+        _log.warning("Readiness probe raised; reporting not ready.", exc_info=True)
+        return False
+    return result is not False
 
 
 def error_body(
@@ -1666,8 +1761,12 @@ def create_app(
     cors_allow_origins: Sequence[str] | None = None,
     cors_allow_credentials: bool | None = None,
     cors_allow_headers: Sequence[str] | None = None,
+    cors_extra_allow_headers: Sequence[str] = (),
+    cors_extra_expose_headers: Sequence[str] = (),
     router_prefix: str = "",
     include_health: bool = True,
+    readiness: Readiness | None = None,
+    include_root: bool = False,
     instrument: bool = True,
     request_log: bool = True,
     error_codes: bool = False,
@@ -1691,6 +1790,12 @@ def create_app(
     CORS origins come from `settings` or `cors_allow_origins`, and must be exact when
     credentials are allowed. `cors_allow_headers` replaces `DEFAULT_CORS_ALLOW_HEADERS`,
     which covers the request id and retry attempt headers the API clients send.
+    `cors_extra_allow_headers` and `cors_extra_expose_headers` append to the allowed and the
+    exposed sets rather than replacing them, which is what a product listing one more header
+    than the default wants.
+
+    `readiness` and `include_root` add `/ready` and `/` beside `/health`; see `health_router`.
+    Both are ignored when `include_health` is `False`.
 
     `error_envelope` chooses the error body shape: the default, `"detailed"`, or a callable
     taking an `ErrorContext`. `dynamodb_error_handlers` maps this package's own
@@ -1711,7 +1816,11 @@ def create_app(
         msg = "CORS cannot allow credentials with a wildcard origin. List the exact origins."
         raise ValueError(msg)
 
-    allow_headers = list(cors_allow_headers) if cors_allow_headers is not None else list(DEFAULT_CORS_ALLOW_HEADERS)
+    allow_headers = _extended(
+        cors_allow_headers if cors_allow_headers is not None else DEFAULT_CORS_ALLOW_HEADERS,
+        cors_extra_allow_headers,
+    )
+    expose_headers = _extended(DEFAULT_CORS_EXPOSE_HEADERS, cors_extra_expose_headers)
 
     if resolve_error_envelope(error_envelope) is _render_detailed:
         fastapi_kwargs.setdefault("responses", error_envelope_responses())
@@ -1728,16 +1837,7 @@ def create_app(
             allow_credentials=allow_credentials,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=allow_headers,
-            expose_headers=[
-                REQUEST_ID_HEADER,
-                "ETag",
-                "RateLimit",
-                "RateLimit-Policy",
-                "Retry-After",
-                "X-RateLimit-Limit",
-                "X-RateLimit-Remaining",
-                "X-RateLimit-Reset",
-            ],
+            expose_headers=expose_headers,
             max_age=86400,
         )
 
@@ -1752,7 +1852,9 @@ def create_app(
     )
 
     if include_health:
-        app.include_router(health_router(service=service_name, version=version))
+        app.include_router(
+            health_router(service=service_name, version=version, readiness=readiness, include_root=include_root)
+        )
     for router in domain_routers:
         app.include_router(router, prefix=router_prefix)
 
@@ -1763,6 +1865,25 @@ def create_app(
 
     guard_exception_groups(app)
     return app
+
+
+def _extended(base: Sequence[str], extra: Sequence[str]) -> list[str]:
+    """`base` followed by each header of `extra` it does not already name, case insensitively.
+
+    Args:
+        base: The headers to start from, in order.
+        extra: The headers to append.
+
+    Returns:
+        The combined list.
+    """
+    combined = list(base)
+    seen = {header.lower() for header in combined}
+    for header in extra:
+        if header.lower() not in seen:
+            combined.append(header)
+            seen.add(header.lower())
+    return combined
 
 
 def mount_all(
