@@ -363,7 +363,7 @@ class MfaService:
         from webbpulse.identity.service import InvalidToken  # noqa: PLC0415
 
         try:
-            return self._tokens.verify_mfa_ticket(ticket)
+            return self._tokens.verify_second_factor_ticket(ticket)
         except InvalidToken as exc:
             _log.info("mfa ticket rejected: %s", exc.reason)
             msg = "That sign-in attempt has expired. Start again."
