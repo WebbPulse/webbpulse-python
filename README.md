@@ -346,6 +346,13 @@ built-in, which would run a user alias or extension with the token in its enviro
 `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to `cat`, `false` and `echo`. `auth
 git-credential` still works as git's credential helper.
 
+An installation token lives one hour and `gh` reads `GH_TOKEN` only at start, so the two
+read-only watch commands, `pr checks --watch` and `run watch`, run as a child instead (PLAT-512):
+five minutes before the token expires the wrapper obtains a fresh one, stops the child and starts
+the same watch on the new token, so one `--watch` call outlives any number of token lifetimes.
+Every other command is exec'd once and never re-run. A failed refresh is reported on stderr and
+leaves the watch on its current token.
+
 ```bash
 webbpulse-gh pr checks 123 --watch
 ```
