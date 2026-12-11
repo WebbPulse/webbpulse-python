@@ -26,12 +26,23 @@ to something that prints it (PLAT-463): `auth token`, `auth status` with `-t` or
 token in its environment. `auth git-credential` still passes through, because git runs it as
 its credential helper. `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to harmless programs
 so a pager, editor or browser setting cannot run a command that prints the environment.
+
+An installation token lives one hour from when GitHub mints it, and the keyring cache hands out
+one with as little as `CACHE_MARGIN_SECONDS` left, while `gh` reads `GH_TOKEN` once at start and
+has no hook to ask for a new one (PLAT-512). So the watch commands, `pr checks --watch` and
+`run watch`, are not exec'd: the wrapper runs them as a child with the same environment, and
+`REFRESH_MARGIN_SECONDS` before the token expires it obtains a fresh token, stops the child and
+starts the same command again with the new token in its environment. A watch only reads, so
+running it again is safe; every other command, mutations included, is exec'd once and never
+re-run. When the refresh fails the child keeps running on its current token, and the wrapper
+never falls back to another credential. The child's exit code is the exit code.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -58,20 +69,26 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BUILTIN_COMMANDS",
+    "EXIT_INTERRUPTED",
     "GH_EXECUTABLE",
     "ORGANIZATION_VARIABLE",
     "PINNED_PROGRAMS",
     "PROFILE_VARIABLE",
     "PROG",
+    "REFRESH_MARGIN_SECONDS",
     "REGION_VARIABLE",
     "SECRET_ID_VARIABLE",
     "STRIPPED_VARIABLES",
+    "Child",
     "Executor",
     "PathFinder",
+    "Spawner",
     "child_environment",
     "main",
     "refusal",
     "require_usable_token",
+    "supervise",
+    "watches",
 ]
 
 PROG: Final = "webbpulse-gh"
@@ -137,6 +154,10 @@ BARE_FLAGS: Final = frozenset({"--help", "-h", "--version"})
 SHOW_TOKEN_FLAG: Final = "--show-token"
 SHORT_SHOW_TOKEN: Final = "t"
 SHORT_FLAGS_TAKING_VALUES: Final = frozenset("h")
+REFRESH_MARGIN_SECONDS: Final = 300
+EXIT_INTERRUPTED: Final = 130
+SIGNAL_EXIT_BASE: Final = 128
+WATCH_FLAG: Final = "--watch"
 
 
 class Executor(Protocol):
@@ -169,6 +190,57 @@ class PathFinder(Protocol):
             Its absolute path, or None when it is not on `PATH`.
         """
         ...
+
+
+class Child(Protocol):
+    """A running program, the part of `subprocess.Popen` the supervisor uses."""
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Wait for the program to exit.
+
+        Args:
+            timeout: The most seconds to wait, or None to wait until it exits.
+
+        Returns:
+            Its return code, negative for the signal that ended it.
+
+        Raises:
+            subprocess.TimeoutExpired: It was still running after `timeout` seconds.
+        """
+        ...
+
+    def terminate(self) -> None:
+        """Ask the program to stop."""
+        ...
+
+
+class Spawner(Protocol):
+    """Start a program as a child, the shape of `subprocess.Popen` with an environment."""
+
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> Child:
+        """Start `args` with `env`, sharing this process's standard streams.
+
+        Args:
+            args: Its full argv, program name first.
+            env: Its whole environment.
+
+        Returns:
+            The running child.
+        """
+        ...
+
+
+def _popen(args: list[str], env: Mapping[str, str], /) -> Child:
+    """Start `args` with `env` through `subprocess.Popen`, inheriting the standard streams.
+
+    Args:
+        args: Its full argv, program name first.
+        env: Its whole environment.
+
+    Returns:
+        The running child.
+    """
+    return subprocess.Popen(args, env=dict(env))
 
 
 def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]) -> str:
@@ -272,6 +344,130 @@ def refusal(args: Sequence[str]) -> str | None:
     return None
 
 
+def watches(args: Sequence[str]) -> bool:
+    """Whether `args` ask `gh` to watch until something finishes, which only reads.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        True for `run watch`, and for `pr checks` with `--watch` set; False for every other
+        command, including any whose subcommand is not the second command word.
+    """
+    words = list(args)
+    if "--" in words:
+        words = words[: words.index("--")]
+    commands = [word for word in words if not word.startswith("-")]
+    if commands[:2] == ["run", "watch"]:
+        return True
+    if commands[:2] != ["pr", "checks"]:
+        return False
+    return any(
+        word == WATCH_FLAG or (word.startswith(f"{WATCH_FLAG}=") and word != f"{WATCH_FLAG}=false") for word in words
+    )
+
+
+def _refresh_deadline(token: InstallationToken) -> float | None:
+    """The epoch second a running command should move off `token`.
+
+    Args:
+        token: The installation token the command holds.
+
+    Returns:
+        `REFRESH_MARGIN_SECONDS` before its expiry, or None when it has no known expiry.
+    """
+    if token.expires_at is None:
+        return None
+    return token.expires_at - REFRESH_MARGIN_SECONDS
+
+
+def _renewed(refresh: Callable[[], InstallationToken], clock: Callable[[], float]) -> InstallationToken:
+    """A new token from `refresh` that will not itself need refreshing straight away.
+
+    Args:
+        refresh: Obtains a new usable token.
+        clock: The epoch-seconds clock.
+
+    Returns:
+        The new token.
+
+    Raises:
+        TokenMintError: `refresh` failed, or the token it gave is already inside the refresh margin.
+    """
+    fresh = refresh()
+    deadline = _refresh_deadline(fresh)
+    if deadline is not None and deadline <= clock():
+        msg = "the new one expires too soon"
+        raise TokenMintError(msg)
+    return fresh
+
+
+def _exit_code(returncode: int) -> int:
+    """The shell exit code for a child's return code.
+
+    Args:
+        returncode: The code `wait` answered, negative for the signal that ended the child.
+
+    Returns:
+        `returncode` itself, or `SIGNAL_EXIT_BASE` plus the signal number.
+    """
+    return returncode if returncode >= 0 else SIGNAL_EXIT_BASE - returncode
+
+
+def supervise(
+    command: list[str],
+    environ: Mapping[str, str],
+    token: InstallationToken,
+    *,
+    refresh: Callable[[], InstallationToken],
+    spawn: Spawner,
+    clock: Callable[[], float],
+    stderr: IO[str],
+) -> int:
+    """Run a read-only watch as a child, restarting it on a fresh token before the old one expires.
+
+    Args:
+        command: The full `gh` argv, program first.
+        environ: The parent environment the child's is built from.
+        token: The usable token to start with.
+        refresh: Obtains a new usable token, raising `TokenMintError` with a message that is
+            safe to print when it cannot.
+        spawn: Starts the child.
+        clock: The epoch-seconds clock the token's expiry is read against.
+        stderr: Where diagnostics go.
+
+    Returns:
+        The child's exit code, or `EXIT_INTERRUPTED` when the wrapper is interrupted.
+    """
+    child = spawn(command, child_environment(environ, token.token))
+    deadline = _refresh_deadline(token)
+    while True:
+        timeout = None if deadline is None else max(deadline - clock(), 0.0)
+        try:
+            returncode = child.wait(timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                fresh = _renewed(refresh, clock)
+            except TokenMintError as exc:
+                print(
+                    f"{PROG}: could not refresh the App token: {exc}; {GH_EXECUTABLE} keeps its current one",
+                    file=stderr,
+                )
+                deadline = None
+                continue
+            child.terminate()
+            child.wait()
+            print(f"{PROG}: refreshed the App token before it expired; restarting {GH_EXECUTABLE}", file=stderr)
+            child = spawn(command, child_environment(environ, fresh.token))
+            deadline = _refresh_deadline(fresh)
+        except KeyboardInterrupt:
+            child.terminate()
+            child.wait()
+            return EXIT_INTERRUPTED
+        else:
+            return _exit_code(returncode)
+
+
 def _setting(environ: Mapping[str, str], name: str, default: str) -> str:
     """An environment setting, falling back to `default` when unset or blank.
 
@@ -296,8 +492,11 @@ def main(
     clock: Callable[[], float] = time.time,
     execute: Executor = os.execvpe,
     which: PathFinder = shutil.which,
+    spawn: Spawner = _popen,
 ) -> int:
     """Obtain the App token and replace this process with `gh`, or fail without starting it.
+
+    A watch command (see `watches`) runs under `supervise` instead, so it outlives one token.
 
     Args:
         argv: The arguments for `gh`, defaulting to `sys.argv[1:]`.
@@ -308,10 +507,11 @@ def main(
         clock: The epoch-seconds clock.
         execute: The exec call, for tests.
         which: The `PATH` lookup, for tests.
+        spawn: Starts `gh` as a child for a watch command, for tests.
 
     Returns:
-        `EXIT_FAILURE` when `gh` was not started; `EXIT_OK` only when `execute` returns, which
-        `os.execvpe` never does.
+        `EXIT_FAILURE` when `gh` was not started; the watch's exit code for a watch command;
+        otherwise `EXIT_OK` only when `execute` returns, which `os.execvpe` never does.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     env: Mapping[str, str] = os.environ if environ is None else environ
@@ -330,25 +530,45 @@ def main(
         print(f"{PROG}: needs boto3; install webbpulse[gh-token]", file=err)
         return EXIT_FAILURE
     profile = _setting(env, PROFILE_VARIABLE, DEFAULT_PROFILE)
+    keyring = keyring_backend or safe_keyring()
+
+    def mint() -> InstallationToken:
+        """Obtain a usable App token, reporting any failure as a `TokenMintError`.
+
+        Returns:
+            The token, known to be non-empty, unexpired and shell-safe.
+
+        Raises:
+            TokenMintError: The token could not be obtained or is unusable; the message names
+                the cause and never the token or the key.
+        """
+        try:
+            token = obtain_token(
+                organization=_setting(env, ORGANIZATION_VARIABLE, DEFAULT_ORGANIZATION),
+                profile=profile,
+                region=_setting(env, REGION_VARIABLE, DEFAULT_REGION),
+                secret_id=_setting(env, SECRET_ID_VARIABLE, DEFAULT_SECRET_ID),
+                http=http,
+                keyring=keyring,
+                clock=clock,
+            )
+            require_usable_token(token, clock=clock)
+        except (GitHubError, ValueError) as exc:
+            raise TokenMintError(str(exc)) from None
+        except (BotoCoreError, ClientError) as exc:
+            msg = f"{exc}; if the SSO session expired, run aws sso login --profile {profile}"
+            raise TokenMintError(msg) from None
+        return token
+
     try:
-        token = obtain_token(
-            organization=_setting(env, ORGANIZATION_VARIABLE, DEFAULT_ORGANIZATION),
-            profile=profile,
-            region=_setting(env, REGION_VARIABLE, DEFAULT_REGION),
-            secret_id=_setting(env, SECRET_ID_VARIABLE, DEFAULT_SECRET_ID),
-            http=http,
-            keyring=keyring_backend or safe_keyring(),
-            clock=clock,
-        )
-        value = require_usable_token(token, clock=clock)
-    except (TokenMintError, GitHubError, ValueError) as exc:
+        token = mint()
+    except TokenMintError as exc:
         print(f"{PROG}: {exc}; not running {GH_EXECUTABLE}", file=err)
         return EXIT_FAILURE
-    except (BotoCoreError, ClientError) as exc:
-        print(f"{PROG}: {exc}; if the SSO session expired, run aws sso login --profile {profile}", file=err)
-        return EXIT_FAILURE
     try:
-        execute(gh, [gh, *args], child_environment(env, value))
+        if watches(args):
+            return supervise([gh, *args], env, token, refresh=mint, spawn=spawn, clock=clock, stderr=err)
+        execute(gh, [gh, *args], child_environment(env, token.token))
     except OSError as exc:
         print(f"{PROG}: could not start {GH_EXECUTABLE}: {exc.strerror}", file=err)
         return EXIT_FAILURE

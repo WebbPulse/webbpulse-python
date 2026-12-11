@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.145.1
+
+### Fixed
+
+- `webbpulse-gh pr checks --watch` and `webbpulse-gh run watch` no longer die with HTTP 401 when the App installation token expires mid-watch. An installation token lives one hour, the keyring cache can hand one out with ten minutes left, and `gh` reads `GH_TOKEN` once with no way to ask for another, so the wrapper now runs these two read-only watch commands as a child instead of exec'ing them. Five minutes (`REFRESH_MARGIN_SECONDS`) before the token expires it obtains a fresh one, stops the child and starts the same watch on the new token; a watch longer than any number of token lifetimes finishes with `gh`'s own exit code. Every other command, mutations included, is still exec'd once and never re-run. A failed refresh is reported on stderr and leaves the watch on its current token, never on another credential, and the token stays in the child's environment only, out of argv and output (PLAT-512).
+
 ## 0.145.0
 
 ### Added

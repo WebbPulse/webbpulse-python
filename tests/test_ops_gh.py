@@ -1,20 +1,23 @@
 """Tests for the fail-closed `webbpulse-gh` wrapper in `webbpulse.ops.gh`.
 
 Secrets Manager is moto, GitHub is an `httpx.MockTransport`, and `exec` and `PATH` lookup are
-recorded fakes; nothing reaches a real account and no `gh` ever starts.
+recorded fakes, and a watch's child process is a scripted fake on the fake clock; nothing
+reaches a real account and no `gh` ever starts.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import shutil
+import subprocess
 import sys
 import types
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import boto3
 import httpx
@@ -27,7 +30,17 @@ from moto import mock_aws
 from pytest import MonkeyPatch
 
 import webbpulse.ops.gh_token as gh_token
-from webbpulse.ops.gh import PINNED_PROGRAMS, PROFILE_VARIABLE, main, refusal
+from webbpulse.integrations.github import InstallationToken
+from webbpulse.ops.gh import (
+    EXIT_INTERRUPTED,
+    PINNED_PROGRAMS,
+    PROFILE_VARIABLE,
+    REFRESH_MARGIN_SECONDS,
+    main,
+    refusal,
+    supervise,
+    watches,
+)
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
     DEFAULT_PROFILE,
@@ -36,6 +49,7 @@ from webbpulse.ops.gh_token import (
     EXIT_FAILURE,
     EXIT_OK,
     KEYRING_SERVICE,
+    TokenMintError,
 )
 
 NOW = 1_800_000_000.0
@@ -148,13 +162,14 @@ class BrokenKeyring(FakeKeyring):
 
 @dataclass
 class GitHub:
-    """A scripted GitHub that knows one org installation and mints numbered tokens."""
+    """A scripted GitHub that knows one org installation and mints numbered tokens, up to `mint_limit`."""
 
     clock: Clock
     installed: bool = True
     token_value: str | None = None
     lifetime: float = 3600
     minted: int = 0
+    mint_limit: int | None = None
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         """Answer the installation lookup and the token exchange.
@@ -168,6 +183,8 @@ class GitHub:
         if request.method == "GET" and request.url.path == "/orgs/WebbPulse/installation" and self.installed:
             return httpx.Response(200, json={"id": INSTALLATION})
         if request.method == "POST" and request.url.path == f"/app/installations/{INSTALLATION}/access_tokens":
+            if self.mint_limit is not None and self.minted >= self.mint_limit:
+                return httpx.Response(401, json={"message": "Bad credentials"})
             self.minted += 1
             expires = datetime.fromtimestamp(self.clock.now + self.lifetime, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             token = self.token_value if self.token_value is not None else f"{TOKEN_PREFIX}{self.minted}"
@@ -214,6 +231,76 @@ class Which:
         """
         self.asked.append(cmd)
         return self.found
+
+
+Step = int | Literal["running", "interrupt"]
+"""One scripted `wait`: an exit code, still running when the timeout ends, or a Ctrl-C."""
+
+TERMINATED: int = -15
+
+
+@dataclass
+class FakeChild:
+    """A scripted child process whose timeouts advance the fake clock."""
+
+    clock: Clock
+    script: list[Step]
+    timeouts: list[float | None] = field(default_factory=list)
+    terminated: bool = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Play the next scripted step, or answer the signal once terminated.
+
+        Args:
+            timeout: The most seconds to wait.
+
+        Returns:
+            The scripted exit code, or `TERMINATED` after `terminate`.
+
+        Raises:
+            subprocess.TimeoutExpired: The step is "running".
+            KeyboardInterrupt: The step is "interrupt".
+        """
+        if self.terminated:
+            return TERMINATED
+        self.timeouts.append(timeout)
+        step = self.script.pop(0)
+        if step == "running":
+            assert timeout is not None
+            self.clock.now += timeout
+            raise subprocess.TimeoutExpired(GH_PATH, timeout)
+        if step == "interrupt":
+            raise KeyboardInterrupt
+        return step
+
+    def terminate(self) -> None:
+        """Record the stop request."""
+        self.terminated = True
+
+
+@dataclass
+class Spawn:
+    """A recorded child starter handing out one scripted child per call."""
+
+    clock: Clock
+    scripts: list[list[Step]] = field(default_factory=lambda: [[0]])
+    calls: list[tuple[list[str], dict[str, str]]] = field(default_factory=list)
+    children: list[FakeChild] = field(default_factory=list)
+
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> FakeChild:
+        """Start the next scripted child.
+
+        Args:
+            args: Its argv.
+            env: Its environment.
+
+        Returns:
+            The scripted child.
+        """
+        self.calls.append((list(args), dict(env)))
+        child = FakeChild(clock=self.clock, script=self.scripts.pop(0))
+        self.children.append(child)
+        return child
 
 
 @dataclass(frozen=True)
@@ -300,6 +387,19 @@ def execute() -> Exec:
 
 
 @pytest.fixture
+def spawn(clock: Clock) -> Spawn:
+    """A recorded child starter on the fake clock, whose one child exits 0.
+
+    Args:
+        clock: The fake clock.
+
+    Returns:
+        The spawn fake.
+    """
+    return Spawn(clock=clock)
+
+
+@pytest.fixture
 def which() -> Which:
     """A `PATH` lookup that finds `gh`.
 
@@ -318,6 +418,7 @@ class Wrapper:
     clock: Clock
     execute: Exec
     which: Which
+    spawn: Spawn
 
     def __call__(
         self,
@@ -347,12 +448,13 @@ class Wrapper:
             clock=self.clock,
             execute=self.execute,
             which=self.which,
+            spawn=self.spawn,
         )
         return Result(code=code, stderr=err.getvalue())
 
 
 @pytest.fixture
-def run(github: GitHub, keyring: FakeKeyring, clock: Clock, execute: Exec, which: Which) -> Wrapper:
+def run(github: GitHub, keyring: FakeKeyring, clock: Clock, execute: Exec, which: Which, spawn: Spawn) -> Wrapper:
     """The wrapper runner.
 
     Args:
@@ -361,11 +463,12 @@ def run(github: GitHub, keyring: FakeKeyring, clock: Clock, execute: Exec, which
         clock: The fake clock.
         execute: The exec fake.
         which: The lookup fake.
+        spawn: The child starter fake.
 
     Returns:
         The runner.
     """
-    return Wrapper(github=github, keyring=keyring, clock=clock, execute=execute, which=which)
+    return Wrapper(github=github, keyring=keyring, clock=clock, execute=execute, which=which, spawn=spawn)
 
 
 def _store_secret(value: str | None = None) -> None:
@@ -395,12 +498,12 @@ def test_execs_gh_with_the_args_and_the_token_in_the_environment(run: Wrapper, e
     """Success replaces the process with the resolved `gh`, every argument passed through."""
     _store_secret()
 
-    result = run("pr", "checks", "123", "--watch", environ={"PATH": "/opt/bin", "HOME": "/home/agent"})
+    result = run("pr", "checks", "123", environ={"PATH": "/opt/bin", "HOME": "/home/agent"})
 
     assert result == Result(code=EXIT_OK, stderr="")
     [(file, argv, env)] = execute.calls
     assert file == GH_PATH
-    assert argv == [GH_PATH, "pr", "checks", "123", "--watch"]
+    assert argv == [GH_PATH, "pr", "checks", "123"]
     assert env == {"PATH": "/opt/bin", "HOME": "/home/agent", **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
 
 
@@ -896,3 +999,267 @@ def test_pager_editor_and_browser_settings_are_pinned(run: Wrapper, execute: Exe
         "GH_EDITOR": "false",
         "GH_BROWSER": "echo",
     }
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run", "watch"],
+        ["run", "watch", "123", "--exit-status"],
+        ["pr", "checks", "12", "--watch"],
+        ["pr", "checks", "-R", "WebbPulse/x", "12", "--watch", "--interval", "120"],
+        ["pr", "checks", "--watch=true"],
+    ],
+)
+def test_watch_commands_are_recognised(argv: list[str]) -> None:
+    """`run watch` and `pr checks --watch` are the read-only watches."""
+    assert watches(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["pr", "checks", "12"],
+        ["pr", "checks", "--watch=false"],
+        ["pr", "merge", "12", "--watch"],
+        ["pr", "checks", "12", "--", "--watch"],
+        ["run", "rerun", "123"],
+        ["api", "repos/x/y", "-f", "watch"],
+        ["workflow", "run", "watch"],
+    ],
+)
+def test_other_commands_are_not_watches(argv: list[str]) -> None:
+    """Mutations and one-shot reads are never treated as safe to run again."""
+    assert not watches(argv)
+
+
+def test_a_watch_runs_as_a_child_with_the_token_in_its_environment(
+    run: Wrapper, execute: Exec, spawn: Spawn, clock: Clock
+) -> None:
+    """A watch is started as a child instead of exec'd, waiting until the token's refresh point."""
+    _store_secret()
+
+    result = run("pr", "checks", "12", "--watch", environ={"HOME": "/home/agent"})
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    assert execute.calls == []
+    [(argv, env)] = spawn.calls
+    assert argv == [GH_PATH, "pr", "checks", "12", "--watch"]
+    assert env == {"HOME": "/home/agent", **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert spawn.children[0].timeouts == [3600 - REFRESH_MARGIN_SECONDS]
+    assert clock.now == NOW
+
+
+@pytest.mark.parametrize(("returncode", "expected"), [(1, 1), (8, 8), (-9, 137)])
+def test_a_watch_exit_code_is_the_exit_code(run: Wrapper, spawn: Spawn, returncode: int, expected: int) -> None:
+    """Failed checks and a killed child reach the caller as a shell would report them."""
+    _store_secret()
+    spawn.scripts = [[returncode]]
+
+    assert run("run", "watch", "123", "--exit-status").code == expected
+
+
+def test_a_watch_restarts_on_a_fresh_token_before_the_old_one_expires(
+    run: Wrapper, github: GitHub, spawn: Spawn, clock: Clock
+) -> None:
+    """At the refresh point a new token is minted, the child stopped and the same watch started on it."""
+    _store_secret()
+    spawn.scripts = [["running"], [0]]
+
+    result = run("pr", "checks", "12", "--watch", "--interval", "120")
+
+    assert result.code == EXIT_OK
+    assert "refreshed the App token" in result.stderr
+    assert github.minted == 2
+    first, second = spawn.children
+    assert first.terminated
+    assert not second.terminated
+    [(first_argv, first_env), (second_argv, second_env)] = spawn.calls
+    assert first_argv == second_argv == [GH_PATH, "pr", "checks", "12", "--watch", "--interval", "120"]
+    assert first_env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+    assert second_env["GH_TOKEN"] == f"{TOKEN_PREFIX}2"
+    assert second.timeouts == [3600 - REFRESH_MARGIN_SECONDS]
+    assert clock.now == NOW + 3600 - REFRESH_MARGIN_SECONDS
+
+
+def test_a_watch_outlives_several_token_lifetimes(run: Wrapper, github: GitHub, spawn: Spawn, clock: Clock) -> None:
+    """A watch longer than three hours keeps getting fresh tokens and finishes cleanly."""
+    _store_secret()
+    spawn.scripts = [["running"], ["running"], ["running"], [0]]
+
+    result = run("run", "watch", "123")
+
+    assert result.code == EXIT_OK
+    assert github.minted == 4
+    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}{n}" for n in range(1, 5)]
+    assert clock.now == NOW + 3 * (3600 - REFRESH_MARGIN_SECONDS)
+
+
+def test_a_watch_started_on_a_cached_token_refreshes_at_its_remaining_life(
+    run: Wrapper, github: GitHub, keyring: FakeKeyring, spawn: Spawn
+) -> None:
+    """A cached token close to its expiry is refreshed when its own margin comes, not an hour later."""
+    _store_secret()
+    _cache(keyring, f"{TOKEN_PREFIX}cached", NOW + CACHE_MARGIN_SECONDS + 1)
+    spawn.scripts = [["running"], [0]]
+
+    run("pr", "checks", "12", "--watch")
+
+    assert spawn.children[0].timeouts == [CACHE_MARGIN_SECONDS + 1 - REFRESH_MARGIN_SECONDS]
+    assert github.minted == 1
+    assert spawn.calls[1][1]["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+
+
+def test_a_failed_refresh_leaves_the_watch_on_its_token(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
+    """When no new token can be had the child is left alone, with no fallback credential and no restart."""
+    _store_secret()
+    spawn.scripts = [["running", 1]]
+    github.mint_limit = 1
+
+    result = run("pr", "checks", "12", "--watch")
+
+    assert result.code == 1
+    assert "could not refresh the App token" in result.stderr
+    assert "keeps its current one" in result.stderr
+    assert "PRIVATE KEY" not in result.stderr
+    [child] = spawn.children
+    assert not child.terminated
+    assert child.timeouts == [3600 - REFRESH_MARGIN_SECONDS, None]
+
+
+def test_a_refresh_that_expires_too_soon_is_not_used(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
+    """A new token already inside the refresh margin would restart the child in a loop, so it is refused."""
+    _store_secret()
+    spawn.scripts = [["running", 0]]
+
+    def short_lived(request: httpx.Request) -> httpx.Response:
+        """Mint the first token for an hour and every later one for a minute.
+
+        Args:
+            request: The request GitHub received.
+
+        Returns:
+            The scripted response.
+        """
+        if github.minted:
+            github.lifetime = 60
+        return GitHub.handler(github, request)
+
+    result = main(
+        ["run", "watch"],
+        environ={},
+        stderr=(err := io.StringIO()),
+        http=httpx.Client(transport=httpx.MockTransport(short_lived)),
+        keyring_backend=run.keyring,
+        clock=run.clock,
+        execute=run.execute,
+        which=run.which,
+        spawn=spawn,
+    )
+
+    assert result == EXIT_OK
+    assert "the new one expires too soon" in err.getvalue()
+    assert len(spawn.calls) == 1
+
+
+def test_an_interrupted_watch_stops_the_child(run: Wrapper, spawn: Spawn) -> None:
+    """Ctrl-C stops the child and exits as an interrupted shell command would."""
+    _store_secret()
+    spawn.scripts = [["interrupt"]]
+
+    result = run("run", "watch")
+
+    assert result.code == EXIT_INTERRUPTED
+    assert spawn.children[0].terminated
+
+
+def test_a_watch_that_cannot_start_is_reported(run: Wrapper, execute: Exec) -> None:
+    """An OS error starting the watch child is a failure, not a crash."""
+    _store_secret()
+
+    def refuse(args: list[str], env: Mapping[str, str], /) -> FakeChild:
+        """Fail to start the program.
+
+        Args:
+            args: Its argv.
+            env: Its environment.
+
+        Raises:
+            PermissionError: Always.
+        """
+        raise PermissionError(13, "Permission denied")
+
+    run.spawn = refuse  # type: ignore[assignment]
+
+    result = run("run", "watch")
+
+    assert result.code == EXIT_FAILURE
+    assert "could not start gh: Permission denied" in result.stderr
+    assert execute.calls == []
+
+
+def test_a_token_without_an_expiry_is_never_refreshed(clock: Clock, spawn: Spawn) -> None:
+    """With no known expiry there is no refresh point, so the child is waited on to the end."""
+
+    def refresh() -> InstallationToken:
+        """Never called.
+
+        Raises:
+            TokenMintError: Always.
+        """
+        msg = "unexpected refresh"
+        raise TokenMintError(msg)
+
+    code = supervise(
+        [GH_PATH, "run", "watch"],
+        {},
+        InstallationToken(token=f"{TOKEN_PREFIX}x", expires_at=None),
+        refresh=refresh,
+        spawn=spawn,
+        clock=clock,
+        stderr=io.StringIO(),
+    )
+
+    assert code == EXIT_OK
+    assert spawn.children[0].timeouts == [None]
+
+
+def test_the_token_never_appears_in_output_or_argv_across_a_refresh(
+    run: Wrapper, github: GitHub, spawn: Spawn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Neither the first token, its replacement nor a failed refresh puts a token in output or argv."""
+    _store_secret()
+    spawn.scripts = [["running"], ["running", 0]]
+    github.mint_limit = 2
+
+    result = run("pr", "checks", "12", "--watch")
+
+    captured = capsys.readouterr()
+    texts = [result.stderr, captured.out, captured.err]
+    texts += [word for argv, _ in spawn.calls for word in argv]
+    assert "refreshed the App token" in result.stderr
+    assert "could not refresh the App token" in result.stderr
+    for text in texts:
+        assert TOKEN_PREFIX not in text
+
+
+def test_a_watch_runs_a_real_child_by_default(run: Wrapper) -> None:
+    """Without a spawn fake the watch starts a real program and answers its exit code."""
+    _store_secret()
+    true = shutil.which("true")
+    assert true is not None
+
+    result = main(
+        ["run", "watch"],
+        environ={},
+        stderr=(err := io.StringIO()),
+        http=httpx.Client(transport=httpx.MockTransport(run.github.handler)),
+        keyring_backend=run.keyring,
+        clock=run.clock,
+        execute=run.execute,
+        which=lambda _cmd: true,
+    )
+
+    assert result == EXIT_OK
+    assert err.getvalue() == ""
