@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.145.3
+
+### Fixed
+
+- The `identity` extra now installs `bcrypt`. Register and login hash passwords with it, so `webbpulse[identity]` alone used to fail with `ModuleNotFoundError: No module named 'bcrypt'` until the `security` extra was added too (PLAT-502).
+
 ## 0.145.2
 
 ### Fixed

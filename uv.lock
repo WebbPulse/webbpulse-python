@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -3380,6 +3380,7 @@ github = [
     { name = "pyjwt", extra = ["crypto"] },
 ]
 identity = [
+    { name = "bcrypt" },
     { name = "fastapi" },
     { name = "pyjwt", extra = ["crypto"] },
 ]
@@ -3458,6 +3459,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aws-opentelemetry-distro", marker = "extra == 'aws-otel'", specifier = ">=0.22.0" },
+    { name = "bcrypt", marker = "extra == 'identity'", specifier = ">=4.1" },
     { name = "bcrypt", marker = "extra == 'security'", specifier = ">=4.1" },
     { name = "boto3", marker = "extra == 'dynamodb'", specifier = ">=1.35" },
     { name = "boto3", marker = "extra == 'e2e'", specifier = ">=1.35" },
