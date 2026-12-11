@@ -11,6 +11,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `subject_dependency(bearer_fallback=True)` verifies the request's `Authorization: Bearer` token in process when the authorizer supplied no subject, for an optional auth route the gateway publishes no claims on and for a local or test run with no gateway. The token is checked against the issuer, audience and keys the `IDENTITY_` environment names: the token service where `IDENTITY_SIGNING_KEY_ARNS` is set (the identity function), otherwise the issuer's published key set at `IDENTITY_JWKS_URL` or its default, so the fallback never accepts a token the authorizer would refuse. `verifier=` supplies a product's own verifier source instead, and `detail=` its own 401 body. The default `bearer_fallback=False` reads the authorizer alone, so every existing dependency answers exactly as before (PLAT-201).
 - `webbpulse.identity.claims` exports the pieces: `verify_bearer_subject(request, *, verifier=)` and `caller_subject(request, *, verifier=)`, which answer `""` rather than raise; `subject_verifier()`, the process-wide verifier built on first use with its failure remembered; `reset_subject_verifier()` for tests; the `VerifyToken` and `VerifierSource` types; the `ISSUER_ENV`, `AUDIENCE_ENV`, `JWKS_URL_ENV` and `SIGNING_KEY_ARNS_ENV` names; and `UNAUTHENTICATED_DETAIL` (PLAT-201).
+
 ## 0.149.0
 
 ### Added
