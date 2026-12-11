@@ -17,6 +17,11 @@ every test. FastAPI memoises callable classification with `functools.lru_cache`,
 `app.dependency_overrides[dep] = lambda: ...` would otherwise stay pinned, closure and all,
 for the life of a pytest-xdist worker. The fixture only touches FastAPI modules that are
 already imported and does nothing when FastAPI is absent.
+
+A second autouse fixture applies `serve_current_secret_version`, so a moto Secrets Manager
+read that names no version or stage returns the version labelled AWSCURRENT after
+`UpdateSecretVersionStage` moves that label, as AWS does. Without it a `SecretStore` write
+reads back as if it never happened. It does nothing when moto is absent.
 """
 
 from __future__ import annotations
@@ -66,11 +71,13 @@ __all__ = [
     "primary_keys_only",
     "rate_limit_table",
     "rsa_key",
+    "serve_current_secret_version",
     "sign_stripe_payload",
     "test_client",
 ]
 
 _RATE_LIMIT_TABLE = "rate-limits"
+_CURRENT_STAGE = "AWSCURRENT"
 
 
 def clear_fastapi_caches() -> int:
@@ -102,6 +109,66 @@ def _clear_fastapi_caches() -> Iterator[None]:
     """Clear FastAPI's `lru_cache` memos after each test so overridden callables can be freed."""
     yield
     clear_fastapi_caches()
+
+
+def serve_current_secret_version(monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Make moto serve the AWSCURRENT version to a secret read that names no version or stage.
+
+    moto moves the AWSCURRENT label on `UpdateSecretVersionStage` but keeps serving the version
+    it last made current itself, so a compare-and-swap write such as `SecretStore.set_many`
+    reads back stale. This wraps moto's backend method so that, after AWSCURRENT moves, the
+    version now holding it is the one served. When moto already serves that version the
+    wrapper changes nothing, so a fixed moto upgrades safely.
+
+    Args:
+        monkeypatch: The patcher that owns the wrap and undoes it.
+
+    Returns:
+        Whether the wrap was installed, which it is not when moto cannot be imported.
+    """
+    try:
+        from moto.secretsmanager.models import FakeSecret, SecretsManagerBackend
+    except ImportError:
+        return False
+
+    move_label = SecretsManagerBackend.update_secret_version_stage
+
+    def update_secret_version_stage(
+        backend: SecretsManagerBackend,
+        secret_id: str,
+        version_stage: str,
+        remove_from_version_id: str,
+        move_to_version_id: str,
+    ) -> tuple[str, str]:
+        """Move the label as moto does, then serve whichever version holds AWSCURRENT."""
+        moved = move_label(backend, secret_id, version_stage, remove_from_version_id, move_to_version_id)
+        secret = backend.secrets[secret_id]
+        if version_stage == _CURRENT_STAGE and isinstance(secret, FakeSecret):
+            current = next(
+                (vid for vid, version in secret.versions.items() if _CURRENT_STAGE in version["version_stages"]),
+                None,
+            )
+            if current is not None:
+                secret.set_default_version_id(current)
+        return moved
+
+    monkeypatch.setattr(SecretsManagerBackend, "update_secret_version_stage", update_secret_version_stage)
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _serve_current_secret_version() -> Iterator[None]:
+    """Apply `serve_current_secret_version` to every test, undone when the test ends.
+
+    It uses a patcher of its own rather than the `monkeypatch` fixture, so it does not
+    change when a test's own patches are undone relative to the fixtures it requests.
+    """
+    patcher = pytest.MonkeyPatch()
+    serve_current_secret_version(patcher)
+    try:
+        yield
+    finally:
+        patcher.undo()
 
 
 @pytest.fixture
