@@ -18,6 +18,7 @@ import pytest
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from webbpulse.dynamodb import Repository, create_tables
 from webbpulse.e2e.isolation import (
@@ -593,6 +594,55 @@ def test_a_caller_scoped_route_is_judged_on_its_body_only(items: Items, tenants:
     assert by_label == {"GET /me": True, "GET /recent": False}
 
 
+class Rename(BaseModel):
+    """A body the kit's placeholder `{}` does not satisfy."""
+
+    name: str
+
+
+def test_a_placeholder_body_refused_by_validation_is_unexercised_not_failed(
+    items: Items, tenants: tuple[Tenant, ...]
+) -> None:
+    """A 422 to the kit's `{}` never reached the handler, so it is listed as unexercised rather than failed."""
+    app = FastAPI()
+
+    @app.post("/orgs/{org_id}/items/{item_id}/rename")
+    def rename_item(item_id: str, body: Rename) -> dict[str, str]:
+        """A rename that forgot the org check."""
+        return {**items.rows[item_id], "name": body.name}
+
+    report = check_app_isolation(app, retarget(tenants, app), item_seed(items))
+    assert all(result.status == 422 for result in report.results)
+    assert report.passed
+    assert report.unexercised == tuple(
+        f"POST /orgs/{{org_id}}/items/{{item_id}}/rename: {path_org}-org probe unexercised, "
+        "the placeholder body failed request validation"
+        for path_org in ("owner", "intruder")
+    )
+
+    override = IsolationCase("POST", "/orgs/{org_id}/items/{item_id}/rename", body=lambda _: {"name": "x"})
+    exercised = check_app_isolation(app, retarget(tenants, app), item_seed(items), (override,))
+    assert exercised.unexercised == ()
+    with pytest.raises(AssertionError, match="got 200"):
+        assert_isolated(exercised)
+
+
+def test_a_422_to_a_product_body_still_fails(items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """A body the product supplied is meant to reach the handler, so a 422 to it fails on its status."""
+    app = FastAPI()
+
+    @app.post("/orgs/{org_id}/items/{item_id}/rename")
+    def rename_item(item_id: str, body: Rename) -> dict[str, str]:
+        """A rename the probe cannot reach with the body it was given."""
+        return {"item_id": item_id, "name": body.name}
+
+    override = IsolationCase("POST", "/orgs/{org_id}/items/{item_id}/rename", body=lambda _: {"wrong": "x"})
+    report = check_app_isolation(app, retarget(tenants, app), item_seed(items), (override,))
+    assert report.unexercised == ()
+    with pytest.raises(AssertionError, match="got 422"):
+        assert_isolated(report)
+
+
 def test_an_exempt_route_passes_and_is_reported(app: FastAPI, items: Items, tenants: tuple[Tenant, ...]) -> None:
     """Marked routes are not probed, and each is reported with its reason."""
     report = check_app_isolation(app, tenants, item_seed(items))
@@ -662,6 +712,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from webbpulse.e2e.isolation import isolation_exempt, isolation_public
 from webbpulse.tenancy.core import Org, new_org_id
@@ -687,6 +738,15 @@ def read_item(org_id: str, item_id: str, request: Request):
     if request.headers.get("x-org") != org_id or ITEMS.get(item_id) != org_id:
         return JSONResponse({"detail": "Not found"}, status_code=404)
     return {"item_id": item_id}
+
+
+class Rename(BaseModel):
+    name: str
+
+
+@app.post("/orgs/{org_id}/items/{item_id}/rename")
+def rename_item(org_id: str, item_id: str, body: Rename):
+    return JSONResponse({"detail": "Not found"}, status_code=404)
 
 
 class Directory:
@@ -728,7 +788,7 @@ def test_the_plugin_runs_the_app_and_lists_exemptions_in_the_summary(pytester: p
         from webbpulse.e2e.isolation import assert_isolated
 
         def test_isolation(isolation_report):
-            assert len(isolation_report.results) == 4
+            assert len(isolation_report.results) == 8
             assert_isolated(isolation_report)
         """
     )
@@ -736,8 +796,10 @@ def test_the_plugin_runs_the_app_and_lists_exemptions_in_the_summary(pytester: p
     result.assert_outcomes(passed=1)
     result.stdout.fnmatch_lines(
         [
-            "*cross-tenant isolation exemptions*",
+            "*cross-tenant isolation exemptions and unexercised routes*",
             "GET /health: public",
+            "POST /orgs/{org_id}/items/{item_id}/rename: intruder-org probe unexercised, *",
+            "POST /orgs/{org_id}/items/{item_id}/rename: owner-org probe unexercised, *",
             "POST /signup: Sign-up runs before any org exists.",
         ]
     )

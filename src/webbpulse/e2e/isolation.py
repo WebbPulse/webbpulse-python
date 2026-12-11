@@ -15,6 +15,11 @@ parameter the seed does not supply fails the route and names the parameter; noth
 silently. Seeded ids must differ between orgs, or the intruder-org probe would find its own
 resource.
 
+A POST, PUT or PATCH sent with the kit's placeholder body `{}` that answers 422 stopped at request
+validation, before any data was read: it proves nothing either way, so it does not fail, and
+the terminal summary lists the route as unexercised. An `IsolationCase` with a valid
+body exercises it.
+
 A route leaves the walk only through a marker in its `openapi_extra`, set by
 `isolation_public()` or `isolation_exempt(reason)`; the pytest terminal summary lists every
 exemption with its reason. An `IsolationCase` overrides one route's probe, such as to send a
@@ -103,9 +108,10 @@ _MIN_ORGS: Final = 2
 _ORG_PARAMS: Final = frozenset({"org_id", "org_slug"})
 _PARAM: Final = re.compile(r"\{([^}:]+)(?::[^}]*)?\}")
 _BODY_METHODS: Final = frozenset({"POST", "PUT", "PATCH"})
+_UNPROCESSABLE: Final = 422
 _METHOD_ORDER: Final = {"GET": 0, "HEAD": 0, "OPTIONS": 0, "TRACE": 0, "POST": 1, "PUT": 2, "PATCH": 2, "DELETE": 3}
 _EXEMPTIONS_PROPERTY: Final = "webbpulse_isolation_exemptions"
-_SUMMARY_HEADER: Final = "cross-tenant isolation exemptions"
+_SUMMARY_HEADER: Final = "cross-tenant isolation exemptions and unexercised routes"
 
 
 class IsolationTableError(ValueError):
@@ -279,13 +285,20 @@ class ProbeResult:
     owner_status: int | None = None
 
     @property
+    def unexercised(self) -> bool:
+        """Whether the kit's placeholder body was refused by request validation before any data was read."""
+        return self.case.body is None and self.case.method in _BODY_METHODS and self.status == _UNPROCESSABLE
+
+    @property
     def failures(self) -> tuple[str, ...]:
         """Every way this probe broke isolation or proved nothing, empty when it passed.
 
-        A path with no parameter cannot name another org, so its status is not judged.
+        A path with no parameter cannot name another org, and an unexercised probe never reached
+        the handler, so neither has its status judged.
         """
         found: list[str] = []
-        if _template_params(self.case.path) and self.status not in self.case.denied:
+        judged = _template_params(self.case.path) and not self.unexercised
+        if judged and self.status not in self.case.denied:
             found.append(f"got {self.status}, expected one of {sorted(self.case.denied)}")
         if self.leaked:
             found.append(f"body leaked {len(self.leaked)} owner identifier(s)")
@@ -371,6 +384,15 @@ class IsolationReport:
     def passed(self) -> bool:
         """Whether every route was probed and every probe passed."""
         return not self.failures
+
+    @property
+    def unexercised(self) -> tuple[str, ...]:
+        """One line per route and path variant whose placeholder-body probe stopped at request validation."""
+        found = dict.fromkeys((result.case.label, result.path_org) for result in self.results if result.unexercised)
+        return tuple(
+            f"{label}: {path_org}-org probe unexercised, the placeholder body failed request validation"
+            for label, path_org in found
+        )
 
 
 @dataclass(frozen=True)
@@ -754,7 +776,7 @@ class _ExemptionLog:
                 self.lines.update(dict.fromkeys(str(line) for line in value))
 
     def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
-        """List every exemption with its reason."""
+        """List every exemption with its reason, and every unexercised route."""
         if not self.lines:
             return
         terminalreporter.write_sep("=", _SUMMARY_HEADER)
@@ -834,8 +856,8 @@ def isolation_report(
     isolation_seed: IsolationSeed,
     isolation_overrides: tuple[IsolationCase, ...],
 ) -> IsolationReport:
-    """Run `check_app_isolation` over the app and record its exemptions for the terminal summary."""
+    """Run `check_app_isolation` over the app and record its exemptions and unexercised routes for the summary."""
     report = check_app_isolation(isolation_app, isolation_tenants, isolation_seed, isolation_overrides)
-    lines = [exemption.describe() for exemption in report.exemptions]
+    lines = [*(exemption.describe() for exemption in report.exemptions), *report.unexercised]
     request.node.user_properties.append((_EXEMPTIONS_PROPERTY, lines))
     return report
