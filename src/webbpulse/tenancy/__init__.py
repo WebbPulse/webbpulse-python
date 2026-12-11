@@ -10,31 +10,74 @@ is sealed or opened), the pooled per-org KEK `PooledKeyProvider` and `TenantKeyr
 `webbpulse.tenancy.store` holds the DynamoDB adapters (the `dynamodb` extra) and
 `webbpulse.tenancy.fastapi` the request dependencies (the `fastapi` extra); import them
 directly so the core stays free of either.
+
+Only the core is imported with the package; the encryption, KMS and lifecycle names load
+their submodule on first access, so importing `webbpulse.tenancy.core` stays lean.
 """
 
+from typing import TYPE_CHECKING, Final
+
+from webbpulse._lazy import lazy_exports
 from webbpulse.tenancy.core import *  # noqa: F403
 from webbpulse.tenancy.core import __all__ as _core_all
-from webbpulse.tenancy.crypto import PooledKeyProvider, S3SseParams, ShreddableObjectError, TenantKeyring
-from webbpulse.tenancy.kms import SharedKmsKeyProvider, tenant_key_alias
-from webbpulse.tenancy.lifecycle import delete_org, provision_org_key
-from webbpulse.tenancy.sealed import (
-    DataKey,
-    Envelope,
-    EnvelopeOpenFailed,
-    InvalidEnvelope,
-    KeyProvider,
-    LocalKeyProvider,
-    SealedObject,
-    SealedSecret,
-    encryption_context,
-    kek_key_id,
-    open_,
-    open_object,
-    open_secret,
-    seal,
-    seal_object,
-    seal_secret,
-)
+
+if TYPE_CHECKING:  # pragma: no cover
+    from webbpulse.tenancy.crypto import PooledKeyProvider, S3SseParams, ShreddableObjectError, TenantKeyring
+    from webbpulse.tenancy.kms import SharedKmsKeyProvider, tenant_key_alias
+    from webbpulse.tenancy.lifecycle import delete_org, provision_org_key
+    from webbpulse.tenancy.sealed import (
+        DataKey,
+        Envelope,
+        EnvelopeOpenFailed,
+        InvalidEnvelope,
+        KeyProvider,
+        LocalKeyProvider,
+        SealedObject,
+        SealedSecret,
+        encryption_context,
+        kek_key_id,
+        open_,
+        open_object,
+        open_secret,
+        seal,
+        seal_object,
+        seal_secret,
+    )
+
+_EXPORTS: Final[dict[str, tuple[str, ...]]] = {
+    "crypto": (
+        "PooledKeyProvider",
+        "S3SseParams",
+        "ShreddableObjectError",
+        "TenantKeyring",
+    ),
+    "kms": (
+        "SharedKmsKeyProvider",
+        "tenant_key_alias",
+    ),
+    "lifecycle": (
+        "delete_org",
+        "provision_org_key",
+    ),
+    "sealed": (
+        "DataKey",
+        "Envelope",
+        "EnvelopeOpenFailed",
+        "InvalidEnvelope",
+        "KeyProvider",
+        "LocalKeyProvider",
+        "SealedObject",
+        "SealedSecret",
+        "encryption_context",
+        "kek_key_id",
+        "open_",
+        "open_object",
+        "open_secret",
+        "seal",
+        "seal_object",
+        "seal_secret",
+    ),
+}
 
 __all__ = [
     *_core_all,
@@ -63,3 +106,6 @@ __all__ = [
     "seal_secret",
     "tenant_key_alias",
 ]
+
+if not TYPE_CHECKING:  # pragma: no branch
+    __getattr__, __dir__ = lazy_exports(__name__, _EXPORTS)

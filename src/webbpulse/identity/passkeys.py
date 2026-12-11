@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from webbpulse.dynamodb import now_iso, ttl_in
+from webbpulse.identity.amr import AMR_PASSKEY, AMR_PIN
 from webbpulse.identity.storage import (
     PasskeyRecord,
     WebAuthnChallengePurpose,
@@ -50,9 +51,6 @@ __all__ = [
 ]
 
 _log = logging.getLogger(__name__)
-
-AMR_PASSKEY: Final = "swk"
-AMR_PIN: Final = "pin"
 
 CHALLENGE_BYTES: Final = 32
 
