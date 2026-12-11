@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.149.0
+
+### Added
+
+- `dynamo_stores`, `dynamo_login_attempts`, `dynamo_device_grant_stores` and `build_dynamo_router` take `events: IdentityEventSink | None = None` and hand it to the Dynamo stores that report identity events: the refresh token store, the login attempt store and the device grant store. `build_dynamo_router` passes it to the refresh token and login attempt stores it builds, and ignores it for a `stores` or `attempts` the caller supplies. A product that builds its stores through the glue, such as WebbPulse Terraform with `dynamo_device_grant_stores`, can now audit with `webbpulse.audit.IdentityAuditSink` without constructing the stores by hand. The default `None` changes nothing. `DynamoConsentStore` has no glue factory, so it is unchanged (PLAT-513).
+
 ## 0.148.0
 
 ### Added

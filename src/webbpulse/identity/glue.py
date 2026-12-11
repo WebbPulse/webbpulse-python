@@ -20,6 +20,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
     from webbpulse.identity.device_grant_storage import DeviceGrantStores
     from webbpulse.identity.email import EmailSender
+    from webbpulse.identity.event_sink import IdentityEventSink
     from webbpulse.identity.hooks import IdentityHooks
     from webbpulse.identity.lockout import LoginAttemptStore
     from webbpulse.identity.oauth_server import ConsentRenderer, RefreshGuard, SessionTenantResolver, TenantResolver
@@ -44,6 +45,7 @@ def dynamo_stores(
     region_name: str | None = None,
     endpoint_url: str | None = None,
     api_keys: bool = False,
+    events: IdentityEventSink | None = None,
 ) -> IdentityStores:
     """Every identity store, backed by the tables under `prefix`.
 
@@ -56,6 +58,9 @@ def dynamo_stores(
     user's keys. It is opt-in because that table is: pass it only where the identity module
     creates the table and the purge function may write to it, or every purge fails and the
     stream retries it.
+
+    `events` is handed to the refresh token store, which tells it of each sign-in, rotation
+    and revocation after the write; `None` audits nothing.
 
     Constructing these makes no AWS call: each repository resolves its table on first use.
     """
@@ -89,7 +94,7 @@ def dynamo_stores(
 
     return IdentityStores(
         credentials=DynamoCredentialStore(repository(CREDENTIALS_TABLE)),
-        refresh_tokens=DynamoRefreshTokenStore(repository(REFRESH_TOKENS_TABLE)),
+        refresh_tokens=DynamoRefreshTokenStore(repository(REFRESH_TOKENS_TABLE), events=events),
         identity_tokens=DynamoIdentityTokenStore(repository(IDENTITY_TOKENS_TABLE)),
         totp_factors=DynamoTotpFactorStore(repository(TOTP_FACTORS_TABLE)),
         recovery_codes=DynamoRecoveryCodeStore(repository(RECOVERY_CODES_TABLE)),
@@ -113,16 +118,19 @@ def dynamo_login_attempts(
     *,
     region_name: str | None = None,
     endpoint_url: str | None = None,
+    events: IdentityEventSink | None = None,
 ) -> LoginAttemptStore:
     """The login attempt store for the lockout table under `prefix`.
 
     Separate from `dynamo_stores` because `build_identity_router` takes it as its own
-    argument rather than as a field of `IdentityStores`.
+    argument rather than as a field of `IdentityStores`. `events` is told of each failed
+    attempt after its row is written; `None` audits nothing.
     """
     from webbpulse.identity.lockout import LOGIN_ATTEMPTS_TABLE, DynamoLoginAttemptStore  # noqa: PLC0415
 
     return DynamoLoginAttemptStore(
-        _repository(LOGIN_ATTEMPTS_TABLE, prefix=prefix, region_name=region_name, endpoint_url=endpoint_url)
+        _repository(LOGIN_ATTEMPTS_TABLE, prefix=prefix, region_name=region_name, endpoint_url=endpoint_url),
+        events=events,
     )
 
 
@@ -131,8 +139,13 @@ def dynamo_device_grant_stores(
     *,
     region_name: str | None = None,
     endpoint_url: str | None = None,
+    events: IdentityEventSink | None = None,
 ) -> DeviceGrantStores:
-    """The device grant's two stores, over the `device-codes` and `device-grants` tables under `prefix`."""
+    """The device grant's two stores, over the `device-codes` and `device-grants` tables under `prefix`.
+
+    `events` is handed to the grant store, which tells it of each grant opened after the
+    write; `None` audits nothing.
+    """
     from webbpulse.identity.device_grant_storage import (  # noqa: PLC0415
         DEVICE_CODES_TABLE,
         DEVICE_GRANTS_TABLE,
@@ -147,7 +160,7 @@ def dynamo_device_grant_stores(
 
     return DeviceGrantStores(
         codes=DynamoDeviceCodeStore(repository(DEVICE_CODES_TABLE)),
-        grants=DynamoDeviceGrantStore(repository(DEVICE_GRANTS_TABLE)),
+        grants=DynamoDeviceGrantStore(repository(DEVICE_GRANTS_TABLE), events=events),
     )
 
 
@@ -174,6 +187,7 @@ def build_dynamo_router(
     device_grant_stores: DeviceGrantStores | None = None,
     session_tenant_resolver: SessionTenantResolver | None = None,
     refresh_guard: RefreshGuard | None = None,
+    events: IdentityEventSink | None = None,
 ) -> APIRouter:
     """The identity router over the DynamoDB tables under `prefix`.
 
@@ -186,7 +200,9 @@ def build_dynamo_router(
     substitutes in-memory stores or a fake KMS. The router carries the issuer's own path, so
     mount it with no prefix of its own: a prefix would double every path.
 
-    `api_keys` is `dynamo_stores`'s, and is ignored when `stores` is given.
+    `api_keys` is `dynamo_stores`'s, and is ignored when `stores` is given. `events` is handed
+    to the refresh token and login attempt stores built here, and is ignored for whichever of
+    `stores` and `attempts` is given, since a caller passing a store wires its own sink.
     """
     from webbpulse.identity.local_signer import signing_client  # noqa: PLC0415
     from webbpulse.identity.router import build_identity_router  # noqa: PLC0415
@@ -194,12 +210,12 @@ def build_dynamo_router(
     resolved_stores = (
         stores
         if stores is not None
-        else dynamo_stores(prefix, region_name=region_name, endpoint_url=endpoint_url, api_keys=api_keys)
+        else dynamo_stores(prefix, region_name=region_name, endpoint_url=endpoint_url, api_keys=api_keys, events=events)
     )
     resolved_attempts = (
         attempts
         if attempts is not None
-        else dynamo_login_attempts(prefix, region_name=region_name, endpoint_url=endpoint_url)
+        else dynamo_login_attempts(prefix, region_name=region_name, endpoint_url=endpoint_url, events=events)
     )
     return build_identity_router(
         settings,

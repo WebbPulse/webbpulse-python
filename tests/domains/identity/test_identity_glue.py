@@ -10,32 +10,42 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from webbpulse.dynamodb import Repository
 from webbpulse.identity import (
     ACCOUNT_DISABLED,
     CREDENTIALS_TABLE,
+    DEVICE_GRANT_TABLES,
     EMAIL_INDEX,
     EMAIL_NOT_VERIFIED,
     TABLES,
     USERS_TABLE,
     AuthenticationRefused,
     CredentialRecord,
+    DeviceGrantRecord,
     DynamoApiKeyStore,
     DynamoUsersHooks,
     DynamoUsersRepository,
     IdentitySettings,
     IdentityStores,
+    IgnoreIdentityEvents,
     InMemoryCredentialStore,
     InMemoryIdentityTokenStore,
     InMemoryRefreshTokenStore,
+    LoginAttempt,
+    RefreshTokenRecord,
     User,
     build_dynamo_router,
     create_identity_tables,
+    dynamo_device_grant_stores,
     dynamo_login_attempts,
     dynamo_stores,
+    identity_prefix,
     users_repository,
 )
+from webbpulse.security import hash_password
 from webbpulse.testing import assert_users_repository_contract
 
 PREFIX = "webbpulse-test"
@@ -433,3 +443,121 @@ def test_build_dynamo_router_accepts_substituted_stores(fake_kms: Any) -> None:
     )
     paths = _route_paths(router)
     assert any(path.endswith("/login") for path in paths)
+
+
+class RecordingSink(IgnoreIdentityEvents):
+    """A sink that keeps the name and subject of every event the glue's stores report."""
+
+    def __init__(self) -> None:
+        """Start with no events."""
+        self.events: list[tuple[str, object]] = []
+
+    def on_refresh_token_issued(self, record: RefreshTokenRecord) -> None:
+        """Keep an issued refresh token."""
+        self.events.append(("refresh_token_issued", record))
+
+    def on_login_attempt_failed(self, attempt: LoginAttempt) -> None:
+        """Keep a failed attempt."""
+        self.events.append(("login_attempt_failed", attempt))
+
+    def on_device_grant_opened(self, record: DeviceGrantRecord) -> None:
+        """Keep an opened device grant."""
+        self.events.append(("device_grant_opened", record))
+
+    def names(self) -> list[str]:
+        """The names of the events heard, in order."""
+        return [name for name, _ in self.events]
+
+
+def _refresh_token(token_hash: str = "t1") -> RefreshTokenRecord:
+    """A first-generation refresh token for `user-1`."""
+    return RefreshTokenRecord(
+        token_hash=token_hash,
+        family_id="fam-1",
+        user_id="user-1",
+        generation=1,
+        created_at="2026-12-10T00:00:00Z",
+        expires_at=4_102_444_800,
+    )
+
+
+def _failed_attempt() -> LoginAttempt:
+    """A failed sign-in attempt against one address."""
+    return LoginAttempt(identity_key="email#someone@example.com", attempted_at="", outcome="failure")
+
+
+def test_dynamo_stores_hands_the_sink_to_the_refresh_token_store(identity_tables: Any) -> None:
+    """A refresh token written through the built store reaches the sink."""
+    del identity_tables
+    sink = RecordingSink()
+    record = _refresh_token()
+
+    dynamo_stores("", events=sink).require_refresh_tokens().put(record)
+
+    assert sink.events == [("refresh_token_issued", record)]
+
+
+def test_dynamo_login_attempts_hands_the_sink_to_the_store(identity_tables: Any) -> None:
+    """A failed attempt recorded through the built store reaches the sink."""
+    del identity_tables
+    sink = RecordingSink()
+    attempt = _failed_attempt()
+
+    dynamo_login_attempts("", events=sink).record(attempt)
+
+    assert sink.events == [("login_attempt_failed", attempt)]
+
+
+def test_dynamo_device_grant_stores_hands_the_sink_to_the_grant_store(dynamodb_resource: Any) -> None:
+    """A grant opened through the built store reaches the sink."""
+    client = dynamodb_resource.meta.client
+    for spec in DEVICE_GRANT_TABLES:
+        client.create_table(**spec.create_table_request())
+    sink = RecordingSink()
+    record = DeviceGrantRecord(
+        grant_id="grant-1",
+        user_id="user-1",
+        client_id="wp-tf",
+        scopes=("workspaces:read",),
+        created_at="2026-12-10T00:00:00Z",
+        expires_at=4_102_444_800,
+        refresh_hash="hash-1",
+    )
+
+    dynamo_device_grant_stores("", events=sink).grants.put(record)
+
+    assert sink.events == [("device_grant_opened", record)]
+
+
+def test_the_glue_stores_write_without_a_sink_by_default(identity_tables: Any) -> None:
+    """With no `events`, the built stores still write as they did before the keyword existed."""
+    del identity_tables
+    tokens = dynamo_stores("").require_refresh_tokens()
+    tokens.put(_refresh_token())
+    dynamo_login_attempts("").record(_failed_attempt())
+
+    assert tokens.get("t1") == _refresh_token()
+
+
+def test_build_dynamo_router_hands_the_sink_to_the_stores_it_builds(
+    identity_tables: Any, fake_kms: Any, users: DynamoUsersRepository[User]
+) -> None:
+    """A failed and then a successful sign-in through the router reach the same sink."""
+    del identity_tables
+    users.create(User(id="user-1", email=EMAIL, display_name="Someone", email_verified=True))
+    dynamo_stores("").require_credentials().put(
+        CredentialRecord(user_id="user-1", credential_type="password", secret=hash_password("right-password"))
+    )
+    sink = RecordingSink()
+    app = FastAPI()
+    app.include_router(
+        build_dynamo_router(make_settings(), DynamoUsersHooks(users), prefix="", kms_client=fake_kms, events=sink)
+    )
+    login = f"{identity_prefix(make_settings())}/login"
+
+    with TestClient(app, base_url="https://identity.example.com") as client:
+        assert client.post(login, json={"email": EMAIL, "password": "wrong-password"}).status_code == 401
+        assert client.post(login, json={"email": EMAIL, "password": "right-password"}).status_code == 200
+
+    assert "login_attempt_failed" in sink.names()
+    assert sink.names()[-1] == "refresh_token_issued"
