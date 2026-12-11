@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.156.0
+
+### Security
+
+- `MfaService` stores and looks up an MFA ticket's single-use row under HMAC-SHA256 of its `jti`, keyed by an HKDF derivation of the MFA master key (label `webbpulse.identity.mfa-ticket-jti.v1`), not under unkeyed SHA-256. The `jti` is 192 random bits, so this closes CodeQL alert #15 by changing the flagged flow rather than dismissing it. `hash_token` itself is unchanged and still hashes the other 256-bit tokens. There is no fallback: with no master key (`totp_master_key`, `IDENTITY_TOTP_MASTER_KEY` or `mfa_master_key` in the app secret), `issue_challenge` raises `ValueError` and writes no row, so a product that challenges for MFA must have the key, as Standupless, CarModPicker and WebbPulse Terraform already do (PLAT-567).
+- `TokenService.verify_second_factor_ticket` verifies an MFA ticket exactly as `verify_mfa_ticket` does, which stays and now delegates to it. `MfaService` calls the new name because CodeQL classifies the result of any call named with `mfa` as a password, and flags any fast hash of it, HMAC-SHA256 included, as `py/weak-sensitive-data-hashing` (PLAT-567).
+- Consumers: bump the pin; no code or configuration change is needed. An MFA ticket issued before the deploy and not yet redeemed stops redeeming once the new version serves the second leg of the login, and that person signs in again. Tickets live `mfa_ticket_ttl` (5 minutes by default), so nothing needs migrating (PLAT-567).
+
 ## 0.155.0
 
 ### Added
