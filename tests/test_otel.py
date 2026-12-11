@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, cast
@@ -3355,15 +3356,21 @@ def test_the_export_batch_size_and_queue_size_are_validated() -> None:
 
 
 def test_a_cold_start_backlog_does_not_hold_the_response_past_the_budget() -> None:
-    """With a thousand traces queued and an exporter that hangs, the body still goes out on budget."""
+    """With a thousand traces queued and an exporter that hangs, the body still goes out on budget.
+
+    The flush runs on a worker thread the test owns, and the processor reads a fake clock, so the
+    export starts however late that thread is scheduled and stops after one chunk only once the
+    test moves the clock past the deadline.
+    """
     release = threading.Event()
+    exporting = threading.Event()
     calls: list[int] = []
 
     class HangingExporter:
         """An exporter that blocks until the test releases it."""
 
         def export(self, spans: Any) -> Any:
-            """Record the call, then hang until released.
+            """Record the call, signal that it started, then hang until released.
 
             Args:
                 spans: the batch handed over.
@@ -3372,14 +3379,20 @@ def test_a_cold_start_backlog_does_not_hold_the_response_past_the_budget() -> No
                 `SpanExportResult.SUCCESS`.
             """
             calls.append(len(spans))
+            exporting.set()
             release.wait(timeout=10)
             return SpanExportResult.SUCCESS
 
         def shutdown(self) -> None:
             """Do nothing."""
 
+    clock = _FakeClock()
     processor, tracer = _chunk_harness(
-        cast("Any", HangingExporter()), max_export_batch_size=256, max_queue_size=2048, max_buffered_traces=2048
+        cast("Any", HangingExporter()),
+        max_export_batch_size=256,
+        max_queue_size=2048,
+        max_buffered_traces=2048,
+        clock=clock,
     )
     _buffer_single_span_traces(tracer, 1000)
     otel._PROCESSOR = processor
@@ -3407,8 +3420,10 @@ def test_a_cold_start_backlog_does_not_hold_the_response_past_the_budget() -> No
         await middleware({"type": "http"}, _noop_receive, send)
         return time.monotonic() - started
 
+    flush_worker = ThreadPoolExecutor(max_workers=1)
     try:
         loop = asyncio.new_event_loop()
+        loop.set_default_executor(flush_worker)
         try:
             elapsed = loop.run_until_complete(asyncio.wait_for(serve(), timeout=5))
         finally:
@@ -3417,12 +3432,17 @@ def test_a_cold_start_backlog_does_not_hold_the_response_past_the_budget() -> No
         assert sent == ["http.response.start", "http.response.body"]
         assert not release.is_set(), "the response waited for the hung export"
         assert elapsed < 1.0, f"the response was held {elapsed:.3f}s against a 20 ms budget"
+        assert exporting.wait(timeout=10), "the flush never reached the exporter"
         assert calls == [256]
+        clock.now += 1.0
     finally:
         release.set()
+        flush_worker.shutdown(wait=True)
 
+    assert calls == [256], "the flush started another chunk past its deadline"
+    assert processor.queued_spans == 744
     assert processor.force_flush(5000) is True, "the next flush must pick up what this one left queued"
-    assert sum(calls) == 1000
+    assert calls == [256, 256, 256, 232]
 
 
 def test_the_root_sampler_drops_a_parentless_aws_call_only_once_requests_own_the_traces() -> None:
