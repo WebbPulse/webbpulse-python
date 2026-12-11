@@ -19,8 +19,9 @@ revoked CLI session stops at once rather than at expiry.
 The refresh token is opaque, rotates on every use and dies at the session cap. Presenting
 the one it replaced within `DEVICE_REFRESH_GRACE_SECONDS` of the rotation is a lost race and
 returns the same successor; presenting it later ends the grant. None of it touches the
-browser's refresh families. Approval forms and refresh successors are keyed on HKDF keys
-derived from the environment's `mfa_master_key`, and the grant refuses to run without one.
+browser's refresh families. Approval forms, refresh successors and stored user codes are
+keyed on HKDF keys derived from the environment's `mfa_master_key`, and the grant refuses to
+run without one.
 """
 
 from __future__ import annotations
@@ -114,6 +115,7 @@ USER_CODE_ATTEMPTS: Final = 5
 
 _APPROVAL_KEY_INFO: Final = "webbpulse.device-grant.approval.v1"
 _REFRESH_KEY_INFO: Final = "webbpulse.device-grant.refresh.v1"
+_USER_CODE_KEY_INFO: Final = "webbpulse.device-grant.device-user-code.v1"
 
 _FastAPIRequest: Any = None
 if not TYPE_CHECKING:
@@ -157,9 +159,21 @@ def _format_user_code(normalized: str) -> str:
     return f"{normalized[:4]}-{normalized[4:]}"
 
 
-def _user_code_hash(normalized: str) -> str:
-    """The stored form of a normalized user code."""
-    return hash_token(f"user-code:{normalized}")
+def _user_code_hash(key: bytes, normalized: str) -> str:
+    """The stored form of a normalized user code: hex HMAC-SHA256 under the user code key.
+
+    Keyed rather than a bare SHA-256 because a user code carries only about 35 bits, so
+    anyone who can read the table could brute-force an unkeyed hash offline. The HMAC is
+    still deterministic, so the code is looked up by it exactly as before.
+
+    Args:
+        key: The user code key derived from the device grant master key.
+        normalized: The user code as `normalize_user_code` returns it.
+
+    Returns:
+        The hex digest stored as `user_code_hash` and queried on `user_code_hash-index`.
+    """
+    return hmac.new(key, f"user-code:{normalized}".encode(), hashlib.sha256).hexdigest()
 
 
 def _split_refresh(token: str) -> tuple[str, str]:
@@ -293,19 +307,23 @@ class DeviceGrantService:
         self._hooks = hooks
         self._stores = stores
         self._tokens = tokens
-        self._keys: tuple[bytes, bytes] | None = None
+        self._keys: tuple[bytes, bytes, bytes] | None = None
 
     def require_keys(self) -> None:
         """Derive the keys now, raising `DeviceGrantKeyMissing` when there is no master key."""
         self._derived_keys()
 
-    def _derived_keys(self) -> tuple[bytes, bytes]:
-        """The approval and refresh keys, derived once from the master key."""
+    def _derived_keys(self) -> tuple[bytes, bytes, bytes]:
+        """The approval, refresh and user code keys, derived once from the master key."""
         if self._keys is None:
             from webbpulse.security import derive_key  # noqa: PLC0415
 
             master = device_grant_master_key(self._settings)
-            self._keys = (derive_key(master, _APPROVAL_KEY_INFO), derive_key(master, _REFRESH_KEY_INFO))
+            self._keys = (
+                derive_key(master, _APPROVAL_KEY_INFO),
+                derive_key(master, _REFRESH_KEY_INFO),
+                derive_key(master, _USER_CODE_KEY_INFO),
+            )
         return self._keys
 
     def _successor(self, grant_id: str, presented_hash: str) -> str:
@@ -357,7 +375,7 @@ class DeviceGrantService:
             stored = self._stores.codes.put(
                 DeviceCodeRecord(
                     device_code_hash=hash_token(device_code),
-                    user_code_hash=_user_code_hash(normalize_user_code(user_code)),
+                    user_code_hash=_user_code_hash(self._derived_keys()[2], normalize_user_code(user_code)),
                     client_id=client_id,
                     scopes=scopes,
                     created_at=_iso(moment),
@@ -405,7 +423,7 @@ class DeviceGrantService:
         normalized = normalize_user_code(user_code)
         if not normalized:
             return None
-        record = self._stores.codes.find_by_user_code(_user_code_hash(normalized))
+        record = self._stores.codes.find_by_user_code(_user_code_hash(self._derived_keys()[2], normalized))
         if record is None or record.status != "pending" or is_expired(record.expires_at):
             return None
         user = self._hooks.load_user_by_id(user_id)
