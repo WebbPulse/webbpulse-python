@@ -147,7 +147,7 @@ filterwarnings = [
 
 [tool.mutmut]
 source_paths = ["src/"]
-only_mutate = ["src/webbpulse/tenancy/*", "src/webbpulse/dynamodb.py"]
+only_mutate = ["src/webbpulse/tenancy/*", "src/webbpulse/dynamodb/__init__.py"]
 also_copy = ["scripts/"]
 pytest_add_cli_args_test_selection = ["tests/"]
 pytest_add_cli_args = [
