@@ -24,14 +24,17 @@ from webbpulse.e2e.isolation import (
     DENIED_STATUSES,
     IsolationCase,
     IsolationOrg,
+    IsolationReport,
     IsolationTableError,
+    JsonValue,
     SeededResource,
     Tenant,
     assert_isolated,
-    assert_routes_covered,
+    check_app_isolation,
     expand_path,
     fastapi_routes,
-    isolation_coverage,
+    isolation_exempt,
+    isolation_public,
     probe,
     provision_orgs,
     run_isolation,
@@ -59,6 +62,7 @@ class Holes:
 
     unscoped_read: bool = False
     delete_then_hide: bool = False
+    refusal_lists_items: bool = False
 
 
 @dataclass
@@ -86,10 +90,31 @@ def build_app(directory: DynamoOrgDirectory, items: Items, holes: Holes) -> Fast
     register_error_handlers(app, error_codes=True)
     org_context = org_context_dependency(directory, claims_dependency=header_claims)
 
-    @app.get("/health")
+    @app.get("/health", openapi_extra=isolation_public())
     def health() -> dict[str, str]:
         """A public health check."""
         return {"status": "ok"}
+
+    @app.post("/signup", openapi_extra=isolation_exempt("Sign-up runs before the caller has an org."))
+    def signup() -> dict[str, str]:
+        """An exempt route outside any org."""
+        return {"status": "created"}
+
+    @app.get("/me")
+    def me(request: Request) -> dict[str, str]:
+        """The caller's own user, scoped by credentials rather than the path."""
+        return {"user_id": request.headers.get("x-sub", "")}
+
+    @app.get("/orgs/{org_id}/items")
+    async def list_items(request: Request) -> JSONResponse:
+        """The caller's items; the hole names the path org's items in its refusal."""
+        org_id = request.path_params["org_id"]
+        ctx = await _resolve(directory, request)
+        ids = [item_id for item_id, row in items.rows.items() if row["org_id"] == org_id]
+        if ctx is None:
+            known = {"known": ids} if holes.refusal_lists_items else {}
+            return JSONResponse({"error_code": "NOT_FOUND", **known}, status_code=404)
+        return JSONResponse({"items": ids})
 
     @app.get("/orgs/{org_id}")
     def read_org(ctx: OrgContext = Depends(org_context)) -> dict[str, str]:
@@ -218,9 +243,6 @@ def table(items: Items) -> tuple[IsolationCase, ...]:
     )
 
 
-EXEMPT = {("GET", "/health"): "Public liveness check with no org data."}
-
-
 def test_an_isolated_app_passes_for_every_ordered_pair(items: Items, tenants: tuple[Tenant, ...]) -> None:
     """Every case runs once per ordered pair of the three orgs and every probe is refused."""
     cases = table(items)
@@ -251,7 +273,7 @@ def test_an_unscoped_read_fails_with_its_status_and_leak(
     message = str(raised.value)
     assert "GET /orgs/{org_id}/items/{item_id}" in message
     assert "got 200" in message
-    assert "leaked 1 owner marker" in message
+    assert "leaked 1 owner identifier" in message
     assert result.leaked[0] not in message
 
 
@@ -336,44 +358,6 @@ def test_fastapi_routes_strips_convertors_and_keeps_a_lone_head() -> None:
 
     app.include_router(router)
     assert fastapi_routes(app) == frozenset({("HEAD", "/files/{rest}")})
-
-
-def test_the_meta_test_passes_when_every_route_is_covered(app: FastAPI, items: Items) -> None:
-    """The table plus one exemption covers the whole app."""
-    assert_routes_covered(fastapi_routes(app), table(items), EXEMPT)
-
-
-def test_the_meta_test_fails_on_an_uncovered_route(app: FastAPI, items: Items) -> None:
-    """A route added to the app without a case fails the meta-test, naming the route."""
-
-    @app.patch("/orgs/{org_id}/items/{item_id}")
-    def rename_item(item_id: str) -> dict[str, str]:
-        """A new route nobody added to the isolation table."""
-        return {"item_id": item_id}
-
-    with pytest.raises(AssertionError) as raised:
-        assert_routes_covered(fastapi_routes(app), table(items), EXEMPT)
-    assert "Routes with no isolation case:\n  PATCH /orgs/{org_id}/items/{item_id}" in str(raised.value)
-
-
-def test_the_meta_test_reports_stale_cases_and_exemptions(app: FastAPI, items: Items) -> None:
-    """Cases and exemptions naming unserved routes, and blank reasons, all fail."""
-    cases = (*table(items), IsolationCase("GET", "/orgs/{org_id}/gone"))
-    exempt = {**EXEMPT, ("get", "/old"): "Removed last release.", ("GET", "/orgs/{org_id}"): " "}
-    coverage = isolation_coverage(fastapi_routes(app), cases, exempt)
-    assert coverage.uncovered == ()
-    assert coverage.stale_cases == (("GET", "/orgs/{org_id}/gone"),)
-    assert coverage.stale_exemptions == (("GET", "/old"),)
-    assert coverage.blank_exemptions == (("GET", "/orgs/{org_id}"),)
-    assert not coverage.complete
-    with pytest.raises(AssertionError, match="Cases for routes that are not served"):
-        assert_routes_covered(fastapi_routes(app), cases, exempt)
-
-
-def test_the_meta_test_accepts_a_deployed_route_table(items: Items) -> None:
-    """Served routes may come from anywhere as pairs, with convertors and any method case."""
-    served = [(case.method.lower(), case.path.replace("{item_id}", "{item_id:str}")) for case in table(items)]
-    assert isolation_coverage(served, table(items)).complete
 
 
 def test_expand_path_quotes_values_and_refuses_missing_parameters() -> None:
@@ -487,3 +471,287 @@ def test_isolation_org_is_what_provisioning_returns(directory: DynamoOrgDirector
     """`provision_orgs` returns `IsolationOrg` records a requester factory can key on."""
     orgs = asyncio.run(provision_orgs(directory))
     assert all(isinstance(org, IsolationOrg) for org in orgs)
+
+
+def item_seed(items: Items) -> Callable[[Tenant], dict[str, str]]:
+    """The seeding hook for the items API: one item per org."""
+
+    def seed(tenant: Tenant) -> dict[str, str]:
+        """Create one item in the tenant's org and answer its id."""
+        return {"item_id": items.create(tenant.org.org_id, f"secret-{secrets.token_hex(8)}")}
+
+    return seed
+
+
+def retarget(tenants: tuple[Tenant, ...], app: FastAPI) -> tuple[Tenant, ...]:
+    """The same tenants, each with a `TestClient` on another app."""
+    return tuple(
+        Tenant(
+            org=tenant.org,
+            owner_user_id=tenant.owner_user_id,
+            requester=TestClient(app, headers={"x-sub": tenant.owner_user_id}),
+            markers=tenant.markers,
+        )
+        for tenant in tenants
+    )
+
+
+def probed_routes(report: IsolationReport) -> set[tuple[str, str]]:
+    """The `(METHOD, path)` routes a report sent probes for."""
+    return {result.case.route for result in report.results}
+
+
+def test_every_unexempt_route_is_probed_without_a_table(
+    app: FastAPI, items: Items, tenants: tuple[Tenant, ...]
+) -> None:
+    """With only a seeding hook, every served route and method is probed and an isolated app passes."""
+    report = check_app_isolation(app, tenants, item_seed(items))
+    assert probed_routes(report) == fastapi_routes(app) - {("GET", "/health"), ("POST", "/signup")}
+    assert {(result.owner_org_id, result.intruder_org_id) for result in report.results} == {
+        (owner.org.org_id, intruder.org.org_id) for owner, intruder in tenant_pairs(tenants)
+    }
+    assert report.unseeded == ()
+    assert report.passed
+    assert_isolated(report)
+
+
+def test_a_route_added_later_is_covered_automatically(app: FastAPI, items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """A route registered after the fact is probed with no change to the harness, and its leak fails."""
+
+    @app.patch("/orgs/{org_id}/items/{item_id}")
+    def rename_item(item_id: str) -> dict[str, str]:
+        """A new route that forgot the org check."""
+        return items.rows[item_id]
+
+    report = check_app_isolation(app, tenants, item_seed(items))
+    added = [result for result in report.results if result.case.label == "PATCH /orgs/{org_id}/items/{item_id}"]
+    assert {result.path_org for result in added} == {"owner", "intruder"}
+    assert all(result.status == 200 for result in added)
+    with pytest.raises(AssertionError, match=r"PATCH /orgs/\{org_id\}/items/\{item_id\} as .*got 200"):
+        assert_isolated(report)
+
+
+def test_a_leaky_status_fails(app: FastAPI, items: Items, holes: Holes, tenants: tuple[Tenant, ...]) -> None:
+    """A read that skips the org check answers 200 to the intruder and fails on its status."""
+    holes.unscoped_read = True
+    report = check_app_isolation(app, tenants, item_seed(items))
+    failed = [result for result in report.results if not result.passed]
+    assert {result.case.label for result in failed} == {"GET /orgs/{org_id}/items/{item_id}"}
+    assert all("got 200" in result.describe() for result in failed)
+    assert not report.passed
+
+
+def test_a_seeded_identifier_in_a_refusal_body_fails(
+    app: FastAPI, items: Items, holes: Holes, tenants: tuple[Tenant, ...]
+) -> None:
+    """A 404 that names the owner's seeded ids is a leak even though its status is a refusal."""
+    holes.refusal_lists_items = True
+    report = check_app_isolation(app, tenants, item_seed(items))
+    failed = [result for result in report.results if not result.passed]
+    assert {result.case.label for result in failed} == {"GET /orgs/{org_id}/items"}
+    assert all(result.status == 404 for result in failed)
+    assert all(result.failures == ("body leaked 1 owner identifier(s)",) for result in failed)
+    with pytest.raises(AssertionError, match="leaked 1 owner identifier"):
+        assert_isolated(report)
+
+
+def test_an_echo_of_the_requested_id_is_not_a_leak(items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """A refusal that repeats the id the caller sent in the path reveals nothing new."""
+    app = FastAPI()
+
+    @app.get("/orgs/{org_id}/items/{item_id}")
+    def missing(item_id: str) -> JSONResponse:
+        """Refuse everyone, echoing the requested id."""
+        return JSONResponse({"detail": f"No item {item_id}"}, status_code=404)
+
+    assert_isolated(check_app_isolation(app, retarget(tenants, app), item_seed(items)))
+
+
+def test_a_caller_scoped_route_is_judged_on_its_body_only(items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """A route with no path parameter cannot name another org: 200 passes, another org's id fails."""
+    app = FastAPI()
+    owner_item: dict[str, str] = {}
+
+    @app.get("/me")
+    def me() -> dict[str, str]:
+        """The caller's profile."""
+        return {"user": "self"}
+
+    @app.get("/recent")
+    def recent() -> dict[str, list[str]]:
+        """Every org's recent items, a leak."""
+        return {"items": list(owner_item.values())}
+
+    def seed(tenant: Tenant) -> dict[str, str]:
+        """Seed one item and remember it for the leaky route."""
+        item_id = items.create(tenant.org.org_id, "s")
+        owner_item[tenant.org.org_id] = item_id
+        return {"item_id": item_id}
+
+    report = check_app_isolation(app, retarget(tenants, app), seed)
+    by_label = {result.case.label: result.passed for result in report.results}
+    assert by_label == {"GET /me": True, "GET /recent": False}
+
+
+def test_an_exempt_route_passes_and_is_reported(app: FastAPI, items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """Marked routes are not probed, and each is reported with its reason."""
+    report = check_app_isolation(app, tenants, item_seed(items))
+    assert [exemption.describe() for exemption in report.exemptions] == [
+        "GET /health: public",
+        "POST /signup: Sign-up runs before the caller has an org.",
+    ]
+    assert not probed_routes(report) & {("GET", "/health"), ("POST", "/signup")}
+
+
+def test_an_exemption_needs_a_reason() -> None:
+    """A blank reason is refused where the route is declared."""
+    with pytest.raises(ValueError, match="needs a reason"):
+        isolation_exempt("  ")
+
+
+def test_a_path_parameter_with_no_seed_fails_naming_it(items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """A route whose parameter the hook does not supply fails, naming the parameter, rather than being skipped."""
+    app = FastAPI()
+
+    @app.get("/orgs/{org_id}/items/{item_id}/notes/{note_id}")
+    def read_note(item_id: str, note_id: str) -> dict[str, str]:
+        """A route needing an id the seeding hook never makes."""
+        return {"note_id": note_id}
+
+    report = check_app_isolation(app, retarget(tenants, app), item_seed(items))
+    assert report.results == ()
+    assert [route.describe() for route in report.unseeded] == [
+        "GET /orgs/{org_id}/items/{item_id}/notes/{note_id}: no seeded value for path parameter(s) ['note_id']"
+    ]
+    with pytest.raises(AssertionError, match="note_id"):
+        assert_isolated(report)
+
+
+def test_an_override_replaces_the_default_probe(app: FastAPI, items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """An override's body and owner control are used for its route, and every other route keeps the default."""
+    bodies: list[object] = []
+
+    def body(resource: SeededResource) -> JsonValue:
+        """Record and build the body."""
+        bodies.append(resource.path_params)
+        return {"secret": "x"}
+
+    override = IsolationCase("POST", "/orgs/{org_id}/items", body=body, owner_statuses=frozenset({201}))
+    report = check_app_isolation(app, tenants, item_seed(items), [override])
+    assert bodies
+    assert [result.owner_status for result in report.results if result.case is override] == [201] * 6
+    assert_isolated(report)
+
+
+def test_an_override_for_a_route_not_served_is_refused(app: FastAPI, items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """A stale override is a configuration error, not a silent no-op."""
+    with pytest.raises(IsolationTableError, match="does not serve"):
+        check_app_isolation(app, tenants, item_seed(items), [IsolationCase("GET", "/orgs/{org_id}/gone")])
+
+
+def test_ids_shared_between_orgs_are_refused(app: FastAPI, tenants: tuple[Tenant, ...]) -> None:
+    """Two orgs seeded with the same id would let the intruder find its own resource, so the run refuses."""
+    with pytest.raises(IsolationTableError, match="'item_id'"):
+        check_app_isolation(app, tenants, lambda _: {"item_id": "same"})
+
+
+AUTO_CONFTEST = """
+from datetime import UTC, datetime
+
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from webbpulse.e2e.isolation import isolation_exempt, isolation_public
+from webbpulse.tenancy.core import Org, new_org_id
+
+pytest_plugins = ["webbpulse.e2e.isolation"]
+
+ITEMS = {}
+app = FastAPI()
+
+
+@app.get("/health", openapi_extra=isolation_public())
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/signup", openapi_extra=isolation_exempt("Sign-up runs before any org exists."))
+def signup():
+    return {}
+
+
+@app.get("/orgs/{org_id}/items/{item_id}")
+def read_item(org_id: str, item_id: str, request: Request):
+    if request.headers.get("x-org") != org_id or ITEMS.get(item_id) != org_id:
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    return {"item_id": item_id}
+
+
+class Directory:
+    async def create_org(self, *, slug, name, owner_user_id):
+        return Org(org_id=new_org_id(), slug=slug, name=name, status="active", created_at=datetime.now(UTC))
+
+
+@pytest.fixture
+def isolation_directory():
+    return Directory()
+
+
+@pytest.fixture
+def isolation_requester():
+    return lambda org: TestClient(app, headers={"x-org": org.org.org_id})
+
+
+@pytest.fixture
+def isolation_app():
+    return app
+
+
+@pytest.fixture
+def isolation_seed():
+    def seed(tenant):
+        item_id = f"item-{tenant.org.org_id}"
+        ITEMS[item_id] = tenant.org.org_id
+        return {"item_id": item_id}
+
+    return seed
+"""
+
+
+def test_the_plugin_runs_the_app_and_lists_exemptions_in_the_summary(pytester: pytest.Pytester) -> None:
+    """A product needs only its app, seed, directory and requester, and the summary names each exemption."""
+    pytester.makeconftest(AUTO_CONFTEST)
+    pytester.makepyfile(
+        """
+        from webbpulse.e2e.isolation import assert_isolated
+
+        def test_isolation(isolation_report):
+            assert len(isolation_report.results) == 4
+            assert_isolated(isolation_report)
+        """
+    )
+    result = pytester.runpytest("-p", "no:cacheprovider", "-rN")
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(
+        [
+            "*cross-tenant isolation exemptions*",
+            "GET /health: public",
+            "POST /signup: Sign-up runs before any org exists.",
+        ]
+    )
+
+
+def test_the_plugin_fails_until_the_seed_is_overridden(pytester: pytest.Pytester) -> None:
+    """A product that forgets its seeding hook is told which fixture to override."""
+    pytester.makeconftest(AUTO_CONFTEST.replace("def isolation_seed():", "def unused_seed():"))
+    pytester.makepyfile(
+        """
+        def test_isolation(isolation_report):
+            pass
+        """
+    )
+    result = pytester.runpytest("-p", "no:cacheprovider")
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["*Override the isolation_seed fixture*"])
