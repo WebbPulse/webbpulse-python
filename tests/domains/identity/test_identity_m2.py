@@ -1625,6 +1625,81 @@ def test_register_returns_the_same_shape_for_a_taken_address(
     assert "set-cookie" not in again.headers
 
 
+@pytest.fixture
+def verifying_client(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+) -> Iterator[TestClient]:
+    """Return a test client whose identity router requires email verification before a session."""
+    from webbpulse.http import register_error_handlers
+
+    settings = make_settings(email_verification_required=True, unverified_sessions=False)
+    app = FastAPI()
+    register_error_handlers(app, error_codes=True)
+    app.include_router(
+        build_identity_router(
+            settings,
+            hooks,
+            stores,
+            kms_client=kms,
+            attempts=attempts,
+            limiter_enabled=False,
+        )
+    )
+    with TestClient(app, base_url="https://api.example.com") as test_client:
+        yield test_client
+
+
+def test_register_answers_a_taken_address_like_a_new_one_when_verification_is_required(
+    verifying_client: TestClient, hooks: FakeHooks
+) -> None:
+    """Under required verification, a new and a taken address get the same status, headers and body."""
+    fresh = verifying_client.post("/api/auth/register", json={"email": EMAIL, "password": PASSWORD})
+    assert EMAIL in hooks.by_email
+    again = verifying_client.post("/api/auth/register", json={"email": EMAIL, "password": OTHER_PASSWORD})
+
+    assert fresh.status_code == again.status_code == 403
+    left = {k: v for k, v in fresh.json().items() if k != "request_id"}
+    right = {k: v for k, v in again.json().items() if k != "request_id"}
+    assert left == right
+    assert left["error_code"] == "EMAIL_VERIFICATION_REQUIRED"
+    assert "set-cookie" not in again.headers
+
+    volatile = {"date", "content-length", "x-request-id"}
+    assert {k.lower() for k in fresh.headers} - volatile == {k.lower() for k in again.headers} - volatile
+
+
+def test_register_hashes_the_password_for_a_taken_address(
+    verifying_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A taken address spends the same password hash a new registration does, then discards it."""
+    import webbpulse.security
+
+    verifying_client.post("/api/auth/register", json={"email": EMAIL, "password": PASSWORD})
+    hashed: list[str] = []
+    real_hash = webbpulse.security.hash_password
+
+    def counting_hash(password: str, *, rounds: int | None = None) -> str:
+        """Record the password and delegate to the real hasher.
+
+        Args:
+            password: The password to hash.
+            rounds: The bcrypt cost, or None for the default.
+
+        Returns:
+            The real hasher's encoded hash.
+        """
+        hashed.append(password)
+        return real_hash(password, rounds=rounds)
+
+    monkeypatch.setattr(webbpulse.security, "hash_password", counting_hash)
+    verifying_client.post("/api/auth/register", json={"email": EMAIL, "password": OTHER_PASSWORD})
+
+    assert hashed == [OTHER_PASSWORD]
+
+
 def test_a_short_password_is_a_422_with_a_specific_reason(client: TestClient) -> None:
     """A short password on register is a 422 with the `PASSWORD_TOO_SHORT` error code."""
     response = client.post("/api/auth/register", json={"email": EMAIL, "password": "short"})

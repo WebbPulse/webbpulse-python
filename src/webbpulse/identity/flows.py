@@ -331,6 +331,9 @@ class IdentityFlows:
 
         Returns `None` when the address already exists, which the router renders as the same
         200 a real registration gets. Raises `LoginRejected` when registration is disabled.
+        When verification is required and unverified sessions are off, a taken address raises
+        the same `EMAIL_VERIFICATION_REQUIRED` rejection a new one does, after the same
+        password-hash work, so neither the answer nor its timing discloses the account.
 
         `attributes` comes from an anonymous request, so only the keys named in
         `settings.registration_attributes` reach `create_user`, a value that is not a mapping
@@ -362,9 +365,11 @@ class IdentityFlows:
 
         checked = check_password(password, breach_check=self._settings.password_breach_check)
 
+        from webbpulse.security import hash_password
+
         existing = self._hooks.load_user_by_email(normalised_email)
         if existing is not None:
-            equalise_password_timing(checked)
+            hash_password(checked)
             self._send_registration_notice(existing, normalised_email)
             _log.info(
                 "Registration attempted for an address that already has an account.",
@@ -374,9 +379,8 @@ class IdentityFlows:
                     "user_agent": _device_class(user_agent),
                 },
             )
+            self._refuse_until_verified()
             return None
-
-        from webbpulse.security import hash_password
 
         secret = hash_password(checked)
         user = self._hooks.create_user(
@@ -406,6 +410,19 @@ class IdentityFlows:
             extra={"event": "register.success", "user_id": user_id, "ip": ip},
         )
 
+        self._refuse_until_verified()
+        return self._issue(user, ip=ip, user_agent=user_agent, extra={"user_id": user_id})
+
+    def _refuse_until_verified(self) -> None:
+        """Refuse a session to a registration that must confirm its address first.
+
+        Shared by the new-address and taken-address paths of `register`, so both answer with
+        the identical rejection.
+
+        Raises:
+            LoginRejected: `EMAIL_VERIFICATION_REQUIRED` with status 403 when verification is
+                required and unverified sessions are off.
+        """
         if self._settings.email_verification_required and not self._settings.unverified_sessions:
             msg = "Check your email to confirm your address before signing in."
             raise LoginRejected(
@@ -413,8 +430,6 @@ class IdentityFlows:
                 error_code="EMAIL_VERIFICATION_REQUIRED",
                 status_code=403,
             )
-
-        return self._issue(user, ip=ip, user_agent=user_agent, extra={"user_id": user_id})
 
     def login(
         self,
