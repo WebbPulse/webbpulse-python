@@ -363,8 +363,13 @@ def test_an_unknown_plan_is_counted_under_the_default(rate_limit_table: Any) -> 
 
 
 def _app(tiers: TieredLimits | None, *, tiered_limiter: TieredRateLimiter | None = None, **kwargs: Any) -> FastAPI:
-    """An app guarded by the middleware with one IP class, a credential class and the tiers."""
+    """An app guarded by the middleware with one IP class, a credential class and the tiers.
+
+    The per-IP class limiters run on the same frozen clock as `_limiter`, so a test's requests
+    never straddle a clock-aligned window boundary and reset the count partway through.
+    """
     app = FastAPI()
+    kwargs.setdefault("clock", lambda: NOW)
     classes = [
         LimitClass(name="auth", limit=2, window_seconds=60, path_prefixes=("/api/auth",)),
         LimitClass(name="default", limit=3, window_seconds=60),
