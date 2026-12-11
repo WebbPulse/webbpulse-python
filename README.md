@@ -38,7 +38,7 @@ The base install carries only `pydantic` and `pydantic-settings`. Everything els
 | `dynamodb` | `boto3`, `botocore` | `webbpulse.dynamodb`, `webbpulse.ratelimit`, `webbpulse.storage`, secret loading in `webbpulse.config` |
 | `fastapi` | `fastapi`, `starlette`, `uvicorn` | `webbpulse.http`, `webbpulse.lambda_entry`, the `webbpulse.ratelimit` dependency |
 | `otel` | the OpenTelemetry SDK, the OTLP HTTP exporter, the FastAPI and botocore instrumentations | `webbpulse.otel` |
-| `aws-otel` | the AWS OpenTelemetry distro | the SigV4 signed X-Ray exporter |
+| `aws-otel` | botocore and the OTLP/HTTP exporter | the SigV4 signed X-Ray exporter |
 | `security` | `PyJWT`, `bcrypt` | `webbpulse.security` |
 | `identity` | `PyJWT[crypto]`, `fastapi` | `webbpulse.tenancy` | The org model shared by every product: `Org`, `Membership`, `OrgContext`, the role matrix and `require_permission`, `partition_key` and the org-keyed `OrgScopedRepository`, `DynamoOrgDirectory` and `DynamoWebhookEventStore` with their `TableSpec` builders, and the FastAPI `org_context_dependency`, `require_org_permission` and `scoped_session_dependency`. `tenancy/core.py` imports only the standard library and pydantic so it can be vendored | PLAT-242 |
 | `webbpulse.identity` |
