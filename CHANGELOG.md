@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.140.0
+
+### Fixed
+
+- `webbpulse.testing` now makes moto serve the version labelled AWSCURRENT to a Secrets Manager read that names no version or stage, through an autouse fixture built on the new `serve_current_secret_version`. moto 5.2.x moves the label on `UpdateSecretVersionStage` but keeps serving the old version, so a `SecretStore` write read back stale in consumer suites. The wrap only follows the label, so it changes nothing once moto is fixed, and it does nothing when moto is absent (PLAT-179).
+
 ## 0.139.0
 
 ### Added
