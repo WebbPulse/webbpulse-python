@@ -15,7 +15,13 @@ from moto import mock_aws
 import webbpulse.tenancy as tenancy
 from webbpulse.tenancy import core
 from webbpulse.tenancy.core import KmsClient
-from webbpulse.tenancy.kms import DataKeyKmsClient, SharedKmsKeyProvider, tenant_key_alias
+from webbpulse.tenancy.kms import (
+    DataKeyKmsClient,
+    SharedKmsKeyProvider,
+    TenantKmsClient,
+    boto3_kms_client,
+    tenant_key_alias,
+)
 from webbpulse.tenancy.sealed import Envelope, EnvelopeOpenFailed, KeyProvider, open_, seal
 
 if TYPE_CHECKING:
@@ -284,8 +290,29 @@ def test_boto3_kms_client_satisfies_the_core_and_provider_seams(kms: KMSClient, 
     assert open_(provider, ORG, seal(provider, ORG, b"v", aad=AAD), aad=AAD) == b"v"
 
 
+def test_boto3_kms_client_serves_both_providers_seams(kms: KMSClient, key_arn: str) -> None:
+    """The factory's client makes the pooled provider's three calls and backs the shared-key provider."""
+    client: TenantKmsClient = boto3_kms_client(region_name=REGION)
+    core_client: KmsClient = client
+    context = {"org_id": ORG, "product": "watchlamp"}
+
+    wrapped = core_client.generate_data_key_without_plaintext(
+        KeyId=key_arn, KeySpec="AES_256", EncryptionContext=context
+    )
+    blob = wrapped["CiphertextBlob"]
+    assert isinstance(blob, bytes)
+    plaintext = core_client.decrypt(CiphertextBlob=blob, EncryptionContext=context, KeyId=key_arn)["Plaintext"]
+    assert isinstance(plaintext, bytes)
+    assert len(plaintext) == 32
+    assert core_client.rotate_key_on_demand(KeyId=key_arn)["KeyId"]
+
+    provider = SharedKmsKeyProvider(product="watchlamp", env="test", key_id=key_arn, client=client)
+    assert open_(provider, ORG, seal(provider, ORG, b"v", aad=AAD), aad=AAD) == b"v"
+
+
 def test_package_exports_the_envelope_api_beside_the_core() -> None:
     """`webbpulse.tenancy` exports the envelope API and keeps the core's exports."""
     assert set(core.__all__) <= set(tenancy.__all__)
     assert {"KeyProvider", "Envelope", "seal", "open_", "SharedKmsKeyProvider"} <= set(tenancy.__all__)
     assert tenancy.SharedKmsKeyProvider is SharedKmsKeyProvider
+    assert tenancy.boto3_kms_client is boto3_kms_client

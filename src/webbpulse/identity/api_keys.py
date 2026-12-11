@@ -544,6 +544,35 @@ class ApiKeyStore(ABC):
                 revoked += 1
         return revoked
 
+    def delete_all_for_tenant(self, tenant_id: str) -> int:
+        """Delete every key of one tenant, revoked ones included, returning how many went.
+
+        The org deletion purge, the tenant counterpart of `delete_all_for_user`: a product
+        erasing a deleted org removes its rows rather than revoking them, and a key's creator
+        is not a tenant boundary, so purging by user would miss keys or reach into another
+        org. An empty `tenant_id` deletes nothing.
+
+        Concrete rather than abstract so a store written before this method existed keeps
+        satisfying the protocol. The protocol has no single-row delete to build on, so the
+        default deletes nothing: it answers zero for a tenant `list_for_tenant` shows no keys
+        for, and raises for one it does, because a purge that silently keeps the rows is
+        worse than one that fails. `InMemoryApiKeyStore` and `DynamoApiKeyStore` override it.
+
+        Args:
+            tenant_id: The tenant whose keys go.
+
+        Returns:
+            How many keys were deleted.
+
+        Raises:
+            NotImplementedError: When the store lists keys for the tenant but does not
+                override this method.
+        """
+        if not tenant_id or not self.list_for_tenant(tenant_id):
+            return 0
+        msg = f"{type(self).__name__} lists keys for a tenant but does not implement delete_all_for_tenant."
+        raise NotImplementedError(msg)
+
 
 def _superseded(
     record: ApiKeyRecord,
@@ -638,6 +667,23 @@ class InMemoryApiKeyStore(ApiKeyStore):
     def count_for_tenant(self, tenant_id: str) -> int:
         """How many keys one tenant holds, revoked ones included."""
         return sum(1 for record in self._items.values() if record.tenant_id == tenant_id)
+
+    def delete_all_for_tenant(self, tenant_id: str) -> int:
+        """Delete every key of one tenant, revoked ones included, returning how many went.
+
+        Args:
+            tenant_id: The tenant whose keys go. An empty one deletes nothing.
+
+        Returns:
+            How many keys were deleted.
+        """
+        if not tenant_id:
+            return 0
+        with self._lock:
+            hashes = [key_hash for key_hash, record in self._items.items() if record.tenant_id == tenant_id]
+            for key_hash in hashes:
+                del self._items[key_hash]
+        return len(hashes)
 
 
 FakeApiKeyStore = InMemoryApiKeyStore
@@ -883,6 +929,38 @@ class DynamoApiKeyStore(ApiKeyStore):
             start_key = response.get("LastEvaluatedKey")
             if not start_key:
                 return total
+
+    def delete_all_for_tenant(self, tenant_id: str) -> int:
+        """Delete every key of one tenant, enumerating `API_KEY_TENANT_INDEX` and batching the deletes.
+
+        The index query pages through every result and projects only `key_hash`, so a tenant
+        with more keys than one 1 MB page is purged whole and no record is deserialised. The
+        deletes go through `Repository.delete_many`, in `BatchWriteItem` chunks.
+        The index is eventually consistent, so a key minted in the same instant may survive;
+        the org is `deleting` before its purge, so nothing mints into it.
+
+        Args:
+            tenant_id: The tenant whose keys go. An empty one deletes nothing and is never
+                queried, since DynamoDB refuses an empty key value.
+
+        Returns:
+            How many keys were deleted.
+        """
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
+
+        if not tenant_id:
+            return 0
+        keys = [
+            {"key_hash": str(item["key_hash"])}
+            for item in self._repo.iter_query(
+                KeyCondition("tenant_id").eq(tenant_id),
+                index_name=API_KEY_TENANT_INDEX,
+                projection="key_hash",
+            )
+        ]
+        if not keys:
+            return 0
+        return self._repo.delete_many(keys)
 
 
 API_KEY_TABLE: Final = TableSpec(

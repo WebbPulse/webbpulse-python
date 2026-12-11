@@ -25,6 +25,7 @@ from webbpulse.identity.api_keys import (
     PREFIX_DISPLAY_LENGTH,
     TENANT_CLAIM,
     ApiKeyRecord,
+    ApiKeyStore,
     DynamoApiKeyStore,
     FakeApiKeyStore,
     KeyFormat,
@@ -552,6 +553,80 @@ def test_the_dynamo_key_store_counts_past_one_page(dynamodb_resource: Any) -> No
 
     assert store.count_for_tenant("t1") == 30
     assert store.count_for_tenant("t2") == 0
+
+
+def test_the_dynamo_key_store_purges_a_tenant_past_one_batch(dynamodb_resource: Any) -> None:
+    """The tenant purge deletes more keys than one `BatchWriteItem` holds, and only that tenant's."""
+    dynamodb_resource.meta.client.create_table(**API_KEY_TABLE.create_table_request("wp-local"))
+    store = DynamoApiKeyStore(Repository(API_KEY_TABLE.logical_name, prefix="wp-local"))
+
+    for index in range(30):
+        mint(
+            user_id=f"u{index % 3}", tenant_id="t1", scopes=[], store=store, created_at=f"2026-01-01T00:00:{index:02d}Z"
+        )
+    survivor = mint(user_id="u0", tenant_id="t2", scopes=[], store=store)
+    store.revoke_all_for_tenant("t1")
+
+    assert store.delete_all_for_tenant("t1") == 30
+    assert store.count_for_tenant("t1") == 0
+    assert store.delete_all_for_tenant("t1") == 0
+    assert store.get(survivor.record.key_hash) is not None
+
+
+def test_the_in_memory_store_purges_one_tenant_across_its_users(store: FakeApiKeyStore) -> None:
+    """A tenant purge reaches every creator's keys in that tenant and none of the same users' keys elsewhere."""
+    mint(user_id="u1", tenant_id="t1", scopes=[], store=store)
+    mint(user_id="u2", tenant_id="t1", scopes=[], store=store)
+    elsewhere = mint(user_id="u1", tenant_id="t2", scopes=[], store=store)
+
+    assert store.delete_all_for_tenant("t1") == 2
+    assert store.list_for_tenant("t1") == []
+    assert [record.key_hash for record in store.list_for_user("u1")] == [elsewhere.record.key_hash]
+
+
+class _ListingOnlyStore(ApiKeyStore):
+    """A store that lists a tenant's keys but predates the tenant purge."""
+
+    def __init__(self, rows: list[ApiKeyRecord]) -> None:
+        """Hold fixed rows."""
+        self._rows = rows
+
+    def get(self, key_hash: str) -> ApiKeyRecord | None:
+        """No lookups."""
+        return None
+
+    def put(self, record: ApiKeyRecord) -> None:
+        """Discard."""
+
+    def list_for_user(self, user_id: str) -> list[ApiKeyRecord]:
+        """No rows."""
+        return []
+
+    def revoke(self, key_hash: str, *, revoked_at: str | None = None) -> ApiKeyRecord | None:
+        """Nothing to revoke."""
+        return None
+
+    def touch(self, key_hash: str, *, used_at: str | None = None) -> None:
+        """Discard."""
+
+    def delete_all_for_user(self, user_id: str) -> int:
+        """Nothing to delete."""
+        return 0
+
+    def list_for_tenant(self, tenant_id: str) -> list[ApiKeyRecord]:
+        """The fixed rows of the tenant asked for."""
+        return [row for row in self._rows if row.tenant_id == tenant_id]
+
+
+def test_a_store_without_the_tenant_purge_refuses_rather_than_keeping_rows() -> None:
+    """The default purge answers zero for an empty tenant and raises when there are rows it cannot delete."""
+    row = ApiKeyRecord(key_hash="h1", user_id="u1", tenant_id="t1", prefix="wpk_h1", created_at="2026-01-01T00:00:00Z")
+    store = _ListingOnlyStore([row])
+
+    assert store.delete_all_for_tenant("t2") == 0
+    assert store.delete_all_for_tenant("") == 0
+    with pytest.raises(NotImplementedError, match="_ListingOnlyStore"):
+        store.delete_all_for_tenant("t1")
 
 
 def test_the_dynamo_key_store_round_trips_hex32_owner_and_supersede(dynamodb_resource: Any) -> None:

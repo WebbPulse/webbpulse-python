@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.157.0
+
+### Added
+
+- `ApiKeyStore.delete_all_for_tenant(tenant_id) -> int` deletes every key of one tenant, revoked ones included, and returns how many went: the org deletion purge, beside the account deletion purge `delete_all_for_user`, which cannot stand in for it because a key's creator is not a tenant boundary. `DynamoApiKeyStore` pages through `API_KEY_TENANT_INDEX` projecting only `key_hash` and deletes through `Repository.delete_many`; `InMemoryApiKeyStore` (`FakeApiKeyStore`) deletes under its lock. An empty `tenant_id` deletes nothing (PLAT-570).
+- `webbpulse.testing.assert_api_key_store_contract` now asserts the tenant purge: it deletes revoked and live keys of the tenant, leaves `<tenant_id>-other` untouched, and a second purge reports zero. The store must start empty of both tenants (PLAT-570).
+- `webbpulse.tenancy.boto3_kms_client(*, region_name=None)` builds a boto3 KMS client typed as the new `TenantKmsClient` protocol, which is both the core `KmsClient` that `PooledKeyProvider` takes and `DataKeyKmsClient` that `SharedKmsKeyProvider` takes. A product without the `mypy_boto3_kms` stubs passes it with no adapter and it type-checks under mypy and pyright `standard`; a bare `boto3.client("kms")` does not. boto3 is imported only when it is called (PLAT-570).
+- Consumers: bump the pin. A custom `ApiKeyStore` subclass keeps working: the base method is concrete, answers zero for a tenant `list_for_tenant` shows no keys for, and raises `NotImplementedError` when it would otherwise keep rows. A delegating store, such as Standupless's `RequestKeyStore`, should forward the new method, and a product running the contract against its own store must implement it. Flagvane can replace its direct index query in `OrgEraser.erase_sdk_keys` with `delete_all_for_tenant`, and its `Boto3Kms` adapter with `boto3_kms_client()` (PLAT-570).
+
+### Fixed
+
+- The `PooledKeyProvider`, `KmsClient` and `DataKeyKmsClient` docstrings no longer claim an unstubbed boto3 client satisfies the protocol; they point at `boto3_kms_client` (PLAT-570).
+
 ## 0.152.0
 
 ### Security

@@ -244,7 +244,9 @@ class PooledKeyProvider(OrgKeyProvider):
         """Bind the provider to one product's shared CMK and key store.
 
         Args:
-            kms: A KMS client; boto3's, stub-typed or not, satisfies `KmsClient`.
+            kms: A KMS client. Build a boto3 one with
+                `webbpulse.tenancy.boto3_kms_client`, which is typed as `KmsClient`; a bare
+                `boto3.client("kms")` satisfies it only under the `mypy_boto3_kms` stubs.
             store: The key-store adapter, such as `webbpulse.tenancy.store.DynamoKekStore`.
             product: The product, bound into every KEK's encryption context.
             cmk_arn: The shared CMK's ARN, recorded on every KEK it wraps.
