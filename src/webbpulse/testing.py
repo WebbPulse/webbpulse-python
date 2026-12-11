@@ -157,9 +157,18 @@ def serve_current_secret_version(monkeypatch: pytest.MonkeyPatch) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def _serve_current_secret_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Apply `serve_current_secret_version` to every test, undone when the test ends."""
-    serve_current_secret_version(monkeypatch)
+def _serve_current_secret_version() -> Iterator[None]:
+    """Apply `serve_current_secret_version` to every test, undone when the test ends.
+
+    It uses a patcher of its own rather than the `monkeypatch` fixture, so it does not
+    change when a test's own patches are undone relative to the fixtures it requests.
+    """
+    patcher = pytest.MonkeyPatch()
+    serve_current_secret_version(patcher)
+    try:
+        yield
+    finally:
+        patcher.undo()
 
 
 @pytest.fixture
