@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.147.1
+
+### Fixed
+
+- `instrument_fastapi`, and so `build_domain_app(instrument=True)` and `create_app(instrument=True)`, now imports and installs `FastAPIInstrumentor` only when a tracer provider is installed: by `configure_tracing`, or by anything else that set a global SDK provider, such as the ADOT Lambda layer. A function with no `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, where `composition.configure_tracing` installs nothing, used to pay the instrumentation import and middleware on every cold start for spans nothing exported. `is_tracing_enabled` is unchanged (PLAT-530).
+
 ## 0.147.0
 
 ### Added
