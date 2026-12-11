@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.152.0
+
+### Security
+
+- The device grant stores a user code as HMAC-SHA256 under a key HKDF-derived from the device grant master key (label `webbpulse.device-grant.device-user-code.v1`), not as unsalted SHA-256. A user code carries about 35 bits, so anyone who could read the `device-codes` table could brute-force the old hash offline; without the master key they now cannot. The lookup is still deterministic, so `user_code_hash-index` and the stores are unchanged. Device codes and refresh secrets are 256-bit random values and keep plain SHA-256. With no master key, `DeviceGrantService.start` and `pending` raise `DeviceGrantKeyMissing` rather than fall back to SHA-256, as `build_identity_router` already did at startup (PLAT-560).
+- Consumers: bump the pin; no code or configuration change is needed, because the key comes from the master key the device grant already requires (`totp_master_key`, `IDENTITY_TOTP_MASTER_KEY` or `mfa_master_key` in the app secret). A user code issued before the deploy and not yet approved stops resolving once the new version serves the approval page; that person runs the CLI login again. Codes expire within `device_code_ttl` (10 minutes by default, 30 at most), so nothing needs migrating. WebbPulse Terraform is the only consumer (PLAT-560).
+
 ## 0.151.0
 
 ### Changed

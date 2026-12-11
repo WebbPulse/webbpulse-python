@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import io
 import json
 import re
@@ -79,6 +80,7 @@ USER = "user-abc"
 OTHER = "user-xyz"
 CLIENT = "wp-tf"
 MASTER_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+OTHER_MASTER_KEY = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
 ORIGIN = "https://api.staging.example.com"
 
 
@@ -1298,6 +1300,70 @@ class TestMasterKey:
                 device_grant_stores=build_stores(),
                 limiter_enabled=False,
             )
+
+
+class TestStoredUserCode:
+    """A stored user code cannot be recovered offline without the server's master key."""
+
+    @staticmethod
+    def _service(fake_kms: Any, master_key: str = MASTER_KEY) -> DeviceGrantService:
+        """A device grant service over fresh in-memory stores, keyed on `master_key`."""
+        settings = build_settings(totp_master_key=master_key)
+        return DeviceGrantService(settings, Hooks(), build_stores(), TokenService(settings, fake_kms))
+
+    @staticmethod
+    def _stored_hash(service: DeviceGrantService, started: dict[str, Any]) -> str:
+        """The `user_code_hash` the store holds for a started login."""
+        record = service.stores.codes.get(hash_token(started["device_code"]))
+        assert record is not None
+        return record.user_code_hash
+
+    def test_plain_sha256_of_the_code_does_not_match_the_stored_value(self, fake_kms: Any) -> None:
+        """No unkeyed SHA-256 of the code, in any form it is typed or stored, is what the table holds."""
+        service = self._service(fake_kms)
+        started = service.start({"client_id": CLIENT})
+        stored = self._stored_hash(service, started)
+        normalized = normalize_user_code(started["user_code"])
+        for candidate in (started["user_code"], normalized, f"user-code:{normalized}"):
+            assert stored != hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+            assert stored != hash_token(candidate)
+
+    def test_the_stored_value_depends_on_the_master_key(self, fake_kms: Any) -> None:
+        """The same code under two master keys is stored differently, so the key is what protects it."""
+        service = self._service(fake_kms)
+        other = self._service(fake_kms, OTHER_MASTER_KEY)
+        started = service.start({"client_id": CLIENT})
+        record = service.stores.codes.get(hash_token(started["device_code"]))
+        assert record is not None
+        assert other.stores.codes.put(dataclasses.replace(record, device_code_hash="other-device"))
+        assert other.pending(started["user_code"], USER) is None
+        assert service.pending(started["user_code"], USER) is not None
+
+    def test_a_valid_code_still_verifies_and_approves(self, fake_kms: Any) -> None:
+        """The keyed hash is deterministic: the typed code finds its request, and approving issues tokens."""
+        service = self._service(fake_kms)
+        started = service.start({"client_id": CLIENT})
+        approval = service.pending(started["user_code"].lower(), USER)
+        assert approval is not None
+        assert approval.user_code == started["user_code"]
+        assert service.decide(approval, user_id=USER, allow=True, auth_time=int(time.time()))
+        body = service.poll({"device_code": started["device_code"], "client_id": CLIENT})
+        assert body["access_token"]
+
+    def test_an_invalid_code_still_fails(self, fake_kms: Any) -> None:
+        """A well-formed code no request holds finds nothing."""
+        service = self._service(fake_kms)
+        started = service.start({"client_id": CLIENT})
+        wrong = next(code for code in ("BCDF-GHJK", "CDFG-HJKL") if code != started["user_code"])
+        assert service.pending(wrong, USER) is None
+
+    def test_a_start_without_a_master_key_fails_closed(self, fake_kms: Any) -> None:
+        """With no master key nothing is stored and no code is handed out, rather than fall back to SHA-256."""
+        service = self._service(fake_kms, "")
+        with pytest.raises(DeviceGrantKeyMissing):
+            service.start({"client_id": CLIENT})
+        with pytest.raises(DeviceGrantKeyMissing):
+            service.pending("BCDF-GHJK", USER)
 
 
 class TestLookupCap:
