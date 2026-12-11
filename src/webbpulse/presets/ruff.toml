@@ -10,4 +10,5 @@ convention = "google"
 
 [lint.per-file-ignores]
 "../**/tests/**" = ["ANN", "D", "INP001", "PLR2004", "S101", "SLF001"]
+"../**/e2e/**" = ["ANN", "D", "INP001", "PLR2004", "S101", "SLF001"]
 "../**/scripts/**" = ["INP001", "T201"]

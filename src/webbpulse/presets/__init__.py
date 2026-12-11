@@ -15,7 +15,8 @@ copy that differs from this version's preset unless `--force` is given, so a han
 never lost silently; pass `--force` when upgrading to a newer preset. `check` changes
 nothing and fails when a copy is missing or differs.
 
-The preset's per-file ignores are written `../**/tests/**` because ruff resolves globs in an
+The preset's per-file ignores, which give `e2e/` suites the same test idioms as `tests/`, are
+written `../**/tests/**` and `../**/e2e/**` because ruff resolves globs in an
 extended config from that config's own directory, here `.webbpulse/`.
 
 Diagnostics go to stderr and the per-file report to stdout. The exit codes are the `EXIT_*`
