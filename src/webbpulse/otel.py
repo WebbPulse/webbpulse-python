@@ -100,6 +100,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -276,6 +277,24 @@ def is_tracing_enabled() -> bool:
     if os.environ.get(OTEL_DISABLED_ENV, "").strip().lower() in _TRUTHY:
         return False
     return os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() not in _TRUTHY
+
+
+def _tracer_provider_installed() -> bool:
+    """Whether spans started in this process have a real tracer provider to go to.
+
+    True once `configure_tracing` installed one, or when something else already set an SDK
+    provider globally, such as the ADOT Lambda layer's auto-instrumentation wrapper. Checking
+    `sys.modules` first means a process that never imported the OpenTelemetry API pays no
+    import to learn that nothing was configured.
+    """
+    if _CONFIGURED:
+        return True
+    if "opentelemetry.trace" not in sys.modules:
+        return False
+    from opentelemetry import trace  # noqa: PLC0415
+
+    provider = trace.get_tracer_provider()
+    return not isinstance(provider, (trace.ProxyTracerProvider, trace.NoOpTracerProvider))
 
 
 def xray_otlp_endpoint(region: str | None = None) -> str:
@@ -1770,7 +1789,10 @@ def instrument_fastapi(
 ) -> None:
     """Instrument one FastAPI app so each request becomes a server span.
 
-    A no-op when the `otel` extra is absent or tracing is disabled. On Lambda it also wraps
+    A no-op when the `otel` extra is absent, tracing is disabled, or no tracer provider was
+    installed, by `configure_tracing` or by anything else that set a global SDK provider
+    before this call. The last case is a function with no OTLP endpoint, whose spans would go
+    nowhere, so it skips importing the instrumentation at all. On Lambda it also wraps
     the app in `TelemetryFlushMiddleware`, which flushes buffered spans and metrics once the
     response is complete,
     and it wraps the app's lifespan so the ASGI shutdown event flushes whatever the
@@ -1796,7 +1818,7 @@ def instrument_fastapi(
             default: once requests are server spans, those calls are cold-start noise, and a
             seed of hundreds of them used to stall the first request's flush.
     """
-    if not is_tracing_enabled():
+    if not is_tracing_enabled() or not _tracer_provider_installed():
         return
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: PLC0415

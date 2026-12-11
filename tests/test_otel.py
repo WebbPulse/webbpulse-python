@@ -38,7 +38,7 @@ from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import (
     ALWAYS_ON,
@@ -297,6 +297,36 @@ def test_instrumenting_is_skipped_when_disabled(monkeypatch: MonkeyPatch) -> Non
     """`instrument_fastapi` neither raises nor installs anything when tracing is disabled."""
     monkeypatch.setenv(OTEL_DISABLED_ENV, "1")
     instrument_fastapi(FastAPI())
+
+
+def test_instrumenting_is_skipped_when_no_provider_was_configured(monkeypatch: MonkeyPatch) -> None:
+    """With tracing enabled but no provider installed, the app gets no server span middleware."""
+    monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
+    app = FastAPI()
+
+    instrument_fastapi(app)
+
+    assert not getattr(app, "_is_instrumented_by_opentelemetry", False)
+
+
+def test_instrumenting_uses_a_provider_installed_outside_configure_tracing(monkeypatch: MonkeyPatch) -> None:
+    """A global SDK provider set by something else, such as the ADOT layer, still gets request spans."""
+    monkeypatch.delenv(OTEL_DISABLED_ENV, raising=False)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    app = FastAPI()
+
+    @app.get("/ping")
+    def ping() -> dict[str, str]:
+        """A route to trace."""
+        return {"ok": "yes"}
+
+    instrument_fastapi(app, flush_per_request=False, flush_on_shutdown=False)
+    TestClient(app).get("/ping")
+
+    assert any(span.name.startswith("GET /ping") for span in exporter.get_finished_spans())
 
 
 def _tail_harness(ratio: float, **kwargs: Any) -> tuple[Any, TailSamplingSpanProcessor, Any]:

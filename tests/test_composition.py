@@ -872,3 +872,53 @@ def test_an_allowance_mapping_applies_per_domain(product: Path) -> None:
     finally:
         entrypoint.write_text(original)
         glue.unlink()
+
+
+INSTRUMENT_PROBE = """
+import os, sys, types
+from webbpulse.composition import Domain, build_domain_app, configure_tracing
+domain = Domain(name="probe")
+configure_tracing(domain, types.SimpleNamespace(environment="test"))
+app = build_domain_app(domain, instrument=True)
+print("opentelemetry.instrumentation.fastapi" in sys.modules)
+print(bool(getattr(app, "_is_instrumented_by_opentelemetry", False)))
+"""
+
+
+def _run_instrument_probe(endpoint: str | None) -> list[str]:
+    """Run `configure_tracing` then `build_domain_app(instrument=True)` in a fresh interpreter.
+
+    Args:
+        endpoint: the OTLP traces endpoint to set, or `None` to leave it unset.
+
+    Returns:
+        Whether the FastAPI instrumentation module was imported, and whether the app was
+        instrumented, as the printed lines.
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {OTLP_ENDPOINT_ENV, "WEBBPULSE_OTEL_DISABLED", "OTEL_SDK_DISABLED", "AWS_LAMBDA_FUNCTION_NAME"}
+    }
+    if endpoint is not None:
+        env[OTLP_ENDPOINT_ENV] = endpoint
+    result = subprocess.run(  # nosec B603
+        [sys.executable, "-c", INSTRUMENT_PROBE],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip().splitlines()
+
+
+def test_instrument_skips_fastapi_instrumentation_without_an_otlp_endpoint() -> None:
+    """No endpoint means no provider, so the instrumentation is never even imported."""
+    assert _run_instrument_probe(None) == ["False", "False"]
+
+
+def test_instrument_installs_fastapi_instrumentation_with_an_otlp_endpoint() -> None:
+    """With an endpoint, tracing is configured and the app is instrumented as before."""
+    assert _run_instrument_probe("http://127.0.0.1:4318/v1/traces") == ["True", "True"]
