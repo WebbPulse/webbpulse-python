@@ -9,21 +9,25 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from webbpulse.dynamodb import DEFAULT_BILLING_MODE, IndexSpec, KeyAttribute, TableSpec, now_iso
 from webbpulse.identity.crypto import SCHEME_KMS_ENVELOPE
+from webbpulse.identity.event_sink import deliver
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
     from webbpulse.identity.api_keys import ApiKeyStore
     from webbpulse.identity.device_grant_storage import DeviceCodeStore, DeviceGrantStore
+    from webbpulse.identity.event_sink import IdentityEventSink
     from webbpulse.identity.oauth import OAuthLinkStore, OAuthStateStore
 
     TABLES: tuple[TableSpec, ...]
@@ -83,6 +87,8 @@ __all__ = [
     "is_expired",
     "new_token",
 ]
+
+_log = logging.getLogger(__name__)
 
 USERS_TABLE: Final = "users"
 CREDENTIALS_TABLE: Final = "credentials"
@@ -1085,9 +1091,18 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
 
     `consume` is a single `UpdateItem` with a condition and `ReturnValues="ALL_OLD"`.
     Anything else races, and the reuse detection never fires.
+
+    With an event sink, a revocation first reads which families are still live, so the sink
+    hears of each session this call ended and of none that had already ended.
     """
 
-    def __init__(self, repository: Repository, *, user_index: str | None = None) -> None:
+    def __init__(
+        self,
+        repository: Repository,
+        *,
+        user_index: str | None = None,
+        events: IdentityEventSink | None = None,
+    ) -> None:
         """Bind this store to the repository holding its table.
 
         `user_index` names the index keyed by `user_id` that `revoke_all_for_user` queries.
@@ -1095,11 +1110,17 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         identity Terraform module sets, and falls back to `REFRESH_USER_INDEX`. Passing the
         empty string declares that the table carries no such index, which makes
         `revoke_all_for_user` raise `NotImplementedError` as it did before the index existed.
+
+        Args:
+            repository: The repository for the `refresh-tokens` table.
+            user_index: The name of the index keyed by `user_id`, `None` for the default.
+            events: Told of each generation written and each live family revoked, best effort.
         """
         self._repo = repository
         self._user_index = (
             os.environ.get(REFRESH_USER_INDEX_ENV, REFRESH_USER_INDEX) if user_index is None else user_index
         )
+        self._events = events
 
     def get(self, token_hash: str) -> RefreshTokenRecord | None:
         """The record for a presented token, expired ones included."""
@@ -1130,6 +1151,9 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
             if value:
                 item[name] = value
         self._repo.put(item)
+        events = self._events
+        if events is not None:
+            deliver("refresh_token_issued", lambda: events.on_refresh_token_issued(record))
 
     def consume(
         self, token_hash: str, *, successor_hash: str, consumed_at: str | None = None
@@ -1160,12 +1184,50 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         """Revoke every generation of a family. Returns how many were revoked."""
         from boto3.dynamodb.conditions import Key
 
-        return self._revoke(
+        events = self._events
+        before = self._live_newest(family_id) if events is not None else None
+        revoked = self._revoke(
             self._repo.iter_query(
                 Key("family_id").eq(family_id),
                 index_name=REFRESH_FAMILY_INDEX,
             )
         )
+        if events is not None and revoked and before is not None:
+            deliver("refresh_token_revoked", lambda: events.on_refresh_token_revoked(before))
+        return revoked
+
+    def _live_newest(self, family_id: str) -> RefreshTokenRecord | None:
+        """The newest generation of a family while it is still live, else `None`.
+
+        Best effort: a failed read is logged and answers `None`, so the revocation it
+        precedes still runs and only its event is lost.
+        """
+        from boto3.dynamodb.conditions import Key
+
+        try:
+            page = self._repo.query(
+                Key("family_id").eq(family_id),
+                index_name=REFRESH_FAMILY_INDEX,
+                limit=1,
+                ascending=False,
+            )
+            record = self.get(str(page.items[0]["token_hash"])) if page.items else None
+        except Exception:
+            _log.warning("identity_event_read_failed", extra={"identity_event": "refresh_token_revoked"}, exc_info=True)
+            return None
+        return record if record is not None and _is_live(record) else None
+
+    def _live_families(self, user_id: str, except_family_id: str) -> list[RefreshTokenRecord]:
+        """The newest generation of each live family a user holds but one, read best effort.
+
+        A failed read is logged and answers no families, so the revocation still runs.
+        """
+        try:
+            latest = self.latest_by_family_for_user(user_id)
+        except Exception:
+            _log.warning("identity_event_read_failed", extra={"identity_event": "refresh_token_revoked"}, exc_info=True)
+            return []
+        return [record for record in latest if record.family_id != except_family_id and _is_live(record)]
 
     def set_family_auth_time(self, family_id: str, auth_time: int) -> int:
         """Record a step-up on every generation of a family, never moving it backwards.
@@ -1230,11 +1292,17 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
             )
             raise NotImplementedError(msg)
 
-        return self._revoke(
+        events = self._events
+        live = self._live_families(user_id, except_family_id) if events is not None else []
+        revoked = self._revoke(
             item
             for item in self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index)
             if item.get("family_id") != except_family_id
         )
+        if events is not None and revoked:
+            for record in live:
+                deliver("refresh_token_revoked", partial(events.on_refresh_token_revoked, record))
+        return revoked
 
     def latest_by_family_for_user(self, user_id: str) -> list[RefreshTokenRecord]:
         """The newest generation of every family a user holds, expired and revoked ones included.
@@ -1852,6 +1920,11 @@ def is_expired(expires_at: int, *, now: datetime | None = None) -> bool:
     DynamoDB deletes on its own schedule. TTL is storage reclamation, not access control.
     """
     return int((now or _now()).timestamp()) >= expires_at
+
+
+def _is_live(record: RefreshTokenRecord) -> bool:
+    """Whether a refresh family is still signed in: neither revoked nor expired."""
+    return not record.revoked and not is_expired(record.expires_at)
 
 
 def constant_time_equals(left: str, right: str) -> bool:

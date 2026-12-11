@@ -49,6 +49,10 @@ from webbpulse.identity.api_keys import API_KEY_PREFIX, PREFIX_DISPLAY_LENGTH
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
+    from webbpulse.identity.device_grant_storage import DeviceGrantRecord
+    from webbpulse.identity.lockout import LoginAttempt
+    from webbpulse.identity.oauth_server_storage import ConsentRecord
+    from webbpulse.identity.storage import RefreshTokenRecord
 
 __all__ = [
     "AUDIT_TABLE",
@@ -74,6 +78,8 @@ __all__ = [
     "AuditTarget",
     "DynamoAuditLogStore",
     "FakeAuditLogStore",
+    "IdentityAuditActions",
+    "IdentityAuditSink",
     "InMemoryAuditLogStore",
     "Redaction",
     "audit_csv",
@@ -1000,6 +1006,200 @@ class AuditRecorder:
             if not self.best_effort:
                 raise
             return None
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityAuditActions:
+    """The audit action `IdentityAuditSink` records for each identity event.
+
+    An empty action records nothing for that event. Every action left set must be in the
+    recorder's catalogue, or the recorder refuses it and the store logs the refusal.
+    """
+
+    session_created: str = "session.created"
+    session_revoked: str = "session.revoked"
+    sign_in_failed: str = "auth.sign_in_failed"
+    consent_granted: str = "connected_app.authorized"
+    consent_revoked: str = "connected_app.revoked"
+    device_grant_opened: str = "device_grant.opened"
+
+
+class IdentityAuditSink:
+    """An `IdentityEventSink` that writes each identity event through an `AuditRecorder`.
+
+    Pass it as the `events` keyword of the Dynamo identity stores. A session, a failed
+    sign-in and a device grant belong to a person rather than a tenant, so `tenants` names
+    the tenants a user's event is recorded in, one row each; a consent carries its own
+    tenant and is recorded only there. What it records:
+
+    - a sign-in, the first generation of a refresh family, and never a rotation;
+    - each live session revoked;
+    - every failed password or second-factor attempt against a known account, and nothing
+      for an unknown one or for the per-address row the same sign-in writes, with no
+      throttle, which a product that wants one adds in its own sink;
+    - a first consent grant, never a re-authorization, and each consent revoked;
+    - each device grant opened.
+
+    The actor is always the user the event belongs to.
+    """
+
+    def __init__(
+        self,
+        recorder: AuditRecorder,
+        *,
+        tenants: Callable[[str], Iterable[str]],
+        actions: IdentityAuditActions | None = None,
+    ) -> None:
+        """Bind the sink to its recorder and the tenant lookup for user events.
+
+        Args:
+            recorder: The recorder each event is written through.
+            tenants: The tenant ids a user's session, sign-in and device grant events land in.
+            actions: The action for each event, the `IdentityAuditActions` defaults when `None`.
+        """
+        self.recorder = recorder
+        self.tenants = tenants
+        self.actions = actions if actions is not None else IdentityAuditActions()
+
+    def on_refresh_token_issued(self, record: RefreshTokenRecord) -> None:
+        """Record a sign-in when the generation starts a family.
+
+        Args:
+            record: The generation as it was written.
+        """
+        if record.generation != 1:
+            return
+        self._for_user(
+            record.user_id,
+            self.actions.session_created,
+            actor=AuditActor(id=record.user_id, ip=record.ip_first_seen, amr=record.amr),
+            target=_session_target(record),
+            payload={
+                "device": record.device,
+                "client": record.client,
+                "platform": record.platform,
+                "browser": record.browser,
+            },
+        )
+
+    def on_refresh_token_revoked(self, record: RefreshTokenRecord) -> None:
+        """Record a session ended.
+
+        Args:
+            record: The family's newest generation as it was before the revocation.
+        """
+        self._for_user(
+            record.user_id,
+            self.actions.session_revoked,
+            actor=AuditActor(id=record.user_id),
+            target=_session_target(record),
+            payload={"device": record.device},
+        )
+
+    def on_login_attempt_failed(self, attempt: LoginAttempt) -> None:
+        """Record a failed password or second-factor attempt against a known account.
+
+        Args:
+            attempt: The attempt as it was passed to the store.
+        """
+        method = _sign_in_method(attempt.identity_key)
+        if not method or not attempt.user_id:
+            return
+        self._for_user(
+            attempt.user_id,
+            self.actions.sign_in_failed,
+            actor=AuditActor(id=attempt.user_id, ip=attempt.ip),
+            target=AuditTarget(type="user", id=attempt.user_id),
+            payload={"method": method, "user_agent": attempt.user_agent},
+        )
+
+    def on_consent_granted(self, record: ConsentRecord, *, first_grant: bool) -> None:
+        """Record a first consent grant in the tenant it was granted for.
+
+        Args:
+            record: The grant as it was passed to the store.
+            first_grant: Whether no consent existed under this id before the write.
+        """
+        if first_grant:
+            self._consent(record, self.actions.consent_granted)
+
+    def on_consent_revoked(self, record: ConsentRecord) -> None:
+        """Record a revoked consent in the tenant it was granted for.
+
+        Args:
+            record: The grant as it was stored before the delete.
+        """
+        self._consent(record, self.actions.consent_revoked)
+
+    def on_device_grant_opened(self, record: DeviceGrantRecord) -> None:
+        """Record a device grant opened, naming the client and scopes and never the refresh hash.
+
+        Args:
+            record: The grant as it was written.
+        """
+        self._for_user(
+            record.user_id,
+            self.actions.device_grant_opened,
+            actor=AuditActor(id=record.user_id),
+            target=AuditTarget(type="device_grant", id=record.grant_id, label=record.client_id),
+            payload={"client_id": record.client_id, "scopes": list(record.scopes)},
+        )
+
+    def _consent(self, record: ConsentRecord, action: str) -> None:
+        """Record one consent event in the consent's own tenant, skipping one with no tenant.
+
+        Args:
+            record: The consent the event is about.
+            action: The audit action, empty to record nothing.
+        """
+        if not action or not record.tenant_id:
+            return
+        self.recorder.record(
+            record.tenant_id,
+            action,
+            actor=AuditActor(id=record.user_id),
+            target=AuditTarget(type="oauth_client", id=record.client_id, label=record.client_id),
+            payload={"scopes": list(record.scopes), "resource": record.resource},
+        )
+
+    def _for_user(
+        self,
+        user_id: str,
+        action: str,
+        *,
+        actor: AuditActor,
+        target: AuditTarget,
+        payload: Mapping[str, Any],
+    ) -> None:
+        """Record one user event once in every tenant `tenants` names for the user.
+
+        Args:
+            user_id: The user the event belongs to.
+            action: The audit action, empty to record nothing.
+            actor: Who the event names as its actor.
+            target: What the event was done to.
+            payload: The event's detail.
+        """
+        if not action:
+            return
+        for tenant_id in self.tenants(user_id):
+            self.recorder.record(tenant_id, action, actor=actor, target=target, payload=payload)
+
+
+def _session_target(record: RefreshTokenRecord) -> AuditTarget:
+    """The audit target for a refresh family, labelled with its device."""
+    return AuditTarget(type="session", id=record.family_id, label=record.device)
+
+
+def _sign_in_method(identity_key: str) -> str:
+    """`password` or `second_factor` for an address or second-factor key, empty for any other."""
+    from webbpulse.identity.lockout import email_key, mfa_key
+
+    if identity_key.startswith(email_key("")):
+        return "password"
+    if identity_key.startswith(mfa_key("")):
+        return "second_factor"
+    return ""
 
 
 def changed_fields(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

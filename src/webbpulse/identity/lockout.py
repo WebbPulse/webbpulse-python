@@ -13,9 +13,11 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from webbpulse.dynamodb import now_iso, ttl_in
+from webbpulse.identity.event_sink import deliver
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
+    from webbpulse.identity.event_sink import IdentityEventSink
 
 __all__ = [
     "ATTEMPT_TTL",
@@ -210,9 +212,15 @@ class DynamoLoginAttemptStore(LoginAttemptStore):
     prefix and the region.
     """
 
-    def __init__(self, repository: Repository) -> None:
-        """Bind the store to a repository for the `login-attempts` table."""
+    def __init__(self, repository: Repository, *, events: IdentityEventSink | None = None) -> None:
+        """Bind the store to a repository for the `login-attempts` table.
+
+        Args:
+            repository: The repository for the `login-attempts` table.
+            events: Told of each failed attempt after its row is written, best effort.
+        """
         self._repo = repository
+        self._events = events
 
     def record(self, attempt: LoginAttempt) -> None:
         """Write one attempt row, filling in the timestamp and TTL when unset."""
@@ -226,6 +234,9 @@ class DynamoLoginAttemptStore(LoginAttemptStore):
             "expires_at": attempt.expires_at or ttl_in(ATTEMPT_TTL.total_seconds()),
         }
         self._repo.put(item)
+        events = self._events
+        if events is not None and attempt.outcome == "failure":
+            deliver("login_attempt_failed", lambda: events.on_login_attempt_failed(attempt))
 
     def recent(self, identity_key: str, *, limit: int = 50) -> list[LoginAttempt]:
         """Query one key's most recent attempts, newest first."""
