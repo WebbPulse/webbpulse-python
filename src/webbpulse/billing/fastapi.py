@@ -24,6 +24,7 @@ from webbpulse.billing.stripe import (
     FreePlanCheckout,
     NoStripeCustomer,
     PriceUnavailable,
+    QuantityNotAllowed,
     WebhookOutcome,
 )
 from webbpulse.identity.claims import AuthorizerClaims
@@ -214,7 +215,8 @@ def billing_router(
 
     - `GET {org_prefix}/orgs/{org_id}/billing` (`billing:read`) answers the `BillingSummary`.
     - `POST {org_prefix}/orgs/{org_id}/billing/checkout-session` (`billing:manage`) takes
-      `{lookup_key, quantity}` and answers `{url}`.
+      `{lookup_key, quantity}` and answers `{url}`, or a 422 `invalid_plan` for a quantity
+      above the plan's `max_quantity`.
     - `POST {org_prefix}/orgs/{org_id}/billing/portal-session` (`billing:manage`) answers `{url}`.
     - `POST /billing/stripe/webhook` verifies the `Stripe-Signature` header and answers 200 on
       success, a duplicate, or an ignored event, and 400 on a bad signature. `org_prefix`
@@ -259,6 +261,8 @@ def billing_router(
             )
         except (UnknownPlan, FreePlanCheckout) as exc:
             raise _refusal(422, validation_failed("plan"), INVALID_PLAN_ERROR_CODE) from exc
+        except QuantityNotAllowed as exc:
+            raise _refusal(422, validation_failed("quantity"), INVALID_PLAN_ERROR_CODE) from exc
         except AlreadySubscribed as exc:
             raise _refusal(409, conflict("subscription"), BILLING_CONFLICT_ERROR_CODE) from exc
         except (PriceUnavailable, StripeNotConfigured) as exc:

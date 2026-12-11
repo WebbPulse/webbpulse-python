@@ -180,6 +180,8 @@ class Plan(BaseModel):
         metered_lookup_keys: Lookup keys of the usage prices Checkout adds alongside the plan's
             licensed price, each attached to a Stripe Billing Meter.
         name: The display name, or None to show the lookup key.
+        max_quantity: The most units one Checkout may buy, such as 1 for a plan priced per
+            org, or None for no cap.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -193,6 +195,7 @@ class Plan(BaseModel):
     is_free: bool = False
     metered_lookup_keys: tuple[str, ...] = ()
     name: str | None = None
+    max_quantity: int | None = Field(default=None, ge=1)
 
     @field_validator("product")
     @classmethod

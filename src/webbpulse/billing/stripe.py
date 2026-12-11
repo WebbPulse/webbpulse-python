@@ -87,6 +87,7 @@ __all__ = [
     "FreePlanCheckout",
     "NoStripeCustomer",
     "PriceUnavailable",
+    "QuantityNotAllowed",
     "SsmParameterClient",
     "WebhookOutcome",
     "WebhookResult",
@@ -144,6 +145,10 @@ type BillingNotice = Literal["trial_will_end", "payment_failed"]
 
 class FreePlanCheckout(BillingError):
     """A free plan is never sold through Checkout, so no Stripe Customer is created for it."""
+
+
+class QuantityNotAllowed(BillingError):
+    """A Checkout asked for more units than the plan's `max_quantity` allows."""
 
 
 class AlreadySubscribed(BillingError):
@@ -490,6 +495,7 @@ class BillingService:
             ValueError: When `quantity` is below 1.
             UnknownPlan: When the lookup key names no plan.
             FreePlanCheckout: When the plan is free.
+            QuantityNotAllowed: When `quantity` is above the plan's `max_quantity`.
             AlreadySubscribed: When the org already has a live subscription.
             PriceUnavailable: When Stripe has no active price for a lookup key.
         """
@@ -501,6 +507,9 @@ class BillingService:
         if plan.is_free:
             msg = f"{lookup_key} is free and is not sold through Checkout."
             raise FreePlanCheckout(msg)
+        if plan.max_quantity is not None and quantity > plan.max_quantity:
+            msg = f"{lookup_key} sells at most {plan.max_quantity} per Checkout."
+            raise QuantityNotAllowed(msg)
         current = await self.state(ctx.org_id)
         if current.source == "stripe" and current.status in _LIVE_STATUSES:
             msg = "The org already has a subscription; change it in the billing portal."
