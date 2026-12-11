@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.153.0
+
+### Added
+
+- `build_domain_app(readiness=, include_root=)` and `create_app(readiness=, include_root=)` serve `GET /ready` and `GET /` beside `/health`, through `health_router(readiness=, include_root=)`. `/ready` runs the probe, such as a `TableResolver.check_ready` bound to the product's tables, and answers 200 `{"status": "ready", "database": "up"}`, or 503 with the `SERVICE_UNAVAILABLE` envelope and `Retry-After: 2` when the probe returns `False` or raises. `/` names the service and version. Neither is in the OpenAPI document, and the `/health` body is unchanged. The new `Readiness` type names the probe (PLAT-197).
+- `build_domain_app(startup_check=, startup=)` installs a lifespan: `startup_check=True` runs `check_secrets` over the served domains against `settings`, a callable runs in its place, and each `startup` hook then runs in order, each given the served domains. Passing either with `lifespan` raises `ValueError` (PLAT-197).
+- `build_domain_app(telemetry_flush=True)` adds `install_telemetry_flush` after `instrument=True` instruments the finished application (PLAT-197).
+- `create_app(cors_extra_allow_headers=, cors_extra_expose_headers=)` append to the allowed and the exposed CORS headers instead of replacing them, and the default exposed set is published as `DEFAULT_CORS_EXPOSE_HEADERS` (PLAT-197).
+- `composition.bundle_for(domains, registry)` builds the bundle `scope_for(domains)` describes from a `RepositoryRegistry` or any `BundleRegistry` (PLAT-197).
+- `webbpulse.ratelimit.DEFAULT_EXEMPT_PATHS` and `DEFAULT_EXEMPT_PREFIXES` name the root, the probes, the OpenAPI document and the docs, for `rate_limit_middleware(exempt_paths=, exempt_prefixes=)`. The parameters' own defaults are unchanged (PLAT-197).
+
+Every new parameter defaults to the old behaviour, so an existing caller builds the same application.
+
 ## 0.152.0
 
 ### Security
