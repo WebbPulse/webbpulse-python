@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.159.0
+
+### Added
+
+- `Repository.get_many_by_keys(keys, *, key_attributes, ...)` is `get_many` for composite-key tables. `keys` are tuples of key values in `key_attributes` order, and the result maps each found item to the tuple that asked for it, in first-seen order. Tuples are de-duplicated, a tuple with an empty string or bytes value is dropped, a missing key is absent, and chunking and unprocessed-key retries are `batch_get`'s. A tuple whose length differs from `key_attributes`, or an empty `key_attributes`, raises `ValueError`. A `projection` must name the key attributes, or the item cannot be matched and is left out (PLAT-574).
+
+### Changed
+
+- `Repository.batch_get` sends each distinct key once, before chunking, so a key named more than once no longer makes `BatchGetItem` fail with a ValidationException, and its item comes back once. Keys are compared by attribute name and value, whatever order a mapping lists them in. Callers that de-duplicate by hand can stop (PLAT-574).
+
 ## 0.158.0
 
 ### Added
