@@ -18,11 +18,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
+    from boto3.dynamodb.conditions import ConditionBase
     from mypy_boto3_dynamodb.client import DynamoDBClient
     from mypy_boto3_dynamodb.service_resource import DynamoDBServiceResource, Table
     from mypy_boto3_dynamodb.type_defs import (
@@ -43,6 +44,8 @@ __all__ = [
     "BATCH_GET_LIMIT",
     "BATCH_WRITE_LIMIT",
     "DEFAULT_BILLING_MODE",
+    "DEFAULT_READ_CONCURRENCY",
+    "MAX_READ_CONCURRENCY",
     "MAX_START_KEY_LENGTH",
     "TABLE_PREFIX_ENV",
     "TRANSACTION_RETRY_ATTEMPTS",
@@ -78,6 +81,7 @@ __all__ = [
     "encode_numbers",
     "encode_start_key",
     "ensure_time_to_live",
+    "gather_reads",
     "is_aws_endpoint",
     "iter_all_pages",
     "new_ulid",
@@ -232,6 +236,16 @@ BATCH_WRITE_LIMIT: Final = 25
 
 TRANSACT_WRITE_LIMIT: Final = 100
 """DynamoDB's hard cap on the actions one `TransactWriteItems` accepts."""
+
+DEFAULT_READ_CONCURRENCY: Final = 8
+"""How many reads `gather_reads` and `Repository.query_many` run at once unless told otherwise."""
+
+MAX_READ_CONCURRENCY: Final = 32
+"""The most reads `gather_reads` runs at once, whatever it is asked for.
+
+A Lambda has few vCPUs and botocore's default connection pool holds ten connections, so
+past this a wider fan-out only queues on the pool while it costs a thread each.
+"""
 
 UNPROCESSED_RETRY_ATTEMPTS: Final = 5
 """How many times an unprocessed batch is retried before the call gives up.
@@ -580,6 +594,47 @@ def iter_all_pages(call: PageCall, *, max_items: int | None = None, **kwargs: An
 def read_all_pages(call: PageCall, *, max_items: int | None = None, **kwargs: Any) -> list[Item]:
     """Every item `iter_all_pages` yields, as a list."""
     return list(iter_all_pages(call, max_items=max_items, **kwargs))
+
+
+def gather_reads[T](calls: Sequence[Callable[[], T]], *, max_concurrency: int = DEFAULT_READ_CONCURRENCY) -> list[T]:
+    """Run independent reads concurrently on a bounded thread pool, results in input order.
+
+    For an endpoint that makes several reads that do not depend on one another, such as the
+    sections of a dashboard, which otherwise pay the sum of their latencies rather than the
+    longest one. boto3 is synchronous, so the reads run on threads, each in a copy of the
+    caller's context, so log context and the active trace span follow every read.
+
+    Every call runs to completion, even after one has failed, so nothing is left half done
+    behind the caller's back. A single call runs inline without a pool.
+
+    Args:
+        calls: The reads, each a callable taking no arguments.
+        max_concurrency: The most reads in flight at once. Values above
+            `MAX_READ_CONCURRENCY` are capped to it.
+
+    Returns:
+        Each call's result, at the call's position in `calls`.
+
+    Raises:
+        ValueError: When `max_concurrency` is below one.
+        Exception: The exception of the first call, in input order, that failed. Later
+            failures are not raised.
+    """
+    if max_concurrency < 1:
+        msg = f"max_concurrency must be at least 1, got {max_concurrency}."
+        raise ValueError(msg)
+    if not calls:
+        return []
+    if len(calls) == 1:
+        return [calls[0]()]
+
+    import contextvars  # noqa: PLC0415
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    workers = min(max_concurrency, MAX_READ_CONCURRENCY, len(calls))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="webbpulse-read") as pool:
+        futures = [pool.submit(contextvars.copy_context().run, call) for call in calls]
+    return [future.result() for future in futures]
 
 
 def _chunks(values: Sequence[Any], size: int) -> Iterator[list[Any]]:
@@ -1289,6 +1344,55 @@ def _page_limit(page_size: int | None, max_items: int | None, yielded: int) -> i
     return max_items - yielded
 
 
+def _render_conditions(request: dict[str, Any]) -> dict[str, Any]:
+    """Render the condition objects in a query or scan request to expression strings.
+
+    boto3's resource layer renders conditions with one builder per client, reset at the start
+    of every request, so two threads sending conditions through the shared client can be
+    handed the same placeholder twice in one request. Rendering here, with a builder of this
+    request's own, keeps reads safe to run concurrently, as `gather_reads` does.
+
+    Args:
+        request: The keyword arguments for `Table.query` or `Table.scan`.
+
+    Returns:
+        A copy of `request` with `KeyConditionExpression` and `FilterExpression` as strings,
+        and the placeholders they use merged into `ExpressionAttributeNames` and
+        `ExpressionAttributeValues`. Expressions that are already strings pass through.
+    """
+    from boto3.dynamodb.conditions import ConditionBase, ConditionExpressionBuilder  # noqa: PLC0415
+
+    rendered = dict(request)
+    builder = ConditionExpressionBuilder()
+    names: dict[str, str] = {}
+    values: dict[str, Any] = {}
+    for parameter, is_key_condition in (("KeyConditionExpression", True), ("FilterExpression", False)):
+        condition = rendered.get(parameter)
+        if not isinstance(condition, ConditionBase):
+            continue
+        built = builder.build_expression(condition, is_key_condition=is_key_condition)
+        rendered[parameter] = built.condition_expression
+        names.update(built.attribute_name_placeholders)
+        values.update(built.attribute_value_placeholders)
+    if names:
+        rendered["ExpressionAttributeNames"] = {**rendered.get("ExpressionAttributeNames", {}), **names}
+    if values:
+        rendered["ExpressionAttributeValues"] = {**rendered.get("ExpressionAttributeValues", {}), **values}
+    return rendered
+
+
+def _is_blank_key_value(value: str | int | Decimal | bytes) -> bool:
+    """Whether `value` is an empty string or bytes, which DynamoDB rejects as a key value.
+
+    Args:
+        value: A partition key value.
+
+    Returns:
+        `True` for `""` and `b""`, `False` for anything else, zero included.
+    """
+    return isinstance(value, str | bytes) and not value
+
+
 def _set_remove_expression(
     set_values: Mapping[str, Any] | None,
     remove_names: Sequence[str] | None,
@@ -1429,7 +1533,7 @@ class Repository:
         if projection is not None:
             kwargs["ProjectionExpression"] = projection
 
-        response = self.table.query(**kwargs)
+        response = self.table.query(**_render_conditions(kwargs))
         return Page(
             items=[dict(item) for item in response.get("Items", [])],
             last_evaluated_key=response.get("LastEvaluatedKey"),
@@ -1474,6 +1578,85 @@ class Repository:
             if not page.has_more:
                 return
             start_key = page.last_evaluated_key
+
+    def query_many[V: str | int | Decimal | bytes](
+        self,
+        partition_values: Iterable[V],
+        *,
+        partition_key: str,
+        index_name: str | None = None,
+        filter_expression: ConditionBase | None = None,
+        max_items: int | None = None,
+        page_size: int | None = DEFAULT_PAGE_SIZE,
+        ascending: bool = True,
+        consistent: bool = False,
+        projection: str | None = None,
+        max_concurrency: int = DEFAULT_READ_CONCURRENCY,
+    ) -> dict[V, list[Item]]:
+        """Read every item of several partitions, one query per partition, run concurrently.
+
+        The read behind "the reactions on each of these comments" or "the parts of each of
+        these build lists", where the partition is the parent, which a caller otherwise
+        writes as a loop of `iter_query` calls whose latency grows with the list. Each
+        partition is walked across every page as `iter_query` walks it, and the queries run
+        through `gather_reads`.
+
+        Values are de-duplicated, and empty strings and bytes are dropped rather than sent,
+        since DynamoDB rejects an empty key value.
+
+        Args:
+            partition_values: The partition key values to read.
+            partition_key: The partition key attribute of the table, or of `index_name`.
+            index_name: A secondary index to query instead of the table.
+            filter_expression: A filter applied to each partition's items.
+            max_items: The most items read from each partition, or `None` for all of them.
+            page_size: The `Limit` of each page, as for `iter_query`.
+            ascending: Return each partition's items in ascending sort key order.
+            consistent: Use strongly consistent reads. Ignored on an index.
+            projection: A `ProjectionExpression` naming the attributes to return.
+            max_concurrency: The most queries in flight at once, as for `gather_reads`.
+
+        Returns:
+            Each value's items in sort key order, keyed by value in the order the values
+            were first given. A value whose partition is empty maps to an empty list.
+
+        Raises:
+            ValueError: When `max_concurrency` is below one or `max_items` is negative.
+        """
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
+
+        if max_items is not None and max_items < 0:
+            msg = f"max_items cannot be negative, got {max_items}."
+            raise ValueError(msg)
+        wanted = [value for value in dict.fromkeys(partition_values) if not _is_blank_key_value(value)]
+        if not wanted:
+            return {}
+        _ = self.table
+
+        def read_partition(value: V) -> list[Item]:
+            """Every item of one partition.
+
+            Args:
+                value: The partition key value.
+
+            Returns:
+                The partition's items in sort key order.
+            """
+            return list(
+                self.iter_query(
+                    KeyCondition(partition_key).eq(value),
+                    max_items=max_items,
+                    page_size=page_size,
+                    index_name=index_name,
+                    filter_expression=filter_expression,
+                    ascending=ascending,
+                    consistent=consistent,
+                    projection=projection,
+                )
+            )
+
+        results = gather_reads([partial(read_partition, value) for value in wanted], max_concurrency=max_concurrency)
+        return dict(zip(wanted, results, strict=True))
 
     def count(
         self,
@@ -1520,7 +1703,7 @@ class Repository:
         while True:
             if up_to is not None:
                 kwargs["Limit"] = up_to - total
-            response = self.table.query(**kwargs)
+            response = self.table.query(**_render_conditions(kwargs))
             total += int(response.get("Count", 0))
             if up_to is not None and total >= up_to:
                 return up_to
@@ -1929,7 +2112,7 @@ class Repository:
             kwargs["Segment"] = segment
             kwargs["TotalSegments"] = total_segments
 
-        response = self.table.scan(**kwargs)
+        response = self.table.scan(**_render_conditions(kwargs))
         return Page(
             items=[dict(item) for item in response.get("Items", [])],
             last_evaluated_key=response.get("LastEvaluatedKey"),

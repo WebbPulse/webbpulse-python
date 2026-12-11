@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.157.0
+
+### Added
+
+- `webbpulse.dynamodb.gather_reads(calls, *, max_concurrency=8)` runs independent read callables on a bounded thread pool and returns their results in input order. `max_concurrency` is capped at `MAX_READ_CONCURRENCY` (32), and a value below one raises `ValueError`. Each read runs in a copy of the caller's context, so log context and the active span follow it. Every read runs to completion, and the first failure in input order is raised. A single call runs inline and no calls returns `[]` (PLAT-573).
+- `Repository.query_many(partition_values, *, partition_key, ...)` reads every page of each partition, one query per value through `gather_reads`, and returns `{value: items}` in the order the values were first given. Values are de-duplicated, blank strings and bytes are dropped, and an empty partition maps to `[]`. It takes `iter_query`'s options (`index_name`, `filter_expression`, `max_items` per partition, `page_size`, `ascending`, `consistent`, `projection`) plus `max_concurrency` (PLAT-573).
+- `DEFAULT_READ_CONCURRENCY` (8) and `MAX_READ_CONCURRENCY` (32) are exported (PLAT-573).
+
+### Fixed
+
+- `Repository.query`, `count` and `scan` render `Key` and `Attr` conditions to expression strings with a builder of each request's own before calling boto3. boto3's resource layer shares one condition builder per client and resets it at the start of each request, so concurrent queries on one process could be handed the same placeholder twice in one request. The request DynamoDB receives is otherwise unchanged (PLAT-573).
+
 ## 0.156.0
 
 ### Security

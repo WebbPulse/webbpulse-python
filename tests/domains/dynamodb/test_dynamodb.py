@@ -717,6 +717,7 @@ _READ_METHODS: frozenset[str] = frozenset(
         "iter_query",
         "iter_scan",
         "query",
+        "query_many",
         "scan",
     }
 )
