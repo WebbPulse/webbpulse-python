@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.143.0
+
+### Added
+
+- `webbpulse.dynamodb.bundle` hoists the lazily built, name-scoped repository bundle that Standupless and CarModPicker each kept a diverging copy of. A product declares a `RepositoryRegistry` mapping each name to a `RepositorySpec` (its `table` and a `build(read_only=...)`; `RepositoryFactory` makes one from a callable). `RepositoryBundle` builds each carried repository once on first attribute access, raises `RepositoryNotInBundle` (an `AttributeError`) for a name it does not carry, builds names marked `read_only` with `read_only=True` and raises `RepositoryNotReadOnly` when a spec ignores that, and `scoped(names, name=..., read_only=...)` returns a narrower view that reuses the parent's writable instances. `RepositoryRegistry.default_bundle()` memoises the process default and `reset_default_bundle()` is the test reset hook (PLAT-212).
+- `bind_repositories(app, bundle, dependency=...)` puts a bundle on a FastAPI application, narrowed to any `RepositoryScope` recorded with `declare_repository_scope`, and can override a product's existing dependency to resolve to it. `repositories_for(request)` is the FastAPI dependency and `bound_repositories(app, default)` the plain lookup. Importing the module loads neither FastAPI nor Starlette; `repositories_for` is loaded on first use (PLAT-212).
+
+### Changed
+
+- `webbpulse.dynamodb` is now a package (`webbpulse/dynamodb/__init__.py`) so the bundle can live at `webbpulse.dynamodb.bundle`. Every existing import path is unchanged (PLAT-212).
+
 ## 0.142.0
 
 ### Changed
