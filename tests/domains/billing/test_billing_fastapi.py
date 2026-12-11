@@ -47,6 +47,7 @@ CATALOGUE = PlanCatalogue(
     plans=(
         Plan(lookup_key="tf_free_monthly", product="tf", features=frozenset({"tf.runs"}), trial_days=0, is_free=True),
         Plan(lookup_key="tf_team_monthly", product="tf", name="Team", features=frozenset({"tf.runs", "tf.sso"})),
+        Plan(lookup_key="tf_pro_monthly", product="tf", name="Pro", features=frozenset({"tf.runs"}), max_quantity=1),
     ),
     free_plan="tf_free_monthly",
 )
@@ -92,7 +93,9 @@ class App:
         self.directory = DynamoOrgDirectory(
             Repository(DIRECTORY_TABLE_NAME, prefix=""), Repository(MEMBERS_TABLE, prefix="")
         )
-        self.gateway = FakeStripeGateway(prices={"tf_team_monthly": "price_team"}, webhook_secret=WEBHOOK_SECRET)
+        self.gateway = FakeStripeGateway(
+            prices={"tf_team_monthly": "price_team", "tf_pro_monthly": "price_pro"}, webhook_secret=WEBHOOK_SECRET
+        )
         self.service = BillingService(
             self.gateway,
             self.directory,
@@ -248,6 +251,30 @@ def test_checkout_refusals(app: App) -> None:
         == 422
     )
     assert app.gateway.customer_creates == 0
+
+
+def test_per_org_plan_refuses_a_quantity_above_one(app: App) -> None:
+    """A plan capped at one unit answers 422 `invalid_plan` for more, before any Stripe call."""
+    org = app.org()
+    path = f"/orgs/{org.org_id}/billing/checkout-session"
+    refused = app.client.post(path, json={"lookup_key": "tf_pro_monthly", "quantity": 5}, headers={"x-sub": "owner"})
+    assert refused.status_code == 422
+    assert refused.json()["error_code"] == INVALID_PLAN_ERROR_CODE
+    assert app.gateway.customer_creates == 0
+    assert app.gateway.checkout_sessions == []
+
+
+def test_per_org_plan_checks_out_one_unit(app: App) -> None:
+    """A plan capped at one unit still checks out the default quantity of one."""
+    org = app.org()
+    response = app.client.post(
+        f"/orgs/{org.org_id}/billing/checkout-session",
+        json={"lookup_key": "tf_pro_monthly"},
+        headers={"x-sub": "owner"},
+    )
+    assert response.status_code == 200
+    [session] = app.gateway.checkout_sessions
+    assert session["line_items"] == [{"price": "price_pro", "quantity": 1}]
 
 
 def test_portal_without_a_customer_is_a_conflict(app: App) -> None:

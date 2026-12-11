@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.148.0
+
+### Added
+
+- `Plan(max_quantity=)` caps the units one Checkout may buy, such as `1` for a plan priced per org. `BillingService.checkout_session` raises the new `QuantityNotAllowed` (exported from `webbpulse.billing`) for a larger `quantity`, before any Stripe call, and `billing_router`'s `POST {org_prefix}/orgs/{org_id}/billing/checkout-session` answers it with a 422 `invalid_plan`. The default `None` sets no cap, so every existing catalogue behaves as before (PLAT-544).
+
 ## 0.147.1
 
 ### Fixed

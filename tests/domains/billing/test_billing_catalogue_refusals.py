@@ -43,6 +43,7 @@ def test_a_meter_outside_the_product_naming_is_refused() -> None:
             },
             "A free plan has no Stripe prices",
         ),
+        ({"lookup_key": "tf_team_monthly", "product": "tf", "max_quantity": 0}, "greater than or equal to 1"),
     ],
 )
 def test_a_malformed_plan_is_refused(values: dict[str, Any], match: str) -> None:
