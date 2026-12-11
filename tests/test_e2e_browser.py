@@ -64,6 +64,7 @@ E2E_NAMES = (
     "E2E_RUN_ID",
     "E2E_BROWSER",
     "E2E_HEADLESS",
+    "E2E_BROWSER_CHANNEL",
     "E2E_BROWSER_ARTIFACTS_DIR",
     "E2E_GATE_SIGNING_KEY_SSM_PARAMETER",
     "E2E_GATE_KEY_PAIR_ID",
@@ -417,6 +418,26 @@ class TestBrowserAvailability:
         assert browser_is_available("chromium", headless=False)
         _install(root, "chromium-1243")
         assert browser_is_available("chromium", headless=False) == ""
+
+    def test_the_chromium_channel_needs_the_full_build_even_headless(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Chrome for Testing is the full Chromium build, never the headless shell."""
+        root = _fake_playwright(monkeypatch, tmp_path)
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(root))
+        _install(root, "chromium_headless_shell-1243")
+        assert "chromium-1243" in browser_is_available("chromium", channel="chromium")
+        _install(root, "chromium-1243")
+        assert browser_is_available("chromium", channel="chromium") == ""
+
+    def test_an_installed_browser_channel_skips_the_cache_check(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Google Chrome lives outside Playwright's cache, so an empty cache is no reason to skip."""
+        root = _fake_playwright(monkeypatch, tmp_path)
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(root))
+        assert browser_is_available("chromium")
+        assert browser_is_available("chromium", channel="chrome") == ""
 
     def test_an_unfinished_download_is_not_available(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         """A build directory without Playwright's completion marker is a broken download."""
@@ -966,3 +987,63 @@ class TestSignOutClearsFirst:
 
         with pytest.raises(TimeoutError):
             sign_out(page, form, _Env())
+
+
+LAUNCH_CONFTEST = f"""
+import json
+import pathlib
+
+import pytest
+
+pytest_plugins = ["webbpulse.e2e"]
+{ENVIRONMENT}
+
+
+class _Instance:
+    def close(self):
+        pass
+
+
+class _Engine:
+    def launch(self, **options):
+        pathlib.Path("launch.json").write_text(json.dumps(options))
+        return _Instance()
+
+
+class _Driver:
+    chromium = _Engine()
+
+
+@pytest.fixture(scope="session")
+def playwright():
+    return _Driver()
+"""
+
+LAUNCH_CASE = """
+def test_launch(browser):
+    assert browser is not None
+"""
+
+
+class TestBrowserChannel:
+    """Tests for the `E2E_BROWSER_CHANNEL` pass-through to Playwright's launch."""
+
+    def _launch_options(self, pytester: pytest.Pytester) -> dict[str, object]:
+        """Run the `browser` fixture against a fake driver and return what it launched with."""
+        pytester.makeconftest(LAUNCH_CONFTEST)
+        pytester.makepyfile(test_launch=LAUNCH_CASE)
+        result = pytester.runpytest_inprocess("-p", "no:cacheprovider")
+        result.assert_outcomes(passed=1)
+        options: dict[str, object] = json.loads((pytester.path / "launch.json").read_text())
+        return options
+
+    def test_a_named_channel_is_passed_to_launch(
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Chrome for Testing is what a performance measurement launches."""
+        monkeypatch.setenv("E2E_BROWSER_CHANNEL", "chromium")
+        assert self._launch_options(pytester) == {"headless": True, "channel": "chromium"}
+
+    def test_no_channel_is_passed_when_unset(self, pytester: pytest.Pytester) -> None:
+        """Unset keeps the launch exactly as before, which is the headless shell."""
+        assert self._launch_options(pytester) == {"headless": True}
