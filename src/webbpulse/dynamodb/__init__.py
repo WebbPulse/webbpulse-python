@@ -1393,6 +1393,18 @@ def _is_blank_key_value(value: str | int | Decimal | bytes) -> bool:
     return isinstance(value, str | bytes) and not value
 
 
+def _key_identity(key: Key) -> tuple[tuple[str, Any], ...]:
+    """A hashable identity for a primary key, equal for keys naming the same item.
+
+    Args:
+        key: A primary key, attribute name to value.
+
+    Returns:
+        The key's attribute name and value pairs, sorted by name.
+    """
+    return tuple(sorted(key.items()))
+
+
 def _set_remove_expression(
     set_values: Mapping[str, Any] | None,
     remove_names: Sequence[str] | None,
@@ -2174,7 +2186,9 @@ class Repository:
         come back unprocessed forever, so an uncapped loop is a hang, not a retry.
 
         Order is not preserved and a key with no item is simply absent from the result, the
-        same way `get` answers `None`.
+        same way `get` answers `None`. A key named more than once is sent once, since
+        `BatchGetItem` rejects a request naming the same key twice, so its item comes back
+        once.
 
         Raises:
             ValueError: When `max_attempts` is below one.
@@ -2188,9 +2202,13 @@ class Repository:
         if not keys:
             return []
 
+        unique: dict[tuple[tuple[str, Any], ...], dict[str, Any]] = {}
+        for key in keys:
+            unique.setdefault(_key_identity(key), dict(key))
+
         client = _resource(self._region_name, self._endpoint_url).meta.client
         found: list[Item] = []
-        for chunk in _chunks([dict(key) for key in keys], BATCH_GET_LIMIT):
+        for chunk in _chunks(list(unique.values()), BATCH_GET_LIMIT):
             request: dict[str, Any] = {self.table_name: {"Keys": chunk, "ConsistentRead": consistent}}
             if projection is not None:
                 request[self.table_name]["ProjectionExpression"] = projection
@@ -2233,7 +2251,7 @@ class Repository:
         since DynamoDB rejects an empty key attribute.
 
         Only for a table whose primary key is one attribute. A composite key has no single
-        id to key the result by, so use `batch_get` there.
+        id to key the result by, so use `get_many_by_keys` there.
 
         Raises:
             UnprocessedItems: When keys were still unprocessed after the last attempt.
@@ -2248,6 +2266,66 @@ class Repository:
             max_attempts=max_attempts,
         )
         return {str(item[key_attribute]): item for item in items if key_attribute in item}
+
+    def get_many_by_keys[K: tuple[str | int | Decimal | bytes, ...]](
+        self,
+        keys: Iterable[K],
+        *,
+        key_attributes: Sequence[str],
+        consistent: bool = False,
+        projection: str | None = None,
+        max_attempts: int = UNPROCESSED_RETRY_ATTEMPTS,
+    ) -> dict[K, Item]:
+        """Fetch many items by a composite key and return them keyed by the key tuple asked for.
+
+        `get_many` for a table whose primary key is a partition key and a sort key, such as
+        a per-team row under a workspace: `keys` are tuples of key values, in the order
+        `key_attributes` names the attributes, and each item comes back under the very
+        tuple that asked for it. Tuples are de-duplicated, and a tuple with an empty string
+        or bytes value is dropped rather than sent, since DynamoDB rejects an empty key value.
+        Chunking at `BATCH_GET_LIMIT` and the retry of unprocessed keys are `batch_get`'s.
+
+        Args:
+            keys: The key tuples to fetch.
+            key_attributes: The key attribute names, in the order each tuple holds the values.
+            consistent: Use strongly consistent reads.
+            projection: A `ProjectionExpression`. It must name every key attribute, since an
+                item that comes back without them cannot be matched to its key and is left out.
+            max_attempts: How many times unprocessed keys are sent, as for `batch_get`.
+
+        Returns:
+            Each found item under its key tuple, in the order the tuples were first given. A
+            key with no item is absent, the way `get` answers `None`.
+
+        Raises:
+            ValueError: When `key_attributes` is empty or a tuple's length differs from it.
+            UnprocessedItems: When keys were still unprocessed after the last attempt.
+        """
+        names = tuple(key_attributes)
+        if not names:
+            msg = "key_attributes must name at least one attribute."
+            raise ValueError(msg)
+        wanted: dict[K, None] = {}
+        for key in keys:
+            if len(key) != len(names):
+                msg = f"Key {key!r} has {len(key)} values, but key_attributes names {len(names)}."
+                raise ValueError(msg)
+            if not any(_is_blank_key_value(value) for value in key):
+                wanted.setdefault(key)
+        if not wanted:
+            return {}
+
+        items = self.batch_get(
+            [dict(zip(names, key, strict=True)) for key in wanted],
+            consistent=consistent,
+            projection=projection,
+            max_attempts=max_attempts,
+        )
+        found: dict[tuple[str | int | Decimal | bytes, ...], Item] = {}
+        for item in items:
+            if all(name in item for name in names):
+                found[tuple(item[name] for name in names)] = item
+        return {key: found[key] for key in wanted if key in found}
 
     def put_action(self, item: Item, *, condition: Any | None = None) -> dict[str, Any]:
         """A `TransactWriteItems` Put action for `item`, for `transact_write`."""
