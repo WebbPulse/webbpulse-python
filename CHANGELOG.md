@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.151.0
+
+### Changed
+
+- Both Dependabot ecosystems wait seven days (`cooldown.default-days: 7`, was 5) before proposing a newly published release. This changes only how the repository takes updates, not the published package (PLAT-550).
+- `sign_gate_policy`'s docstring no longer claims RSA-SHA1 is the only scheme CloudFront signed cookies accept. SHA1 stays because the `staging-access-gate` login Lambda and API authorizer issue and verify only RSA-SHA1; the signature is unchanged (PLAT-550).
+
 ## 0.150.0
 
 ### Changed
