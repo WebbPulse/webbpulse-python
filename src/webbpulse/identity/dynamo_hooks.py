@@ -133,10 +133,11 @@ class DynamoUsersHooks[UserT: User](BaseIdentityHooks):
                 to be visible rather than passing silently.
         """
         if self._users.get(user_id) is None:
-            raise ValueError(
+            msg = (
                 f"mark_email_verified found no user with id {user_id!r}. The link was consumed, "
                 "so the address is not verified and the user needs a new one."
             )
+            raise ValueError(msg)
         self._users.update(user_id, email_verified=True)
 
     def change_email(self, user_id: str, email: str) -> None:
@@ -150,7 +151,8 @@ class DynamoUsersHooks[UserT: User](BaseIdentityHooks):
                 to be visible rather than passing silently.
         """
         if self._users.get(user_id) is None:
-            raise ValueError(f"change_email found no user with id {user_id!r}. The link was consumed.")
+            msg = f"change_email found no user with id {user_id!r}. The link was consumed."
+            raise ValueError(msg)
         self._users.update(user_id, email=email, email_verified=True)
 
     def delete_user(self, user_id: str) -> bool:

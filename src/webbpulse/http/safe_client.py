@@ -267,11 +267,14 @@ def _check_host_name(host: str) -> None:
             form other than a dotted quad; `non_public` for `localhost` and its subdomains.
     """
     if not host or "%" in host or any(character.isspace() for character in host):
-        raise UnsafeDestination("The URL's host is not valid.", category="invalid_url")
+        msg = "The URL's host is not valid."
+        raise UnsafeDestination(msg, category="invalid_url")
     if _NUMERIC_LABEL.fullmatch(host.rsplit(".", 1)[-1]):
-        raise UnsafeDestination("The URL's host is a numeric address in a non-standard form.", category="invalid_url")
+        msg = "The URL's host is a numeric address in a non-standard form."
+        raise UnsafeDestination(msg, category="invalid_url")
     if host == "localhost" or host.endswith(".localhost"):
-        raise UnsafeDestination("The URL must not point at this machine.", category="non_public")
+        msg = "The URL must not point at this machine."
+        raise UnsafeDestination(msg, category="non_public")
 
 
 def parse_destination(url: str, *, allow_http: bool = False) -> Destination:
@@ -291,12 +294,14 @@ def parse_destination(url: str, *, allow_http: bool = False) -> Destination:
     """
     text = url.strip()
     if any(character.isspace() or not character.isprintable() for character in text):
-        raise UnsafeDestination("The URL must not contain whitespace.", category="invalid_url")
+        msg = "The URL must not contain whitespace."
+        raise UnsafeDestination(msg, category="invalid_url")
     try:
         parts = urlsplit(text)
         port = parts.port
     except ValueError as exc:
-        raise UnsafeDestination("The URL is not valid.", category="invalid_url") from exc
+        msg = "The URL is not valid."
+        raise UnsafeDestination(msg, category="invalid_url") from exc
     scheme = parts.scheme.lower()
     if scheme == "https":
         checked: Scheme = "https"
@@ -304,15 +309,18 @@ def parse_destination(url: str, *, allow_http: bool = False) -> Destination:
         checked = "http"
     else:
         allowed = "http or https" if allow_http else "https"
-        raise UnsafeDestination(f"The URL must use {allowed}.", category="invalid_url")
+        msg = f"The URL must use {allowed}."
+        raise UnsafeDestination(msg, category="invalid_url")
     if parts.username is not None or parts.password is not None:
-        raise UnsafeDestination("The URL must not carry credentials.", category="invalid_url")
+        msg = "The URL must not carry credentials."
+        raise UnsafeDestination(msg, category="invalid_url")
     host = (parts.hostname or "").rstrip(".").lower()
     literal = _as_address(host) if "%" not in host else None
     if literal is None:
         _check_host_name(host)
     elif not is_public_address(literal):
-        raise UnsafeDestination("The URL must not point at a non-public address.", category="non_public")
+        msg = "The URL must not point at a non-public address."
+        raise UnsafeDestination(msg, category="non_public")
     return Destination(scheme=checked, host=host, port=port if port is not None else _DEFAULT_PORTS[checked])
 
 
@@ -357,20 +365,24 @@ def resolve_public(
     literal = _as_address(name) if "%" not in name else None
     if literal is not None:
         if not is_public_address(literal):
-            raise UnsafeDestination("The host is not a public address.", category="non_public")
+            msg = "The host is not a public address."
+            raise UnsafeDestination(msg, category="non_public")
         return [literal]
     _check_host_name(name)
     try:
         answers = (resolver or system_resolver)(name, port)
     except (OSError, UnicodeError) as exc:
-        raise UnsafeDestination("The host could not be resolved.", category="dns_failure") from exc
+        msg = "The host could not be resolved."
+        raise UnsafeDestination(msg, category="dns_failure") from exc
     parsed = [_as_address(answer) for answer in dict.fromkeys(answers)]
     if not parsed:
-        raise UnsafeDestination("The host could not be resolved.", category="dns_failure")
+        msg = "The host could not be resolved."
+        raise UnsafeDestination(msg, category="dns_failure")
     addresses: list[IPAddress] = []
     for address in parsed:
         if address is None or not is_public_address(address):
-            raise UnsafeDestination("The host resolves to a non-public address.", category="non_public")
+            msg = "The host resolves to a non-public address."
+            raise UnsafeDestination(msg, category="non_public")
         addresses.append(address)
     if prefer_ipv4:
         addresses.sort(key=lambda address: address.version)
@@ -621,7 +633,8 @@ class _Limits:
             request.extensions[_DEADLINE_KEY] = deadline
         remaining = deadline - self.clock()
         if remaining <= 0:
-            raise DeadlineExceeded("The request ran past its deadline.", request=request)
+            msg = "The request ran past its deadline."
+            raise DeadlineExceeded(msg, request=request)
         request.extensions["timeout"] = httpx.Timeout(remaining).as_dict()
         return deadline
 
@@ -637,7 +650,8 @@ class _Limits:
         """
         declared = response.headers.get("content-length", "")
         if self.max_bytes is not None and declared.isdigit() and int(declared) > self.max_bytes:
-            raise ResponseTooLarge("The response is larger than the client allows.", request=request)
+            msg = "The response is larger than the client allows."
+            raise ResponseTooLarge(msg, request=request)
 
     def check_chunk(self, received: int, deadline: float, request: httpx.Request) -> None:
         """Refuse a body once it passes the cap or the deadline.
@@ -652,9 +666,11 @@ class _Limits:
             ResponseTooLarge: The body passed `max_bytes`.
         """
         if self.clock() > deadline:
-            raise DeadlineExceeded("The request ran past its deadline.", request=request)
+            msg = "The request ran past its deadline."
+            raise DeadlineExceeded(msg, request=request)
         if self.max_bytes is not None and received > self.max_bytes:
-            raise ResponseTooLarge("The response is larger than the client allows.", request=request)
+            msg = "The response is larger than the client allows."
+            raise ResponseTooLarge(msg, request=request)
 
 
 class _CappedStream(httpx.SyncByteStream):
@@ -733,6 +749,42 @@ class _AsyncCappedStream(httpx.AsyncByteStream):
         await self._inner.aclose()
 
 
+def _sync_body(stream: httpx.SyncByteStream | httpx.AsyncByteStream) -> httpx.SyncByteStream:
+    """Return a response body a sync client can read.
+
+    Args:
+        stream: The body the inner transport returned.
+
+    Returns:
+        The same body, narrowed to a sync stream.
+
+    Raises:
+        TypeError: The body is async only.
+    """
+    if not isinstance(stream, httpx.SyncByteStream):
+        msg = "The transport returned an async body to a sync client."
+        raise TypeError(msg)
+    return stream
+
+
+def _async_body(stream: httpx.SyncByteStream | httpx.AsyncByteStream) -> httpx.AsyncByteStream:
+    """Return a response body an async client can read.
+
+    Args:
+        stream: The body the inner transport returned.
+
+    Returns:
+        The same body, narrowed to an async stream.
+
+    Raises:
+        TypeError: The body is sync only.
+    """
+    if not isinstance(stream, httpx.AsyncByteStream):
+        msg = "The transport returned a sync body to an async client."
+        raise TypeError(msg)
+    return stream
+
+
 class _LimitedTransport(httpx.BaseTransport):
     """Enforce the deadline and the size cap around a pinned transport."""
 
@@ -765,15 +817,14 @@ class _LimitedTransport(httpx.BaseTransport):
         stream = response.stream
         try:
             self._limits.check_length(response, request)
-            if not isinstance(stream, httpx.SyncByteStream):
-                raise TypeError("The transport returned an async body to a sync client.")
+            body = _sync_body(stream)
         except BaseException:
             response.close()
             raise
         return httpx.Response(
             response.status_code,
             headers=response.headers,
-            stream=_CappedStream(stream, self._limits, deadline, request),
+            stream=_CappedStream(body, self._limits, deadline, request),
             extensions=response.extensions,
         )
 
@@ -814,15 +865,14 @@ class _AsyncLimitedTransport(httpx.AsyncBaseTransport):
         stream = response.stream
         try:
             self._limits.check_length(response, request)
-            if not isinstance(stream, httpx.AsyncByteStream):
-                raise TypeError("The transport returned a sync body to an async client.")
+            body = _async_body(stream)
         except BaseException:
             await response.aclose()
             raise
         return httpx.Response(
             response.status_code,
             headers=response.headers,
-            stream=_AsyncCappedStream(stream, self._limits, deadline, request),
+            stream=_AsyncCappedStream(body, self._limits, deadline, request),
             extensions=response.extensions,
         )
 
@@ -847,11 +897,14 @@ def _limits(max_redirects: int, max_bytes: int | None, deadline_seconds: float, 
         ValueError: A cap is negative, or zero where zero would refuse every request.
     """
     if max_redirects < 0:
-        raise ValueError("max_redirects must be zero or more.")
+        msg = "max_redirects must be zero or more."
+        raise ValueError(msg)
     if max_bytes is not None and max_bytes <= 0:
-        raise ValueError("max_bytes must be positive, or None for no cap.")
+        msg = "max_bytes must be positive, or None for no cap."
+        raise ValueError(msg)
     if deadline_seconds <= 0:
-        raise ValueError("deadline_seconds must be positive.")
+        msg = "deadline_seconds must be positive."
+        raise ValueError(msg)
     return _Limits(max_bytes=max_bytes, deadline_seconds=deadline_seconds, clock=clock)
 
 

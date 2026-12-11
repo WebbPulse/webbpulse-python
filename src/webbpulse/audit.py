@@ -231,14 +231,16 @@ class Redaction:
         for raw_key, item in value.items():
             key = raw_key.value if isinstance(raw_key, Enum) else raw_key
             if not isinstance(key, str):
-                raise TypeError(f"Audit payload keys must be strings, got {type(key).__name__}.")
+                msg = f"Audit payload keys must be strings, got {type(key).__name__}."
+                raise TypeError(msg)
             result[key] = REDACTED if self.is_secret_key(key) else self._value(item, depth + 1)
         return result
 
     def _value(self, value: Any, depth: int) -> Any:
         """One value scrubbed and normalised to JSON."""
         if depth > _MAX_DEPTH:
-            raise ValueError(f"Audit payloads may nest at most {_MAX_DEPTH} levels.")
+            msg = f"Audit payloads may nest at most {_MAX_DEPTH} levels."
+            raise ValueError(msg)
         if value is None or isinstance(value, bool | int | float):
             return value
         if isinstance(value, str):
@@ -257,7 +259,8 @@ class Redaction:
             return [self._value(item, depth + 1) for item in sorted(value, key=str)]
         if isinstance(value, list | tuple):
             return [self._value(item, depth + 1) for item in value]
-        raise TypeError(f"Audit payloads hold JSON values only, got {type(value).__name__}.")
+        msg = f"Audit payloads hold JSON values only, got {type(value).__name__}."
+        raise TypeError(msg)
 
 
 _DEFAULT_REDACTION: Final = Redaction()
@@ -325,21 +328,27 @@ class AuditEvent:
     def __post_init__(self) -> None:
         """Refuse an event with no tenant or action, mint the id, and scrub every payload."""
         if not self.tenant_id:
-            raise ValueError("An audit event needs a tenant_id.")
+            msg = "An audit event needs a tenant_id."
+            raise ValueError(msg)
         if "#" in self.tenant_id:
-            raise ValueError("An audit tenant_id cannot contain '#'.")
+            msg = "An audit tenant_id cannot contain '#'."
+            raise ValueError(msg)
         if not self.action:
-            raise ValueError("An audit event needs an action.")
+            msg = "An audit event needs an action."
+            raise ValueError(msg)
         if not self.actor.id:
-            raise ValueError("An audit event needs an actor id.")
+            msg = "An audit event needs an actor id."
+            raise ValueError(msg)
         if "#" in self.target.type:
-            raise ValueError("An audit target type cannot contain '#'.")
+            msg = "An audit target type cannot contain '#'."
+            raise ValueError(msg)
         occurred = _aware(self.occurred_at)
         object.__setattr__(self, "occurred_at", occurred)
         if not self.event_id:
             object.__setattr__(self, "event_id", new_ulid(occurred))
         elif not _ULID_PATTERN.match(self.event_id):
-            raise ValueError("An audit event_id must be a ULID.")
+            msg = "An audit event_id must be a ULID."
+            raise ValueError(msg)
         object.__setattr__(self, "payload", _DEFAULT_REDACTION.apply(self.payload))
         if self.before is not None:
             object.__setattr__(self, "before", _DEFAULT_REDACTION.apply(self.before))
@@ -465,9 +474,11 @@ class AuditLogStore(Protocol):
 def _check_listing(tenant_id: str, limit: int) -> None:
     """Refuse a listing that could span tenants or read without bound."""
     if not tenant_id:
-        raise ValueError("An audit listing needs a tenant_id.")
+        msg = "An audit listing needs a tenant_id."
+        raise ValueError(msg)
     if not 1 <= limit <= MAX_PAGE_SIZE:
-        raise ValueError(f"limit must be between 1 and {MAX_PAGE_SIZE}, got {limit}.")
+        msg = f"limit must be between 1 and {MAX_PAGE_SIZE}, got {limit}."
+        raise ValueError(msg)
 
 
 def _bounds(query: AuditQuery) -> tuple[str | None, str | None] | None:
@@ -647,7 +658,8 @@ class DynamoAuditLogStore:
         try:
             self._repo.put(self._to_item(event), condition=Attr(self._names.event_id).not_exists())
         except ConditionFailed as exc:
-            raise AuditEventExists(f"Audit event {event.event_id} already exists.") from exc
+            msg = f"Audit event {event.event_id} already exists."
+            raise AuditEventExists(msg) from exc
         return event
 
     def list_events(
@@ -751,7 +763,8 @@ class InMemoryAuditLogStore:
         """Store a new event, refusing a duplicate id as the conditional put does."""
         key = (event.tenant_id, event.event_id)
         if key in self._events:
-            raise AuditEventExists(f"Audit event {event.event_id} already exists.")
+            msg = f"Audit event {event.event_id} already exists."
+            raise AuditEventExists(msg)
         self._events[key] = event
         return event
 
@@ -935,7 +948,8 @@ class AuditRecorder:
             ValueError: When `action` is not in the catalogue.
         """
         if action not in self.catalogue:
-            raise ValueError(f"Unknown audit action {action!r}.")
+            msg = f"Unknown audit action {action!r}."
+            raise ValueError(msg)
         redaction = self.catalogue.redaction_for(action)
         moment = _aware(occurred_at) if occurred_at is not None else self._clock()
         expires_at = int((moment + self.retention).timestamp()) if self.retention is not None else None
@@ -1066,7 +1080,8 @@ def audit_csv(
     known = set(CSV_COLUMNS) | {"tenant_id", "event_id"}
     unknown = [column for column in columns if column not in known]
     if unknown:
-        raise ValueError(f"Unknown audit CSV columns: {', '.join(unknown)}.")
+        msg = f"Unknown audit CSV columns: {', '.join(unknown)}."
+        raise ValueError(msg)
     names = actor_names or {}
     renamed = headers or {}
     buffer = io.StringIO()

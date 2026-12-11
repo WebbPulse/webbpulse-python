@@ -173,7 +173,8 @@ class FakeHooks(BaseIdentityHooks):
     def may_authenticate(self, user: Mapping[str, Any]) -> None:
         """Permit every user."""
         if user.get("disabled"):
-            raise AuthenticationRefused("This account may not sign in.")
+            msg = "This account may not sign in."
+            raise AuthenticationRefused(msg)
 
     def claims_for(self, user: Mapping[str, Any]) -> Mapping[str, Any]:
         """Return no extra claims."""
@@ -264,7 +265,8 @@ def token_from(sender: RecordingEmailSender, address: str) -> str:
     for line in message.text.splitlines():
         if line.startswith("http"):
             return parse_qs(urlsplit(line).query)["token"][0]
-    raise AssertionError("the message body carried no link")
+    msg = "the message body carried no link"
+    raise AssertionError(msg)
 
 
 def test_the_session_list_shows_each_live_sign_in_once(flows: IdentityFlows) -> None:

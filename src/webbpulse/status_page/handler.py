@@ -144,7 +144,8 @@ class _FunctionUrlEvent(BaseModel):
             try:
                 return base64.b64decode(self.body, validate=True)
             except binascii.Error as exc:
-                raise ValueError("The request body is not valid base64.") from exc
+                msg = "The request body is not valid base64."
+                raise ValueError(msg) from exc
         return self.body.encode("utf-8")
 
 
@@ -220,7 +221,8 @@ def handler(event: Mapping[str, Any], context: object) -> FunctionUrlResponse | 
                 changed_components=list(result.changed_components),
                 invalidated=result.invalidated,
             )
-        raise UnsupportedEvent("The status page handler serves alarm changes, refreshes and Function URL requests.")
+        msg = "The status page handler serves alarm changes, refreshes and Function URL requests."
+        raise UnsupportedEvent(msg)
 
 
 def _remaining_time(context: object) -> Callable[[], int] | None:

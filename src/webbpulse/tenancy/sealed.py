@@ -234,15 +234,20 @@ class Envelope:
                 wrong length.
         """
         if self.version != ENVELOPE_VERSION:
-            raise InvalidEnvelope(f"envelope version {self.version} is not supported")
+            msg = f"envelope version {self.version} is not supported"
+            raise InvalidEnvelope(msg)
         if not self.key_id:
-            raise InvalidEnvelope("envelope key id is empty")
+            msg = "envelope key id is empty"
+            raise InvalidEnvelope(msg)
         if not self.wrapped_key:
-            raise InvalidEnvelope("envelope wrapped key is empty")
+            msg = "envelope wrapped key is empty"
+            raise InvalidEnvelope(msg)
         if len(self.nonce) != GCM_NONCE_BYTES:
-            raise InvalidEnvelope(f"envelope nonce is {len(self.nonce)} bytes, expected {GCM_NONCE_BYTES}")
+            msg = f"envelope nonce is {len(self.nonce)} bytes, expected {GCM_NONCE_BYTES}"
+            raise InvalidEnvelope(msg)
         if len(self.ciphertext) < GCM_TAG_BYTES:
-            raise InvalidEnvelope("envelope ciphertext is shorter than a GCM tag")
+            msg = "envelope ciphertext is shorter than a GCM tag"
+            raise InvalidEnvelope(msg)
 
     def to_attribute(self) -> str:
         """Encode the envelope as one compact, versioned string.
@@ -269,14 +274,17 @@ class Envelope:
         """
         parts = value.split(".")
         if len(parts) != _FIELD_COUNT:
-            raise InvalidEnvelope(f"envelope has {len(parts)} parts, expected {_FIELD_COUNT}")
+            msg = f"envelope has {len(parts)} parts, expected {_FIELD_COUNT}"
+            raise InvalidEnvelope(msg)
         version, key_id, wrapped, nonce, ciphertext = parts
         if version != _VERSION_PREFIX:
-            raise InvalidEnvelope("envelope version is not supported")
+            msg = "envelope version is not supported"
+            raise InvalidEnvelope(msg)
         try:
             decoded_key_id = _unb64url(key_id).decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise InvalidEnvelope("envelope key id is not UTF-8") from exc
+            msg = "envelope key id is not UTF-8"
+            raise InvalidEnvelope(msg) from exc
         return cls(
             key_id=decoded_key_id,
             wrapped_key=_unb64url(wrapped),
@@ -306,9 +314,11 @@ class LocalKeyProvider:
             ValueError: When `key` is not 32 bytes or `key_id` is empty.
         """
         if len(key) != DATA_KEY_BYTES:
-            raise ValueError(f"LocalKeyProvider needs a {DATA_KEY_BYTES}-byte key, got {len(key)} bytes.")
+            msg = f"LocalKeyProvider needs a {DATA_KEY_BYTES}-byte key, got {len(key)} bytes."
+            raise ValueError(msg)
         if not key_id:
-            raise ValueError("LocalKeyProvider needs a non-empty key id.")
+            msg = "LocalKeyProvider needs a non-empty key id."
+            raise ValueError(msg)
         self._key = key
         self._key_id = key_id
 
@@ -372,14 +382,17 @@ class LocalKeyProvider:
 
         associated = _context_for(org_id, context)
         if key_id != self._key_id:
-            raise EnvelopeOpenFailed(f"data key was wrapped by {key_id!r}, not {self._key_id!r}")
+            msg = f"data key was wrapped by {key_id!r}, not {self._key_id!r}"
+            raise EnvelopeOpenFailed(msg)
         nonce, body = wrapped[:GCM_NONCE_BYTES], wrapped[GCM_NONCE_BYTES:]
         if len(nonce) != GCM_NONCE_BYTES or len(body) < GCM_TAG_BYTES:
-            raise EnvelopeOpenFailed("wrapped data key is too short")
+            msg = "wrapped data key is too short"
+            raise EnvelopeOpenFailed(msg)
         try:
             return AESGCM(self._key).decrypt(nonce, body, associated)
         except InvalidTag as exc:
-            raise EnvelopeOpenFailed("wrapped data key did not authenticate for this org and context") from exc
+            msg = "wrapped data key did not authenticate for this org and context"
+            raise EnvelopeOpenFailed(msg) from exc
 
 
 def canonical_json(value: Mapping[str, str]) -> bytes:
@@ -410,7 +423,8 @@ def encryption_context(org_id: str, *, product: str, purpose: str) -> dict[str, 
     """
     _require_org(org_id)
     if not product or not purpose:
-        raise ValueError("An encryption context needs a non-empty product and purpose.")
+        msg = "An encryption context needs a non-empty product and purpose."
+        raise ValueError(msg)
     return {ORG_ID_FIELD: org_id, PRODUCT_FIELD: product, PURPOSE_FIELD: purpose}
 
 
@@ -430,7 +444,8 @@ def envelope_context(org_id: str, aad: Mapping[str, str]) -> dict[str, str]:
     """
     _require_org(org_id)
     if ORG_ID_FIELD in aad:
-        raise ValueError(f"Additional data must not set {ORG_ID_FIELD!r}; seal binds the org itself.")
+        msg = f"Additional data must not set {ORG_ID_FIELD!r}; seal binds the org itself."
+        raise ValueError(msg)
     return {**aad, ORG_ID_FIELD: org_id}
 
 
@@ -477,7 +492,8 @@ def seal(provider: KeyProvider, org_id: str, plaintext: bytes, *, aad: Mapping[s
     associated = canonical_json(context)
     data_key = provider.generate_data_key(org_id, context)
     if len(data_key.plaintext) != DATA_KEY_BYTES:
-        raise ValueError(f"KeyProvider returned a {len(data_key.plaintext)}-byte data key, expected {DATA_KEY_BYTES}.")
+        msg = f"KeyProvider returned a {len(data_key.plaintext)}-byte data key, expected {DATA_KEY_BYTES}."
+        raise ValueError(msg)
     nonce = os.urandom(GCM_NONCE_BYTES)
     ciphertext = AESGCM(data_key.plaintext).encrypt(nonce, plaintext, associated)
     return Envelope(key_id=data_key.key_id, wrapped_key=data_key.wrapped, nonce=nonce, ciphertext=ciphertext)
@@ -507,11 +523,13 @@ def open_(provider: KeyProvider, org_id: str, envelope: Envelope, *, aad: Mappin
     associated = canonical_json(context)
     data_key = provider.unwrap(org_id, envelope.wrapped_key, envelope.key_id, context)
     if len(data_key) != DATA_KEY_BYTES:
-        raise EnvelopeOpenFailed(f"unwrapped data key is {len(data_key)} bytes, expected {DATA_KEY_BYTES}")
+        msg = f"unwrapped data key is {len(data_key)} bytes, expected {DATA_KEY_BYTES}"
+        raise EnvelopeOpenFailed(msg)
     try:
         return AESGCM(data_key).decrypt(envelope.nonce, envelope.ciphertext, associated)
     except InvalidTag as exc:
-        raise EnvelopeOpenFailed("the ciphertext did not authenticate for this org and additional data") from exc
+        msg = "the ciphertext did not authenticate for this org and additional data"
+        raise EnvelopeOpenFailed(msg) from exc
 
 
 def kek_key_id(org_id: str, version: int) -> str:
@@ -530,9 +548,11 @@ def kek_key_id(org_id: str, version: int) -> str:
     """
     _require_org(org_id)
     if "/" in org_id:
-        raise ValueError("A KEK key id's org_id must not contain '/'.")
+        msg = "A KEK key id's org_id must not contain '/'."
+        raise ValueError(msg)
     if not 1 <= version <= _MAX_KEK_VERSION:
-        raise ValueError(f"A KEK version is between 1 and {_MAX_KEK_VERSION}.")
+        msg = f"A KEK version is between 1 and {_MAX_KEK_VERSION}."
+        raise ValueError(msg)
     return f"{KEK_KEY_ID_PREFIX}{org_id}/{version}"
 
 
@@ -550,7 +570,8 @@ def parse_kek_key_id(kid: str) -> tuple[str, int]:
     """
     match = _KEK_KEY_ID.fullmatch(kid)
     if match is None:
-        raise InvalidEnvelope("key id is not a KEK key id")
+        msg = "key id is not a KEK key id"
+        raise InvalidEnvelope(msg)
     return match.group(1), int(match.group(2))
 
 
@@ -573,9 +594,11 @@ def check_key_id_org(org_id: str, kid: str) -> None:
     try:
         kid_org, _ = parse_kek_key_id(kid)
     except InvalidEnvelope as exc:
-        raise EnvelopeOpenFailed("sealed value names a malformed KEK key id") from exc
+        msg = "sealed value names a malformed KEK key id"
+        raise EnvelopeOpenFailed(msg) from exc
     if kid_org != org_id:
-        raise EnvelopeOpenFailed("sealed value names another org's KEK")
+        msg = "sealed value names another org's KEK"
+        raise EnvelopeOpenFailed(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -614,9 +637,11 @@ class SealedSecret:
         """
         _check_header(self.v, self.alg, self.kid, self.wk, self.ctx)
         if len(self.iv) != GCM_NONCE_BYTES:
-            raise InvalidEnvelope(f"sealed secret iv is {len(self.iv)} bytes, expected {GCM_NONCE_BYTES}")
+            msg = f"sealed secret iv is {len(self.iv)} bytes, expected {GCM_NONCE_BYTES}"
+            raise InvalidEnvelope(msg)
         if len(self.ct) < GCM_TAG_BYTES:
-            raise InvalidEnvelope("sealed secret ct is shorter than a GCM tag")
+            msg = "sealed secret ct is shorter than a GCM tag"
+            raise InvalidEnvelope(msg)
 
     @property
     def org_id(self) -> str:
@@ -748,7 +773,8 @@ class SealedObject:
         """
         _check_header(self.v, self.alg, self.kid, self.wk, self.ctx)
         if len(self.body) < GCM_NONCE_BYTES + GCM_TAG_BYTES:
-            raise InvalidEnvelope("sealed object body is shorter than a nonce and a GCM tag")
+            msg = "sealed object body is shorter than a nonce and a GCM tag"
+            raise InvalidEnvelope(msg)
 
     @property
     def org_id(self) -> str:
@@ -768,7 +794,8 @@ class SealedObject:
             {"v": self.v, "alg": self.alg, "kid": self.kid, "wk": _b64(self.wk), "ctx": dict(self.ctx)}
         )
         if not header.isascii():
-            raise InvalidEnvelope("sealed object header must be ASCII to travel as S3 metadata")
+            msg = "sealed object header must be ASCII to travel as S3 metadata"
+            raise InvalidEnvelope(msg)
         return {SEALED_OBJECT_METADATA_KEY: header}
 
     @classmethod
@@ -787,7 +814,8 @@ class SealedObject:
         """
         header = metadata.get(SEALED_OBJECT_METADATA_KEY)
         if header is None:
-            raise InvalidEnvelope(f"object has no {SEALED_OBJECT_METADATA_KEY!r} metadata")
+            msg = f"object has no {SEALED_OBJECT_METADATA_KEY!r} metadata"
+            raise InvalidEnvelope(msg)
         decoded = _json_object(header)
         return cls(
             kid=_text(decoded, "kid"),
@@ -909,7 +937,8 @@ def _aad_of(org_id: str, context: Mapping[str, str]) -> dict[str, str]:
     """
     _require_org(org_id)
     if context.get(ORG_ID_FIELD) != org_id:
-        raise ValueError(f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}.")
+        msg = f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}."
+        raise ValueError(msg)
     return {name: value for name, value in context.items() if name != ORG_ID_FIELD}
 
 
@@ -926,7 +955,8 @@ def _check_sealed(org_id: str, kid: str, stored: Mapping[str, str], expected: Ma
         EnvelopeOpenFailed: When the contexts differ or `kid` names another org.
     """
     if dict(stored) != dict(expected):
-        raise EnvelopeOpenFailed("sealed value's encryption context is not the caller's")
+        msg = "sealed value's encryption context is not the caller's"
+        raise EnvelopeOpenFailed(msg)
     check_key_id_org(org_id, kid)
 
 
@@ -945,15 +975,20 @@ def _check_header(v: int, alg: str, kid: str, wk: bytes, ctx: Mapping[str, str])
             names no org.
     """
     if isinstance(v, bool) or v != SEALED_SECRET_VERSION:
-        raise InvalidEnvelope(f"sealed secret version {v!r} is not supported")
+        msg = f"sealed secret version {v!r} is not supported"
+        raise InvalidEnvelope(msg)
     if alg != SEALED_ALGORITHM:
-        raise InvalidEnvelope(f"sealed secret algorithm {alg!r} is not supported")
+        msg = f"sealed secret algorithm {alg!r} is not supported"
+        raise InvalidEnvelope(msg)
     if not kid:
-        raise InvalidEnvelope("sealed secret kid is empty")
+        msg = "sealed secret kid is empty"
+        raise InvalidEnvelope(msg)
     if not wk:
-        raise InvalidEnvelope("sealed secret wk is empty")
+        msg = "sealed secret wk is empty"
+        raise InvalidEnvelope(msg)
     if not ctx.get(ORG_ID_FIELD):
-        raise InvalidEnvelope("sealed secret ctx names no org")
+        msg = "sealed secret ctx names no org"
+        raise InvalidEnvelope(msg)
 
 
 def _canonical_object(value: Mapping[str, object]) -> str:
@@ -983,9 +1018,11 @@ def _json_object(value: str) -> dict[str, object]:
     try:
         decoded: object = json.loads(value)
     except ValueError as exc:
-        raise InvalidEnvelope("sealed value is not JSON") from exc
+        msg = "sealed value is not JSON"
+        raise InvalidEnvelope(msg) from exc
     if not isinstance(decoded, dict):
-        raise InvalidEnvelope("sealed value is not a JSON object")
+        msg = "sealed value is not a JSON object"
+        raise InvalidEnvelope(msg)
     return {str(name): field_value for name, field_value in decoded.items()}
 
 
@@ -1004,7 +1041,8 @@ def _text(item: Mapping[str, object], name: str) -> str:
     """
     value = item.get(name)
     if not isinstance(value, str):
-        raise InvalidEnvelope(f"sealed value field {name!r} is not a string")
+        msg = f"sealed value field {name!r} is not a string"
+        raise InvalidEnvelope(msg)
     return value
 
 
@@ -1027,7 +1065,8 @@ def _binary(item: Mapping[str, object], name: str) -> bytes:
     raw = getattr(value, "value", None)
     if isinstance(raw, bytes | bytearray):
         return bytes(raw)
-    raise InvalidEnvelope(f"sealed value field {name!r} is not binary")
+    msg = f"sealed value field {name!r} is not binary"
+    raise InvalidEnvelope(msg)
 
 
 def _version(item: Mapping[str, object]) -> int:
@@ -1044,12 +1083,14 @@ def _version(item: Mapping[str, object]) -> int:
     """
     value = item.get("v")
     if isinstance(value, bool):
-        raise InvalidEnvelope("sealed value field 'v' is not an integer")
+        msg = "sealed value field 'v' is not an integer"
+        raise InvalidEnvelope(msg)
     if isinstance(value, int):
         return value
     if isinstance(value, Decimal) and value == value.to_integral_value():
         return int(value)
-    raise InvalidEnvelope("sealed value field 'v' is not an integer")
+    msg = "sealed value field 'v' is not an integer"
+    raise InvalidEnvelope(msg)
 
 
 def _context_field(item: Mapping[str, object]) -> dict[str, str]:
@@ -1066,11 +1107,13 @@ def _context_field(item: Mapping[str, object]) -> dict[str, str]:
     """
     value = item.get("ctx")
     if not isinstance(value, Mapping):
-        raise InvalidEnvelope("sealed value field 'ctx' is not a map")
+        msg = "sealed value field 'ctx' is not a map"
+        raise InvalidEnvelope(msg)
     context: dict[str, str] = {}
     for name, field_value in value.items():
         if not isinstance(name, str) or not isinstance(field_value, str):
-            raise InvalidEnvelope("sealed value field 'ctx' must map strings to strings")
+            msg = "sealed value field 'ctx' must map strings to strings"
+            raise InvalidEnvelope(msg)
         context[name] = field_value
     return context
 
@@ -1102,9 +1145,11 @@ def _unb64(value: str) -> bytes:
     try:
         raw = base64.b64decode(value, validate=True)
     except ValueError as exc:
-        raise InvalidEnvelope("sealed value field is not base64") from exc
+        msg = "sealed value field is not base64"
+        raise InvalidEnvelope(msg) from exc
     if _b64(raw) != value:
-        raise InvalidEnvelope("sealed value field is not canonical base64")
+        msg = "sealed value field is not canonical base64"
+        raise InvalidEnvelope(msg)
     return raw
 
 
@@ -1123,7 +1168,8 @@ def _context_for(org_id: str, context: Mapping[str, str]) -> bytes:
     """
     _require_org(org_id)
     if context.get(ORG_ID_FIELD) != org_id:
-        raise ValueError(f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}.")
+        msg = f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}."
+        raise ValueError(msg)
     return canonical_json(context)
 
 
@@ -1137,7 +1183,8 @@ def _require_org(org_id: str) -> None:
         ValueError: When `org_id` is empty.
     """
     if not org_id:
-        raise ValueError("An envelope must be bound to a non-empty org_id.")
+        msg = "An envelope must be bound to a non-empty org_id."
+        raise ValueError(msg)
 
 
 def _b64url(raw: bytes) -> str:
@@ -1165,11 +1212,14 @@ def _unb64url(value: str) -> bytes:
         InvalidEnvelope: When `value` is not canonical unpadded URL-safe base64.
     """
     if not _B64URL.fullmatch(value):
-        raise InvalidEnvelope("envelope field is not URL-safe base64")
+        msg = "envelope field is not URL-safe base64"
+        raise InvalidEnvelope(msg)
     try:
         raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
     except ValueError as exc:
-        raise InvalidEnvelope("envelope field is not URL-safe base64") from exc
+        msg = "envelope field is not URL-safe base64"
+        raise InvalidEnvelope(msg) from exc
     if _b64url(raw) != value:
-        raise InvalidEnvelope("envelope field is not canonical URL-safe base64")
+        msg = "envelope field is not canonical URL-safe base64"
+        raise InvalidEnvelope(msg)
     return raw

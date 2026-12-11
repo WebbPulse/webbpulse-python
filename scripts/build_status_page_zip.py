@@ -177,7 +177,8 @@ def install_tree(project_dir: Path, target: Path, work_dir: Path) -> None:
     _run(["uv", "build", "--wheel", "--out-dir", str(wheel_dir)], project_dir)
     wheels = sorted(wheel_dir.glob("webbpulse-*.whl"))
     if len(wheels) != 1:
-        raise RuntimeError(f"expected one webbpulse wheel in {wheel_dir}, found {len(wheels)}")
+        msg = f"expected one webbpulse wheel in {wheel_dir}, found {len(wheels)}"
+        raise RuntimeError(msg)
     platform_args = [
         "--target",
         str(target),

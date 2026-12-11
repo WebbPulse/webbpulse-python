@@ -456,7 +456,8 @@ class _BrokenStore(InMemoryAuditLogStore):
 
     def append(self, event: AuditEvent) -> AuditEvent:
         """Fail the write."""
-        raise RuntimeError("table unavailable")
+        msg = "table unavailable"
+        raise RuntimeError(msg)
 
 
 def test_the_recorder_never_raises_on_a_store_failure(caplog: pytest.LogCaptureFixture) -> None:

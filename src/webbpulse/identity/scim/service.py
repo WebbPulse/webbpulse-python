@@ -271,9 +271,11 @@ class ScimService:
                 "SCIM token lacks the scim scope.",
                 extra={"event": "scim.scope_missing", "tenant_id": record.tenant_id, "key_id": record.key_id},
             )
-            raise ScimError.forbidden("This token does not carry the 'scim' scope.")
+            msg = "This token does not carry the 'scim' scope."
+            raise ScimError.forbidden(msg)
         if not self.hooks.scim_enabled(record.tenant_id):
-            raise ScimError.forbidden("Provisioning is not enabled for this directory.")
+            msg = "Provisioning is not enabled for this directory."
+            raise ScimError.forbidden(msg)
         return ScimPrincipal(tenant_id=record.tenant_id, key_id=record.key_id)
 
     def render_user(self, user: ScimUser) -> dict[str, Any]:
@@ -301,7 +303,8 @@ class ScimService:
         """The user, or 404."""
         user = self.hooks.get_user(tenant_id, user_id)
         if user is None:
-            raise ScimError.not_found(f"User {user_id} not found.")
+            msg = f"User {user_id} not found."
+            raise ScimError.not_found(msg)
         return user
 
     def list_users(self, tenant_id: str, query: ScimQuery) -> ScimPage[ScimUser]:
@@ -313,7 +316,8 @@ class ScimService:
         query = ScimQuery(filter=parse_filter(f"userName eq {json.dumps(user_name, ensure_ascii=False)}"), count=2)
         for existing in self.hooks.list_users(tenant_id, query).resources:
             if existing.id != own_id and existing.user_name.lower() == user_name.lower():
-                raise ScimError.uniqueness(f"A user with that userName already exists in this directory: {existing.id}")
+                msg = f"A user with that userName already exists in this directory: {existing.id}"
+                raise ScimError.uniqueness(msg)
 
     def create_user(self, tenant_id: str, body: Mapping[str, Any]) -> ScimUser:
         """Create a user from a POST body. One created inactive is deactivated straight away."""
@@ -369,14 +373,16 @@ class ScimService:
         if if_match:
             self._check_version(self.render_user(self.get_user(tenant_id, user_id)), if_match)
         if not self.hooks.delete_user(tenant_id, user_id):
-            raise ScimError.not_found(f"User {user_id} not found.")
+            msg = f"User {user_id} not found."
+            raise ScimError.not_found(msg)
         self._record("scim.user_deleted", tenant_id, user_id)
 
     def get_group(self, tenant_id: str, group_id: str, *, include_members: bool = True) -> ScimGroup:
         """The group, or 404."""
         group = self.hooks.get_group(tenant_id, group_id, include_members=include_members)
         if group is None:
-            raise ScimError.not_found(f"Group {group_id} not found.")
+            msg = f"Group {group_id} not found."
+            raise ScimError.not_found(msg)
         return group
 
     def list_groups(self, tenant_id: str, query: ScimQuery) -> ScimPage[ScimGroup]:
@@ -476,5 +482,6 @@ class ScimService:
         if if_match:
             self._check_version(self.render_group(self.get_group(tenant_id, group_id)), if_match)
         if not self.hooks.delete_group(tenant_id, group_id):
-            raise ScimError.not_found(f"Group {group_id} not found.")
+            msg = f"Group {group_id} not found."
+            raise ScimError.not_found(msg)
         self._record("scim.group_deleted", tenant_id, group_id)

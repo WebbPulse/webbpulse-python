@@ -130,13 +130,15 @@ def ephemeral_candidates(hooks: Any, *, created_before: datetime) -> Iterable[Ma
         try:
             repository = hooks.user_repository()
         except Exception as error:
-            raise EphemeralSweepUnsupported("The product's hooks do not expose a users repository to sweep.") from error
+            msg = "The product's hooks do not expose a users repository to sweep."
+            raise EphemeralSweepUnsupported(msg) from error
         source = users_scan_source(repository)
         if source is None:
-            raise EphemeralSweepUnsupported(
+            msg = (
                 "The product's users repository is not a package Repository, and its hooks "
                 "define no list_ephemeral_users, so its ephemeral users cannot be enumerated."
             )
+            raise EphemeralSweepUnsupported(msg)
         from boto3.dynamodb.conditions import Attr
 
         marker = f"@{EPHEMERAL_EMAIL_DOMAIN}"

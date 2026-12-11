@@ -592,7 +592,8 @@ def _variable_refusal(exc: ApiError, scope: str) -> ApiError | None:
 def _set_value(args: argparse.Namespace, stdin: IO[str]) -> str:
     """The value `var set` writes, from the argument or from stdin, never both."""
     if args.value_stdin == (args.value is not None):
-        raise UsageError("var set takes a value or --value-stdin, exactly one")
+        msg = "var set takes a value or --value-stdin, exactly one"
+        raise UsageError(msg)
     if args.value is not None:
         return str(args.value)
     value = stdin.read()
@@ -685,7 +686,8 @@ def _host(args: argparse.Namespace, environ: Mapping[str, str]) -> str:
     """The Terraform host this command talks to."""
     host = (args.host or environ.get(HOST_ENV) or DEFAULT_HOST).strip().lower()
     if "/" in host or not host:
-        raise UsageError("--host is a hostname such as terraform.webbpulse.com, with no scheme or path")
+        msg = "--host is a hostname such as terraform.webbpulse.com, with no scheme or path"
+        raise UsageError(msg)
     return host
 
 
@@ -739,10 +741,11 @@ def _device_client(
 
     issuer = (getattr(args, "issuer", None) or environ.get(ISSUER_ENV) or f"{api_url.rstrip('/')}{ISSUER_PATH}").strip()
     if not _issuer_matches_api(issuer, api_url):
-        raise UsageError(
+        msg = (
             f"the issuer {issuer!r} is not on the API origin {api_url!r}; the session and the gate "
             "header are only sent there"
         )
+        raise UsageError(msg)
     return DeviceLoginClient(issuer, DEVICE_CLIENT_ID, headers={GATE_HEADER: gate} if gate else None, out=out)
 
 

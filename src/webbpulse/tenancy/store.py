@@ -166,14 +166,17 @@ def org_scoped_table_spec(
             index or no attributes.
     """
     if not 0 <= gsi_count <= 20:
-        raise ValueError(f"gsi_count must be between 0 and 20, got {gsi_count}.")
+        msg = f"gsi_count must be between 0 and 20, got {gsi_count}."
+        raise ValueError(msg)
     names = [f"gsi{number}" for number in range(1, gsi_count + 1)]
     included = {name: tuple(attributes) for name, attributes in (include or {}).items()}
     unknown = set(included) - set(names)
     if unknown:
-        raise ValueError(f"include names undeclared indexes: {sorted(unknown)}.")
+        msg = f"include names undeclared indexes: {sorted(unknown)}."
+        raise ValueError(msg)
     if any(not attributes for attributes in included.values()):
-        raise ValueError("An INCLUDE projection must name at least one attribute.")
+        msg = "An INCLUDE projection must name at least one attribute."
+        raise ValueError(msg)
     gsis = tuple(
         IndexSpec(
             name=name,
@@ -233,7 +236,8 @@ def index_keys(spec: TableSpec) -> dict[str, IndexKeys]:
 def _iso(moment: datetime) -> str:
     """Render an aware datetime as a fixed-width UTC ISO string, which sorts as time does."""
     if moment.tzinfo is None:
-        raise ValueError("A naive datetime is ambiguous; pass an aware one.")
+        msg = "A naive datetime is ambiguous; pass an aware one."
+        raise ValueError(msg)
     return moment.astimezone(UTC).isoformat(timespec="microseconds")
 
 
@@ -288,10 +292,12 @@ class OrgScopedRepository(OrgScopedTable):
             ValueError: When the spec has no sort key, or an index projects `ALL`.
         """
         if spec.sort_key is None:
-            raise ValueError(f"{spec.logical_name}: an org-scoped table needs a sort key.")
+            msg = f"{spec.logical_name}: an org-scoped table needs a sort key."
+            raise ValueError(msg)
         copied = sorted(index.name for index in spec.gsis if index.projection == "ALL")
         if copied:
-            raise ValueError(f"{spec.logical_name}: indexes must project KEYS_ONLY or INCLUDE, not ALL: {copied}.")
+            msg = f"{spec.logical_name}: indexes must project KEYS_ONLY or INCLUDE, not ALL: {copied}."
+            raise ValueError(msg)
         return cls(
             repository,
             indexes=index_keys(spec),
@@ -302,7 +308,8 @@ class OrgScopedRepository(OrgScopedTable):
     def _key(self, ctx: OrgContext, entity: str, sk: str, parts: Sequence[str]) -> dict[str, str]:
         """The full primary key of one item in the caller's org."""
         if not sk:
-            raise ValueError("A sort key must be non-empty.")
+            msg = "A sort key must be non-empty."
+            raise ValueError(msg)
         return {self.partition_attribute: partition_key(ctx.org_id, entity, *parts), self.sort_attribute: sk}
 
     def _owned(self, ctx: OrgContext, item: OrgItem) -> bool:
@@ -365,19 +372,22 @@ class OrgScopedRepository(OrgScopedTable):
         from boto3.dynamodb.conditions import ConditionBase, Key
 
         if not 0 < limit <= MAX_QUERY_LIMIT:
-            raise ValueError(f"limit must be between 1 and {MAX_QUERY_LIMIT}, got {limit}.")
+            msg = f"limit must be between 1 and {MAX_QUERY_LIMIT}, got {limit}."
+            raise ValueError(msg)
         pk = partition_key(ctx.org_id, entity, *parts)
         partition_name = self.partition_attribute
         sort_name: str | None = self.sort_attribute
         if index is not None:
             keys = self.indexes.get(index)
             if keys is None:
-                raise ValueError(f"Index {index!r} is not registered on this repository.")
+                msg = f"Index {index!r} is not registered on this repository."
+                raise ValueError(msg)
             partition_name, sort_name = keys.partition, keys.sort
         condition: ConditionBase = Key(partition_name).eq(pk)
         if sk_prefix is not None:
             if sort_name is None:
-                raise ValueError(f"Index {index!r} has no sort key to match a prefix against.")
+                msg = f"Index {index!r} has no sort key to match a prefix against."
+                raise ValueError(msg)
             condition = condition & Key(sort_name).begins_with(sk_prefix)
         scope = f"{index or ''}|{pk}"
         start_key = decode_start_key(cursor, scope=scope)
@@ -422,12 +432,14 @@ class OrgScopedRepository(OrgScopedTable):
         """
         reserved = {self.partition_attribute, self.sort_attribute} & set(item)
         if reserved:
-            raise ValueError(f"An org-scoped item may not set its own key attributes: {sorted(reserved)}.")
+            msg = f"An org-scoped item may not set its own key attributes: {sorted(reserved)}."
+            raise ValueError(msg)
         prefix = org_key_prefix(ctx.org_id)
         for keys in self.indexes.values():
             value = item.get(keys.partition)
             if value is not None and not (isinstance(value, str) and value.startswith(prefix)):
-                raise ValueError(f"Index attribute {keys.partition!r} must lead with the caller's org id.")
+                msg = f"Index attribute {keys.partition!r} must lead with the caller's org id."
+                raise ValueError(msg)
         record: OrgItem = {**item, **self._key(ctx, entity, sk, parts)}
         await asyncio.to_thread(self.repository.put, record, condition=condition)
 
@@ -498,14 +510,16 @@ class DynamoOrgDirectory(OrgDirectory):
     def _external_key(kind: ExternalKind, external_id: str) -> dict[str, str]:
         """The directory key of an external id link."""
         if not external_id:
-            raise ValueError("An external id must be non-empty.")
+            msg = "An external id must be non-empty."
+            raise ValueError(msg)
         return {_PK: f"EXTERNAL#{kind}#{external_id}", _SK: _EXTERNAL_SK}
 
     @staticmethod
     def _member_key(org_id: OrgId, user_id: str) -> dict[str, str]:
         """The org-scoped key of a membership item."""
         if not user_id:
-            raise ValueError("A user id must be non-empty.")
+            msg = "A user id must be non-empty."
+            raise ValueError(msg)
         return {_PK: partition_key(org_id, MEMBER_ENTITY), _SK: user_id}
 
     @staticmethod
@@ -536,7 +550,8 @@ class DynamoOrgDirectory(OrgDirectory):
         """Read an org's raw directory item, refusing an absent or deleted org."""
         item = await self._org_item(org_id)
         if item is None or item.get("status") == _DELETED:
-            raise OrgNotFound(f"No live org {org_id}.")
+            msg = f"No live org {org_id}."
+            raise OrgNotFound(msg)
         return item
 
     async def create_org(self, *, slug: str, name: str, owner_user_id: str) -> Org:
@@ -563,9 +578,11 @@ class DynamoOrgDirectory(OrgDirectory):
 
         validate_slug(slug)
         if not name.strip():
-            raise ValueError("An org needs a display name.")
+            msg = "An org needs a display name."
+            raise ValueError(msg)
         if not owner_user_id:
-            raise ValueError("An org needs an owner.")
+            msg = "An org needs an owner."
+            raise ValueError(msg)
         created = _now()
         org = Org(org_id=new_org_id(created), slug=slug, name=name, status="pending", created_at=created)
         owner = Membership(org_id=org.org_id, user_id=owner_user_id, role="owner", created_at=created)
@@ -594,7 +611,8 @@ class DynamoOrgDirectory(OrgDirectory):
             await asyncio.to_thread(retry_transaction, lambda: self.directory.transact_write(actions))
         except TransactionCanceled as exc:
             if exc.conditional_check_failed:
-                raise SlugUnavailable(f"The slug {slug!r} is taken and can never be reused.") from exc
+                msg = f"The slug {slug!r} is taken and can never be reused."
+                raise SlugUnavailable(msg) from exc
             raise
         return org
 
@@ -662,9 +680,11 @@ class DynamoOrgDirectory(OrgDirectory):
         except TransactionCanceled as exc:
             codes = [str(reason.get("Code", "")) for reason in exc.reasons]
             if codes and codes[0] == "ConditionalCheckFailed":
-                raise OrgNotFound(f"No live org {org_id}.") from exc
+                msg = f"No live org {org_id}."
+                raise OrgNotFound(msg) from exc
             if len(codes) > 1 and codes[1] == "ConditionalCheckFailed":
-                raise ExternalIdConflict(f"That {kind} is already linked to another org.") from exc
+                msg = f"That {kind} is already linked to another org."
+                raise ExternalIdConflict(msg) from exc
             raise
 
     async def org_by_external(self, kind: ExternalKind, external_id: str) -> Org | None:
@@ -760,7 +780,8 @@ class DynamoOrgDirectory(OrgDirectory):
         from boto3.dynamodb.conditions import Attr
 
         if cause is not None and status != _SUSPENDED:
-            raise ValueError("A suspension cause is recorded only when suspending.")
+            msg = "A suspension cause is recorded only when suspending."
+            raise ValueError(msg)
         condition = Attr(_PK).exists() & Attr("status").ne(_DELETED)
         if expected is not None:
             condition = condition & Attr("status").eq(expected)
@@ -789,9 +810,11 @@ class DynamoOrgDirectory(OrgDirectory):
                 return_values="ALL_NEW",
             )
         except ConditionFailed as exc:
-            raise OrgNotFound(f"No live org {org_id}.") from exc
+            msg = f"No live org {org_id}."
+            raise OrgNotFound(msg) from exc
         if item is None:
-            raise OrgNotFound(f"No live org {org_id}.")
+            msg = f"No live org {org_id}."
+            raise OrgNotFound(msg)
         return self._org_from_item(item)
 
     async def set_kek_version(self, org_id: OrgId, version: int) -> Org:
@@ -811,7 +834,8 @@ class DynamoOrgDirectory(OrgDirectory):
         from boto3.dynamodb.conditions import Attr
 
         if version < 1:
-            raise ValueError("A KEK version starts at 1.")
+            msg = "A KEK version starts at 1."
+            raise ValueError(msg)
         org_id = parse_org_id(org_id)
         try:
             item = await asyncio.to_thread(
@@ -825,7 +849,8 @@ class DynamoOrgDirectory(OrgDirectory):
         except ConditionFailed:
             return self._org_from_item(await self._live_org_item(org_id))
         if item is None:
-            raise OrgNotFound(f"No live org {org_id}.")
+            msg = f"No live org {org_id}."
+            raise OrgNotFound(msg)
         return self._org_from_item(item)
 
     def _version_action(self, org_id: OrgId, org_item: Mapping[str, Any]) -> dict[str, Any]:
@@ -852,7 +877,8 @@ class DynamoOrgDirectory(OrgDirectory):
             await asyncio.to_thread(retry_transaction, lambda: self.directory.transact_write(actions))
         except TransactionCanceled as exc:
             if exc.conditional_check_failed or exc.transaction_conflict:
-                raise MembershipConflict("The org's membership changed concurrently; retry.") from exc
+                msg = "The org's membership changed concurrently; retry."
+                raise MembershipConflict(msg) from exc
             raise
 
     async def set_role(self, org_id: OrgId, user_id: str, role: OrgRole) -> Membership:
@@ -935,7 +961,8 @@ class DynamoOrgDirectory(OrgDirectory):
         """
         item = await self._org_item(org_id)
         if item is None:
-            raise OrgNotFound(f"No org {org_id}.")
+            msg = f"No org {org_id}."
+            raise OrgNotFound(msg)
         billing = item.get(_BILLING)
         return dict(billing) if isinstance(billing, Mapping) else None
 
@@ -984,7 +1011,8 @@ class DynamoOrgDirectory(OrgDirectory):
     def _usage_report_key(meter: str, window_start: datetime) -> dict[str, str]:
         """The directory key of one usage-report window."""
         if not meter:
-            raise ValueError("A meter must be non-empty.")
+            msg = "A meter must be non-empty."
+            raise ValueError(msg)
         return {_PK: f"USAGE_REPORT#{meter}", _SK: _iso(window_start)}
 
     async def set_metered(self, org_id: OrgId, *, metered: bool) -> None:
@@ -1015,7 +1043,8 @@ class DynamoOrgDirectory(OrgDirectory):
             await asyncio.to_thread(retry_transaction, lambda: self.directory.transact_write(actions))
         except TransactionCanceled as exc:
             if exc.conditional_check_failed:
-                raise OrgNotFound(f"No live org {org_id}.") from exc
+                msg = f"No live org {org_id}."
+                raise OrgNotFound(msg) from exc
             raise
 
     async def metered_org_ids(self) -> tuple[OrgId, ...]:
@@ -1044,7 +1073,8 @@ class DynamoOrgDirectory(OrgDirectory):
         key = self._usage_report_key(meter, window_start)
         reserved = {_PK, _SK, _TTL_ATTRIBUTE} & set(report)
         if reserved:
-            raise ValueError(f"A usage report may not set {sorted(reserved)}.")
+            msg = f"A usage report may not set {sorted(reserved)}."
+            raise ValueError(msg)
         item: OrgItem = {**report, **key, _TTL_ATTRIBUTE: ttl_in(USAGE_REPORT_TTL_SECONDS)}
         await asyncio.to_thread(self.directory.put, item)
 
@@ -1085,7 +1115,8 @@ class DynamoWebhookEventStore:
             ValueError: When `ttl_seconds` is not positive.
         """
         if ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be positive.")
+            msg = "ttl_seconds must be positive."
+            raise ValueError(msg)
         self.directory = directory
         self.ttl_seconds = ttl_seconds
 
@@ -1105,7 +1136,8 @@ class DynamoWebhookEventStore:
         from boto3.dynamodb.conditions import Attr
 
         if not provider or not event_id:
-            raise ValueError("A webhook claim needs a provider and an event id.")
+            msg = "A webhook claim needs a provider and an event id."
+            raise ValueError(msg)
         item: OrgItem = {
             _PK: f"{provider.upper()}_EVENT#{event_id}",
             _SK: _EVENT_SK,
@@ -1131,7 +1163,8 @@ class DynamoWebhookEventStore:
             ValueError: When `provider` or `event_id` is empty.
         """
         if not provider or not event_id:
-            raise ValueError("A webhook release needs a provider and an event id.")
+            msg = "A webhook release needs a provider and an event id."
+            raise ValueError(msg)
         key = {_PK: f"{provider.upper()}_EVENT#{event_id}", _SK: _EVENT_SK}
         await asyncio.to_thread(self.directory.delete, key)
 
@@ -1195,7 +1228,8 @@ class DynamoKekStore(KekStore):
             )
             item = page.items[0] if page.items else None
             if item is not None and item[_SK] == _SHREDDED_SK:
-                raise OrgShredded(f"Org {parse_org_id(org_id)} has been shredded.")
+                msg = f"Org {parse_org_id(org_id)} has been shredded."
+                raise OrgShredded(msg)
         return None if item is None else _kek_from_item(item)
 
     async def put_new(self, kek: WrappedKek) -> bool:
@@ -1233,7 +1267,8 @@ class DynamoKekStore(KekStore):
         except TransactionCanceled as exc:
             tombstone, version = (_cancelled_by_condition(exc, index) for index in (0, 1))
             if tombstone:
-                raise OrgShredded(f"Org {kek.org_id} has been shredded.") from exc
+                msg = f"Org {kek.org_id} has been shredded."
+                raise OrgShredded(msg) from exc
             if version:
                 return False
             raise
@@ -1294,7 +1329,8 @@ def _kek_sk(version: int) -> str:
         ValueError: When `version` is not between 1 and 9999.
     """
     if not 1 <= version <= _MAX_KEK_VERSION:
-        raise ValueError(f"A KEK version is between 1 and {_MAX_KEK_VERSION}, got {version}.")
+        msg = f"A KEK version is between 1 and {_MAX_KEK_VERSION}, got {version}."
+        raise ValueError(msg)
     return f"{version:04d}"
 
 

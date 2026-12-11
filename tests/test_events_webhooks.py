@@ -229,7 +229,8 @@ def test_a_raising_dead_letter_hook_does_not_mask_the_delivery() -> None:
 
     def explode(_delivery: WebhookDelivery) -> None:
         """A dead-letter hook that is itself broken."""
-        raise RuntimeError("the dead letter queue is unreachable")
+        msg = "the dead letter queue is unreachable"
+        raise RuntimeError(msg)
 
     delivery = _dispatcher(FakeWebhookSender(default=500), dead_letter=explode).send(URL, {"id": "evt-1"})
 

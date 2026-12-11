@@ -133,9 +133,11 @@ def _check_issuer(issuer: str) -> str:
     parts = urlsplit(cleaned)
     local = (parts.hostname or "") in _LOCAL_HOSTS
     if parts.scheme != "https" and not (parts.scheme == "http" and local):
-        raise DeviceLoginError("the issuer must be an https URL")
+        msg = "the issuer must be an https URL"
+        raise DeviceLoginError(msg)
     if not parts.hostname or parts.username or parts.query or parts.fragment:
-        raise DeviceLoginError("the issuer must be a plain URL with no credentials, query or fragment")
+        msg = "the issuer must be a plain URL with no credentials, query or fragment"
+        raise DeviceLoginError(msg)
     return cleaned
 
 
@@ -150,17 +152,20 @@ def _default_keyring() -> KeyringBackend:
     try:
         import keyring
     except ImportError as exc:
-        raise DeviceLoginError("device login needs keyring; install webbpulse[device-login]") from exc
+        msg = "device login needs keyring; install webbpulse[device-login]"
+        raise DeviceLoginError(msg) from exc
     try:
         backend = keyring.get_keyring()
     except (ImportError, AttributeError) as exc:
-        raise DeviceLoginError(f"the configured keyring backend could not be loaded: {exc}") from exc
+        msg = f"the configured keyring backend could not be loaded: {exc}"
+        raise DeviceLoginError(msg) from exc
     name = f"{type(backend).__module__}.{type(backend).__qualname__}"
     if name in _REFUSED_KEYRINGS:
-        raise DeviceLoginError(
+        msg = (
             f"the keyring backend {name} is not safe for tokens; configure a system keyring "
             "(macOS Keychain, Windows Credential Manager, or Secret Service on Linux)"
         )
+        raise DeviceLoginError(msg)
     return keyring
 
 
@@ -237,7 +242,8 @@ class DeviceLoginClient:
     ) -> None:
         """Bind the client to an issuer, a client id and its seams. Makes no request."""
         if not client_id.strip():
-            raise DeviceLoginError("a client id is required")
+            msg = "a client id is required"
+            raise DeviceLoginError(msg)
         self._issuer = _check_issuer(issuer)
         self._client_id = client_id
         self._http = http
@@ -272,7 +278,8 @@ class DeviceLoginClient:
         except DeviceLoginError:
             raise
         except Exception as exc:
-            raise DeviceLoginError(f"could not read the keyring: {type(exc).__name__}") from None
+            msg = f"could not read the keyring: {type(exc).__name__}"
+            raise DeviceLoginError(msg) from None
         return StoredSession.from_json(text) if text else None
 
     @contextlib.contextmanager
@@ -288,11 +295,13 @@ class DeviceLoginClient:
         if len(text) > KEYRING_ENTRY_BUDGET:
             text = session.to_json(include_access_token=False)
         if len(text) > KEYRING_ENTRY_BUDGET:
-            raise DeviceLoginError("the device login is too large for the keyring")
+            msg = "the device login is too large for the keyring"
+            raise DeviceLoginError(msg)
         try:
             self._backend().set_password(self._service, self._username, text)
         except Exception as exc:
-            raise DeviceLoginError(f"could not write the keyring: {type(exc).__name__}") from None
+            msg = f"could not write the keyring: {type(exc).__name__}"
+            raise DeviceLoginError(msg) from None
 
     def _forget(self) -> None:
         """Remove the session from the keyring, quietly when there is none."""
@@ -313,7 +322,8 @@ class DeviceLoginClient:
         try:
             response = client.post(f"{self._issuer}{path}", data=dict(form), headers=self._headers)
         except httpx.HTTPError as exc:
-            raise DeviceLoginError(f"could not reach {self._issuer}: {type(exc).__name__}") from None
+            msg = f"could not reach {self._issuer}: {type(exc).__name__}"
+            raise DeviceLoginError(msg) from None
         finally:
             if self._http is None:
                 client.close()
@@ -346,7 +356,8 @@ class DeviceLoginClient:
         while True:
             self._sleep(interval)
             if self._clock() >= deadline:
-                raise DeviceLoginError("the device code expired before it was approved; run login again")
+                msg = "the device code expired before it was approved; run login again"
+                raise DeviceLoginError(msg)
             status, body = self._post(
                 "/device/token",
                 {"grant_type": DEVICE_CODE_GRANT_TYPE, "device_code": device_code, "client_id": self._client_id},
@@ -362,9 +373,11 @@ class DeviceLoginClient:
                 interval += SLOW_DOWN_STEP
                 continue
             if error == "access_denied":
-                raise DeviceLoginError("the login was denied in the browser")
+                msg = "the login was denied in the browser"
+                raise DeviceLoginError(msg)
             if error == "expired_token":
-                raise DeviceLoginError("the device code expired before it was approved; run login again")
+                msg = "the device code expired before it was approved; run login again"
+                raise DeviceLoginError(msg)
             raise DeviceLoginError(_describe("the device login failed", body, status))
 
     def access_token(self) -> str:
@@ -374,7 +387,8 @@ class DeviceLoginClient:
         """
         session = self.stored()
         if session is None:
-            raise DeviceLoginError("not signed in; run login first")
+            msg = "not signed in; run login first"
+            raise DeviceLoginError(msg)
         if session.access_token and session.expires_at - REFRESH_MARGIN_SECONDS > self._clock():
             return session.access_token
         with self._locked():
@@ -384,13 +398,15 @@ class DeviceLoginClient:
         """Re-read the session under the lock and refresh it unless another command just did."""
         session = self.stored()
         if session is None:
-            raise DeviceLoginError("not signed in; run login first")
+            msg = "not signed in; run login first"
+            raise DeviceLoginError(msg)
         now = self._clock()
         if session.access_token and session.expires_at - REFRESH_MARGIN_SECONDS > now:
             return session.access_token
         if session.refresh_expires_at <= now:
             self._forget()
-            raise DeviceLoginError("the device login has ended; run login again")
+            msg = "the device login has ended; run login again"
+            raise DeviceLoginError(msg)
         status, body = self._post(
             "/device/token",
             {"grant_type": "refresh_token", "refresh_token": session.refresh_token, "client_id": self._client_id},
@@ -398,7 +414,8 @@ class DeviceLoginClient:
         if status != 200 or not body.get("access_token"):
             if body.get("error") == "invalid_grant":
                 self._forget()
-                raise DeviceLoginError("the device login was revoked or has ended; run login again")
+                msg = "the device login was revoked or has ended; run login again"
+                raise DeviceLoginError(msg)
             raise DeviceLoginError(_describe("could not refresh the device login", body, status))
         refreshed = self._session_from(body)
         self._save(refreshed)

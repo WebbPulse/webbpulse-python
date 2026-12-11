@@ -224,7 +224,8 @@ def generate_password(length: int = PASSWORD_LENGTH) -> str:
     because a policy that demands each class would otherwise reject a run at random.
     """
     if length < 8:
-        raise ValueError("An ephemeral password must be at least 8 characters.")
+        msg = "An ephemeral password must be at least 8 characters."
+        raise ValueError(msg)
     body = "".join(secrets.choice(_ALPHABET) for _ in range(length - 4))
     upper = secrets.choice(string.ascii_uppercase)
     lower = secrets.choice(string.ascii_lowercase)
@@ -240,7 +241,8 @@ def ephemeral_email(run_id: str, *, domain: str = RESERVED_EMAIL_DOMAIN) -> str:
     """
     cleaned = "".join(char for char in run_id.strip().lower() if char.isalnum() or char == "-")
     if not cleaned:
-        raise ValueError("An ephemeral email needs a run id, and was given an empty one.")
+        msg = "An ephemeral email needs a run id, and was given an empty one."
+        raise ValueError(msg)
     return f"e2e-{cleaned}@{domain}"
 
 
@@ -393,12 +395,13 @@ def attempt_ephemeral_user(
     if response.status_code == 403 and is_route_refusal(response):
         return f"POST {create_path} refused the run. It said: {describe_error_body(response)}"
     if response.status_code == 403:
-        raise RuntimeError(
+        msg = (
             f"POST {create_path} answered 403 on {len(GATEWAY_RETRY_DELAYS) + 1} attempts with a body "
             "that is not the route's own refusal, so the gateway in front of it, most likely the "
             "HTTP API authorizer, kept refusing the minted admin token. Falling back would run "
             f"this worker as the shared durable user. It said: {describe_error_body(response)}"
         )
+        raise RuntimeError(msg)
     if response.status_code != 201:
         described = describe_error_body(response)
         hint = email_validation_hint(response.status_code, described, email)
@@ -411,10 +414,12 @@ def attempt_ephemeral_user(
     try:
         payload = response.json()
     except ValueError as error:
-        raise RuntimeError(f"POST {create_path} answered 201 with a body that is not JSON") from error
+        msg = f"POST {create_path} answered 201 with a body that is not JSON"
+        raise RuntimeError(msg) from error
     user_id = str(payload.get("user_id", "") or "")
     if not user_id:
-        raise RuntimeError(f"POST {create_path} answered 201 with no user_id, so the user could never be deleted.")
+        msg = f"POST {create_path} answered 201 with no user_id, so the user could never be deleted."
+        raise RuntimeError(msg)
     return EphemeralUser(
         credentials=Credentials(
             email=str(payload.get("email", "") or email),
@@ -453,22 +458,27 @@ def issue_verification_token(
         sleep=sleep,
     )
     if response.status_code == 403 and not is_application_refusal(response):
-        raise RuntimeError(
+        msg = (
             f"POST {path} answered 403 on {len(GATEWAY_RETRY_DELAYS) + 1} attempts with a body that "
             "carries no error code, so the gateway in front of it, most likely the HTTP API "
             f"authorizer, kept refusing the minted admin token. It said: {describe_error_body(response)}"
         )
+        raise RuntimeError(msg)
     if response.status_code < 400 and response.status_code != 201:
-        raise RuntimeError(f"POST {path} answered {response.status_code} rather than 201. Its body is left out.")
+        msg = f"POST {path} answered {response.status_code} rather than 201. Its body is left out."
+        raise RuntimeError(msg)
     if response.status_code != 201:
-        raise RuntimeError(f"POST {path} answered {response.status_code}. It said: {describe_error_body(response)}")
+        msg = f"POST {path} answered {response.status_code}. It said: {describe_error_body(response)}"
+        raise RuntimeError(msg)
     try:
         payload = response.json()
     except ValueError as error:
-        raise RuntimeError(f"POST {path} answered 201 with a body that is not JSON") from error
+        msg = f"POST {path} answered 201 with a body that is not JSON"
+        raise RuntimeError(msg) from error
     token = str(payload.get("token", "") or "") if isinstance(payload, dict) else ""
     if not token:
-        raise RuntimeError(f"POST {path} answered 201 with no token.")
+        msg = f"POST {path} answered 201 with no token."
+        raise RuntimeError(msg)
     return token
 
 

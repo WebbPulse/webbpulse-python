@@ -256,13 +256,15 @@ def test_context_for_another_org_is_refused_before_kms(key_arn: str) -> None:
             self, *, KeyId: str, NumberOfBytes: int, EncryptionContext: Mapping[str, str]
         ) -> Mapping[str, object]:
             """Fail the test."""
-            raise AssertionError("GenerateDataKey")
+            msg = "GenerateDataKey"
+            raise AssertionError(msg)
 
         def decrypt(
             self, *, CiphertextBlob: bytes, EncryptionContext: Mapping[str, str], KeyId: str
         ) -> Mapping[str, object]:
             """Fail the test."""
-            raise AssertionError("Decrypt")
+            msg = "Decrypt"
+            raise AssertionError(msg)
 
     provider = SharedKmsKeyProvider(product="watchlamp", env="test", key_id=key_arn, client=Unreachable())
     with pytest.raises(ValueError, match="org_id"):

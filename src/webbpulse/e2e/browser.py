@@ -665,11 +665,12 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
         page.wait_for_selector(form.signed_in_marker, state="visible", timeout=env.browser_timeout_ms)
         page.wait_for_selector(form.submit, state="detached", timeout=env.browser_timeout_ms)
     except Exception as error:
-        raise BrowserFailure(
+        msg = (
             f"signing in as the e2e user through {form.path} never showed "
             f"{form.signed_in_marker}, so the deployed login page does not complete a "
             f"sign-in ({type(error).__name__})"
-        ) from None
+        )
+        raise BrowserFailure(msg) from None
 
 
 def sign_out(page: Any, form: LoginForm, env: Any) -> None:

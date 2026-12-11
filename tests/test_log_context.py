@@ -154,7 +154,8 @@ def test_bind_context_nests_and_unwinds_in_order() -> None:
 def test_bind_context_restores_when_the_body_raises() -> None:
     """The binding is restored even when the body raises."""
     with pytest.raises(RuntimeError), bind_context(request_id="r1"):
-        raise RuntimeError("boom")
+        msg = "boom"
+        raise RuntimeError(msg)
     assert current_context() == {}
 
 

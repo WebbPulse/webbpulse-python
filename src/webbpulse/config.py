@@ -121,7 +121,8 @@ def _parse_origins(value: str) -> list[str]:
         return split_csv(stripped)
     parsed: object = json.loads(stripped)
     if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
-        raise ValueError("cors_allow_origins JSON must be a list of strings")
+        msg = "cors_allow_origins JSON must be a list of strings"
+        raise ValueError(msg)
     return [item.strip() for item in parsed if item.strip()]
 
 
@@ -332,7 +333,8 @@ class BaseServiceSettings(BaseSettings):
             return value
         upper = value.strip().upper()
         if upper not in _LOG_LEVELS:
-            raise ValueError(f"log_level must be one of {sorted(_LOG_LEVELS)}, got {value!r}")
+            msg = f"log_level must be one of {sorted(_LOG_LEVELS)}, got {value!r}"
+            raise ValueError(msg)
         return upper
 
     @classmethod
@@ -441,7 +443,8 @@ class BaseServiceSettings(BaseSettings):
         if self.secret_names is not None:
             unknown = sorted(name for name in names if name not in self.secret_names)
             if unknown:
-                raise ValueError(f"Unknown secret(s): {', '.join(unknown)}")
+                msg = f"Unknown secret(s): {', '.join(unknown)}"
+                raise ValueError(msg)
         missing = [name for name in names if self.resolve_secret(name) is None]
         if missing:
             raise MissingSecretsError(missing)
@@ -503,15 +506,18 @@ def read_json_secret(arn: str, client: Any) -> dict[str, Any]:
     response = client.get_secret_value(SecretId=arn)
     raw = response.get("SecretString")
     if raw is None:
-        raise SecretNotJsonObjectError(f"Secret {arn} holds binary data, not a JSON object.")
+        msg = f"Secret {arn} holds binary data, not a JSON object."
+        raise SecretNotJsonObjectError(msg)
 
     try:
         parsed: object = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise SecretNotJsonObjectError(f"Secret {arn} is not valid JSON: {exc}") from exc
+        msg = f"Secret {arn} is not valid JSON: {exc}"
+        raise SecretNotJsonObjectError(msg) from exc
 
     if not isinstance(parsed, dict):
-        raise SecretNotJsonObjectError(f"Secret {arn} parsed as {type(parsed).__name__}, expected a JSON object.")
+        msg = f"Secret {arn} parsed as {type(parsed).__name__}, expected a JSON object."
+        raise SecretNotJsonObjectError(msg)
     return parsed
 
 

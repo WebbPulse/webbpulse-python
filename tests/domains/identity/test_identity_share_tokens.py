@@ -482,7 +482,8 @@ def test_a_tenant_resolver_that_raises_fails_closed(keys: FakeApiKeyStore) -> No
 
     def explode(request: Any) -> str:
         """Fail the way a malformed path would."""
-        raise RuntimeError("no tenant here")
+        msg = "no tenant here"
+        raise RuntimeError(msg)
 
     minted = mint(user_id="u1", tenant_id="t1", scopes=[], store=keys)
     app = FastAPI()

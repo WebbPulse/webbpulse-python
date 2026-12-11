@@ -208,7 +208,8 @@ class DeviceGrantLiveness:
     ) -> None:
         """Bind the check to the `DeviceGrantStore`, refusing a cache longer than the cap."""
         if not 0 <= ttl_seconds <= DEVICE_LIVENESS_MAX_CACHE_SECONDS:
-            raise ValueError(f"ttl_seconds must be between 0 and {DEVICE_LIVENESS_MAX_CACHE_SECONDS}.")
+            msg = f"ttl_seconds must be between 0 and {DEVICE_LIVENESS_MAX_CACHE_SECONDS}."
+            raise ValueError(msg)
         self._grants = grants
         self._ttl = ttl_seconds
         self._clock = clock
@@ -251,16 +252,19 @@ def device_grant_master_key(settings: IdentitySettings) -> bytes:
         return settings.totp_master_key_bytes
     resolved = resolve_totp_master_key()
     if not resolved:
-        raise DeviceGrantKeyMissing(
+        msg = (
             "device_grant_enabled is on but no master key was found. Set totp_master_key or "
             "IDENTITY_TOTP_MASTER_KEY, or put mfa_master_key in the app secret."
         )
+        raise DeviceGrantKeyMissing(msg)
     try:
         raw = base64.b64decode(resolved.encode("ascii"), validate=True)
     except Exception as exc:
-        raise DeviceGrantKeyMissing(f"the device grant master key is not valid base64: {exc}") from exc
+        msg = f"the device grant master key is not valid base64: {exc}"
+        raise DeviceGrantKeyMissing(msg) from exc
     if len(raw) != MASTER_KEY_BYTES:
-        raise DeviceGrantKeyMissing(f"the device grant master key is {len(raw)} bytes, expected {MASTER_KEY_BYTES}.")
+        msg = f"the device grant master key is {len(raw)} bytes, expected {MASTER_KEY_BYTES}."
+        raise DeviceGrantKeyMissing(msg)
     return raw
 
 
@@ -337,14 +341,17 @@ class DeviceGrantService:
         moment = int(time.time()) if now is None else now
         client_id = params.get("client_id", "")
         if client_id not in self._settings.device_clients:
-            raise OAuthServerError("invalid_client", "That client may not start a device login.", status=401)
+            msg = "invalid_client"
+            raise OAuthServerError(msg, "That client may not start a device login.", status=401)
         requested = tuple(dict.fromkeys(params.get("scope", "").split()))
         supported = set(self._settings.device_scopes_supported)
         if any(scope not in supported for scope in requested):
-            raise OAuthServerError("invalid_scope", "A requested scope is not one a device login may hold.")
+            msg = "invalid_scope"
+            raise OAuthServerError(msg, "A requested scope is not one a device login may hold.")
         scopes = requested or self._default_scopes()
         if not scopes:
-            raise OAuthServerError("invalid_scope", "Name the scopes this device login needs.")
+            msg = "invalid_scope"
+            raise OAuthServerError(msg, "Name the scopes this device login needs.")
 
         ttl = int(self._settings.device_code_ttl.total_seconds())
         interval = self._settings.device_poll_interval
@@ -365,7 +372,8 @@ class DeviceGrantService:
             if stored:
                 break
         else:
-            raise OAuthServerError("temporarily_unavailable", "Could not issue a user code; try again.", status=503)
+            msg = "temporarily_unavailable"
+            raise OAuthServerError(msg, "Could not issue a user code; try again.", status=503)
         verification_uri = f"{self._settings.issuer}{DEVICE_VERIFY_PATH}"
         return {
             "device_code": device_code,
@@ -453,32 +461,41 @@ class DeviceGrantService:
         device_code = params.get("device_code", "")
         client_id = params.get("client_id", "")
         if not device_code or not client_id:
-            raise OAuthServerError("invalid_request", "device_code and client_id are required.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "device_code and client_id are required.")
         code_hash = hash_token(device_code)
         record = self._stores.codes.get(code_hash, include_expired=True)
         if record is None:
-            raise OAuthServerError("invalid_grant", "The device code is unknown or has already been used.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The device code is unknown or has already been used.")
         if record.expires_at <= moment:
-            raise OAuthServerError("expired_token", "The device code has expired.")
+            msg = "expired_token"
+            raise OAuthServerError(msg, "The device code has expired.")
         if not constant_time_equals(record.client_id, client_id):
-            raise OAuthServerError("invalid_grant", "The device code was issued to another client.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The device code was issued to another client.")
         if not self._stores.codes.record_poll(code_hash, now=moment, interval=record.interval):
             self._stores.codes.slow_down(code_hash, interval=record.interval + SLOW_DOWN_STEP)
-            raise OAuthServerError("slow_down", "Polling too fast; wait longer between requests.")
+            msg = "slow_down"
+            raise OAuthServerError(msg, "Polling too fast; wait longer between requests.")
         if record.status == "pending":
-            raise OAuthServerError("authorization_pending", "The person has not approved this login yet.")
+            msg = "authorization_pending"
+            raise OAuthServerError(msg, "The person has not approved this login yet.")
         consumed = self._stores.codes.consume(code_hash, now=moment)
         if consumed is None:
-            raise OAuthServerError("invalid_grant", "The device code has already been used.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The device code has already been used.")
         if consumed.status != "approved" or not consumed.user_id:
-            raise OAuthServerError("access_denied", "The person declined this login.")
+            msg = "access_denied"
+            raise OAuthServerError(msg, "The person declined this login.")
         return self._open_grant(consumed, now=moment)
 
     def _open_grant(self, record: DeviceCodeRecord, *, now: int) -> dict[str, Any]:
         """Create the grant an approved code earns and mint its first token pair."""
         user = self._load_permitted(record.user_id)
         if user is None:
-            raise OAuthServerError("access_denied", "This account may not sign in.")
+            msg = "access_denied"
+            raise OAuthServerError(msg, "This account may not sign in.")
         grant_id = uuid.uuid4().hex
         secret = self._successor(grant_id, hash_token(new_token()))
         grant = DeviceGrantRecord(
@@ -508,12 +525,15 @@ class DeviceGrantService:
         grant_id, secret = _split_refresh(params.get("refresh_token", ""))
         client_id = params.get("client_id", "")
         if not grant_id or not client_id:
-            raise OAuthServerError("invalid_request", "refresh_token and client_id are required.")
+            msg = "invalid_request"
+            raise OAuthServerError(msg, "refresh_token and client_id are required.")
         grant = self._stores.grants.get(grant_id)
         if grant is None or not constant_time_equals(grant.client_id, client_id):
-            raise OAuthServerError("invalid_grant", "The refresh token is unknown, expired or revoked.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The refresh token is unknown, expired or revoked.")
         if not grant.live():
-            raise OAuthServerError("invalid_grant", "The refresh token is unknown, expired or revoked.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "The refresh token is unknown, expired or revoked.")
         presented = hash_token(secret)
         successor = self._successor(grant_id, presented)
         if constant_time_equals(grant.refresh_hash, presented):
@@ -527,14 +547,16 @@ class DeviceGrantService:
                 return self._issue(grant, successor, now=moment)
             reloaded = self._stores.grants.get(grant_id)
             if reloaded is None:
-                raise OAuthServerError("invalid_grant", "The refresh token is unknown, expired or revoked.")
+                msg = "invalid_grant"
+                raise OAuthServerError(msg, "The refresh token is unknown, expired or revoked.")
             grant = reloaded
         if self._within_grace(grant, presented, successor, now=moment):
             return self._issue(grant, successor, now=moment)
         if grant.previous_refresh_hash and constant_time_equals(grant.previous_refresh_hash, presented):
             self._stores.grants.revoke(grant_id)
             _log.warning("Device refresh token reuse; grant revoked.", extra={"grant_id": grant_id})
-        raise OAuthServerError("invalid_grant", "The refresh token is unknown, expired or revoked.")
+        msg = "invalid_grant"
+        raise OAuthServerError(msg, "The refresh token is unknown, expired or revoked.")
 
     def _within_grace(self, grant: DeviceGrantRecord, presented: str, successor: str, *, now: int) -> bool:
         """Whether `presented` is the token just replaced, inside the grace window, by this very successor."""
@@ -553,7 +575,8 @@ class DeviceGrantService:
         user = self._load_permitted(grant.user_id)
         if user is None:
             self._stores.grants.revoke(grant_id)
-            raise OAuthServerError("invalid_grant", "This account may no longer sign in.")
+            msg = "invalid_grant"
+            raise OAuthServerError(msg, "This account may no longer sign in.")
         return self._token_body(grant, user, secret=successor, now=now)
 
     def revoke_token(self, token: str) -> bool:
@@ -805,15 +828,14 @@ def build_device_grant_router(
         """Poll a device code, or rotate a device refresh token."""
         params = await _form_params(request)
         grant_type = params.get("grant_type", "")
-        try:
-            if grant_type == DEVICE_CODE_GRANT_TYPE:
-                body = service.poll(params)
-            elif grant_type == "refresh_token":
-                body = service.refresh(params)
-            else:
-                raise OAuthServerError(
+        if grant_type not in (DEVICE_CODE_GRANT_TYPE, "refresh_token"):
+            return error_response(
+                OAuthServerError(
                     "unsupported_grant_type", f"grant_type must be '{DEVICE_CODE_GRANT_TYPE}' or 'refresh_token'."
                 )
+            )
+        try:
+            body = service.poll(params) if grant_type == DEVICE_CODE_GRANT_TYPE else service.refresh(params)
         except OAuthServerError as exc:
             return error_response(exc)
         return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})

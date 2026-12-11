@@ -114,10 +114,11 @@ class DynamoUsersRepository[UserT: User]:
             self._repository = repository
             return
         if table_name is not None and prefix is not None:
-            raise ValueError(
+            msg = (
                 "A DynamoUsersRepository takes either `prefix` or `table_name`, not both: "
                 "the stack names the table whole or names it by prefix, never both at once."
             )
+            raise ValueError(msg)
         self._repository = users_repository(
             prefix=prefix,
             table_name=table_name,

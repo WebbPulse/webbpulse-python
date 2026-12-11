@@ -379,7 +379,8 @@ class E2EClient:
         exactly once, which also disables the refresh retry.
         """
         if json is not None and data is not None:
-            raise ValueError("Pass either json= or data=, not both: a request carries one body.")
+            msg = "Pass either json= or data=, not both: a request carries one body."
+            raise ValueError(msg)
         token = self._bearer()
         response, throttled = self._send(method, path, json, data, headers, params, send_gate_header, retry_on_429)
 
@@ -392,10 +393,11 @@ class E2EClient:
                 response, throttled = retry, throttled + retried_throttled
 
         if response.status_code == 429 and retry_on_429:
-            raise RateLimitExhausted(
+            msg = (
                 f"{method} {path} answered 429 on all {RETRY_ATTEMPTS} attempts. Nothing can be "
                 "concluded about the route; the per-IP budget is exhausted."
             )
+            raise RateLimitExhausted(msg)
         self.records.append(
             RequestRecord(
                 method=method,

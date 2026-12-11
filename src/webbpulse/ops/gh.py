@@ -185,11 +185,14 @@ def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]
         TokenMintError: The token is empty, has expired, or holds unexpected characters.
     """
     if not token.token:
-        raise TokenMintError("got an empty GitHub token")
+        msg = "got an empty GitHub token"
+        raise TokenMintError(msg)
     if token.expires_at is not None and token.expires_at <= clock():
-        raise TokenMintError("got a GitHub token that has already expired")
+        msg = "got a GitHub token that has already expired"
+        raise TokenMintError(msg)
     if not TOKEN_PATTERN.fullmatch(token.token):
-        raise TokenMintError("GitHub answered a token with unexpected characters")
+        msg = "GitHub answered a token with unexpected characters"
+        raise TokenMintError(msg)
     return token.token
 
 

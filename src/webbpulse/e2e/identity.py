@@ -84,7 +84,8 @@ def decode_claims(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     parts = token.split(".")
     if len(parts) < 2:
-        raise ValueError("not a JWT: fewer than two dot separated segments")
+        msg = "not a JWT: fewer than two dot separated segments"
+        raise ValueError(msg)
     header = json.loads(base64.urlsafe_b64decode(_pad(parts[0])))
     claims = json.loads(base64.urlsafe_b64decode(_pad(parts[1])))
     return header, claims
@@ -202,26 +203,29 @@ class IdentitySession:
         response = _post_refresh(self, self.refresh_path)
         status = getattr(response, "status_code", 0)
         if status != 200:
-            raise RefreshFailed(
+            msg = (
                 f"POST {self.refresh_path} answered {status} refreshing the session for user "
                 f"{self.user_id or '<unknown>'}. The refresh token has expired or the family was "
                 "revoked, so this session has no credential left and every later call would be "
                 "refused for the same reason."
             )
+            raise RefreshFailed(msg)
         try:
             payload = response.json()
         except ValueError as error:
             self._absorb_refresh(response, None)
-            raise RefreshFailed(
+            msg = (
                 f"POST {self.refresh_path} answered 200 with a body that is not JSON, so the "
                 f"session for user {self.user_id or '<unknown>'} has no new access token."
-            ) from error
+            )
+            raise RefreshFailed(msg) from error
 
         if not self._absorb_refresh(response, payload):
-            raise RefreshFailed(
+            msg = (
                 f"POST {self.refresh_path} answered 200 with no access token in the body, so the "
                 f"session for user {self.user_id or '<unknown>'} cannot continue."
             )
+            raise RefreshFailed(msg)
 
     def _absorb_refresh(self, response: Any, payload: Any) -> str:
         """Store what a 200 refresh answer rotated, returning the new access token or "".
@@ -302,19 +306,22 @@ def login(
     """
     response = client.post(login_path, json={"email": email, "password": password})
     if response.status_code != 200:
-        raise LoginFailed(
+        msg = (
             f"POST {login_path} answered {response.status_code} for the durable e2e user. "
             "Check E2E_USER_EMAIL and the environment secret E2E_USER_PASSWORD, and that "
             "the account exists and is verified in this environment."
         )
+        raise LoginFailed(msg)
     try:
         payload = response.json()
     except ValueError as error:
-        raise LoginFailed(f"POST {login_path} answered 200 with a body that is not JSON") from error
+        msg = f"POST {login_path} answered 200 with a body that is not JSON"
+        raise LoginFailed(msg) from error
 
     access_token = _extract_token(payload, "access_token", "accessToken", "token")
     if not access_token:
-        raise LoginFailed(f"POST {login_path} answered 200 with no access token in the body")
+        msg = f"POST {login_path} answered 200 with no access token in the body"
+        raise LoginFailed(msg)
 
     header, claims = decode_claims(access_token)
     return IdentitySession(
@@ -412,17 +419,20 @@ def step_up(
     response = session.client.post(step_up_path, json={"password": password})
     status = getattr(response, "status_code", 0)
     if status != 200:
-        raise StepUpFailed(
+        msg = (
             f"POST {step_up_path} answered {status} stepping up the session for user {subject}. "
             "Check the user has a password in this environment and is not locked out."
         )
+        raise StepUpFailed(msg)
     try:
         payload = response.json()
     except ValueError as error:
-        raise StepUpFailed(f"POST {step_up_path} answered 200 with a body that is not JSON") from error
+        msg = f"POST {step_up_path} answered 200 with a body that is not JSON"
+        raise StepUpFailed(msg) from error
     access_token = _extract_token(payload, "access_token", "accessToken", "token")
     if not access_token:
-        raise StepUpFailed(f"POST {step_up_path} answered 200 with no access token in the body")
+        msg = f"POST {step_up_path} answered 200 with no access token in the body"
+        raise StepUpFailed(msg)
 
     _, stepped_claims = decode_claims(access_token)
     stepped_at = _auth_time_of(stepped_claims)
@@ -430,10 +440,11 @@ def step_up(
         session._refresh_locked()
         refreshed_at = _auth_time_of(session.claims)
     if stepped_at and refreshed_at < stepped_at:
-        raise StepUpFailed(
+        msg = (
             f"POST {session.refresh_path} after a step-up returned auth_time {refreshed_at}, older than "
             f"the step-up's {stepped_at}, so the refresh family did not record the re-authentication."
         )
+        raise StepUpFailed(msg)
     return session
 
 

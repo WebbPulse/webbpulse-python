@@ -578,7 +578,8 @@ def router(
         ValueError: When `owner_param` is set without an `owner_check`.
     """
     if owner_param is not None and owner_check is None:
-        raise ValueError("A router bound to owner_param needs an owner_check to confirm the owner is the tenant's.")
+        msg = "A router bound to owner_param needs an owner_check to confirm the owner is the tenant's."
+        raise ValueError(msg)
     config = _Config(
         store=store,
         scopes=frozenset(scopes),
@@ -605,18 +606,21 @@ def router(
         requested = frozenset(scope.strip() for scope in body.scopes)
         unknown = sorted(requested - config.scopes)
         if unknown:
-            raise _invalid(f"Unknown scopes: {', '.join(unknown)}.")
+            msg = f"Unknown scopes: {', '.join(unknown)}."
+            raise _invalid(msg)
         if config.enforce_held_scopes and not requested <= caller.scopes:
             raise _forbidden_scopes()
         key_format = body.key_format if body.key_format is not None else config.default_format
         if key_format not in config.allowed_formats:
-            raise _invalid(f"Key format {key_format.value} is not allowed here.")
+            msg = f"Key format {key_format.value} is not allowed here."
+            raise _invalid(msg)
         expires_at = body.expires_at
         if expires_at is not None:
             if expires_at.tzinfo is None:
                 expires_at = expires_at.replace(tzinfo=UTC)
             if expires_at <= config.clock():
-                raise _invalid("expires_at must be in the future.")
+                msg = "expires_at must be in the future."
+                raise _invalid(msg)
         minted = mint(
             user_id=caller.user_id,
             tenant_id=caller.tenant_id,
@@ -653,7 +657,8 @@ def router(
         """Replace a key, revoking the old one now or after a grace period."""
         owner_id = await config.authorize(request, caller, "rotate")
         if body.grace_seconds > config.max_grace_seconds:
-            raise _invalid(f"grace_seconds may be at most {config.max_grace_seconds}.")
+            msg = f"grace_seconds may be at most {config.max_grace_seconds}."
+            raise _invalid(msg)
         previous = await config.live_key(caller, owner_id, key_id)
         if previous.is_superseded:
             raise _conflict()

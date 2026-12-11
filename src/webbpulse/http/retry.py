@@ -80,13 +80,17 @@ class RetryPolicy:
                 `max_delay` is below `base_delay`, or `deadline` is not a positive finite number.
         """
         if self.max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1")
+            msg = "max_attempts must be at least 1"
+            raise ValueError(msg)
         if not (math.isfinite(self.base_delay) and self.base_delay >= 0):
-            raise ValueError("base_delay must be a finite number of seconds, zero or more")
+            msg = "base_delay must be a finite number of seconds, zero or more"
+            raise ValueError(msg)
         if not (math.isfinite(self.max_delay) and self.max_delay >= self.base_delay):
-            raise ValueError("max_delay must be finite and at least base_delay")
+            msg = "max_delay must be finite and at least base_delay"
+            raise ValueError(msg)
         if self.deadline is not None and not (math.isfinite(self.deadline) and self.deadline > 0):
-            raise ValueError("deadline must be a positive finite number of seconds")
+            msg = "deadline must be a positive finite number of seconds"
+            raise ValueError(msg)
 
     def backoff(self, attempt: int) -> float:
         """The capped exponential wait after a failed attempt.

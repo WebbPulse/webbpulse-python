@@ -542,7 +542,8 @@ def test_transport_failure_is_unavailable(clock: Clock) -> None:
     """A request that never got an answer raises `GitHubUnavailable` with status 0."""
 
     def fail(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("down", request=request)
+        msg = "down"
+        raise httpx.ConnectError(msg, request=request)
 
     http = httpx.Client(transport=httpx.MockTransport(fail))
     down = GitHubAppClient(app_id=1, private_key=PRIVATE_PEM, client=http, clock=clock)

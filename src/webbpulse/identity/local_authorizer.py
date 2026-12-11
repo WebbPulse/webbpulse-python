@@ -61,7 +61,8 @@ class InProcessKeyClient:
 
         kid = jwt.get_unverified_header(token).get("kid")
         if kid not in self._keys:
-            raise KeyError(f"no key in the local JWKS carries kid {kid!r}")
+            msg = f"no key in the local JWKS carries kid {kid!r}"
+            raise KeyError(msg)
         return self._keys[kid]
 
 
@@ -96,11 +97,12 @@ class LocalAuthorizerMiddleware:
         """
         resolved = settings.environment if environment is None else environment
         if resolved.strip().lower() != LOCAL_ENVIRONMENT:
-            raise ValueError(
+            msg = (
                 f"LocalAuthorizerMiddleware refuses environment {resolved!r}. It verifies "
                 "tokens in process, which must never stand in for the gateway's own "
                 "authorizer in a deployed environment."
             )
+            raise ValueError(msg)
         self.app = app
         self._settings = settings
         self._accept_device_tokens = accept_device_tokens

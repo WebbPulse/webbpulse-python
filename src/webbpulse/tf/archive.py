@@ -58,10 +58,11 @@ class _CappedBuffer(io.BytesIO):
     def write(self, data: Any, /) -> int:
         """Write, or raise once the archive would pass the limit."""
         if self.tell() + len(data) > MAX_UPLOAD_BYTES:
-            raise ArchiveError(
+            msg = (
                 f"the configuration under {self.root} is over the {format_size(MAX_UPLOAD_BYTES)} limit; "
                 f"list what the plan does not need in {self.root / IGNORE_FILE}"
             )
+            raise ArchiveError(msg)
         return super().write(data)
 
 
@@ -265,14 +266,14 @@ def upload_root(directory: Path, working_directory: str) -> Path:
     """
     resolved = directory.resolve()
     if not resolved.is_dir():
-        raise ArchiveError(f"{directory} is not a directory")
+        msg = f"{directory} is not a directory"
+        raise ArchiveError(msg)
     parts = PurePosixPath(working_directory.strip().strip("/")).parts if working_directory.strip() else ()
     if not parts:
         return resolved
     if tuple(resolved.parts[-len(parts) :]) != parts or len(resolved.parts) <= len(parts):
-        raise ArchiveError(
-            f"the workspace plans from '{'/'.join(parts)}', so run wp-tf from that directory of the repository"
-        )
+        msg = f"the workspace plans from '{'/'.join(parts)}', so run wp-tf from that directory of the repository"
+        raise ArchiveError(msg)
     return resolved.parents[len(parts) - 1]
 
 

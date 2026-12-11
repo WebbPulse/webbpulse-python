@@ -66,7 +66,8 @@ class Hooks(BaseIdentityHooks):
     def may_authenticate(self, user: Any) -> None:
         """Refuse a user the test marked as refused."""
         if user["id"] in self.refused:
-            raise AuthenticationRefused("This account is disabled.", error_code="ACCOUNT_DISABLED")
+            msg = "This account is disabled."
+            raise AuthenticationRefused(msg, error_code="ACCOUNT_DISABLED")
 
 
 def build_settings(**overrides: Any) -> IdentitySettings:

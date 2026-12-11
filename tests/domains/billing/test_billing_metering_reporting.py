@@ -86,7 +86,8 @@ class FakeMeterGateway:
     ) -> None:
         """Record an event unless the customer is failing."""
         if customer_id in self.failing_customers:
-            raise RuntimeError("Stripe is unavailable")
+            msg = "Stripe is unavailable"
+            raise RuntimeError(msg)
         if any(event.identifier == identifier for event in self.sent):
             return
         self.sent.append(SentEvent(event_name, customer_id, value, identifier, timestamp))

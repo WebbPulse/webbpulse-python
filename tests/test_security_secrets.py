@@ -153,7 +153,8 @@ def test_a_failed_read_is_logged_with_the_arn_and_reraised(caplog: pytest.LogCap
 
         def get_secret_value(self, *, SecretId: str) -> dict[str, Any]:
             """Fail the way a denied or missing secret does."""
-            raise RuntimeError("AccessDeniedException")
+            msg = "AccessDeniedException"
+            raise RuntimeError(msg)
 
     with caplog.at_level("ERROR", logger="webbpulse.security"), pytest.raises(RuntimeError):
         app_secrets("arn:denied", client=Exploding())

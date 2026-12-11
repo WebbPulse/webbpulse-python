@@ -121,7 +121,8 @@ class FakeKms:
         """Unwrap a data key blob, failing when the encryption context does not match."""
         encoded, context = CiphertextBlob.split(b"|", 1)
         if context != repr(sorted(EncryptionContext.items())).encode():
-            raise RuntimeError("InvalidCiphertextException")
+            msg = "InvalidCiphertextException"
+            raise RuntimeError(msg)
         return {"KeyId": KEY_A, "Plaintext": base64.b64decode(encoded)}
 
 
@@ -309,9 +310,8 @@ class FakeSsoHooks(SsoHooks):
     ) -> None:
         """Record the outcome, or refuse when told to."""
         if self.refuse:
-            raise SsoRejected(
-                "You are not a member of this organisation.", error_code="SSO_NOT_A_MEMBER", status_code=403
-            )
+            msg = "You are not a member of this organisation."
+            raise SsoRejected(msg, error_code="SSO_NOT_A_MEMBER", status_code=403)
         self.logins.append((str(user["id"]), connection.connection_id, outcome))
 
 
@@ -1194,7 +1194,8 @@ class FakeTxtResolver:
         """The records at `name`."""
         self.names.append(name)
         if self.fail:
-            raise DomainVerificationUnavailable("Timeout")
+            msg = "Timeout"
+            raise DomainVerificationUnavailable(msg)
         return self.records.get(name, [])
 
 

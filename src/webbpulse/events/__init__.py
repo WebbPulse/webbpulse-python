@@ -294,16 +294,19 @@ def record_sequence(record: Mapping[str, Any]) -> int:
     """
     section = record.get("dynamodb")
     if not isinstance(section, Mapping):
-        raise ValueError("The record carries no dynamodb section, so it has no sequence number.")
+        msg = "The record carries no dynamodb section, so it has no sequence number."
+        raise ValueError(msg)  # noqa: TRY004
 
     raw = section.get("SequenceNumber")
     if not isinstance(raw, str | int) or isinstance(raw, bool):
-        raise ValueError(f"The record's SequenceNumber is not a number: {raw!r}")
+        msg = f"The record's SequenceNumber is not a number: {raw!r}"
+        raise ValueError(msg)  # noqa: TRY004
 
     try:
         return int(raw)
     except ValueError as exc:
-        raise ValueError(f"The record's SequenceNumber is not a decimal integer: {raw!r}") from exc
+        msg = f"The record's SequenceNumber is not a decimal integer: {raw!r}"
+        raise ValueError(msg) from exc
 
 
 def source_table(record: Mapping[str, Any]) -> str:
@@ -330,15 +333,18 @@ def source_table(record: Mapping[str, Any]) -> str:
     """
     raw = record.get("eventSourceARN")
     if not isinstance(raw, str) or not raw:
-        raise ValueError("The record carries no eventSourceARN, so it names no table.")
+        msg = "The record carries no eventSourceARN, so it names no table."
+        raise ValueError(msg)
 
     prefix, separator, remainder = raw.partition(":table/")
     if not separator or not prefix.startswith("arn:") or ":dynamodb:" not in prefix:
-        raise ValueError(f"Not a DynamoDB stream ARN, so it names no table: {raw!r}")
+        msg = f"Not a DynamoDB stream ARN, so it names no table: {raw!r}"
+        raise ValueError(msg)
 
     name = remainder.partition("/")[0]
     if not name:
-        raise ValueError(f"The stream ARN names an empty table: {raw!r}")
+        msg = f"The stream ARN names an empty table: {raw!r}"
+        raise ValueError(msg)
     return name
 
 

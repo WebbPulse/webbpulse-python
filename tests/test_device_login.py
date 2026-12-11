@@ -324,7 +324,8 @@ class TestLogout:
         client.login()
 
         def down(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError(f"refused {REFRESH}")
+            msg = f"refused {REFRESH}"
+            raise httpx.ConnectError(msg)
 
         out = io.StringIO()
         offline = DeviceLoginClient(
@@ -360,7 +361,8 @@ class TestSecrecy:
         clock.now += 3600
 
         def leaky(request: httpx.Request) -> httpx.Response:
-            raise httpx.ReadTimeout(f"timed out sending {request.content.decode()}")
+            msg = f"timed out sending {request.content.decode()}"
+            raise httpx.ReadTimeout(msg)
 
         offline = DeviceLoginClient(
             ISSUER,
@@ -381,7 +383,8 @@ class TestSecrecy:
 
         class Broken(FakeKeyring):
             def set_password(self, service_name: str, username: str, password: str) -> None:
-                raise RuntimeError(f"cannot store {password}")
+                msg = f"cannot store {password}"
+                raise RuntimeError(msg)
 
         client, _, _, _ = build(Issuer(), keyring=Broken())
         with pytest.raises(DeviceLoginError) as caught:
@@ -477,7 +480,8 @@ class TestKeyringSafety:
         import webbpulse.device_login as device_login
 
         def missing_backend() -> object:
-            raise ModuleNotFoundError("No module named 'keyrings'")
+            msg = "No module named 'keyrings'"
+            raise ModuleNotFoundError(msg)
 
         monkeypatch.setattr(keyring, "get_keyring", missing_backend)
         with pytest.raises(DeviceLoginError, match="could not be loaded"):

@@ -495,13 +495,16 @@ class BillingService:
         """
         require_permission(ctx, "billing:manage")
         if quantity < 1:
-            raise ValueError("quantity must be at least 1")
+            msg = "quantity must be at least 1"
+            raise ValueError(msg)
         plan = self.catalogue.plan(lookup_key)
         if plan.is_free:
-            raise FreePlanCheckout(f"{lookup_key} is free and is not sold through Checkout.")
+            msg = f"{lookup_key} is free and is not sold through Checkout."
+            raise FreePlanCheckout(msg)
         current = await self.state(ctx.org_id)
         if current.source == "stripe" and current.status in _LIVE_STATUSES:
-            raise AlreadySubscribed("The org already has a subscription; change it in the billing portal.")
+            msg = "The org already has a subscription; change it in the billing portal."
+            raise AlreadySubscribed(msg)
         line_items = [CheckoutLineItem(price_id=await self._price_id(lookup_key), quantity=quantity)]
         for metered_key in plan.metered_lookup_keys:
             line_items.append(CheckoutLineItem(price_id=await self._price_id(metered_key)))
@@ -545,7 +548,8 @@ class BillingService:
         """
         price_id = await asyncio.to_thread(self.gateway.find_price_id, lookup_key)
         if price_id is None:
-            raise PriceUnavailable(f"Stripe has no active price {lookup_key!r}.")
+            msg = f"Stripe has no active price {lookup_key!r}."
+            raise PriceUnavailable(msg)
         return price_id
 
     async def portal_session(self, ctx: OrgContext, *, return_url: str) -> str:
@@ -565,7 +569,8 @@ class BillingService:
         require_permission(ctx, "billing:manage")
         customer_id = ctx.org.stripe_customer_id or (await self.state(ctx.org_id)).stripe_customer_id
         if not customer_id:
-            raise NoStripeCustomer("The org has no billing account yet.")
+            msg = "The org has no billing account yet."
+            raise NoStripeCustomer(msg)
         return await asyncio.to_thread(
             self.gateway.create_portal_session, customer_id=customer_id, return_url=return_url
         )
@@ -601,9 +606,11 @@ class BillingService:
         """
         org_id = parse_org_id(org_id)
         if quantity < 1:
-            raise ValueError("quantity must be at least 1")
+            msg = "quantity must be at least 1"
+            raise ValueError(msg)
         if not reason.strip():
-            raise ValueError("A comp grant needs a reason.")
+            msg = "A comp grant needs a reason."
+            raise ValueError(msg)
         self.catalogue.plan(lookup_key)
         current = await self.state(org_id)
         now = self._clock()
@@ -952,7 +959,8 @@ def _read_parameter(client: SsmParameterClient, name: str) -> str:
     parameter = response.get("Parameter")
     value = parameter.get("Value") if isinstance(parameter, Mapping) else None
     if not isinstance(value, str) or not value.strip():
-        raise StripeNotConfigured(f"the SSM parameter {name} holds no value")
+        msg = f"the SSM parameter {name} holds no value"
+        raise StripeNotConfigured(msg)
     return value
 
 
@@ -1015,4 +1023,5 @@ def load_billing_stripe_settings(
         return StripeSettings.model_validate(values)
     except ValidationError as exc:
         fields = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
-        raise StripeNotConfigured(f"the Stripe configuration has invalid {', '.join(fields)}") from None
+        msg = f"the Stripe configuration has invalid {', '.join(fields)}"
+        raise StripeNotConfigured(msg) from None

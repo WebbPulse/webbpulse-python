@@ -55,7 +55,8 @@ class StubJwkClient:
         for entry in self.jwks["keys"]:
             if entry["kid"] == kid:
                 return jwt.PyJWK(dict(entry), algorithm="RS256")
-        raise jwt.exceptions.PyJWKClientError(f"unable to find a signing key that matches {kid!r}")
+        msg = f"unable to find a signing key that matches {kid!r}"
+        raise jwt.exceptions.PyJWKClientError(msg)
 
 
 @pytest.fixture
@@ -385,7 +386,8 @@ def test_verified_bearer_subject_is_empty_without_a_bearer(authorization: str | 
     """No credential means no verification call at all."""
 
     def verify(presented: str) -> dict[str, Any]:
-        raise AssertionError("must not be called")
+        msg = "must not be called"
+        raise AssertionError(msg)
 
     assert verified_bearer_subject(_bearer_request(authorization), verify) == ""
 

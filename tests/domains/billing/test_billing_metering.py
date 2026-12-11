@@ -202,7 +202,8 @@ def test_a_retried_record_counts_once_after_a_failure_between_attempts(
     def lost_answer(actions: Any, **kwargs: Any) -> None:
         """Commit, then fail before the caller hears back."""
         commit(actions, **kwargs)
-        raise ConnectionError("connection reset")
+        msg = "connection reset"
+        raise ConnectionError(msg)
 
     monkeypatch.setattr(harness.repo, "transact_write", lost_answer)
     with pytest.raises(ConnectionError):
@@ -352,7 +353,8 @@ class RecordingCounter:
         """Record a batch, or fail while `fail_next` is positive."""
         if self.fail_next:
             self.fail_next -= 1
-            raise RuntimeError("throttled")
+            msg = "throttled"
+            raise RuntimeError(msg)
         self.batches.append(batch)
         return True
 

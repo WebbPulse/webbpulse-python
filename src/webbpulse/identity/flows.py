@@ -337,22 +337,25 @@ class IdentityFlows:
         is dropped whole, and `email_verified` is always the server's.
         """
         if not self._settings.registration_enabled:
+            msg = "Registration is not open."
             raise LoginRejected(
-                "Registration is not open.",
+                msg,
                 error_code="REGISTRATION_DISABLED",
                 status_code=403,
             )
         if not self._settings.passwords_enabled:
+            msg = "Password registration is not available."
             raise LoginRejected(
-                "Password registration is not available.",
+                msg,
                 error_code="PASSWORDS_DISABLED",
                 status_code=403,
             )
 
         normalised_email = _normalise_email(email)
         if not normalised_email:
+            msg = "An email address is required."
             raise LoginRejected(
-                "An email address is required.",
+                msg,
                 error_code="EMAIL_REQUIRED",
                 status_code=400,
             )
@@ -404,8 +407,9 @@ class IdentityFlows:
         )
 
         if self._settings.email_verification_required and not self._settings.unverified_sessions:
+            msg = "Check your email to confirm your address before signing in."
             raise LoginRejected(
-                "Check your email to confirm your address before signing in.",
+                msg,
                 error_code="EMAIL_VERIFICATION_REQUIRED",
                 status_code=403,
             )
@@ -432,8 +436,9 @@ class IdentityFlows:
         """
         moment = now or datetime.now(UTC)
         if not self._settings.passwords_enabled:
+            msg = "Password sign-in is not available."
             raise LoginRejected(
-                "Password sign-in is not available.",
+                msg,
                 error_code="PASSWORDS_DISABLED",
                 status_code=403,
             )
@@ -643,8 +648,9 @@ class IdentityFlows:
     def _require_desktop_handoff(self) -> DesktopHandoffService:
         """The handoff service, or a 404 refusal when no scheme is allowlisted."""
         if self.desktop_handoff is None:
+            msg = "Desktop sign-in handoff is not enabled."
             raise LoginRejected(
-                "Desktop sign-in handoff is not enabled.",
+                msg,
                 error_code="HANDOFF_DISABLED",
                 status_code=404,
             )
@@ -699,8 +705,9 @@ class IdentityFlows:
 
         user = self._hooks.load_user_by_id(user_id)
         if user is None:
+            msg = "That sign-in attempt has expired. Start again."
             raise MfaRejected(
-                "That sign-in attempt has expired. Start again.",
+                msg,
                 error_code="MFA_TICKET_INVALID",
             )
 
@@ -741,8 +748,9 @@ class IdentityFlows:
         spent = service.redeem_ticket(ticket)
         user = self._hooks.load_user_by_id(spent.user_id)
         if user is None:
+            msg = "That sign-in attempt has expired. Start again."
             raise MfaRejected(
-                "That sign-in attempt has expired. Start again.",
+                msg,
                 error_code="MFA_TICKET_INVALID",
             )
         self._hooks.may_authenticate(user)
@@ -756,8 +764,9 @@ class IdentityFlows:
     def _require_passkey_factor(self) -> tuple[MfaService, PasskeyService]:
         """The MFA and passkey services, or 403 `PASSKEY_FACTOR_DISABLED`."""
         if not self.passkey_second_factor_enabled or self.mfa is None or self.passkeys is None:
+            msg = "Passkeys cannot complete this sign-in."
             raise MfaRejected(
-                "Passkeys cannot complete this sign-in.",
+                msg,
                 error_code="PASSKEY_FACTOR_DISABLED",
                 status_code=403,
             )
@@ -820,7 +829,8 @@ class IdentityFlows:
         service = self._require_passkeys()
         user = self._hooks.load_user_by_id(user_id)
         if user is None:
-            raise LoginRejected("No such account.", error_code="USER_NOT_FOUND", status_code=404)
+            msg = "No such account."
+            raise LoginRejected(msg, error_code="USER_NOT_FOUND", status_code=404)
         self._hooks.may_authenticate(user)
         return service.begin_step_up(user_id)
 
@@ -890,8 +900,9 @@ class IdentityFlows:
         """
         moment = now or datetime.now(UTC)
         if not self._settings.passwords_enabled:
+            msg = "Password sign-in is not available."
             raise LoginRejected(
-                "Password sign-in is not available.",
+                msg,
                 error_code="PASSWORDS_DISABLED",
                 status_code=403,
             )
@@ -900,8 +911,9 @@ class IdentityFlows:
             raise LoginRejected()
 
         if not self._has_password(user_id) and not self._has_second_factor(user_id):
+            msg = "Multi-factor authentication is not available."
             raise MfaRejected(
-                "Multi-factor authentication is not available.",
+                msg,
                 error_code="MFA_NOT_CONFIGURED",
                 status_code=503,
             )
@@ -1002,8 +1014,9 @@ class IdentityFlows:
         """The MFA service, or a 503 saying it is not configured."""
         service = self.mfa
         if service is None:
+            msg = "Multi-factor authentication is not available."
             raise MfaRejected(
-                "Multi-factor authentication is not available.",
+                msg,
                 error_code="MFA_NOT_CONFIGURED",
                 status_code=503,
             )
@@ -1034,9 +1047,11 @@ class IdentityFlows:
 
         if credential is None or not credential.secret:
             equalise_password_timing(presented)
-            raise LoginRejected("Your current password is not correct.", error_code="INVALID_CREDENTIALS")
+            msg = "Your current password is not correct."
+            raise LoginRejected(msg, error_code="INVALID_CREDENTIALS")
         if not verify_password(presented, credential.secret):
-            raise LoginRejected("Your current password is not correct.", error_code="INVALID_CREDENTIALS")
+            msg = "Your current password is not correct."
+            raise LoginRejected(msg, error_code="INVALID_CREDENTIALS")
 
         checked = check_password(new_password, breach_check=self._settings.password_breach_check)
 
@@ -1227,7 +1242,8 @@ class IdentityFlows:
         `may_authenticate` on each rotation, which is the only revocation the design has.
         """
         if not presented:
-            raise LoginRejected("Your session has ended. Sign in again.", error_code="NO_SESSION")
+            msg = "Your session has ended. Sign in again."
+            raise LoginRejected(msg, error_code="NO_SESSION")
 
         result = self._sessions.rotate(presented, ip=ip, user_agent=user_agent, now=now)
         if result.issued is None:
@@ -1241,12 +1257,14 @@ class IdentityFlows:
                     "ip": ip,
                 },
             )
-            raise LoginRejected("Your session has ended. Sign in again.", error_code="NO_SESSION")
+            msg = "Your session has ended. Sign in again."
+            raise LoginRejected(msg, error_code="NO_SESSION")
 
         user = self._hooks.load_user_by_id(result.issued.user_id)
         if user is None:
             self._sessions.revoke_family(result.issued.family_id)
-            raise LoginRejected("Your session has ended. Sign in again.", error_code="NO_SESSION")
+            msg = "Your session has ended. Sign in again."
+            raise LoginRejected(msg, error_code="NO_SESSION")
 
         try:
             self._hooks.may_authenticate(user)
@@ -1363,32 +1381,36 @@ class IdentityFlows:
         returned or put in an exception message. Returns the new user's id and email only.
         """
         if not self._settings.ephemeral_users_enabled:
+            msg = "Ephemeral e2e users are not enabled in this environment."
             raise LoginRejected(
-                "Ephemeral e2e users are not enabled in this environment.",
+                msg,
                 error_code="EPHEMERAL_USERS_DISABLED",
                 status_code=403,
             )
 
         normalised_email = _normalise_email(email)
         if not normalised_email:
+            msg = "An email address is required."
             raise LoginRejected(
-                "An email address is required.",
+                msg,
                 error_code="EMAIL_REQUIRED",
                 status_code=400,
             )
         from webbpulse.identity.ephemeral_sweep import is_ephemeral_email
 
         if not is_ephemeral_email(normalised_email):
+            msg = "Ephemeral e2e users must use an e2e-<run>@e2e.invalid address."
             raise LoginRejected(
-                "Ephemeral e2e users must use an e2e-<run>@e2e.invalid address.",
+                msg,
                 error_code="EPHEMERAL_EMAIL_REQUIRED",
                 status_code=400,
             )
         checked = check_password(password, breach_check=False)
 
         if self._hooks.load_user_by_email(normalised_email) is not None:
+            msg = "That address already has an account, so this run would mutate it."
             raise LoginRejected(
-                "That address already has an account, so this run would mutate it.",
+                msg,
                 error_code="EPHEMERAL_USER_EXISTS",
                 status_code=409,
             )
@@ -1433,15 +1455,17 @@ class IdentityFlows:
         The token is never logged.
         """
         if not self._settings.ephemeral_users_enabled:
+            msg = "Ephemeral e2e users are not enabled in this environment."
             raise LoginRejected(
-                "Ephemeral e2e users are not enabled in this environment.",
+                msg,
                 error_code="EPHEMERAL_USERS_DISABLED",
                 status_code=403,
             )
         cleaned = user_id.strip()
         if not cleaned:
+            msg = "A user id is required."
             raise LoginRejected(
-                "A user id is required.",
+                msg,
                 error_code="USER_ID_REQUIRED",
                 status_code=400,
             )
@@ -1449,21 +1473,24 @@ class IdentityFlows:
 
         current = self._hooks.load_user_by_id(cleaned)
         if current is None:
+            msg = "No user has that id."
             raise LoginRejected(
-                "No user has that id.",
+                msg,
                 error_code="USER_NOT_FOUND",
                 status_code=404,
             )
         email = str(current.get("email") or current.get("email_lower") or "")
         if not is_ephemeral_email(email):
+            msg = "Only ephemeral e2e users can be issued a link through this route."
             raise LoginRejected(
-                "Only ephemeral e2e users can be issued a link through this route.",
+                msg,
                 error_code="NOT_EPHEMERAL_USER",
                 status_code=403,
             )
         if _is_verified(current):
+            msg = "This user's email address is already verified."
             raise LoginRejected(
-                "This user's email address is already verified.",
+                msg,
                 error_code="EMAIL_ALREADY_VERIFIED",
                 status_code=409,
             )
@@ -1489,15 +1516,17 @@ class IdentityFlows:
         can never remove a real account.
         """
         if not self._settings.ephemeral_users_enabled:
+            msg = "Ephemeral e2e users are not enabled in this environment."
             raise LoginRejected(
-                "Ephemeral e2e users are not enabled in this environment.",
+                msg,
                 error_code="EPHEMERAL_USERS_DISABLED",
                 status_code=403,
             )
         cleaned = user_id.strip()
         if not cleaned:
+            msg = "A user id is required."
             raise LoginRejected(
-                "A user id is required.",
+                msg,
                 error_code="USER_ID_REQUIRED",
                 status_code=400,
             )
@@ -1507,8 +1536,9 @@ class IdentityFlows:
         if current is None:
             return False
         if not is_ephemeral_email(current.get("email") or current.get("email_lower")):
+            msg = "Only ephemeral e2e users can be deleted through this route."
             raise LoginRejected(
-                "Only ephemeral e2e users can be deleted through this route.",
+                msg,
                 error_code="NOT_EPHEMERAL_USER",
                 status_code=403,
             )
@@ -1552,8 +1582,9 @@ class IdentityFlows:
         )
 
         if not self._settings.ephemeral_users_enabled:
+            msg = "Ephemeral e2e users are not enabled in this environment."
             raise LoginRejected(
-                "Ephemeral e2e users are not enabled in this environment.",
+                msg,
                 error_code="EPHEMERAL_USERS_DISABLED",
                 status_code=403,
             )
@@ -1629,7 +1660,8 @@ class IdentityFlows:
         """
         cleaned = user_id.strip()
         if not cleaned:
-            raise ValueError("purge_user needs a user id, and was given an empty one.")
+            msg = "purge_user needs a user id, and was given an empty one."
+            raise ValueError(msg)
 
         unsupported: list[str] = []
         ttl_covered: list[str] = []
@@ -1807,17 +1839,20 @@ class IdentityFlows:
         self._require_email_change_hook()
         normalised = _normalise_email(new_email)
         if not _looks_like_email(normalised):
-            raise LoginRejected("Enter a valid email address.", error_code="INVALID_EMAIL", status_code=400)
+            msg = "Enter a valid email address."
+            raise LoginRejected(msg, error_code="INVALID_EMAIL", status_code=400)
         user = self._hooks.load_user_by_id(user_id)
         if user is None:
+            msg = "Sign in to change your email address."
             raise LoginRejected(
-                "Sign in to change your email address.",
+                msg,
                 error_code="NOT_AUTHENTICATED",
                 status_code=401,
             )
         if _normalise_email(str(user.get("email", ""))) == normalised:
+            msg = "That is already your sign-in address."
             raise LoginRejected(
-                "That is already your sign-in address.",
+                msg,
                 error_code="EMAIL_UNCHANGED",
                 status_code=400,
             )
@@ -1869,7 +1904,8 @@ class IdentityFlows:
 
         new_email = _normalise_email(str(record.attributes.get("new_email", "")))
         if not _looks_like_email(new_email):
-            raise ConfirmationFailed("no_address")
+            msg = "no_address"
+            raise ConfirmationFailed(msg)
         self._refuse_taken_address(new_email, record.user_id)
         previous = self._hooks.load_user_by_id(record.user_id)
         old_email = str((previous or {}).get("email", "")).strip()
@@ -1940,8 +1976,9 @@ class IdentityFlows:
             getattr(type(self._hooks), "change_email", None) is BaseIdentityHooks.change_email
         )
         if not callable(hook) or inherited:
+            msg = "Changing the sign-in address is not available here."
             raise LoginRejected(
-                "Changing the sign-in address is not available here.",
+                msg,
                 error_code="EMAIL_CHANGE_UNSUPPORTED",
                 status_code=501,
             )
@@ -1951,8 +1988,9 @@ class IdentityFlows:
         """Raise a 409 when another account already signs in with this address."""
         holder = self._hooks.load_user_by_email(email)
         if holder is not None and _user_id(holder) != user_id:
+            msg = "Another account already uses that email address."
             raise LoginRejected(
-                "Another account already uses that email address.",
+                msg,
                 error_code="EMAIL_TAKEN",
                 status_code=409,
             )
@@ -1970,8 +2008,9 @@ class IdentityFlows:
     def _require_email(self) -> None:
         """Raise a 503 unless a sender and an `identity-tokens` store are both present."""
         if not self.email_enabled:
+            msg = "This service is not configured to send email, so this flow is not available."
             raise LoginRejected(
-                "This service is not configured to send email, so this flow is not available.",
+                msg,
                 error_code="EMAIL_NOT_CONFIGURED",
                 status_code=503,
             )
@@ -2100,8 +2139,9 @@ class IdentityFlows:
         is a configuration state and not a fault.
         """
         if self.passkeys is None:
+            msg = "Passkeys are not available."
             raise LoginRejected(
-                "Passkeys are not available.",
+                msg,
                 error_code="PASSKEYS_DISABLED",
                 status_code=501,
             )
@@ -2116,7 +2156,8 @@ class IdentityFlows:
         service = self._require_passkeys()
         user = self._hooks.load_user_by_id(user_id)
         if user is None:
-            raise LoginRejected("No such account.", error_code="USER_NOT_FOUND", status_code=404)
+            msg = "No such account."
+            raise LoginRejected(msg, error_code="USER_NOT_FOUND", status_code=404)
         self._hooks.may_authenticate(user)
         email = str(user.get("email", "")).strip()
         return service.begin_registration(
@@ -2150,8 +2191,9 @@ class IdentityFlows:
         """
         service = self._require_passkeys()
         if not self._settings.passkeys_passwordless:
+            msg = "Passwordless sign-in is not available."
             raise LoginRejected(
-                "Passwordless sign-in is not available.",
+                msg,
                 error_code="PASSKEY_LOGIN_DISABLED",
                 status_code=403,
             )
@@ -2181,8 +2223,9 @@ class IdentityFlows:
         """
         service = self._require_passkeys()
         if not self._settings.passkeys_passwordless:
+            msg = "Passwordless sign-in is not available."
             raise LoginRejected(
-                "Passwordless sign-in is not available.",
+                msg,
                 error_code="PASSKEY_LOGIN_DISABLED",
                 status_code=403,
             )
@@ -2572,8 +2615,9 @@ def _user_id(user: Mapping[str, Any]) -> str:
     """
     value = user.get("id") or user.get("user_id") or ""
     if not value:
+        msg = "The product's user record has no id, so no token can be minted for it."
         raise LoginRejected(
-            "The product's user record has no id, so no token can be minted for it.",
+            msg,
             error_code="USER_ID_MISSING",
             status_code=500,
         )

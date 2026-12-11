@@ -464,7 +464,8 @@ def assert_users_repository_contract(repository: Any, *, email: str = "Someone@E
     except KeyError:
         pass
     else:  # pragma: no cover
-        raise AssertionError("update must raise KeyError for a row that is not there.")
+        msg = "update must raise KeyError for a row that is not there."
+        raise AssertionError(msg)
 
     many = repository.get_many(["contract-1", "missing"])
     assert set(many) == {"contract-1"}, "get_many must skip an id that is gone."
@@ -721,7 +722,8 @@ def assert_audit_log_contract(store: Any, *, tenant_id: str = "contract-tenant")
     except AuditEventExists:
         pass
     else:
-        raise AssertionError("Appending an existing event id must raise AuditEventExists.")
+        msg = "Appending an existing event id must raise AuditEventExists."
+        raise AssertionError(msg)
 
     first = store.list_events(tenant_id, limit=2)
     assert [event.event_id for event in first.events] == ids[:2:-1]
@@ -735,13 +737,15 @@ def assert_audit_log_contract(store: Any, *, tenant_id: str = "contract-tenant")
         except InvalidStartKey:
             pass
         else:
-            raise AssertionError("A cursor from another listing or a malformed one must raise InvalidStartKey.")
+            msg = "A cursor from another listing or a malformed one must raise InvalidStartKey."
+            raise AssertionError(msg)
     try:
         store.list_events(tenant_id, AuditQuery(target=token), limit=2, cursor=first.next_cursor)
     except InvalidStartKey:
         pass
     else:
-        raise AssertionError("A tenant cursor must not resume a target listing.")
+        msg = "A tenant cursor must not resume a target listing."
+        raise AssertionError(msg)
 
     ranged = listed(AuditQuery(since=start + timedelta(minutes=1), until=start + timedelta(minutes=3)))
     assert ranged == [ids[2], ids[1]], "since is inclusive and until exclusive."
@@ -753,7 +757,8 @@ def assert_audit_log_contract(store: Any, *, tenant_id: str = "contract-tenant")
     except InvalidStartKey:
         pass
     else:
-        raise AssertionError("A cursor outside the query's time range must raise InvalidStartKey.")
+        msg = "A cursor outside the query's time range must raise InvalidStartKey."
+        raise AssertionError(msg)
 
     assert listed(AuditQuery(target=token)) == [ids[2], ids[1]], "A target listing holds that target's events."
     assert listed(AuditQuery(target=workspace)) == [ids[3], ids[0]], "A target listing never reaches another tenant."
@@ -769,7 +774,8 @@ def assert_audit_log_contract(store: Any, *, tenant_id: str = "contract-tenant")
         except ValueError:
             pass
         else:
-            raise AssertionError("An empty tenant or a limit below one must raise ValueError.")
+            msg = "An empty tenant or a limit below one must raise ValueError."
+            raise AssertionError(msg)
 
     assert store.purge_tenant(tenant_id) == len(written), "A purge answers how many rows went."
     assert store.list_events(tenant_id).events == [], "A purged tenant must list empty."
@@ -825,7 +831,8 @@ def make_request_context_headers(
     elif payload_format == "1.0":
         context = {"requestId": "test-request-id", "identity": {"sourceIp": source_ip}}
     else:
-        raise ValueError(f"payload_format must be '1.0' or '2.0', got {payload_format!r}.")
+        msg = f"payload_format must be '1.0' or '2.0', got {payload_format!r}."
+        raise ValueError(msg)
     if extra:
         context.update(extra)
 
@@ -912,7 +919,8 @@ class FakeKms:
         """
         if isinstance(keys, Mapping):
             if der is not None:
-                raise ValueError("der applies to a single key; with a key mapping the DER is derived per key.")
+                msg = "der applies to a single key; with a key mapping the DER is derived per key."
+                raise ValueError(msg)
             self._keys: dict[str, Any] = dict(keys)
             self._single: Any | None = None
         else:
@@ -958,7 +966,8 @@ class FakeKms:
         """
         self.get_public_key_calls.append(KeyId)
         if KeyId in self._failing:
-            raise RuntimeError(f"NotFoundException: key {KeyId} does not exist")
+            msg = f"NotFoundException: key {KeyId} does not exist"
+            raise RuntimeError(msg)
 
         from webbpulse.identity import KMS_SIGNING_ALGORITHM
 
@@ -1043,7 +1052,8 @@ class FakeIdempotencyStore:
             ValueError: When `ttl_seconds` is not positive, matching the real store.
         """
         if ttl_seconds <= 0:
-            raise ValueError(f"claim needs a positive ttl_seconds, got {ttl_seconds}.")
+            msg = f"claim needs a positive ttl_seconds, got {ttl_seconds}."
+            raise ValueError(msg)
         self.claims.append(key)
         moment = self._now()
         deadline = self._deadlines.get(key)
@@ -1200,7 +1210,8 @@ class FakeStripeGateway:
 
         items = checkout_line_items(price_id=price_id, quantity=quantity, line_items=line_items)
         if trial_period_days is not None and trial_period_days < 1:
-            raise ValueError("trial_period_days must be at least 1")
+            msg = "trial_period_days must be at least 1"
+            raise ValueError(msg)
         with self._lock:
             session_id = self._next("cs")
             self.checkout_sessions.append(
@@ -1276,7 +1287,8 @@ class FakeStripeGateway:
     def set_quantity(self, subscription_id: str, item_id: str, quantity: int) -> dict[str, Any]:
         """Set the item's quantity and answer the subscription."""
         if quantity < 1:
-            raise ValueError("quantity must be at least 1")
+            msg = "quantity must be at least 1"
+            raise ValueError(msg)
         with self._lock:
             subscription = self.subscriptions[subscription_id]
             for item in subscription["items"]["data"]:
@@ -1325,30 +1337,38 @@ class FakeStripeGateway:
         )
 
         if not isinstance(payload, bytes | bytearray):
-            raise TypeError("payload must be the raw request body as bytes")
+            msg = "payload must be the raw request body as bytes"
+            raise TypeError(msg)
         if not self.webhook_secret:
-            raise StripeNotConfigured("the Stripe configuration is missing STRIPE_WEBHOOK_SECRET")
+            msg = "the Stripe configuration is missing STRIPE_WEBHOOK_SECRET"
+            raise StripeNotConfigured(msg)
         if not signature_header:
-            raise StripeSignatureError("the webhook delivery carries no Stripe-Signature header")
+            msg = "the webhook delivery carries no Stripe-Signature header"
+            raise StripeSignatureError(msg)
         parts = [part.split("=", 1) for part in signature_header.split(",") if "=" in part]
         stamps = [value for name, value in parts if name == "t"]
         signatures = [value for name, value in parts if name == "v1"]
         if len(stamps) != 1 or not stamps[0].isdigit() or not signatures:
-            raise StripeSignatureError("the webhook signature did not verify")
+            msg = "the webhook signature did not verify"
+            raise StripeSignatureError(msg)
         moment = int(stamps[0])
         expected = hmac.new(
             self.webhook_secret.encode("utf-8"), f"{moment}.".encode() + bytes(payload), hashlib.sha256
         ).hexdigest()
         if not any(hmac.compare_digest(expected, candidate) for candidate in signatures):
-            raise StripeSignatureError("the webhook signature did not verify")
+            msg = "the webhook signature did not verify"
+            raise StripeSignatureError(msg)
         if moment < time.time() - DEFAULT_WEBHOOK_TOLERANCE_SECONDS:
-            raise StripeSignatureError("the webhook signature did not verify")
+            msg = "the webhook signature did not verify"
+            raise StripeSignatureError(msg)
         try:
             body = json.loads(bytes(payload))
         except ValueError:
-            raise StripeSignatureError("the webhook body is not a Stripe event") from None
+            msg = "the webhook body is not a Stripe event"
+            raise StripeSignatureError(msg) from None
         if not isinstance(body, Mapping):
-            raise StripeSignatureError("the webhook body is not a Stripe event")
+            msg = "the webhook body is not a Stripe event"
+            raise StripeSignatureError(msg)
         return StripeEvent.from_payload(body)
 
 
@@ -1412,7 +1432,8 @@ class FakeQueue:
         self.requests.append(dict(kwargs))
         if self._failing > 0:
             self._failing -= 1
-            raise RuntimeError("ServiceUnavailable: the queue did not accept the message")
+            msg = "ServiceUnavailable: the queue did not accept the message"
+            raise RuntimeError(msg)
         self._sent += 1
         return {"MessageId": f"msg-{self._sent}", "MD5OfMessageBody": "0" * 32}
 

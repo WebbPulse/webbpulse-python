@@ -65,7 +65,8 @@ class ExplodingSender(EmailSender):
 
     def send(self, message: EmailMessage) -> str:
         """Raise a non-`EmailSendFailed` error."""
-        raise RuntimeError(f"connection reset while sending to {message.to}")
+        msg = f"connection reset while sending to {message.to}"
+        raise RuntimeError(msg)
 
 
 @dataclass(frozen=True)

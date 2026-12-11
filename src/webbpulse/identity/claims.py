@@ -255,23 +255,24 @@ def _header_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
     header = _request_context_header()
     raw = request.headers.get(header)
     if raw is None or not raw.strip():
-        raise MissingRequestContext(
+        msg = (
             f"No {header} header on this request. Behind API Gateway the "
             "Lambda Web Adapter always injects it, so this is a deployment fault rather "
             "than an anonymous caller."
         )
+        raise MissingRequestContext(msg)
     try:
         context = json.loads(raw)
     except ValueError as exc:
-        raise UnparseableRequestContext(
+        msg = (
             f"The {header} header is not JSON. The Lambda Web Adapter "
             "sends it as a plain JSON string and never base64 encodes it, so this is a "
             "bug in the chain that produced the header rather than a bad token."
-        ) from exc
-    if not isinstance(context, Mapping):
-        raise UnparseableRequestContext(
-            f"The {header} header parsed as {type(context).__name__} rather than a JSON object."
         )
+        raise UnparseableRequestContext(msg) from exc
+    if not isinstance(context, Mapping):
+        msg = f"The {header} header parsed as {type(context).__name__} rather than a JSON object."
+        raise UnparseableRequestContext(msg)
     return context
 
 
@@ -299,14 +300,16 @@ def trusted_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
     if event is not None:
         context = event.get("requestContext")
         if not isinstance(context, Mapping):
-            raise MissingRequestContext("The Lambda event in the ASGI scope carries no `requestContext` object.")
+            msg = "The Lambda event in the ASGI scope carries no `requestContext` object."
+            raise MissingRequestContext(msg)
     else:
         context = _header_request_context(request)
     if _is_function_url_context(context):
-        raise UntrustedRequestContext(
+        msg = (
             f"The request context names the Lambda Function URL host {context.get('domainName')!r}. "
             "No API Gateway authorizer runs in front of a Function URL, so its claims are refused."
         )
+        raise UntrustedRequestContext(msg)
     return context
 
 
@@ -462,22 +465,25 @@ def read_authorizer_claims(request: Request) -> AuthorizerClaims:
 
     authorizer = context.get("authorizer")
     if not isinstance(authorizer, Mapping):
-        raise NoClaimsSection(
+        msg = (
             "The request context carries no `authorizer` section, so no authorizer ran "
             "for this route. On an HTTP API that means the matched route key has no JWT "
             "authorizer attached."
         )
+        raise NoClaimsSection(msg)
     jwt_section = authorizer.get("jwt")
     if not isinstance(jwt_section, Mapping):
-        raise NoClaimsSection(
+        msg = (
             f"The request context has an `authorizer` section with keys "
             f"{sorted(authorizer)}, and no `jwt` among them. A REQUEST authorizer puts "
             "its context under `lambda` instead, and a JWT authorizer is what this "
             "expects."
         )
+        raise NoClaimsSection(msg)
     claims = jwt_section.get("claims")
     if not isinstance(claims, Mapping):
-        raise NoClaimsSection("The request context has `authorizer.jwt` and no `claims` beneath it.")
+        msg = "The request context has `authorizer.jwt` and no `claims` beneath it."
+        raise NoClaimsSection(msg)
     return AuthorizerClaims(claims)
 
 
@@ -515,12 +521,13 @@ def authorizer_claims(
     _bind_fastapi_request()
 
     if local_fallback is not None and environment.strip().lower() in _REFUSED_ENVIRONMENTS:
-        raise ValueError(
+        msg = (
             f"local_fallback is refused in environment {environment!r}. A missing "
             "authorizer must fail rather than degrade into in-app verification, because "
             "a service that keeps answering 200 is how a missing authorizer goes "
             "unnoticed."
         )
+        raise ValueError(msg)
 
     async def dependency(request: Request) -> AuthorizerClaims:
         """Return the verified claims, or raise a 401."""

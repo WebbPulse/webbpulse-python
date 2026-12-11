@@ -308,30 +308,31 @@ class E2EEnvironment:
         if mint_enabled:
             missing.extend(name for name in _MINT_REQUIRED if not source.get(name, "").strip())
         if missing:
-            raise MissingEnvironment(
+            msg = (
                 "The webbpulse.e2e plugin needs these environment variables and they are "
                 f"unset or empty: {', '.join(sorted(set(missing)))}. The reusable e2e.yml "
                 "workflow sets them from its inputs; locally, see the webbpulse-python e2e Standupless document."
             )
+            raise MissingEnvironment(msg)
 
         gate_values = {name: source.get(name, "").strip() for name in _WEB_GATE}
         set_names = sorted(name for name, value in gate_values.items() if value)
         if set_names and len(set_names) != len(_WEB_GATE):
-            raise MissingEnvironment(
+            msg = (
                 "The staging web gate variables must be set together or left entirely "
                 f"empty. Set: {', '.join(set_names)}. Unset or empty: "
                 f"{', '.join(sorted(set(_WEB_GATE) - set(set_names)))}. A partial set mints "
                 "no session, so every browser case would be answered by the gate's redirect "
                 "to the hosted UI rather than by the app."
             )
+            raise MissingEnvironment(msg)
 
         production_gated = _production_gated(source, read_only=read_only, gate_set=bool(set_names))
 
         browser_name = source.get("E2E_BROWSER", "").strip().lower() or "chromium"
         if browser_name not in BROWSER_NAMES:
-            raise MissingEnvironment(
-                f"E2E_BROWSER is {browser_name!r}, which is not one of {', '.join(BROWSER_NAMES)}."
-            )
+            msg = f"E2E_BROWSER is {browser_name!r}, which is not one of {', '.join(BROWSER_NAMES)}."
+            raise MissingEnvironment(msg)
 
         raw_legacy = source.get("E2E_LEGACY_ROUTE_NAMES", "")
         legacy = tuple(name.strip() for name in raw_legacy.split(",") if name.strip())
@@ -377,17 +378,19 @@ def _production_gated(source: Mapping[str, str], *, read_only: bool, gate_set: b
     if source.get("E2E_ENVIRONMENT", "").strip().lower() != "production":
         return False
     if not read_only:
-        raise MissingEnvironment(
+        msg = (
             f"{PRODUCTION_GATED} is set, which production accepts only for the anonymous "
             "read-only smoke. Set E2E_READ_ONLY=true, or unset the flag: gate cookies in "
             "production must never come with a sign in, a write or an ephemeral user."
         )
+        raise MissingEnvironment(msg)
     if not gate_set:
-        raise MissingEnvironment(
+        msg = (
             f"{PRODUCTION_GATED} is set but the web gate variables are empty: "
             f"{', '.join(_WEB_GATE)}. Without them no session is minted, so every browser "
             "case would be answered by the gate's redirect rather than by the app."
         )
+        raise MissingEnvironment(msg)
     return True
 
 

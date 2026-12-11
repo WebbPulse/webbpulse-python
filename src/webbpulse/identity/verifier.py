@@ -68,13 +68,16 @@ def discovery_jwks_uri(issuer: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
         document = json.loads(response.read())
 
     if not isinstance(document, dict):
-        raise InvalidToken(f"discovery document at {url} is not a JSON object")
+        msg = f"discovery document at {url} is not a JSON object"
+        raise InvalidToken(msg)
 
     jwks_uri = document.get("jwks_uri")
     if not isinstance(jwks_uri, str) or not jwks_uri:
-        raise InvalidToken(f"discovery document at {url} advertises no jwks_uri")
+        msg = f"discovery document at {url} advertises no jwks_uri"
+        raise InvalidToken(msg)
     if not jwks_uri.startswith(f"{normalised}/"):
-        raise InvalidToken(f"discovery document at {url} advertises a foreign jwks_uri")
+        msg = f"discovery document at {url} advertises a foreign jwks_uri"
+        raise InvalidToken(msg)
     return jwks_uri
 
 
@@ -103,9 +106,11 @@ class JwksVerifier:
         directly should pass. `client` is for tests and is used as given.
         """
         if not issuer.strip():
-            raise ValueError("issuer is required")
+            msg = "issuer is required"
+            raise ValueError(msg)
         if not audience:
-            raise ValueError("audience is required")
+            msg = "audience is required"
+            raise ValueError(msg)
 
         self._issuer = issuer.rstrip("/")
         self._audience = audience
@@ -162,12 +167,15 @@ class JwksVerifier:
         try:
             header = jwt.get_unverified_header(token)
         except Exception as exc:
-            raise InvalidToken(f"malformed token header: {exc}") from exc
+            msg = f"malformed token header: {exc}"
+            raise InvalidToken(msg) from exc
 
         if header.get("alg") != JWS_ALGORITHM:
-            raise InvalidToken(f"unexpected alg {header.get('alg')!r}")
+            msg = f"unexpected alg {header.get('alg')!r}"
+            raise InvalidToken(msg)
         if not header.get("kid"):
-            raise InvalidToken("token header carries no kid")
+            msg = "token header carries no kid"
+            raise InvalidToken(msg)
 
         key = self._signing_key(token)
 
@@ -193,7 +201,8 @@ class JwksVerifier:
             raise InvalidToken(str(exc)) from exc
 
         if expected_type is not None and claims.get("typ") != expected_type:
-            raise InvalidToken(f"expected typ {expected_type!r}, got {claims.get('typ')!r}")
+            msg = f"expected typ {expected_type!r}, got {claims.get('typ')!r}"
+            raise InvalidToken(msg)
         return claims
 
     def _signing_key(self, token: str) -> Any:
@@ -203,7 +212,8 @@ class JwksVerifier:
                 return self._client.get_signing_key_from_jwt(token).key
             except Exception as exc:
                 _log.debug("No JWKS signing key matched the token's kid.", exc_info=True)
-                raise InvalidToken(f"no signing key for the token's kid: {exc}") from exc
+                msg = f"no signing key for the token's kid: {exc}"
+                raise InvalidToken(msg) from exc
 
 
 _VERIFIERS: dict[tuple[str, tuple[str, ...], str, float], JwksVerifier] = {}

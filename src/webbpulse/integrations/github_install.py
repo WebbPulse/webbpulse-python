@@ -244,13 +244,17 @@ class InstallStateSigner:
                 `ttl_seconds` is not positive.
         """
         if not secret:
-            raise ValueError("An install state needs a signing secret.")
+            msg = "An install state needs a signing secret."
+            raise ValueError(msg)
         if len(secret.encode()) < _MIN_SECRET_BYTES:
-            raise ValueError(f"The install state secret must be at least {_MIN_SECRET_BYTES} bytes.")
+            msg = f"The install state secret must be at least {_MIN_SECRET_BYTES} bytes."
+            raise ValueError(msg)
         if not audience:
-            raise ValueError("An install state needs an audience.")
+            msg = "An install state needs an audience."
+            raise ValueError(msg)
         if ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be positive.")
+            msg = "ttl_seconds must be positive."
+            raise ValueError(msg)
         self._secret = secret
         self.nonces = nonces
         self.audience = audience
@@ -279,7 +283,8 @@ class InstallStateSigner:
             ValueError: When `user_id` is empty.
         """
         if not user_id:
-            raise ValueError("An install state needs the user who started it.")
+            msg = "An install state needs the user who started it."
+            raise ValueError(msg)
         return create_token(
             {"org_id": parse_org_id(org_id), "user_id": user_id, "nonce": secrets.token_urlsafe(16)},
             self._secret,
@@ -301,7 +306,8 @@ class InstallStateSigner:
             InstallStateError: When `state` is absent, expired, forged or malformed.
         """
         if not state:
-            raise InstallStateError("missing state")
+            msg = "missing state"
+            raise InstallStateError(msg)
         try:
             claims = decode_token(
                 state,
@@ -312,16 +318,20 @@ class InstallStateSigner:
             )
             org_id = parse_org_id(claims["org_id"])
         except (ExpiredToken, InvalidToken, InvalidOrgId) as exc:
-            raise InstallStateError("invalid state") from exc
+            msg = "invalid state"
+            raise InstallStateError(msg) from exc
         user_id, nonce = claims["user_id"], claims["nonce"]
         issued_at, expires_at = claims["iat"], claims["exp"]
         if not (isinstance(user_id, str) and user_id and isinstance(nonce, str) and nonce):
-            raise InstallStateError("invalid state")
+            msg = "invalid state"
+            raise InstallStateError(msg)
         if not (isinstance(issued_at, int) and isinstance(expires_at, int)):
-            raise InstallStateError("invalid state")
+            msg = "invalid state"
+            raise InstallStateError(msg)
         now = self.clock().timestamp()
         if expires_at <= now or issued_at > now:
-            raise InstallStateError("invalid state")
+            msg = "invalid state"
+            raise InstallStateError(msg)
         return InstallState(
             org_id=org_id,
             user_id=user_id,
@@ -343,7 +353,8 @@ class InstallStateSigner:
         """
         claims = self.read(state)
         if not await self.nonces.claim(INSTALL_STATE_NONCE_PROVIDER, claims.nonce):
-            raise InstallStateError("state already redeemed")
+            msg = "state already redeemed"
+            raise InstallStateError(msg)
         return claims
 
 
@@ -505,7 +516,8 @@ class InstallationStore:
         """
         existing = await self.get(ctx, installation.id)
         if existing is not None and existing.status == "deleted":
-            raise InstallationRevoked(f"installation {installation.id} was uninstalled")
+            msg = f"installation {installation.id} was uninstalled"
+            raise InstallationRevoked(msg)
         await self.directory.link_external(ctx.org_id, "github_installation", str(installation.id))
         record = InstallationRecord(
             installation_id=installation.id,
@@ -662,7 +674,8 @@ def _absolute(value: str) -> str:
     """
     parts = urlsplit(value)
     if parts.scheme != "https" or not parts.netloc:
-        raise ValueError("The URL must be absolute https.")
+        msg = "The URL must be absolute https."
+        raise ValueError(msg)
     return value
 
 
@@ -1048,9 +1061,11 @@ def github_install_router(
             positive.
     """
     if not _APP_SLUG.match(app_slug):
-        raise ValueError(f"Not a GitHub App slug: {app_slug!r}.")
+        msg = f"Not a GitHub App slug: {app_slug!r}."
+        raise ValueError(msg)
     if max_body_bytes <= 0:
-        raise ValueError("max_body_bytes must be positive.")
+        msg = "max_body_bytes must be positive."
+        raise ValueError(msg)
     router = APIRouter()
     org_context = org_context_dependency(store.directory, claims_dependency=claims_dependency)
     can_install = require_org_permission(INSTALL_PERMISSION, context_dependency=org_context)

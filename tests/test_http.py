@@ -405,7 +405,8 @@ def test_an_unhandled_exception_becomes_a_generic_five_hundred() -> None:
     @router.get("/boom")
     async def boom() -> None:
         """Raise an exception whose message carries a secret."""
-        raise RuntimeError("connection string postgres://user:hunter2@host/db")
+        msg = "connection string postgres://user:hunter2@host/db"
+        raise RuntimeError(msg)
 
     client = TestClient(create_app([router]), raise_server_exceptions=False)
     response = client.get("/boom")
@@ -908,7 +909,8 @@ def test_install_dynamodb_handlers_can_be_called_on_its_own() -> None:
     @router.get("/write")
     async def write() -> None:
         """Raise a failed condition error."""
-        raise _client_error("ConditionalCheckFailedException")
+        msg = "ConditionalCheckFailedException"
+        raise _client_error(msg)
 
     app = create_app([router])
     install_dynamodb_handlers(app)
@@ -924,7 +926,8 @@ def test_the_dynamodb_handlers_are_absent_unless_requested() -> None:
     @router.get("/write")
     async def write() -> None:
         """Raise a failed condition error."""
-        raise _client_error("ConditionalCheckFailedException")
+        msg = "ConditionalCheckFailedException"
+        raise _client_error(msg)
 
     response = TestClient(create_app([router]), raise_server_exceptions=False).get("/write")
     assert response.status_code == 500, "no 409 mapping without dynamodb_handlers=True"
@@ -1109,7 +1112,8 @@ def test_the_map_works_alongside_the_botocore_handlers() -> None:
     @router.get("/aws")
     async def aws() -> None:
         """Raise a botocore error handled by the DynamoDB branch."""
-        raise _client_error("ConditionalCheckFailedException")
+        msg = "ConditionalCheckFailedException"
+        raise _client_error(msg)
 
     @router.get("/own")
     async def own() -> None:
@@ -1533,7 +1537,8 @@ def test_the_request_log_records_a_request_that_raised(caplog: pytest.LogCapture
     @router.get("/boom")
     async def boom() -> None:
         """Fail the request."""
-        raise RuntimeError("nope")
+        msg = "nope"
+        raise RuntimeError(msg)
 
     app = create_app([router], service_name="probe", version="1.0.0")
     with (

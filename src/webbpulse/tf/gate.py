@@ -36,7 +36,8 @@ def gate_parameter_name(prefix: str) -> str:
     """The SSM parameter holding the gate value under `prefix`, with or without its slashes."""
     cleaned = prefix.strip().strip("/")
     if not cleaned or any(part in cleaned for part in ("//", " ")):
-        raise GateError("--gate-prefix is a parameter prefix such as webbpulse-terraform-stg")
+        msg = "--gate-prefix is a parameter prefix such as webbpulse-terraform-stg"
+        raise GateError(msg)
     return GATE_PARAMETER.format(prefix=cleaned)
 
 

@@ -117,7 +117,8 @@ class MetricsEmitter:
         resolved at flush time rather than here.
         """
         if not namespace or not namespace.strip():
-            raise ValueError("namespace is required and must not be blank")
+            msg = "namespace is required and must not be blank"
+            raise ValueError(msg)
         self.namespace = namespace
         self.enabled = enabled
         self._stream = stream
@@ -135,10 +136,12 @@ class MetricsEmitter:
         """Replace the dimension set. Returns self so calls can be chained."""
         cleaned = {key: str(value) for key, value in dimensions.items()}
         if len(cleaned) > EMF_MAX_DIMENSIONS:
-            raise ValueError(f"at most {EMF_MAX_DIMENSIONS} dimensions are allowed, got {len(cleaned)}")
+            msg = f"at most {EMF_MAX_DIMENSIONS} dimensions are allowed, got {len(cleaned)}"
+            raise ValueError(msg)
         blank = sorted(key for key, value in cleaned.items() if not value.strip())
         if blank:
-            raise ValueError(f"dimension values must not be blank: {', '.join(blank)}")
+            msg = f"dimension values must not be blank: {', '.join(blank)}"
+            raise ValueError(msg)
         self._dimensions = cleaned
         return self
 
@@ -160,7 +163,8 @@ class MetricsEmitter:
         CloudWatch aggregates the array itself, so a loop produces one document.
         """
         if unit not in UNITS:
-            raise ValueError(f"unit must be one of the CloudWatch units, got {unit!r}")
+            msg = f"unit must be one of the CloudWatch units, got {unit!r}"
+            raise ValueError(msg)
         if not self.enabled:
             return self
         self._values.setdefault(name, []).append(float(value))
@@ -284,7 +288,8 @@ def timed(
     that raised still reports how long it ran.
     """
     if unit not in {"Seconds", "Milliseconds", "Microseconds"}:
-        raise ValueError(f"timed unit must be a duration unit, got {unit!r}")
+        msg = f"timed unit must be a duration unit, got {unit!r}"
+        raise ValueError(msg)
     started = time.perf_counter()
     try:
         yield

@@ -293,7 +293,8 @@ def expand_path(template: str, params: Mapping[str, str]) -> str:
     """
     missing = sorted(_template_params(template) - set(params))
     if missing:
-        raise IsolationTableError(f"{template} needs path parameter(s) {missing} that nothing supplies.")
+        msg = f"{template} needs path parameter(s) {missing} that nothing supplies."
+        raise IsolationTableError(msg)
     return _PARAM.sub(lambda match: quote(params[match.group(1)], safe=""), template)
 
 
@@ -311,9 +312,11 @@ def tenant_pairs(tenants: Sequence[Tenant]) -> tuple[tuple[Tenant, Tenant], ...]
     """
     org_ids = [tenant.org.org_id for tenant in tenants]
     if len(org_ids) < _MIN_ORGS:
-        raise IsolationTableError("Isolation needs at least two orgs.")
+        msg = "Isolation needs at least two orgs."
+        raise IsolationTableError(msg)
     if len(set(org_ids)) != len(org_ids):
-        raise IsolationTableError("Each tenant must be in its own org.")
+        msg = "Each tenant must be in its own org."
+        raise IsolationTableError(msg)
     return tuple(permutations(tenants, 2))
 
 
@@ -538,7 +541,8 @@ async def provision_orgs(
         IsolationTableError: When `count` is below two.
     """
     if count < _MIN_ORGS:
-        raise IsolationTableError("Isolation needs at least two orgs.")
+        msg = "Isolation needs at least two orgs."
+        raise IsolationTableError(msg)
     run = secrets.token_hex(4)
     created: list[IsolationOrg] = []
     for index in range(count):

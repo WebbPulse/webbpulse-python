@@ -251,7 +251,8 @@ def new_org_id(moment: datetime | None = None) -> OrgId:
         milliseconds = time.time_ns() // 1_000_000
     else:
         if moment.tzinfo is None:
-            raise ValueError("new_org_id requires an aware datetime; a naive one is ambiguous.")
+            msg = "new_org_id requires an aware datetime; a naive one is ambiguous."
+            raise ValueError(msg)
         milliseconds = int(moment.timestamp() * 1000)
     value = (milliseconds << _ULID_RANDOM_BITS) | int.from_bytes(os.urandom(_ULID_RANDOM_BITS // 8), "big")
     digits = [_CROCKFORD_BASE32[(value >> shift) & 0x1F] for shift in range((ORG_ID_LENGTH - 1) * 5, -1, -5)]
@@ -274,7 +275,8 @@ def parse_org_id(value: object) -> OrgId:
         InvalidOrgId: When the value is not a canonical 26-character ULID.
     """
     if not isinstance(value, str) or not _ORG_ID_PATTERN.fullmatch(value):
-        raise InvalidOrgId("An org_id is a 26-character uppercase ULID.")
+        msg = "An org_id is a 26-character uppercase ULID."
+        raise InvalidOrgId(msg)
     return OrgId(value)
 
 
@@ -291,7 +293,8 @@ def validate_slug(value: object) -> str:
         InvalidSlug: When the value does not match `SLUG_PATTERN`.
     """
     if not isinstance(value, str) or not SLUG_PATTERN.fullmatch(value):
-        raise InvalidSlug("A slug is 3 to 40 lowercase letters, digits and inner hyphens.")
+        msg = "A slug is 3 to 40 lowercase letters, digits and inner hyphens."
+        raise InvalidSlug(msg)
     return value
 
 
@@ -316,10 +319,12 @@ def partition_key(org_id: OrgId, entity: str, *parts: str) -> str:
     """
     parse_org_id(org_id)
     if not ENTITY_PATTERN.fullmatch(entity):
-        raise ValueError(f"An entity is uppercase letters, digits and underscores, got {entity!r}.")
+        msg = f"An entity is uppercase letters, digits and underscores, got {entity!r}."
+        raise ValueError(msg)
     for part in parts:
         if not part or _KEY_DELIMITER in part:
-            raise ValueError("A partition key part must be non-empty and must not contain '#'.")
+            msg = "A partition key part must be non-empty and must not contain '#'."
+            raise ValueError(msg)
     return _KEY_DELIMITER.join((org_id, entity, *parts))
 
 
@@ -401,7 +406,8 @@ class Org(BaseModel):
     def _check_kek_version(cls, value: int | None) -> int | None:
         """Hold `kek_version` to a positive version number."""
         if value is not None and value < 1:
-            raise ValueError("A KEK version starts at 1.")
+            msg = "A KEK version starts at 1."
+            raise ValueError(msg)
         return value
 
 
@@ -517,7 +523,8 @@ def assert_not_last_owner(members: Sequence[Membership], change: Membership, *, 
     else:
         owners.add(change.user_id)
     if not owners:
-        raise LastOwnerError("An org must keep at least one owner; transfer ownership first.")
+        msg = "An org must keep at least one owner; transfer ownership first."
+        raise LastOwnerError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -708,7 +715,8 @@ class KekRef(BaseModel):
     def _check_version(cls, value: int) -> int:
         """Hold `version` to a positive version number."""
         if value < 1:
-            raise ValueError("A KEK version starts at 1.")
+            msg = "A KEK version starts at 1."
+            raise ValueError(msg)
         return value
 
 
@@ -743,7 +751,8 @@ class WrappedKek(BaseModel):
     def _check_version(cls, value: int) -> int:
         """Hold `version` to a positive version number."""
         if value < 1:
-            raise ValueError("A KEK version starts at 1.")
+            msg = "A KEK version starts at 1."
+            raise ValueError(msg)
         return value
 
 

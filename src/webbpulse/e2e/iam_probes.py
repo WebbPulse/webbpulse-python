@@ -191,7 +191,8 @@ def assume_org_session(
     )
     credentials = response["Credentials"]
     if not isinstance(credentials, Mapping):
-        raise TypeError("AssumeRole returned no Credentials mapping.")
+        msg = "AssumeRole returned no Credentials mapping."
+        raise TypeError(msg)
     return boto3.Session(
         aws_access_key_id=str(credentials["AccessKeyId"]),
         aws_secret_access_key=str(credentials["SecretAccessKey"]),
@@ -294,7 +295,8 @@ def assert_access_denied(probes: Iterable[IamProbe]) -> None:
     """
     collected = tuple(probes)
     if not collected:
-        raise AssertionError("No IAM isolation probe ran; pass at least one target.")
+        msg = "No IAM isolation probe ran; pass at least one target."
+        raise AssertionError(msg)
     allowed = [probe.describe() for probe in collected if not probe.denied]
     if allowed:
         raise AssertionError("Cross-tenant IAM isolation broken:\n" + "\n".join(allowed))

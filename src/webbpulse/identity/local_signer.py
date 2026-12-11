@@ -42,11 +42,12 @@ def _refuse_production(environment: str) -> None:
     thing one editing mistake should be able to put in front of real users.
     """
     if environment.strip().lower() in _REFUSED_ENVIRONMENTS:
-        raise LocalSignerRefused(
+        msg = (
             f"The local identity signer is refused in environment {environment!r}. Its "
             "private key lives in the process and is derived from a seed, so anybody "
             "holding the seed can mint tokens for every user."
         )
+        raise LocalSignerRefused(msg)
 
 
 def derive_rsa_key(seed: str, *, key_id: str = "") -> RSAPrivateKey:
@@ -234,12 +235,14 @@ class LocalSigner:
         from webbpulse.identity.tokens import DIGEST_MESSAGE_TYPE, KMS_SIGNING_ALGORITHM
 
         if MessageType != DIGEST_MESSAGE_TYPE:
-            raise ValueError(f"LocalSigner signs prehashed digests only, got MessageType {MessageType!r}.")
+            msg = f"LocalSigner signs prehashed digests only, got MessageType {MessageType!r}."
+            raise ValueError(msg)
         if SigningAlgorithm != KMS_SIGNING_ALGORITHM:
-            raise ValueError(
+            msg = (
                 f"LocalSigner signs with {KMS_SIGNING_ALGORITHM!r} only, got {SigningAlgorithm!r}. "
                 "The HTTP API JWT authorizer supports only RSA-based algorithms."
             )
+            raise ValueError(msg)
         signature = self._key_for(KeyId).sign(Message, padding.PKCS1v15(), utils.Prehashed(hashes.SHA256()))
         return {"KeyId": KeyId, "Signature": signature, "SigningAlgorithm": SigningAlgorithm}
 

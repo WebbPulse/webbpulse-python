@@ -155,7 +155,8 @@ def _parse_xml(document: bytes) -> Any:
     """
     head = document[:4096].lower()
     if b"<!doctype" in head or b"<!entity" in document.lower():
-        raise ValueError("doctype")
+        msg = "doctype"
+        raise ValueError(msg)
     etree = _etree()
     parser = etree.XMLParser(
         resolve_entities=False,
@@ -168,7 +169,8 @@ def _parse_xml(document: bytes) -> Any:
     )
     root = etree.fromstring(document, parser=parser)
     if root.getroottree().docinfo.doctype:
-        raise ValueError("doctype")
+        msg = "doctype"
+        raise ValueError(msg)
     return root
 
 
@@ -246,8 +248,9 @@ class SamlSsoClient:
     def _config(self, connection: SsoConnection) -> SamlConnectionConfig:
         """The connection's SAML settings, refusing a connection that has none."""
         if connection.protocol != SSO_PROTOCOL_SAML or connection.saml is None:
+            msg = "That single sign-on connection is not available."
             raise SsoRejected(
-                "That single sign-on connection is not available.",
+                msg,
                 error_code="SSO_PROTOCOL_UNSUPPORTED",
                 status_code=501,
             )
@@ -267,8 +270,9 @@ class SamlSsoClient:
                 "SSO provider URL refused.",
                 extra={"event": "sso.url_refused", "host": host, "reason": "scheme"},
             )
+            msg = "That single sign-on connection is not available."
             raise SsoRejected(
-                "That single sign-on connection is not available.",
+                msg,
                 error_code="SSO_PROVIDER_URL_REFUSED",
                 status_code=502,
             )
@@ -359,8 +363,9 @@ class SamlSsoClient:
                     "status": _attr(status, "Value") if status is not None else "",
                 },
             )
+            msg = "Your identity provider did not sign you in. Try again."
             raise SsoRejected(
-                "Your identity provider did not sign you in. Try again.",
+                msg,
                 error_code="SSO_IDP_REFUSED",
             )
         if any(True for _ in root.iter(_a("EncryptedAssertion"), _a("EncryptedID"), f"{{{_XENC_NS}}}EncryptedData")):
@@ -421,8 +426,9 @@ class SamlSsoClient:
                 "SSO SAML assertion replayed.",
                 extra={"event": "sso.saml_replayed", "connection_id": connection.connection_id},
             )
+            msg = "That sign-in was already used. Start again."
             raise SsoRejected(
-                "That sign-in was already used. Start again.",
+                msg,
                 error_code="SSO_SAML_REPLAYED",
             )
         return identity
@@ -710,25 +716,29 @@ def parse_saml_idp_metadata(document: str | bytes, *, entity_id: str = "") -> Sa
     """
     raw = document.encode("utf-8") if isinstance(document, str) else document
     if len(raw) > SAML_METADATA_MAX_BYTES:
-        raise _metadata_invalid("size")
+        msg = "size"
+        raise _metadata_invalid(msg)
     try:
         root = _parse_xml(raw)
     except SsoRejected:
         raise
     except Exception as exc:
-        raise _metadata_invalid("xml") from exc
+        msg = "xml"
+        raise _metadata_invalid(msg) from exc
 
     if root.tag == _md("EntityDescriptor"):
         candidates = [root]
     elif root.tag == _md("EntitiesDescriptor"):
         candidates = list(root.iter(_md("EntityDescriptor")))
     else:
-        raise _metadata_invalid("root")
+        msg = "root"
+        raise _metadata_invalid(msg)
     providers = [item for item in candidates if item.find(_md("IDPSSODescriptor")) is not None]
     if entity_id:
         providers = [item for item in providers if _attr(item, "entityID") == entity_id]
     if len(providers) != 1:
-        raise _metadata_invalid("entity")
+        msg = "entity"
+        raise _metadata_invalid(msg)
     entity = providers[0]
     descriptor = entity.find(_md("IDPSSODescriptor"))
 
@@ -738,7 +748,8 @@ def parse_saml_idp_metadata(document: str | bytes, *, entity_id: str = "") -> Sa
             sso_url = _attr(service, "Location")
             break
     if not sso_url:
-        raise _metadata_invalid("redirect_binding")
+        msg = "redirect_binding"
+        raise _metadata_invalid(msg)
 
     certificates: list[str] = []
     for key in descriptor.findall(_md("KeyDescriptor")):
@@ -748,11 +759,13 @@ def parse_saml_idp_metadata(document: str | bytes, *, entity_id: str = "") -> Sa
             try:
                 pem = _check_certificate(_text(cert))
             except Exception as exc:
-                raise _metadata_invalid("certificate") from exc
+                msg = "certificate"
+                raise _metadata_invalid(msg) from exc
             if pem not in certificates:
                 certificates.append(pem)
     if not certificates:
-        raise _metadata_invalid("certificate")
+        msg = "certificate"
+        raise _metadata_invalid(msg)
 
     return SamlIdpMetadata(
         entity_id=_attr(entity, "entityID"),
@@ -795,14 +808,17 @@ def fetch_saml_idp_metadata(
     try:
         with session.stream("GET", url, headers={"Accept": "application/samlmetadata+xml, application/xml"}) as reply:
             if reply.status_code != 200:
-                raise _metadata_unreachable("status")
+                msg = "status"
+                raise _metadata_unreachable(msg)
             body = bytearray()
             for chunk in reply.iter_bytes():
                 body.extend(chunk)
                 if len(body) > SAML_METADATA_MAX_BYTES:
-                    raise _metadata_invalid("size")
+                    msg = "size"
+                    raise _metadata_invalid(msg)
     except httpx.HTTPError as exc:
-        raise _metadata_unreachable("transport") from exc
+        msg = "transport"
+        raise _metadata_unreachable(msg) from exc
     finally:
         if owned:
             session.close()

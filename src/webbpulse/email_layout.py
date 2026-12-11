@@ -118,7 +118,8 @@ def _safe_url(url: str) -> str:
     """
     scheme = urlsplit(url.strip()).scheme.lower()
     if scheme not in _SAFE_SCHEMES:
-        raise ValueError(f"An email link must be http, https or mailto, not {scheme or 'relative'}: {url!r}")
+        msg = f"An email link must be http, https or mailto, not {scheme or 'relative'}: {url!r}"
+        raise ValueError(msg)
     return url.strip()
 
 
@@ -131,7 +132,8 @@ def _hex_or_raise(owner: str, name: str, value: str) -> str:
     """`value` as `#rrggbb`, raising with the field it came from when it is not a colour."""
     color = normalise_hex(value)
     if color is None:
-        raise ValueError(f"{owner}.{name} must be a #rrggbb colour, not {value!r}.")
+        msg = f"{owner}.{name} must be a #rrggbb colour, not {value!r}."
+        raise ValueError(msg)
     return color
 
 
@@ -207,15 +209,18 @@ class EmailTheme:
     def __post_init__(self) -> None:
         """Normalise the on-accent colours, refuse a font stack that could break out of a style, check the scheme."""
         if self.scheme not in SCHEMES:
-            raise ValueError(f"EmailTheme.scheme must be one of {', '.join(SCHEMES)}, not {self.scheme!r}.")
+            msg = f"EmailTheme.scheme must be one of {', '.join(SCHEMES)}, not {self.scheme!r}."
+            raise ValueError(msg)
         for name in ("on_accent_light", "on_accent_dark"):
             object.__setattr__(self, name, _hex_or_raise("EmailTheme", name, getattr(self, name)))
         for name in ("font_stack", "mono_stack"):
             if any(character in getattr(self, name) for character in '"<>;{}'):
-                raise ValueError(f"EmailTheme.{name} may not contain quotes, angle brackets, braces or semicolons.")
+                msg = f"EmailTheme.{name} may not contain quotes, angle brackets, braces or semicolons."
+                raise ValueError(msg)
         for name in ("card_radius", "button_radius", "inline_radius"):
             if not 0 <= getattr(self, name) <= 32:
-                raise ValueError(f"EmailTheme.{name} must be between 0 and 32 pixels.")
+                msg = f"EmailTheme.{name} must be between 0 and 32 pixels."
+                raise ValueError(msg)
 
     def on_accent(self, accent: str) -> str:
         """Whichever on-accent colour reads better on `accent`."""
@@ -346,7 +351,8 @@ class EmailBrand:
         """Validate the accent and the URLs once, so rendering never has to."""
         accent = normalise_hex(self.accent_color)
         if accent is None:
-            raise ValueError(f"EmailBrand.accent_color must be a #rrggbb colour, not {self.accent_color!r}.")
+            msg = f"EmailBrand.accent_color must be a #rrggbb colour, not {self.accent_color!r}."
+            raise ValueError(msg)
         object.__setattr__(self, "_accent", accent)
         dark = accent
         if self.dark_accent_color:

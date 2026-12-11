@@ -105,7 +105,8 @@ class Resolvers:
         """
         self.lookups.append(host)
         if host not in self._table:
-            raise OSError("no such host")
+            msg = "no such host"
+            raise OSError(msg)
         return self._table[host]
 
 
@@ -654,7 +655,8 @@ def test_the_next_address_is_tried_when_one_refuses_the_connection() -> None:
         """
         attempts.append(request.url.host)
         if request.url.host == PUBLIC:
-            raise httpx.ConnectError("refused", request=request)
+            msg = "refused"
+            raise httpx.ConnectError(msg, request=request)
         return httpx.Response(200)
 
     client = safe_client(
@@ -689,9 +691,11 @@ def tls_failure() -> httpx.ConnectError:
     """
     try:
         try:
-            raise ssl.SSLCertVerificationError("certificate verify failed")
+            msg = "certificate verify failed"
+            raise ssl.SSLCertVerificationError(msg)
         except ssl.SSLError as cause:
-            raise httpx.ConnectError("handshake failed") from cause
+            msg = "handshake failed"
+            raise httpx.ConnectError(msg) from cause
     except httpx.ConnectError as error:
         return error
 

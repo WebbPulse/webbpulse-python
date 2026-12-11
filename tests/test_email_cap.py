@@ -55,7 +55,8 @@ def _capture_emits(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 def _explode(*args: Any, **kwargs: Any) -> Any:
     """Stand in for a DynamoDB call that fails."""
-    raise RuntimeError("dynamodb is down")
+    msg = "dynamodb is down"
+    raise RuntimeError(msg)
 
 
 def test_the_default_policy_caps_nothing_and_writes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

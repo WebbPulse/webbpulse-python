@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime
-from typing import Any
+from typing import Any, NoReturn
 from unittest import mock
 
 import pytest
@@ -44,6 +44,18 @@ def _record(**kwargs: Any) -> logging.LogRecord:
     }
     defaults.update(kwargs)
     return logging.LogRecord(**defaults)
+
+
+def _raise(error: Exception) -> NoReturn:
+    """Raise `error`, so a test can log it with a real traceback.
+
+    Args:
+        error: The exception to raise.
+
+    Raises:
+        Exception: Always, `error` itself.
+    """
+    raise error
 
 
 def _format(record: logging.LogRecord, **formatter_kwargs: Any) -> dict[str, Any]:
@@ -103,7 +115,7 @@ def test_reserved_logrecord_attributes_are_not_emitted() -> None:
 def test_exceptions_use_lambdas_own_key_names() -> None:
     """An exception is emitted as errorType, errorMessage and a stackTrace list."""
     try:
-        raise ValueError("boom")
+        _raise(ValueError("boom"))
     except ValueError:
         import sys
 
@@ -314,7 +326,7 @@ def test_the_text_formatter_still_renders_a_traceback(
     """The text formatter still renders the exception type and its traceback."""
     configure_logging(level="INFO", formatter="text", force=True)
     try:
-        raise RuntimeError("boom")
+        _raise(RuntimeError("boom"))
     except RuntimeError:
         get_logger("app.api").exception("failed")
 

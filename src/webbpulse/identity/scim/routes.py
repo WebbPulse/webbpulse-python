@@ -97,7 +97,8 @@ def _as_list(value: Any, name: str) -> list[str]:
         return _split_list(value)
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
         return [item.strip() for item in value if item.strip()]
-    raise ScimError.invalid_value(f"'{name}' must be a list of attribute names.")
+    msg = f"'{name}' must be a list of attribute names."
+    raise ScimError.invalid_value(msg)
 
 
 def _integer(value: Any, name: str, default: int) -> int:
@@ -105,11 +106,13 @@ def _integer(value: Any, name: str, default: int) -> int:
     if value is None or value == "":
         return default
     if isinstance(value, bool):
-        raise ScimError.invalid_value(f"'{name}' must be an integer.")
+        msg = f"'{name}' must be an integer."
+        raise ScimError.invalid_value(msg)
     try:
         return int(value)
     except (TypeError, ValueError) as exc:
-        raise ScimError.invalid_value(f"'{name}' must be an integer.") from exc
+        msg = f"'{name}' must be an integer."
+        raise ScimError.invalid_value(msg) from exc
 
 
 def _names(attributes: Sequence[str], name: str) -> bool:
@@ -197,7 +200,8 @@ def build_scim_router(
         try:
             return json.loads(raw) if raw else None
         except (ValueError, UnicodeDecodeError) as exc:
-            raise ScimError.invalid_syntax("The request body is not valid JSON.") from exc
+            msg = "The request body is not valid JSON."
+            raise ScimError.invalid_syntax(msg) from exc
 
     async def handle(
         request: Request,
@@ -288,13 +292,16 @@ def build_scim_router(
     def from_search(body: Any) -> _ListRequest:
         """The list parameters of a `.search` body."""
         if not isinstance(body, dict):
-            raise ScimError.invalid_syntax("A search body must be an object.")
+            msg = "A search body must be an object."
+            raise ScimError.invalid_syntax(msg)
         schemas = body.get("schemas")
         if schemas is not None and SEARCH_REQUEST_SCHEMA not in (schemas if isinstance(schemas, list) else []):
-            raise ScimError.invalid_syntax(f"A search body's schemas must include {SEARCH_REQUEST_SCHEMA}.")
+            msg = f"A search body's schemas must include {SEARCH_REQUEST_SCHEMA}."
+            raise ScimError.invalid_syntax(msg)
         filter_text = body.get("filter") or ""
         if not isinstance(filter_text, str):
-            raise ScimError.invalid_filter("'filter' must be a string.")
+            msg = "'filter' must be a string."
+            raise ScimError.invalid_filter(msg)
         return _ListRequest(
             filter_text=filter_text,
             start_index=body.get("startIndex"),
@@ -308,7 +315,8 @@ def build_scim_router(
     def object_body(body: Any) -> dict[str, Any]:
         """A resource body, which must be a JSON object."""
         if not isinstance(body, dict):
-            raise ScimError.invalid_syntax("The request body must be a JSON object.")
+            msg = "The request body must be a JSON object."
+            raise ScimError.invalid_syntax(msg)
         return body
 
     @router.get("/ServiceProviderConfig")

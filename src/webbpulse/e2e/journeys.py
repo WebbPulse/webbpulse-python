@@ -131,10 +131,12 @@ class LoginForm:
     def __post_init__(self) -> None:
         """Refuse a form with no login path or an empty locator."""
         if not self.path.startswith("/"):
-            raise ValueError(f"LoginForm.path must be an absolute path beginning with a slash, got {self.path!r}")
+            msg = f"LoginForm.path must be an absolute path beginning with a slash, got {self.path!r}"
+            raise ValueError(msg)
         for name in ("email", "password", "submit", "signed_in_marker", "sign_out", "signed_out_marker"):
             if not str(getattr(self, name)).strip():
-                raise ValueError(f"LoginForm.{name} is empty, so the sign-in journey has nothing to act on")
+                msg = f"LoginForm.{name} is empty, so the sign-in journey has nothing to act on"
+                raise ValueError(msg)
 
     @property
     def anonymous_redirect(self) -> str:
@@ -159,9 +161,11 @@ class RouteSpec:
     def __post_init__(self) -> None:
         """Refuse an unknown access level or a path that is not absolute."""
         if not self.path.startswith("/"):
-            raise ValueError(f"RouteSpec.path must be an absolute path beginning with a slash, got {self.path!r}")
+            msg = f"RouteSpec.path must be an absolute path beginning with a slash, got {self.path!r}"
+            raise ValueError(msg)
         if self.access not in ACCESS_LEVELS:
-            raise ValueError(f"RouteSpec.access must be one of {', '.join(ACCESS_LEVELS)}, got {self.access!r}")
+            msg = f"RouteSpec.access must be one of {', '.join(ACCESS_LEVELS)}, got {self.access!r}"
+            raise ValueError(msg)
 
     @property
     def label(self) -> str:
@@ -187,11 +191,14 @@ class Journey:
     def __post_init__(self) -> None:
         """Refuse an unnamed or empty journey, and a mutating one with nothing recorded."""
         if not self.name.strip():
-            raise ValueError("Journey.name is empty, so a failure would name no journey")
+            msg = "Journey.name is empty, so a failure would name no journey"
+            raise ValueError(msg)
         if not self.steps:
-            raise ValueError(f"Journey {self.name!r} declares no steps, so it would pass vacuously")
+            msg = f"Journey {self.name!r} declares no steps, so it would pass vacuously"
+            raise ValueError(msg)
         if self.mutates and not self.records:
-            raise ValueError(f"Journey {self.name!r} {_MUTATING_REASON}")
+            msg = f"Journey {self.name!r} {_MUTATING_REASON}"
+            raise ValueError(msg)
 
     @property
     def records(self) -> tuple[Record, ...]:

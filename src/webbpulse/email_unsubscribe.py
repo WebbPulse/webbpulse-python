@@ -143,15 +143,19 @@ def mint_unsubscribe_token(
             reserved claim.
     """
     if not subject:
-        raise ValueError("An unsubscribe token needs a subject.")
+        msg = "An unsubscribe token needs a subject."
+        raise ValueError(msg)
     if not list_id:
-        raise ValueError("An unsubscribe token needs a list id.")
+        msg = "An unsubscribe token needs a list id."
+        raise ValueError(msg)
     if ttl <= timedelta(0):
-        raise ValueError("An unsubscribe token needs a positive ttl.")
+        msg = "An unsubscribe token needs a positive ttl."
+        raise ValueError(msg)
     extra = dict(claims) if claims is not None else {}
     clashing = sorted(RESERVED_CLAIMS.intersection(extra))
     if clashing:
-        raise ValueError(f"Reserved claims cannot be overridden: {', '.join(clashing)}.")
+        msg = f"Reserved claims cannot be overridden: {', '.join(clashing)}."
+        raise ValueError(msg)
     payload: dict[str, ClaimValue] = {**extra, "sub": subject, LIST_ID_CLAIM: list_id}
     return create_token(
         payload,
@@ -188,18 +192,23 @@ def read_unsubscribe_token(token: str, *, secret: str) -> UnsubscribeGrant:
             require=_REQUIRED_CLAIMS,
         )
     except ExpiredToken as exc:
-        raise UnsubscribeTokenExpired("The unsubscribe link has expired.") from exc
+        msg = "The unsubscribe link has expired."
+        raise UnsubscribeTokenExpired(msg) from exc
     except TokenError as exc:
-        raise UnsubscribeTokenInvalid("The unsubscribe link is not valid.") from exc
+        msg = "The unsubscribe link is not valid."
+        raise UnsubscribeTokenInvalid(msg) from exc
     subject = decoded.get("sub")
     list_id = decoded.get(LIST_ID_CLAIM)
     expires = decoded.get("exp")
     if not isinstance(subject, str) or not subject:
-        raise UnsubscribeTokenInvalid("The unsubscribe link is not valid.")
+        msg = "The unsubscribe link is not valid."
+        raise UnsubscribeTokenInvalid(msg)
     if not isinstance(list_id, str) or not list_id:
-        raise UnsubscribeTokenInvalid("The unsubscribe link is not valid.")
+        msg = "The unsubscribe link is not valid."
+        raise UnsubscribeTokenInvalid(msg)
     if not isinstance(expires, int | float) or isinstance(expires, bool):
-        raise UnsubscribeTokenInvalid("The unsubscribe link is not valid.")
+        msg = "The unsubscribe link is not valid."
+        raise UnsubscribeTokenInvalid(msg)
     extra: dict[str, ClaimValue] = {name: value for name, value in decoded.items() if name not in RESERVED_CLAIMS}
     return UnsubscribeGrant(
         subject=subject,
@@ -224,8 +233,10 @@ def list_unsubscribe_headers(url: str) -> dict[str, str]:
             out of the header's angle brackets.
     """
     if any(character in _FORBIDDEN_URL_CHARACTERS for character in url):
-        raise ValueError("The unsubscribe URL contains a character a header cannot carry.")
+        msg = "The unsubscribe URL contains a character a header cannot carry."
+        raise ValueError(msg)
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.netloc:
-        raise ValueError("RFC 8058 one-click unsubscribe needs an absolute HTTPS URL.")
+        msg = "RFC 8058 one-click unsubscribe needs an absolute HTTPS URL."
+        raise ValueError(msg)
     return {LIST_UNSUBSCRIBE_HEADER: f"<{url}>", LIST_UNSUBSCRIBE_POST_HEADER: ONE_CLICK_POST}

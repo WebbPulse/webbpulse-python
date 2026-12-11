@@ -68,25 +68,29 @@ def _parse_expectation(key: tuple[str, str], value: Any) -> ExpectedUnavailable:
     text = str(value)
     code, separator, reason = text.partition(":")
     if not separator:
-        raise ValueError(
+        msg = (
             f"{where} is {text!r}, which carries no colon. The value is "
             '"ERROR_CODE: reason", where the code is the stable error_code the route\'s 503 '
             "body carries and the reason says which integration is missing."
         )
+        raise ValueError(msg)
     code = code.strip()
     reason = reason.strip()
     if not code:
-        raise ValueError(f"{where} is {text!r}, which names no error code before the colon.")
+        msg = f"{where} is {text!r}, which names no error code before the colon."
+        raise ValueError(msg)
     if code != code.upper():
-        raise ValueError(
+        msg = (
             f"{where} names error code {code!r}, which is not uppercase. The code is compared "
             "to the response body byte for byte, so it must be spelled as the app emits it."
         )
+        raise ValueError(msg)
     if not reason:
-        raise ValueError(
+        msg = (
             f"{where} names {code} with no reason after the colon. An exception with no reason "
             "cannot be reviewed or retired."
         )
+        raise ValueError(msg)
     return ExpectedUnavailable(error_code=code, reason=reason)
 
 

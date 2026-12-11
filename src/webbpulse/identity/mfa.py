@@ -222,15 +222,17 @@ class MfaService:
 
         resolved = resolve_totp_master_key()
         if not resolved:
-            raise ValueError(
+            msg = (
                 "totp_cipher='secret' but no master key was found. Set "
                 "IDENTITY_TOTP_MASTER_KEY, or put mfa_master_key in the app secret this "
                 "function reads through APP_SECRETS_ARN."
             )
+            raise ValueError(msg)
         try:
             raw = base64.b64decode(resolved.encode("ascii"), validate=True)
         except Exception as exc:
-            raise ValueError(f"the TOTP master key is not valid base64: {exc}") from exc
+            msg = f"the TOTP master key is not valid base64: {exc}"
+            raise ValueError(msg) from exc
         return raw
 
     @property
@@ -245,14 +247,14 @@ class MfaService:
             return SecretMasterKeyCipher(self._master_key())
 
         if not self._settings.data_key_arn:
-            raise ValueError(
+            msg = (
                 "IDENTITY_DATA_KEY_ARN is not set, and a TOTP seed cannot be sealed without "
                 "it. Set it to a symmetric KMS key, distinct from the signing key."
             )
+            raise ValueError(msg)
         if self._kms is None:
-            raise ValueError(
-                "MfaService needs a KMS client to seal a TOTP seed. Pass kms_client to build_identity_router."
-            )
+            msg = "MfaService needs a KMS client to seal a TOTP seed. Pass kms_client to build_identity_router."
+            raise ValueError(msg)
         return EnvelopeCipher(self._settings.data_key_arn, self._kms)
 
     def factors_for(self, user_id: str) -> list[str]:
@@ -325,8 +327,9 @@ class MfaService:
         record = self._stores.require_identity_tokens().consume(hash_token(str(claims["jti"])))
         if record is None or record.purpose != "mfa_ticket":
             _log.warning("mfa ticket replay refused for %s", claims.get("sub"))
+            msg = "That sign-in attempt has expired. Start again."
             raise MfaRejected(
-                "That sign-in attempt has expired. Start again.",
+                msg,
                 error_code="MFA_TICKET_INVALID",
             )
         raw = claims.get("amr")
@@ -341,8 +344,9 @@ class MfaService:
             return self._tokens.verify_mfa_ticket(ticket)
         except InvalidToken as exc:
             _log.info("mfa ticket rejected: %s", exc.reason)
+            msg = "That sign-in attempt has expired. Start again."
             raise MfaRejected(
-                "That sign-in attempt has expired. Start again.",
+                msg,
                 error_code="MFA_TICKET_INVALID",
             ) from exc
 
@@ -355,8 +359,9 @@ class MfaService:
         store = self._stores.require_totp_factors()
         existing = store.get(user_id)
         if existing is not None and existing.is_active:
+            msg = "TOTP is already enabled for this account."
             raise MfaRejected(
-                "TOTP is already enabled for this account.",
+                msg,
                 error_code="TOTP_ALREADY_ENABLED",
                 status_code=409,
             )
@@ -391,8 +396,9 @@ class MfaService:
         store = self._stores.require_totp_factors()
         factor = store.get(user_id)
         if factor is None or factor.is_active:
+            msg = "There is no pending TOTP enrolment for this account."
             raise MfaRejected(
-                "There is no pending TOTP enrolment for this account.",
+                msg,
                 error_code="NO_PENDING_ENROLMENT",
                 status_code=409,
             )
@@ -403,8 +409,9 @@ class MfaService:
             raise MfaRejected()
 
         if not store.activate(user_id, step=step):
+            msg = "There is no pending TOTP enrolment for this account."
             raise MfaRejected(
-                "There is no pending TOTP enrolment for this account.",
+                msg,
                 error_code="NO_PENDING_ENROLMENT",
                 status_code=409,
             )

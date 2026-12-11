@@ -145,7 +145,8 @@ class NoKeyDirectory(DynamoOrgDirectory):
 
     async def set_kek_version(self, org_id: OrgId, version: int) -> Org:
         """Refuse: billing creates and records no key."""
-        raise AssertionError("billing must not touch the org's key")
+        msg = "billing must not touch the org's key"
+        raise AssertionError(msg)
 
 
 @dataclass

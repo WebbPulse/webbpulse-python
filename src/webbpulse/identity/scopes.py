@@ -429,7 +429,8 @@ def require_recent_auth(
     from fastapi import Depends, HTTPException
 
     if type(max_age_seconds) is not int or max_age_seconds <= 0:
-        raise ValueError("max_age_seconds must be a positive integer.")
+        msg = "max_age_seconds must be a positive integer."
+        raise ValueError(msg)
     max_age = max_age_seconds
     resolver = claims_dependency if claims_dependency is not None else claims_or_api_key()
 

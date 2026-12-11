@@ -89,7 +89,8 @@ class AppleNotifications:
         event_type = str(events.get("type", ""))
         subject = str(events.get("sub", ""))
         if not event_type or not subject:
-            raise self._invalid("events_incomplete")
+            msg = "events_incomplete"
+            raise self._invalid(msg)
 
         user_id = ""
         outcome = "ignored"
@@ -137,7 +138,8 @@ class AppleNotifications:
             raise self._invalid(type(exc).__name__) from exc
         kid = str(header.get("kid", ""))
         if not kid or header.get("alg") != "RS256":
-            raise self._invalid("header")
+            msg = "header"
+            raise self._invalid(msg)
 
         try:
             keys = published_provider_keys(self._http, PROVIDERS[APPLE_PROVIDER])
@@ -155,9 +157,7 @@ class AppleNotifications:
             raise _unavailable()
 
         try:
-            key = provider_key_for(keys, kid)
-            if key is None:
-                raise self._invalid("unknown_kid")
+            key = self._signing_key(keys, kid)
             claims: dict[str, Any] = jwt.decode(
                 payload,
                 key,
@@ -229,6 +229,25 @@ class AppleNotifications:
             self._links.put(replace(record, provider_token=None))
         else:
             self._links.delete(record.provider_subject)
+
+    def _signing_key(self, keys: list[Any], kid: str) -> Any:
+        """The Apple public key published under `kid`.
+
+        Args:
+            keys: Apple's published JWKS entries.
+            kid: The key id from the notification's header.
+
+        Returns:
+            The public key to verify the notification with.
+
+        Raises:
+            OAuthRejected: When Apple publishes no key under `kid`.
+        """
+        key = provider_key_for(keys, kid)
+        if key is None:
+            msg = "unknown_kid"
+            raise self._invalid(msg)
+        return key
 
     def _invalid(self, reason: str) -> OAuthRejected:
         """Log and build the refusal for a notification that cannot be verified."""

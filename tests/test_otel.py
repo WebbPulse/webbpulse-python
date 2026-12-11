@@ -201,7 +201,8 @@ def _without_adot_distro(monkeypatch: MonkeyPatch) -> None:
     def fake_import(name: str, *args: object, **kwargs: object) -> object:
         """Raise ImportError for the distro, delegating everything else."""
         if name.startswith("amazon.opentelemetry"):
-            raise ImportError(f"No module named {name!r}")
+            msg = f"No module named {name!r}"
+            raise ImportError(msg)
         return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
@@ -325,7 +326,8 @@ def test_an_exception_event_keeps_a_trace_without_an_error_status() -> None:
     exporter, processor, tracer = _tail_harness(0.0)
 
     with pytest.raises(ValueError, match="boom"), tracer.start_as_current_span("calling"):
-        raise ValueError("boom")
+        msg = "boom"
+        raise ValueError(msg)
     processor.force_flush()
 
     exported = exporter.get_finished_spans()
@@ -560,7 +562,8 @@ def test_an_exporter_that_raises_does_not_break_the_request() -> None:
 
         def export(self, spans: Any) -> Any:
             """Raise instead of exporting."""
-            raise RuntimeError("network gone")
+            msg = "network gone"
+            raise RuntimeError(msg)
 
     processor = TailSamplingSpanProcessor(Exploding(), sample_ratio=1.0)
     provider = TracerProvider(sampler=ParentBased(root=ALWAYS_ON))
@@ -817,7 +820,8 @@ def test_a_flush_failure_does_not_change_the_response(monkeypatch: MonkeyPatch) 
 
     def boom(timeout_millis: int = 30000) -> bool:
         """Raise instead of flushing."""
-        raise RuntimeError("exporter is down")
+        msg = "exporter is down"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(otel, "flush_tracing", boom)
 
@@ -891,7 +895,8 @@ def _real_pipeline_app(ratio: float) -> tuple[Any, Any]:
     @app.get("/boom")
     def boom() -> dict[str, str]:
         """Raise so the request produces an error trace."""
-        raise RuntimeError("kaboom")
+        msg = "kaboom"
+        raise RuntimeError(msg)
 
     instrument_fastapi(app, excluded_urls="", flush_per_request=True)
     return app, exporter
@@ -1318,7 +1323,8 @@ def test_a_request_that_raises_flushes_then_raises(monkeypatch: MonkeyPatch) -> 
         """Complete the response, then fail."""
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok"})
-        raise RuntimeError("after the body")
+        msg = "after the body"
+        raise RuntimeError(msg)
 
     events, error = _drive_flush_middleware(monkeypatch, fails_after_body)
     assert isinstance(error, RuntimeError)
@@ -1326,7 +1332,8 @@ def test_a_request_that_raises_flushes_then_raises(monkeypatch: MonkeyPatch) -> 
 
     async def fails_before_response(scope: Any, receive: Any, send: Any) -> None:
         """Fail before sending anything."""
-        raise RuntimeError("before the response")
+        msg = "before the response"
+        raise RuntimeError(msg)
 
     events, error = _drive_flush_middleware(monkeypatch, fails_before_response)
     assert isinstance(error, RuntimeError)
@@ -1771,10 +1778,11 @@ def test_a_thawed_sandbox_does_not_log_an_error(caplog: pytest.LogCaptureFixture
 
         def export(self, spans: Any) -> None:
             """Raise the timeout ValueError a thawed sandbox produces."""
-            raise ValueError(
+            msg = (
                 "Attempted to set connect timeout to -221.00219130516052, but the timeout "
                 "cannot be set to a value less than or equal to 0."
             )
+            raise ValueError(msg)
 
     processor = TailSamplingSpanProcessor(cast("Any", _RaisingExporter()), sample_ratio=1.0)
 
@@ -1795,7 +1803,8 @@ def test_a_genuine_exporter_error_is_still_an_error(caplog: pytest.LogCaptureFix
 
         def export(self, spans: Any) -> None:
             """Raise a ValueError that is not the timeout one."""
-            raise ValueError("encoded span batch is malformed")
+            msg = "encoded span batch is malformed"
+            raise ValueError(msg)
 
     processor = TailSamplingSpanProcessor(cast("Any", _RaisingExporter()), sample_ratio=1.0)
 
@@ -1817,7 +1826,8 @@ def test_a_non_value_error_from_the_exporter_is_still_an_error(
 
         def export(self, spans: Any) -> None:
             """Raise a non-ValueError exception."""
-            raise RuntimeError("the endpoint went away")
+            msg = "the endpoint went away"
+            raise RuntimeError(msg)
 
     processor = TailSamplingSpanProcessor(cast("Any", _RaisingExporter()), sample_ratio=1.0)
 
@@ -2007,7 +2017,8 @@ def test_a_shutdown_flush_failure_does_not_break_the_shutdown(
 
     def boom(spans: Any) -> None:
         """Raise instead of exporting."""
-        raise RuntimeError("the endpoint went away")
+        msg = "the endpoint went away"
+        raise RuntimeError(msg)
 
     assert otel._PROCESSOR is not None
     monkeypatched = otel._PROCESSOR
@@ -2030,7 +2041,8 @@ def test_a_teardown_export_failure_is_a_single_warning_without_a_traceback(
 
         def export(self, spans: Any) -> None:
             """Raise as a connection against a dying sandbox would."""
-            raise OSError("connection reset by peer")
+            msg = "connection reset by peer"
+            raise OSError(msg)
 
         def shutdown(self) -> None:
             """Shut down without complaint."""
@@ -2058,7 +2070,8 @@ def test_an_export_failure_outside_teardown_keeps_its_error_and_traceback(
 
         def export(self, spans: Any) -> None:
             """Raise a genuine failure."""
-            raise OSError("connection reset by peer")
+            msg = "connection reset by peer"
+            raise OSError(msg)
 
     processor = TailSamplingSpanProcessor(cast("Any", _RaisingExporter()), sample_ratio=1.0)
 
@@ -2078,15 +2091,18 @@ def test_processor_shutdown_never_raises() -> None:
 
         def export(self, spans: Any) -> None:
             """Raise on export."""
-            raise RuntimeError("export is down")
+            msg = "export is down"
+            raise RuntimeError(msg)
 
         def force_flush(self, timeout_millis: int = 30000) -> bool:
             """Raise on flush."""
-            raise RuntimeError("flush is down")
+            msg = "flush is down"
+            raise RuntimeError(msg)
 
         def shutdown(self) -> None:
             """Raise on shutdown."""
-            raise RuntimeError("shutdown is down")
+            msg = "shutdown is down"
+            raise RuntimeError(msg)
 
     processor = TailSamplingSpanProcessor(cast("Any", _HostileExporter()), sample_ratio=1.0)
 
@@ -2649,7 +2665,8 @@ def test_an_export_failure_after_a_shutdown_signal_is_demoted(
 
         def export(self, spans: Any) -> None:
             """Raise as a 403 against a dying sandbox would."""
-            raise OSError("connection reset by peer")
+            msg = "connection reset by peer"
+            raise OSError(msg)
 
     processor = TailSamplingSpanProcessor(cast("Any", _RaisingExporter()), sample_ratio=1.0)
     otel.note_shutdown_signal("test")
@@ -3206,7 +3223,8 @@ def test_a_metrics_flush_failure_does_not_change_the_response(monkeypatch: Monke
 
     def boom(timeout_millis: int = 30000) -> bool:
         """Raise instead of flushing."""
-        raise RuntimeError("collector is down")
+        msg = "collector is down"
+        raise RuntimeError(msg)
 
     monkeypatch.setattr(otel, "flush_metrics", boom)
 

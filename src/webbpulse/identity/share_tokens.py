@@ -851,8 +851,6 @@ def claims_or_credential(
             resolved = inner(request)
             if hasattr(resolved, "__await__"):
                 resolved = await resolved
-            claims: AuthorizerClaims = resolved
-            return claims
         except HTTPException as refusal:
             if share_store is None:
                 raise
@@ -860,6 +858,9 @@ def claims_or_credential(
             if share is None:
                 raise refusal from None
             return share
+        else:
+            claims: AuthorizerClaims = resolved
+            return claims
 
     dependency.__name__ = "claims_or_credential"
     dependency.__doc__ = "The verified claims for this request, from a JWT, an API key or a share token."

@@ -177,7 +177,8 @@ def test_importing_the_module_calls_no_aws(monkeypatch: MonkeyPatch) -> None:
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Fail if boto3 builds a client during import or construction."""
-        raise AssertionError("boto3.client must not be called during import or construction.")
+        msg = "boto3.client must not be called during import or construction."
+        raise AssertionError(msg)
 
     monkeypatch.setattr(boto3_module, "client", explode)
     ServiceSettings()
@@ -502,7 +503,8 @@ def test_resolve_secret_does_not_read_the_secret_when_the_environment_has_it(mon
 
     def explode(*args: Any, **kwargs: Any) -> Any:
         """Fail if a Secrets Manager client is built."""
-        raise AssertionError("no client expected")
+        msg = "no client expected"
+        raise AssertionError(msg)
 
     monkeypatch.setattr(boto3_module, "client", explode)
     monkeypatch.setenv("APP_SECRETS_ARN", "arn:aws:secretsmanager:us-west-2:1:secret:never")

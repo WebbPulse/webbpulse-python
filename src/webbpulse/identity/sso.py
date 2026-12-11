@@ -378,8 +378,9 @@ class SsoService:
     def _require_usable(self, connection: SsoConnection | None) -> SsoConnection:
         """The connection when it can sign someone in, or the one not-found refusal."""
         if connection is None or not connection.enabled or not valid_connection_id(connection.connection_id):
+            msg = "Single sign-on is not set up for that account."
             raise SsoRejected(
-                "Single sign-on is not set up for that account.",
+                msg,
                 error_code="SSO_CONNECTION_NOT_FOUND",
                 status_code=404,
             )
@@ -538,8 +539,9 @@ class SsoService:
         """
         record = self._states.consume(state) if state else None
         if record is None or not constant_time_equals(record.provider, sso_link_provider(connection_id)):
+            msg = "That sign-in attempt is no longer valid. Start again."
             raise SsoRejected(
-                "That sign-in attempt is no longer valid. Start again.",
+                msg,
                 error_code="SSO_STATE_INVALID",
             )
         return record
@@ -578,8 +580,9 @@ class SsoService:
         domain. `on_sso_login` runs last and may refuse.
         """
         if identity.connection_id != connection.connection_id:
+            msg = "That sign-in could not be completed. Try again."
             raise SsoRejected(
-                "That sign-in could not be completed. Try again.",
+                msg,
                 error_code="SSO_CONNECTION_MISMATCH",
             )
 
@@ -606,8 +609,9 @@ class SsoService:
             user = self._hooks.load_user_by_id(existing.user_id)
             if user is None:
                 self._links.delete(identity.account_key)
+                msg = "That account is no longer available."
                 raise SsoRejected(
-                    "That account is no longer available.",
+                    msg,
                     error_code="SSO_ACCOUNT_MISSING",
                     status_code=401,
                 )
@@ -615,8 +619,9 @@ class SsoService:
             return user, "linked"
 
         if not identity.email:
+            msg = "Your identity provider did not share an email address. Ask your administrator to release it."
             raise SsoRejected(
-                "Your identity provider did not share an email address. Ask your administrator to release it.",
+                msg,
                 error_code="SSO_EMAIL_MISSING",
             )
         if not connection.trusts_email(identity.email):
@@ -624,8 +629,9 @@ class SsoService:
                 "SSO sign-in refused: the address is not on a verified domain.",
                 extra={"event": "sso.domain_unverified", "connection_id": connection.connection_id},
             )
+            msg = "Your email address is not on a domain this organisation has verified."
             raise SsoRejected(
-                "Your email address is not on a domain this organisation has verified.",
+                msg,
                 error_code="SSO_DOMAIN_NOT_VERIFIED",
                 status_code=403,
             )
@@ -633,9 +639,12 @@ class SsoService:
         matched = self._hooks.load_user_by_email(identity.email)
         if matched is not None:
             if not bool(matched.get("email_verified", False)):
-                raise SsoRejected(
+                msg = (
                     "An account already exists for that email address. Sign in to it and verify "
-                    "the address first, then use single sign-on.",
+                    "the address first, then use single sign-on."
+                )
+                raise SsoRejected(
+                    msg,
                     error_code="SSO_EMAIL_UNVERIFIED",
                     status_code=409,
                 )
@@ -643,8 +652,9 @@ class SsoService:
             return matched, "auto_linked"
 
         if not connection.jit_provisioning:
+            msg = "Your organisation has not given you an account yet. Ask your administrator for an invite."
             raise SsoRejected(
-                "Your organisation has not given you an account yet. Ask your administrator for an invite.",
+                msg,
                 error_code="SSO_PROVISIONING_DISABLED",
                 status_code=403,
             )
@@ -670,8 +680,9 @@ class SsoService:
             last_login_at=moment,
         )
         if not self._links.claim(record):
+            msg = "That identity is already linked to another account."
             raise SsoRejected(
-                "That identity is already linked to another account.",
+                msg,
                 error_code="SSO_ALREADY_LINKED",
                 status_code=409,
             )
@@ -716,8 +727,9 @@ def _user_id(user: Mapping[str, Any]) -> str:
     """The immutable id from a product's user mapping."""
     value = user.get("id") or user.get("user_id") or ""
     if not value:
+        msg = "The product's user record has no id, so no token can be minted for it."
         raise SsoRejected(
-            "The product's user record has no id, so no token can be minted for it.",
+            msg,
             error_code="USER_ID_MISSING",
             status_code=500,
         )

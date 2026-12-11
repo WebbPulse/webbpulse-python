@@ -83,7 +83,8 @@ def tenant_key_alias(product: str, env: str) -> str:
         ValueError: When `product` or `env` is empty.
     """
     if not product or not env:
-        raise ValueError("The tenant key alias needs a non-empty product and env.")
+        msg = "The tenant key alias needs a non-empty product and env."
+        raise ValueError(msg)
     return f"alias/{product}-{env}/tenant"
 
 
@@ -119,7 +120,8 @@ class SharedKmsKeyProvider:
         """
         default_key = tenant_key_alias(product, env)
         if key_id is not None and not key_id:
-            raise ValueError("SharedKmsKeyProvider needs a non-empty KMS key id when one is given.")
+            msg = "SharedKmsKeyProvider needs a non-empty KMS key id when one is given."
+            raise ValueError(msg)
         self._key_id = key_id if key_id is not None else default_key
         self._product = product
         self._client = client
@@ -154,7 +156,8 @@ class SharedKmsKeyProvider:
         wrapped = response.get("CiphertextBlob")
         key_arn = response.get("KeyId")
         if not isinstance(plaintext, bytes) or not isinstance(wrapped, bytes) or not isinstance(key_arn, str):
-            raise ValueError("KMS GenerateDataKey returned a response without Plaintext, CiphertextBlob and KeyId.")
+            msg = "KMS GenerateDataKey returned a response without Plaintext, CiphertextBlob and KeyId."
+            raise ValueError(msg)  # noqa: TRY004
         return DataKey(plaintext=plaintext, wrapped=wrapped, key_id=key_arn)
 
     def unwrap(self, org_id: str, wrapped: bytes, key_id: str, context: Mapping[str, str]) -> bytes:
@@ -183,11 +186,13 @@ class SharedKmsKeyProvider:
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in OPEN_FAILURE_CODES:
-                raise EnvelopeOpenFailed(f"KMS refused the wrapped data key: {code}") from exc
+                msg = f"KMS refused the wrapped data key: {code}"
+                raise EnvelopeOpenFailed(msg) from exc
             raise
         plaintext = response.get("Plaintext")
         if not isinstance(plaintext, bytes):
-            raise ValueError("KMS Decrypt returned a response without Plaintext.")
+            msg = "KMS Decrypt returned a response without Plaintext."
+            raise ValueError(msg)  # noqa: TRY004
         return plaintext
 
     def _context(self, org_id: str, context: Mapping[str, str]) -> dict[str, str]:
@@ -204,9 +209,11 @@ class SharedKmsKeyProvider:
             ValueError: When `context` does not carry `org_id`, this product and a purpose.
         """
         if context.get(ORG_ID_FIELD) != org_id:
-            raise ValueError(f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}.")
+            msg = f"The encryption context must carry {ORG_ID_FIELD}={org_id!r}."
+            raise ValueError(msg)
         if context.get(PRODUCT_FIELD) != self._product:
-            raise ValueError(f"The encryption context must carry {PRODUCT_FIELD}={self._product!r}.")
+            msg = f"The encryption context must carry {PRODUCT_FIELD}={self._product!r}."
+            raise ValueError(msg)
         return encryption_context(org_id, product=self._product, purpose=context.get(PURPOSE_FIELD, ""))
 
     def _kms(self) -> DataKeyKmsClient:

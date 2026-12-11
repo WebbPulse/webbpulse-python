@@ -175,7 +175,8 @@ def register_passkey_routes(
         """Return the verified subject claim, raising `LoginRejected` when there is none."""
         subject = _subject_from_request(request, tokens)
         if not subject:
-            raise LoginRejected("Sign in first.", error_code="NOT_AUTHENTICATED", status_code=401)
+            msg = "Sign in first."
+            raise LoginRejected(msg, error_code="NOT_AUTHENTICATED", status_code=401)
         return subject
 
     @router.post(
