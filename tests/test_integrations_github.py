@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -21,14 +21,19 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from webbpulse.integrations.github import (
     APP_JWT_BACKDATE_SECONDS,
     APP_JWT_TTL_SECONDS,
+    SECONDARY_RATE_LIMIT_SECONDS,
     AppInstallation,
     CheckRun,
     CheckRunOutput,
+    CheckSuite,
     Commit,
     CommitComparison,
+    Deployment,
+    DeploymentStatus,
     Download,
     GitHubAppClient,
     GitHubAppSettings,
+    GitHubCall,
     GitHubDownloadTooLarge,
     GitHubError,
     GitHubForbidden,
@@ -39,6 +44,7 @@ from webbpulse.integrations.github import (
     GitHubUnauthorized,
     GitHubUnavailable,
     GitHubUnprocessable,
+    GitHubUser,
     InstallationToken,
     Issue,
     IssueComment,
@@ -47,6 +53,7 @@ from webbpulse.integrations.github import (
     PullRequestFile,
     Release,
     ReleaseAsset,
+    Repository,
     Tag,
     convert_manifest_code,
     load_github_app_settings,
@@ -1541,3 +1548,407 @@ def test_a_download_by_repository_id(reader: GitHubAppClient, github: GitHub, tm
     github.routes[("GET", f"/repositories/99/tarball/{SHA}")] = lambda _: httpx.Response(200, content=b"tar")
     download = reader.download_tarball("99", SHA, tmp_path / "out.tar.gz", max_bytes=100)
     assert download.size == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "retry_after"),
+    [
+        (429, {"retry-after": "30"}, 30.0),
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(NOW) + 90)}, 90.0),
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(NOW) - 5)}, 1.0),
+        (429, {}, SECONDARY_RATE_LIMIT_SECONDS),
+        (429, {"retry-after": "-3"}, SECONDARY_RATE_LIMIT_SECONDS),
+        (429, {"retry-after": "soon"}, SECONDARY_RATE_LIMIT_SECONDS),
+        (429, {"x-ratelimit-reset": str(int(NOW) + 90)}, SECONDARY_RATE_LIMIT_SECONDS),
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "later"}, SECONDARY_RATE_LIMIT_SECONDS),
+    ],
+    ids=[
+        "retry-after",
+        "primary-reset",
+        "primary-reset-past",
+        "no-header",
+        "negative-retry-after",
+        "unreadable-retry-after",
+        "reset-without-spent-budget",
+        "unreadable-reset",
+    ],
+)
+def test_rate_limit_always_names_a_wait(
+    client: GitHubAppClient, github: GitHub, status: int, headers: dict[str, str], retry_after: float
+) -> None:
+    """`retry_after` follows Retry-After, then the primary reset (at least a second), then the secondary minute."""
+    github.on("POST", f"/repos/{REPO}/issues/1/comments", status, {}, **headers)
+    with pytest.raises(GitHubRateLimited) as caught:
+        client.create_issue_comment(REPO, 1, "b", installation_id=INSTALLATION)
+    assert caught.value.retry_after == retry_after
+
+
+def test_secondary_limit_is_read_from_the_body(client: GitHubAppClient, github: GitHub) -> None:
+    """A 403 whose body names a secondary rate limit is one, with no rate limit header at all."""
+    message = "You have exceeded a Secondary Rate Limit. Please wait a few minutes before you try again."
+    github.on("POST", f"/repos/{REPO}/issues/1/comments", 403, {"message": message})
+    with pytest.raises(GitHubRateLimited) as caught:
+        client.create_issue_comment(REPO, 1, "b", installation_id=INSTALLATION)
+    assert caught.value.retry_after == SECONDARY_RATE_LIMIT_SECONDS
+    assert caught.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(403, json={"message": "Resource not accessible by integration"}),
+        httpx.Response(403, json=["secondary rate limit"]),
+        httpx.Response(403, content=b"secondary rate limit"),
+    ],
+    ids=["other-message", "list-body", "not-json"],
+)
+def test_a_403_without_a_limit_stays_forbidden(client: GitHubAppClient, github: GitHub, answer: httpx.Response) -> None:
+    """Only a JSON `message` naming a secondary limit turns a bare 403 into a rate limit."""
+    github.routes[("POST", f"/repos/{REPO}/issues/1/comments")] = lambda _: answer
+    with pytest.raises(GitHubForbidden):
+        client.create_issue_comment(REPO, 1, "b", installation_id=INSTALLATION)
+
+
+DEPLOYMENT = {
+    "id": 77,
+    "sha": SHA,
+    "ref": "main",
+    "task": "deploy",
+    "environment": "staging",
+    "description": None,
+    "creator": {"login": "github-actions[bot]"},
+    "created_at": "2026-12-01T10:00:00Z",
+    "updated_at": "2026-12-01T10:05:00Z",
+}
+
+EXPECTED_DEPLOYMENT = Deployment(
+    id=77,
+    sha=SHA,
+    ref="main",
+    environment="staging",
+    task="deploy",
+    description=None,
+    creator_login="github-actions[bot]",
+    created_at=datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
+    updated_at=datetime(2026, 12, 1, 10, 5, tzinfo=UTC),
+)
+
+
+def test_deployments_list_by_repository_id_with_filters(reader: GitHubAppClient, github: GitHub) -> None:
+    """Deployments list under the repository id, filtered and starting on the page the caller names."""
+    github.on("GET", "/repositories/7/deployments", 200, [DEPLOYMENT, "junk"])
+    listed = reader.list_deployments("7", sha=SHA, environment="pre prod", task="deploy", first_page=3, max_pages=1)
+    assert listed == [EXPECTED_DEPLOYMENT]
+    (request,) = github.api_requests()
+    assert dict(request.url.params) == {
+        "sha": SHA,
+        "environment": "pre prod",
+        "task": "deploy",
+        "per_page": "100",
+        "page": "3",
+    }
+
+
+def test_deployments_page_on_from_the_first_page(reader: GitHubAppClient, github: GitHub) -> None:
+    """A full page reads the next one, and `ref` narrows the listing."""
+    pages = {"1": [DEPLOYMENT] * 100, "2": [DEPLOYMENT]}
+    github.routes[("GET", f"/repos/{REPO}/deployments")] = lambda r: httpx.Response(
+        200, json=pages[r.url.params["page"]]
+    )
+    assert len(reader.list_deployments(REPO, ref="v1.0.0")) == 101
+    assert [r.url.params["ref"] for r in github.api_requests()] == ["v1.0.0", "v1.0.0"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.list_deployments(REPO, first_page=0),
+        lambda c: c.list_deployments(REPO, sha="main"),
+        lambda c: c.list_deployments(REPO, ref="a b"),
+        lambda c: c.get_deployment(REPO, 0),
+        lambda c: c.list_deployment_statuses(REPO, -1),
+        lambda c: c.get_check_run(REPO, 0),
+        lambda c: c.get_check_suite(REPO, 0),
+        lambda c: c.create_release(REPO, tag_name="../x"),
+        lambda c: c.create_release(REPO, tag_name="v1", target_commitish="a b"),
+        lambda c: c.update_release(REPO, 9),
+        lambda c: c.update_release(REPO, 9, tag_name=""),
+        lambda c: c.get_user(0),
+        lambda c: c.get_repository("not a repo"),
+    ],
+)
+def test_new_calls_refuse_bad_arguments_before_calling(
+    reader: GitHubAppClient, github: GitHub, call: Callable[[GitHubAppClient], object]
+) -> None:
+    """Every new call validates its arguments before anything is sent."""
+    with pytest.raises(ValueError):
+        call(reader)
+    assert github.api_requests() == []
+
+
+def test_deployment_and_its_statuses_are_typed(reader: GitHubAppClient, github: GitHub) -> None:
+    """One deployment reads by id, and its statuses list newest first with their links."""
+    github.on("GET", f"/repos/{REPO}/deployments/77", 200, DEPLOYMENT)
+    github.on(
+        "GET",
+        f"/repos/{REPO}/deployments/77/statuses",
+        200,
+        [
+            {
+                "id": 5,
+                "state": "success",
+                "environment": "staging",
+                "description": "",
+                "target_url": "https://github.com/o/r/actions/runs/1/job/2",
+                "log_url": "https://github.com/o/r/actions/runs/1/job/2",
+                "environment_url": "https://staging.example.com",
+                "created_at": "2026-12-01T10:05:00Z",
+            },
+            {"id": 4, "state": "in_progress"},
+        ],
+    )
+    assert reader.get_deployment(REPO, 77) == EXPECTED_DEPLOYMENT
+    assert reader.list_deployment_statuses(REPO, 77) == [
+        DeploymentStatus(
+            id=5,
+            state="success",
+            environment="staging",
+            description=None,
+            target_url="https://github.com/o/r/actions/runs/1/job/2",
+            log_url="https://github.com/o/r/actions/runs/1/job/2",
+            environment_url="https://staging.example.com",
+            created_at=datetime(2026, 12, 1, 10, 5, tzinfo=UTC),
+        ),
+        DeploymentStatus(id=4, state="in_progress"),
+    ]
+
+
+def test_check_run_and_check_suite_read_by_id(reader: GitHubAppClient, github: GitHub) -> None:
+    """A job's check run names its suite, and the suite reads by id with its conclusion."""
+    github.on(
+        "GET",
+        "/repositories/7/check-runs/2",
+        200,
+        {"id": 2, "status": "completed", "conclusion": "success", "html_url": "u", "check_suite": {"id": 30}},
+    )
+    github.on(
+        "GET",
+        "/repositories/7/check-suites/30",
+        200,
+        {
+            "id": 30,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": SHA,
+            "head_branch": "main",
+            "app": {"id": 15368},
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "not a time",
+        },
+    )
+    run = reader.get_check_run("7", 2)
+    assert run.check_suite_id == 30
+    assert reader.get_check_suite("7", run.check_suite_id) == CheckSuite(
+        id=30,
+        status="completed",
+        conclusion="failure",
+        head_sha=SHA,
+        head_branch="main",
+        app_id=15368,
+        created_at=datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
+        updated_at=None,
+    )
+
+
+def test_a_pending_check_suite_has_no_conclusion(reader: GitHubAppClient, github: GitHub) -> None:
+    """A suite still running answers no conclusion, app or branch."""
+    github.on("GET", f"/repos/{REPO}/check-suites/30", 200, {"id": 30, "status": "in_progress", "conclusion": None})
+    assert reader.get_check_suite(REPO, 30) == CheckSuite(id=30, status="in_progress", conclusion=None)
+
+
+RELEASE = {
+    "id": 9,
+    "tag_name": "v1.0.0",
+    "name": "1.0.0",
+    "body": "notes",
+    "target_commitish": SHA,
+    "draft": False,
+    "prerelease": False,
+    "html_url": "https://github.com/o/r/releases/tag/v1.0.0",
+    "created_at": "2026-12-01T10:00:00Z",
+    "published_at": "2026-12-01T10:01:00Z",
+    "assets": [],
+}
+
+
+def test_create_release_sends_only_what_is_given(reader: GitHubAppClient, github: GitHub) -> None:
+    """A release is created at a commit with its notes, and answered with its dates."""
+    github.on("POST", "/repositories/7/releases", 201, RELEASE)
+    release = reader.create_release("7", tag_name="v1.0.0", target_commitish=SHA, name="1.0.0", body="notes")
+    assert release.body == "notes"
+    assert release.target_commitish == SHA
+    assert release.published_at == datetime(2026, 12, 1, 10, 1, tzinfo=UTC)
+    reader.create_release("7", tag_name="v1.0.0", prerelease=True)
+    first, second = github.api_requests()
+    assert _body(first) == {
+        "tag_name": "v1.0.0",
+        "target_commitish": SHA,
+        "name": "1.0.0",
+        "body": "notes",
+        "draft": False,
+        "prerelease": False,
+    }
+    assert _body(second) == {"tag_name": "v1.0.0", "draft": False, "prerelease": True}
+
+
+def test_update_release_patches_only_the_fields_given(reader: GitHubAppClient, github: GitHub) -> None:
+    """An update sends just the changed fields, a False flag included, and writes are not retried."""
+    github.on("PATCH", "/repositories/7/releases/9", 200, RELEASE)
+    assert reader.update_release("7", 9, name="1.0.0", body="notes", prerelease=False).id == 9
+    reader.update_release("7", 9, tag_name="v1.0.1", target_commitish="main", draft=True)
+    first, second = github.api_requests()
+    assert _body(first) == {"name": "1.0.0", "body": "notes", "prerelease": False}
+    assert _body(second) == {"tag_name": "v1.0.1", "target_commitish": "main", "draft": True}
+
+
+def test_get_user_reads_the_current_login(reader: GitHubAppClient, github: GitHub) -> None:
+    """An account reads by its stable id as the pinned installation."""
+    github.on(
+        "GET",
+        "/user/583231",
+        200,
+        {"id": 583231, "login": "octocat", "type": "User", "name": "The Octocat", "html_url": "h", "avatar_url": "a"},
+    )
+    assert reader.get_user(583231) == GitHubUser(
+        id=583231, login="octocat", type="User", name="The Octocat", html_url="h", avatar_url="a"
+    )
+    (request,) = github.api_requests()
+    assert request.headers["authorization"] == "Bearer ghs_token1"
+
+
+def test_get_user_needs_an_installation(client: GitHubAppClient, github: GitHub) -> None:
+    """With no pinned installation the caller must name one, since there is no repository to look up."""
+    with pytest.raises(ValueError, match="installation_id"):
+        client.get_user(583231)
+    github.on("GET", "/user/583231", 200, {"id": 583231, "login": "octocat"})
+    assert client.get_user(583231, installation_id=INSTALLATION).login == "octocat"
+
+
+def test_get_user_retries_an_unavailable_github(reader: GitHubAppClient, github: GitHub, sleeps: list[float]) -> None:
+    """The account read is a read, so a 5xx is tried again."""
+    answers = iter([httpx.Response(502), httpx.Response(200, json={"id": 1, "login": "x"})])
+    github.routes[("GET", "/user/1")] = lambda _: next(answers)
+    assert reader.get_user(1).login == "x"
+    assert sleeps == [0.5]
+
+
+REPOSITORY = {
+    "id": 7,
+    "name": "example",
+    "full_name": REPO,
+    "owner": {"login": "WebbPulse"},
+    "html_url": f"https://github.com/{REPO}",
+    "default_branch": "staging",
+    "private": True,
+    "archived": False,
+}
+
+
+@pytest.mark.parametrize(("reference", "path"), [("7", "/repositories/7"), (REPO, f"/repos/{REPO}")])
+def test_get_repository_by_id_or_name(reader: GitHubAppClient, github: GitHub, reference: str, path: str) -> None:
+    """A repository reads by its id, or once by `owner/name` to learn the id."""
+    github.on("GET", path, 200, REPOSITORY)
+    assert reader.get_repository(reference) == Repository(
+        id=7,
+        name="example",
+        full_name=REPO,
+        owner_login="WebbPulse",
+        html_url=f"https://github.com/{REPO}",
+        default_branch="staging",
+        private=True,
+        archived=False,
+    )
+
+
+@dataclass
+class Meter:
+    """A `GitHubCallHook` that records what it saw and can refuse calls."""
+
+    seen: list[tuple[str, GitHubCall, int | None, str | None]] = field(default_factory=list)
+    refuse: bool = False
+
+    def before_call(self, call: GitHubCall) -> None:
+        """Record the call, raising when told to refuse."""
+        if self.refuse:
+            msg = "budget spent"
+            raise RuntimeError(msg)
+        self.seen.append(("before", call, None, None))
+
+    def after_call(self, call: GitHubCall, status_code: int, headers: Mapping[str, str]) -> None:
+        """Record the answer's status and remaining budget."""
+        self.seen.append(("after", call, status_code, headers.get("X-RateLimit-Remaining")))
+
+
+def _metered(github: GitHub, clock: Clock, meter: Meter, installation_id: int | None = None) -> GitHubAppClient:
+    """A client over the scripted GitHub that reports every call to `meter`."""
+    http = httpx.Client(transport=httpx.MockTransport(github.handler))
+    return GitHubAppClient(
+        app_id=12345,
+        private_key=PRIVATE_PEM,
+        installation_id=installation_id,
+        client=http,
+        clock=clock,
+        sleep=lambda _: None,
+        call_hook=meter,
+    )
+
+
+def test_call_hook_sees_every_call_and_answer(github: GitHub, clock: Clock) -> None:
+    """The hook sees the App JWT calls without an installation and the installation calls with one."""
+    meter = Meter()
+    github.on("GET", f"/repos/{REPO}/installation", 200, {"id": INSTALLATION})
+    github.on("GET", f"/repos/{REPO}/check-runs/2", 200, {"id": 2}, **{"x-ratelimit-remaining": "4999"})
+    _metered(github, clock, meter).get_check_run(REPO, 2)
+    lookup = GitHubCall(method="GET", path=f"/repos/{REPO}/installation", installation_id=None)
+    exchange = GitHubCall(method="POST", path=f"/app/installations/{INSTALLATION}/access_tokens", installation_id=None)
+    read = GitHubCall(method="GET", path=f"/repos/{REPO}/check-runs/2", installation_id=INSTALLATION)
+    assert meter.seen == [
+        ("before", lookup, None, None),
+        ("after", lookup, 200, None),
+        ("before", exchange, None, None),
+        ("after", exchange, 201, None),
+        ("before", read, None, None),
+        ("after", read, 200, "4999"),
+    ]
+
+
+def test_call_hook_sees_refusals_and_each_retry(github: GitHub, clock: Clock) -> None:
+    """A refused answer reaches the hook before it raises, and every retried attempt is metered."""
+    meter = Meter()
+    github.on("GET", "/repositories/7/deployments/1", 503, {})
+    with pytest.raises(GitHubUnavailable):
+        _metered(github, clock, meter, INSTALLATION).get_deployment("7", 1)
+    statuses = [status for kind, call, status, _ in meter.seen if kind == "after" and call.installation_id]
+    assert statuses == [503, 503, 503]
+
+
+def test_call_hook_refuses_before_sending(github: GitHub, clock: Clock) -> None:
+    """Raising from `before_call` stops the call before anything is sent, and reaches the caller as is."""
+    meter = Meter(refuse=True)
+    with pytest.raises(RuntimeError, match="budget spent"):
+        _metered(github, clock, meter, INSTALLATION).get_user(1)
+    assert github.requests == []
+
+
+def test_call_hook_sees_a_download_api_call_only(github: GitHub, clock: Clock, tmp_path: Path) -> None:
+    """A download's API call is metered, and its redirect to the asset host is not."""
+    meter = Meter()
+    location = "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=secret"
+    github.on("GET", f"/repos/{REPO}/releases/assets/11", 302, None, location=location)
+    github.routes[("GET", urlsplit(location).path)] = lambda _: httpx.Response(200, content=b"zip")
+    _metered(github, clock, meter, INSTALLATION).download_release_asset(REPO, 11, tmp_path / "a.zip", max_bytes=10)
+    asset = GitHubCall(method="GET", path=f"/repos/{REPO}/releases/assets/11", installation_id=INSTALLATION)
+    assert [entry for entry in meter.seen if entry[1].installation_id] == [
+        ("before", asset, None, None),
+        ("after", asset, 302, None),
+    ]

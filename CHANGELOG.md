@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.146.0
+
+### Added
+
+- `GitHubAppClient` covers the deployment, check, release, account and repository calls Standupless still made through its own `_request`, each addressing a repository as `owner/name` or by its numeric id and answering a frozen dataclass: `list_deployments(repository, sha=, ref=, task=, environment=, first_page=, max_pages=)` and `get_deployment` answer `Deployment`, `list_deployment_statuses` answers `DeploymentStatus` newest first, `get_check_run` answers `CheckRun` (which now carries `check_suite_id`), `get_check_suite` answers `CheckSuite`, `create_release` and `update_release` answer `Release`, `get_user(user_id)` answers `GitHubUser` with the account's current login, and `get_repository` answers `Repository`. `get_user` runs as the named or pinned installation and raises `ValueError` without one. `Release` also carries `body`, `target_commitish`, `created_at` and `published_at` (PLAT-522).
+- `GitHubAppClient(call_hook=...)` takes a `GitHubCallHook`, whose `before_call(GitHubCall)` runs before every API call, every retry included, and can refuse it by raising, and whose `after_call(call, status_code, headers)` sees every answer, a refusal included. `GitHubCall` names the method, the path and the installation the call runs as, None for an App JWT call, so a consumer can meter one installation's hourly budget the way Standupless's `github_budget` does (PLAT-522).
+
+### Changed
+
+- A 403 whose body says "secondary rate limit" now raises `GitHubRateLimited` even with no `Retry-After` or `X-RateLimit-Remaining: 0` header; it used to raise `GitHubForbidden`. `GitHubRateLimited.retry_after` is now always set by the client: a readable, non-negative `Retry-After`; else, with `X-RateLimit-Remaining` at 0, the time until `X-RateLimit-Reset` and at least one second; else the new `SECONDARY_RATE_LIMIT_SECONDS` (60). It used to be None when no header named a delay, 0 for a past reset, and read `X-RateLimit-Reset` even when the budget was not spent (PLAT-522).
+
 ## 0.145.3
 
 ### Fixed

@@ -83,7 +83,7 @@ its dev dependencies.
 | `webbpulse.identity.sso` | `SsoService`, `SsoConnection`, `SsoHooks`, `OidcSsoClient`, `PublicUrlGuard` and the DNS TXT domain verification helpers: per-tenant OIDC and SAML single sign-on issuing sessions whose `amr` carries `sso` | [Single sign-on](https://standupless.dev/w/webbpulse/documents/01M9CKDJRJTMST83049BH2S1FW) |
 | `webbpulse.identity.scim` | `build_scim_router`, `ScimService`, `ScimHooks`, `mint_scim_token`: SCIM 2.0 user and group provisioning for Okta and Entra ID, with per-tenant bearer tokens | [SCIM provisioning](https://standupless.dev/w/webbpulse/documents/01M9CKDJ6T44ZMJRFAV22S5N7Y) |
 | `webbpulse.identity.oauth_server` | An OAuth 2.1 authorization server for hosting a remote MCP server: discovery, PKCE code grant, dynamic registration, consent | [Identity: the OAuth 2.1 authorization server](https://standupless.dev/w/webbpulse/documents/01M9CKDNA69CXKX9YJ10SDVT0D) |
-| `webbpulse.integrations.github` | `GitHubAppClient`: the App JWT, cached installation tokens, check runs, commit statuses, issue comments and installation reads; `load_github_app_settings` for the standard `GITHUB_*` keys; `convert_manifest_code` for the App manifest flow | [GitHub App client](#github-app-client) |
+| `webbpulse.integrations.github` | `GitHubAppClient`: the App JWT, cached installation tokens, check runs, commit statuses, issue comments, releases, deployments and installation reads, with an optional per-call hook for metering; `load_github_app_settings` for the standard `GITHUB_*` keys; `convert_manifest_code` for the App manifest flow | [GitHub App client](#github-app-client) |
 | `webbpulse.integrations.github_install` | Multi-tenant GitHub App installs: a signed single-redeem install `state`, `InstallationStore` binding an installation to one org, and `github_install_router` (install start, setup callback, signed webhook ingress) that hands `(org_id, event)` to `GitHubInstallHooks` and drops unknown, revoked or suspended installations; it needs the `github`, `fastapi` and `tenancy` extras | |
 | `webbpulse.integrations.stripe` | `load_stripe_settings` for the standard `STRIPE_*` keys; `stripe_client` for a `stripe.StripeClient`; `verify_webhook_event` and `claim_webhook_event` for a verified, exactly-once webhook receiver; `StripeGateway` for checkout, portal, one customer per owner, seats and cancel on delete | [Stripe](#stripe), [Stripe billing gateway](https://standupless.dev/w/webbpulse/documents/01M9CKDQQ7FCRR5C38BN927Q7Z) |
 | `webbpulse.billing` | `PlanCatalogue`, `Entitlements` and the frontend's `BillingSummary` (with `is_free`) in the vendorable `billing/core.py`; `BillingService` for Checkout, the portal, comp grants and verified, out-of-order-safe Stripe webhook plan sync that keeps the `METERED` list; `load_billing_stripe_settings` reads the Stripe secrets from SSM SecureStrings. `webbpulse.billing.fastapi` adds `billing_router` and `require_entitled` (402); it needs the `tenancy` extra, and Stripe calls need `stripe` | [Shared multi-tenant interface](https://standupless.dev/w/webbpulse/documents/01M9CXXND7YSGM5B902176N6F0) |
@@ -489,12 +489,19 @@ Installation tokens are cached per client instance until five minutes before the
 Every failure is a `GitHubError` subclass chosen by status (`GitHubNotFound`,
 `GitHubRateLimited` with `retry_after`, and so on). Only a 2xx is success: redirects are
 never followed, and a 3xx, such as a renamed repository's 301, raises `GitHubRedirected`
-with its `location`. The private key, client secret,
+with its `location`. A 403 whose body names a secondary rate limit is a `GitHubRateLimited`
+too, and `retry_after` is always set: `Retry-After`, else the time to `X-RateLimit-Reset`
+(at least a second) when the primary budget is spent, else `SECONDARY_RATE_LIMIT_SECONDS` (60).
+To meter calls against a budget of your own, pass `call_hook=`: an object with
+`before_call(call)`, which may raise to refuse the call, and `after_call(call, status_code,
+headers)`, which sees each answer's `X-RateLimit-*` headers. `call.installation_id` is None
+for App JWT calls. The private key, client secret,
 webhook secret and tokens stay out of reprs, error messages and logs. Webhook routing and
 product naming stay in the product.
 
-Typed reads cover commits, comparisons, pull requests with their commits and files, check
-runs, issue comments, tags and releases. Reads retry a 5xx, a dropped connection or a refused
+Typed reads cover repositories, accounts by id, commits, comparisons, pull requests with
+their commits and files, check runs and check suites, deployments and their statuses, issue
+comments, tags and releases; releases can also be created and updated. Reads retry a 5xx, a dropped connection or a refused
 token (re-minted) up to `read_attempts` times with doubling backoff; writes never retry.
 Listings take 100 per page and stop at a short page or after `max_pages` (default 10), so a
 result of `100 * max_pages` items may be truncated. `download_tarball` and
