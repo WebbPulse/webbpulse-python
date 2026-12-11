@@ -23,8 +23,6 @@ import boto3
 import opentelemetry.exporter.otlp.common.http as upstream
 import pytest
 import requests
-from amazon.opentelemetry.distro.exporter.otlp.aws.common.aws_auth_session import AwsAuthSession
-from amazon.opentelemetry.distro.exporter.otlp.aws.traces.otlp_aws_span_exporter import OTLPAwsSpanExporter
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials, RefreshableCredentials
@@ -53,6 +51,7 @@ from opentelemetry.trace import Status, StatusCode
 from pytest import MonkeyPatch
 
 from webbpulse import otel
+from webbpulse._otel_sigv4 import SigV4Session
 from webbpulse.http import create_app
 from webbpulse.otel import (
     OTEL_DISABLED_ENV,
@@ -217,13 +216,13 @@ def test_custom_resource_attributes_win(monkeypatch: MonkeyPatch) -> None:
     shutdown_tracing()
 
 
-def _without_adot_distro(monkeypatch: MonkeyPatch) -> None:
-    """Make the ADOT distro import fail the way a minimal install does."""
+def _without_botocore(monkeypatch: MonkeyPatch) -> None:
+    """Make botocore and the signing session fail to import the way a minimal install does."""
     real_import = builtins.__import__
 
     def fake_import(name: str, *args: object, **kwargs: object) -> object:
-        """Raise ImportError for the distro, delegating everything else."""
-        if name.startswith("amazon.opentelemetry"):
+        """Raise ImportError for botocore and the signer, delegating everything else."""
+        if name.startswith(("botocore", "webbpulse._otel_sigv4")):
             msg = f"No module named {name!r}"
             raise ImportError(msg)
         return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
@@ -232,8 +231,8 @@ def _without_adot_distro(monkeypatch: MonkeyPatch) -> None:
 
 
 def test_an_unsigned_xray_export_warns(monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """Without the distro an X-Ray endpoint warns about SigV4 and still returns a usable exporter."""
-    _without_adot_distro(monkeypatch)
+    """Without botocore an X-Ray endpoint warns about SigV4 and still returns a usable exporter."""
+    _without_botocore(monkeypatch)
 
     with caplog.at_level("WARNING", logger="webbpulse.otel"):
         exporter = otel._build_span_exporter("https://xray.us-west-2.amazonaws.com/v1/traces", 1000)
@@ -243,15 +242,36 @@ def test_an_unsigned_xray_export_warns(monkeypatch: MonkeyPatch, caplog: pytest.
     assert type(exporter) is OTLPSpanExporter
 
 
-def test_an_xray_endpoint_gets_the_signing_exporter() -> None:
-    """The whole point of the extra: X-Ray must get the SigV4 subclass, not the plain one."""
+def test_an_xray_endpoint_gets_the_http_exporter_with_a_signing_session() -> None:
+    """X-Ray gets the OTLP/HTTP exporter itself, sending through a SigV4 session for its region."""
     exporter = otel._build_span_exporter("https://xray.eu-west-1.amazonaws.com/v1/traces", 1000)
 
-    assert isinstance(exporter, OTLPAwsSpanExporter)
+    assert type(exporter) is OTLPSpanExporter
+    signing = cast("Any", exporter)._client._transport._session._session._session
+    assert isinstance(signing, SigV4Session)
+    assert signing.region == "eu-west-1"
+    assert signing.service == "xray"
 
 
-def test_no_warning_when_the_distro_is_present(caplog: pytest.LogCaptureFixture) -> None:
-    """With the distro installed, building an X-Ray exporter emits no SigV4 warning."""
+def test_the_aws_otel_path_never_loads_grpc() -> None:
+    """Building and exporting through the X-Ray exporter pulls in no gRPC module (PLAT-535)."""
+    code = (
+        "import sys\n"
+        "from webbpulse import otel\n"
+        "exporter = otel._build_span_exporter('https://xray.us-west-2.amazonaws.com/v1/traces', 1000)\n"
+        "print(type(exporter).__module__)\n"
+        "print(sorted(name for name in sys.modules if 'grpc' in name))\n"
+    )
+    env = {**os.environ, "AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret"}
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
+
+    module, grpc_modules = result.stdout.splitlines()
+    assert module == "opentelemetry.exporter.otlp.proto.http.trace_exporter"
+    assert grpc_modules == "[]"
+
+
+def test_no_warning_when_botocore_is_present(caplog: pytest.LogCaptureFixture) -> None:
+    """With botocore installed, building an X-Ray exporter emits no SigV4 warning."""
     with caplog.at_level("WARNING", logger="webbpulse.otel"):
         otel._build_span_exporter("https://xray.us-west-2.amazonaws.com/v1/traces", 1000)
 
@@ -260,7 +280,7 @@ def test_no_warning_when_the_distro_is_present(caplog: pytest.LogCaptureFixture)
 
 def test_a_non_aws_endpoint_gets_the_plain_exporter(monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """A local collector needs no SigV4, so it must not be signed and must not warn."""
-    _without_adot_distro(monkeypatch)
+    _without_botocore(monkeypatch)
 
     with caplog.at_level("WARNING", logger="webbpulse.otel"):
         exporter = otel._build_span_exporter("http://localhost:4318/v1/traces", 1000)
@@ -1656,7 +1676,7 @@ def test_the_signing_transport_pins_and_clamps_around_the_auth_session() -> None
     guarded = cast("Any", exporter)._client._transport._session
     assert isinstance(guarded, otel._PositiveTimeoutSession)
     assert isinstance(guarded._session, otel._PinnedCredentialSession)
-    assert isinstance(guarded._session._session, AwsAuthSession)
+    assert isinstance(guarded._session._session, SigV4Session)
 
 
 def test_a_session_on_the_exporter_itself_is_still_wrapped() -> None:

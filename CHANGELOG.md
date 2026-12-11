@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.150.0
+
+### Changed
+
+- The `aws-otel` extra no longer installs `aws-opentelemetry-distro`, which hard-required the OTLP/gRPC exporter and put about 40 MB of `grpcio` into every Lambda zip built with the extra. It now installs `opentelemetry-exporter-otlp-proto-http` and `botocore`, and `webbpulse[aws-otel]` resolves no `grpcio`. The X-Ray span exporter is the plain OTLP/HTTP `OTLPSpanExporter`, sending through a new SigV4-signing `requests` session (`webbpulse._otel_sigv4.SigV4Session`) in place of the distro's `OTLPAwsSpanExporter` and `AwsAuthSession`. Credentials still re-resolve per signature, one frozen snapshot signs each request, and a `Signature expired` rejection is still re-signed once. Without botocore an X-Ray endpoint still warns and falls back to the unsigned exporter (PLAT-535).
+- Consumers: bump the pin and rebuild; no code change is needed when the endpoint is the X-Ray one (`https://xray.<region>.amazonaws.com/v1/traces`, the default) or an OTLP/HTTP collector. A collector endpoint must be its OTLP/HTTP receiver on port 4318 with the `/v1/traces` path, not the gRPC receiver on port 4317, since `webbpulse.otel` only ever exported over HTTP. A consumer that imported `amazon.opentelemetry.*`, or relied on the distro's transitive instrumentation packages (`opentelemetry-instrumentation-*` beyond FastAPI and botocore, the B3 and Jaeger propagators, `opentelemetry-sdk-extension-aws`), must now depend on them directly (PLAT-535).
+
 ## 0.149.0
 
 ### Added

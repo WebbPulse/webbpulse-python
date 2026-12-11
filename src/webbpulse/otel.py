@@ -62,7 +62,7 @@ signature. See those classes for the detail.
 
 ## Why an expired signature gets one more attempt
 
-The distro signs each attempt immediately before sending it, so a signature only goes stale
+`SigV4Session` signs each attempt immediately before sending it, so a signature only goes stale
 when the thread stops between signing and the bytes leaving. The final body hold described
 above does not rule that out. Behind a `BaseHTTPMiddleware`, which `RequestIdMiddleware` is,
 the response body arrives with `more_body=True` and only the empty closing message is held, so
@@ -1020,8 +1020,8 @@ def _region_for_endpoint(endpoint: str) -> str:
 class _ReresolvingCredentials:
     """Credentials that ask botocore for the current values on every signature.
 
-    Works around the distro caching a non-refreshable `Credentials` object, which under
-    Lambda's env-var provider freezes the signing key at cold start and 403s once it expires.
+    A plain `Credentials` object from botocore is not refreshable, which under Lambda's
+    env-var provider would freeze the signing key at cold start and 403 once it expires.
 
     ## Why one signature has to pin one snapshot
 
@@ -1116,27 +1116,6 @@ class _ReresolvingCredentials:
         return self.get_frozen_credentials().token
 
 
-class _RefreshingCredentialSession:
-    """A botocore session whose `get_credentials` hands back `_ReresolvingCredentials`.
-
-    The distro still latches onto one credentials object, but that object resolves afresh
-    each read. Everything else is delegated to the real session.
-    """
-
-    def __init__(self, session: Any) -> None:
-        """Wrap a real botocore session with re-resolving credentials."""
-        self._session = session
-        self._credentials = _ReresolvingCredentials(session)
-
-    def get_credentials(self) -> Any:
-        """The re-resolving credentials object the distro will cache."""
-        return self._credentials
-
-    def __getattr__(self, name: str) -> Any:
-        """Delegate everything else to the wrapped session."""
-        return getattr(self._session, name)
-
-
 _EXPIRED_SIGNATURE_STATUS: Final = 403
 
 _EXPIRED_SIGNATURE_MESSAGE: Final = "Signature expired"
@@ -1167,7 +1146,7 @@ def _resend_timeout(timeout: Any) -> float:
 class _PinnedCredentialSession:
     """A `requests` session that pins one credential snapshot per request.
 
-    The distro signs inside its own `request`, reading the credentials object several times.
+    `SigV4Session` signs inside its own `request`, reading the credentials object several times.
     Entering `_ReresolvingCredentials.pinned` around that call is what makes all of those
     reads agree, so the access key id in `Credential=` always matches the secret the
     signature was derived from.
@@ -1334,8 +1313,9 @@ def _log_export_response_bodies(exporter: Any) -> None:
 def _build_span_exporter(endpoint: str, timeout_millis: int) -> SpanExporter:
     """The exporter for an endpoint: SigV4 signing for X-Ray, plain OTLP for anything else.
 
-    Signing comes from `aws-opentelemetry-distro`; without it this warns and falls back to
-    the unsigned exporter. `timeout_millis` is the deadline that bounds an in-request flush.
+    Both are the OTLP/HTTP exporter; X-Ray's sends through `SigV4Session`, which needs
+    botocore from the `aws-otel` extra. Without botocore this warns and falls back to the
+    unsigned exporter. `timeout_millis` is the deadline that bounds an in-request flush.
     """
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter  # noqa: PLC0415
 
@@ -1349,12 +1329,11 @@ def _build_span_exporter(endpoint: str, timeout_millis: int) -> SpanExporter:
 
     try:
         import botocore.session  # noqa: PLC0415
-        from amazon.opentelemetry.distro.exporter.otlp.aws.traces.otlp_aws_span_exporter import (  # noqa: PLC0415
-            OTLPAwsSpanExporter,
-        )
+
+        from webbpulse._otel_sigv4 import SigV4Session  # noqa: PLC0415
     except ImportError:
         _log.warning(
-            "Exporting to the X-Ray OTLP endpoint without aws-opentelemetry-distro installed. "
+            "Exporting to the X-Ray OTLP endpoint without botocore installed. "
             "That endpoint requires SigV4 signing, so spans will be rejected with 403 and the "
             "exporter will retry silently, which looks exactly like having no traffic. "
             "Install it with the 'aws-otel' extra: pip install 'webbpulse[otel,aws-otel]'.",
@@ -1365,17 +1344,16 @@ def _build_span_exporter(endpoint: str, timeout_millis: int) -> SpanExporter:
         _guard_export_timeouts(exporter)
         return exporter
 
-    credential_session = _RefreshingCredentialSession(botocore.session.Session())
-    signing_exporter = OTLPAwsSpanExporter(
-        aws_region=_region_for_endpoint(endpoint),
-        session=credential_session,
+    credentials = _ReresolvingCredentials(botocore.session.Session())
+    signing_exporter = OTLPSpanExporter(
         endpoint=endpoint,
         timeout=timeout_seconds,
+        session=SigV4Session(credentials, _region_for_endpoint(endpoint)),
     )
-    _pin_credentials_per_request(signing_exporter, credential_session.get_credentials())
+    _pin_credentials_per_request(signing_exporter, credentials)
     _log_export_response_bodies(signing_exporter)
     _guard_export_timeouts(signing_exporter)
-    return cast("SpanExporter", signing_exporter)
+    return signing_exporter
 
 
 def _pin_credentials_per_request(exporter: Any, credentials: _ReresolvingCredentials) -> None:
