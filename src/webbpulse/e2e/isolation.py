@@ -286,8 +286,12 @@ class ProbeResult:
 
     @property
     def unexercised(self) -> bool:
-        """Whether the kit's placeholder body was refused by request validation before any data was read."""
-        return self.case.body is None and self.case.method in _BODY_METHODS and self.status == _UNPROCESSABLE
+        """Whether the kit's placeholder body was refused by request validation before any data was read.
+
+        A path with no parameter has no status to judge, so it is never unexercised.
+        """
+        placeholder = self.case.body is None and self.case.method in _BODY_METHODS
+        return placeholder and bool(_template_params(self.case.path)) and self.status == _UNPROCESSABLE
 
     @property
     def failures(self) -> tuple[str, ...]:

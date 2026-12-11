@@ -611,6 +611,11 @@ def test_a_placeholder_body_refused_by_validation_is_unexercised_not_failed(
         """A rename that forgot the org check."""
         return {**items.rows[item_id], "name": body.name}
 
+    @app.post("/orgs")
+    def create_org(body: Rename) -> dict[str, str]:
+        """A create with no path parameter, so only its body is judged."""
+        return {"name": body.name}
+
     report = check_app_isolation(app, retarget(tenants, app), item_seed(items))
     assert all(result.status == 422 for result in report.results)
     assert report.passed
