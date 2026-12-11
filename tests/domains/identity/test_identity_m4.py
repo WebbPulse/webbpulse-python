@@ -83,7 +83,7 @@ from webbpulse.identity.mfa import (
     normalise_recovery_code,
 )
 from webbpulse.identity.service import ACCESS_TOKEN_TYPE, MFA_TICKET_TYPE, InvalidToken
-from webbpulse.identity.storage import _totp_factor_from_item
+from webbpulse.identity.storage import IdentityTokenRecord, _totp_factor_from_item
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -212,6 +212,7 @@ def make_settings(**overrides: Any) -> IdentitySettings:
         "data_key_arn": DATA_KEY,
         "email_verification_required": False,
         "frontend_base_url": FRONTEND,
+        "totp_master_key": MASTER_KEY,
         "product_name": "Example",
         "support_email": "support@example.com",
     }
@@ -886,14 +887,104 @@ def test_a_ticket_is_short_lived(mfa: MfaService) -> None:
     assert claims["exp"] - claims["iat"] == 300
 
 
-def test_a_ticket_is_recorded_before_it_is_returned(mfa: MfaService, stores: IdentityStores) -> None:
+class RecordingIdentityTokenStore(InMemoryIdentityTokenStore):
+    """An in-memory identity token store that keeps every record it was asked to put."""
+
+    def __init__(self) -> None:
+        """Start empty, with nothing recorded."""
+        super().__init__()
+        self.puts: list[IdentityTokenRecord] = []
+
+    def put(self, record: IdentityTokenRecord) -> None:
+        """Record the row, then store it as the in-memory store does."""
+        self.puts.append(record)
+        super().put(record)
+
+
+def mfa_over(tokens_store: InMemoryIdentityTokenStore, kms: FakeKms, **overrides: Any) -> MfaService:
+    """An MFA service over `tokens_store`, with settings overridden as given."""
+    settings = make_settings(**overrides)
+    stores = IdentityStores(
+        credentials=InMemoryCredentialStore(),
+        refresh_tokens=InMemoryRefreshTokenStore(),
+        identity_tokens=tokens_store,
+        totp_factors=InMemoryTotpFactorStore(),
+        recovery_codes=InMemoryRecoveryCodeStore(),
+    )
+    return MfaService(settings, stores, TokenService(settings, kms), kms_client=kms)
+
+
+def test_a_ticket_is_recorded_before_it_is_returned(kms: FakeKms) -> None:
     """The ticket's row is in the identity token store by the time the ticket is returned."""
-    challenge = mfa.issue_challenge(USER_ID, factors=[TOTP_FACTOR])
-    jti = str(claims_of(challenge.ticket)["jti"])
-    record = stores.require_identity_tokens().get(hash_token(jti))
+    store = RecordingIdentityTokenStore()
+    challenge = mfa_over(store, kms).issue_challenge(USER_ID, factors=[TOTP_FACTOR])
+    assert len(store.puts) == 1
+    record = store.get(store.puts[0].token_hash)
     assert record is not None
     assert record.purpose == "mfa_ticket"
     assert record.user_id == USER_ID
+    assert challenge.ticket
+
+
+def test_a_ticket_row_is_not_keyed_by_a_plain_sha256_of_its_jti(kms: FakeKms) -> None:
+    """The row's key is keyed by the master key, so a plain SHA-256 of the `jti` finds nothing."""
+    store = RecordingIdentityTokenStore()
+    challenge = mfa_over(store, kms).issue_challenge(USER_ID, factors=[TOTP_FACTOR])
+    jti = str(claims_of(challenge.ticket)["jti"])
+    plain = hashlib.sha256(jti.encode("utf-8")).hexdigest()
+    assert store.puts[0].token_hash not in {plain, hash_token(jti)}
+    assert store.get(plain) is None
+    assert store.get(hash_token(jti)) is None
+
+
+def test_a_ticket_only_redeems_under_the_master_key_it_was_issued_under(kms: FakeKms) -> None:
+    """A ticket issued under one master key is refused by a service holding another."""
+    store = RecordingIdentityTokenStore()
+    challenge = mfa_over(store, kms).issue_challenge(USER_ID, factors=[TOTP_FACTOR])
+    other_key = base64.b64encode(bytes(range(1, 33))).decode("ascii")
+    with pytest.raises(MfaRejected) as caught:
+        mfa_over(store, kms, totp_master_key=other_key).redeem_ticket(challenge.ticket)
+    assert caught.value.error_code == "MFA_TICKET_INVALID"
+
+
+def test_a_ticket_recorded_under_the_old_unkeyed_hash_no_longer_redeems(kms: FakeKms) -> None:
+    """A ticket in flight across the deploy, whose row sits under SHA-256 of its `jti`, is refused."""
+    store = RecordingIdentityTokenStore()
+    service = mfa_over(store, kms)
+    settings = make_settings()
+    jti = secrets.token_urlsafe(24)
+    ticket = TokenService(settings, kms).mint_mfa_ticket(USER_ID, factors=["pwd"], jti=jti)
+    store.put(
+        IdentityTokenRecord(
+            token_hash=hash_token(jti),
+            purpose="mfa_ticket",
+            user_id=USER_ID,
+            created_at="2026-12-10T00:00:00Z",
+            expires_at=int(time.time()) + 300,
+        )
+    )
+    with pytest.raises(MfaRejected) as caught:
+        service.redeem_ticket(ticket)
+    assert caught.value.error_code == "MFA_TICKET_INVALID"
+
+
+def test_a_signed_ticket_that_was_never_issued_is_refused(mfa: MfaService, kms: FakeKms) -> None:
+    """A correctly signed ticket whose `jti` has no row is refused rather than accepted."""
+    ticket = TokenService(make_settings(), kms).mint_mfa_ticket(USER_ID, factors=["pwd"], jti=secrets.token_urlsafe(24))
+    with pytest.raises(MfaRejected) as caught:
+        mfa.redeem_ticket(ticket)
+    assert caught.value.error_code == "MFA_TICKET_INVALID"
+
+
+def test_a_ticket_is_not_issued_without_a_master_key(kms: FakeKms, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no master key anywhere, issuing a ticket raises and writes no row, rather than fall back."""
+    monkeypatch.delenv("IDENTITY_TOTP_MASTER_KEY", raising=False)
+    monkeypatch.delenv("APP_SECRETS_ARN", raising=False)
+    store = RecordingIdentityTokenStore()
+    service = mfa_over(store, kms, totp_master_key="")
+    with pytest.raises(ValueError, match="mfa_master_key"):
+        service.issue_challenge(USER_ID, factors=[TOTP_FACTOR])
+    assert store.puts == []
 
 
 def test_a_ticket_is_spent_by_its_first_use(mfa: MfaService) -> None:
@@ -1886,7 +1977,7 @@ def test_the_secret_cipher_may_take_its_master_key_from_the_app_secret(stores: I
     The failure then names both sources, rather than settings refusing an environment that
     is actually configured correctly.
     """
-    settings = make_settings(totp_cipher="secret")
+    settings = make_settings(totp_cipher="secret", totp_master_key="")
     service = MfaService(settings, stores, TokenService(make_settings(), kms), kms_client=kms)
     with pytest.raises(ValueError, match="mfa_master_key"):
         _ = service.cipher

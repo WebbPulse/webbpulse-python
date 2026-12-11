@@ -1,10 +1,12 @@
-"""FastAPI routes for org billing and the `require_entitled` guard.
+"""FastAPI routes for org billing and the `require_entitled` and `require_writable` guards.
 
 `billing_router` serves the billing routes of the shared multi-tenant interface: the org's
 `BillingSummary`, a Checkout Session, a customer portal session, and the Stripe webhook. The
 checkout and portal routes declare `billing:manage`, so an owner or billing member can still
 reach them while the org is suspended. `require_entitled` refuses an org whose plan lacks a
-feature, or which cannot work at all, with a 402.
+feature, or which cannot work at all, with a 402. `require_writable` makes a lapsed org
+read-only, refusing its writes with 402 `billing_lapsed`, the code `org_context_dependency`
+also answers once billing has suspended the org.
 
 Import this module directly; `webbpulse.billing` does not import FastAPI.
 """
@@ -12,7 +14,7 @@ Import this module directly; `webbpulse.billing` does not import FastAPI.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -27,14 +29,24 @@ from webbpulse.billing.stripe import (
     QuantityNotAllowed,
     WebhookOutcome,
 )
+from webbpulse.http import ErrorResponse
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.integrations.stripe import StripeNotConfigured, StripeSignatureError
 from webbpulse.messages import STATUS_MESSAGES, conflict, validation_failed
 from webbpulse.tenancy.core import OrgContext, OrgId
-from webbpulse.tenancy.fastapi import org_context_dependency, require_org_permission
+from webbpulse.tenancy.fastapi import (
+    BILLING_LAPSED_ERROR_CODE,
+    BILLING_LAPSED_MESSAGE,
+    SAFE_METHODS,
+    allows_suspended_write,
+    org_context_dependency,
+    require_org_permission,
+)
 
 __all__ = [
     "BILLING_CONFLICT_ERROR_CODE",
+    "BILLING_LAPSED_ERROR_CODE",
+    "BILLING_LAPSED_RESPONSES",
     "BILLING_UNAVAILABLE_ERROR_CODE",
     "ENTITLEMENT_REQUIRED_ERROR_CODE",
     "INVALID_PLAN_ERROR_CODE",
@@ -45,6 +57,7 @@ __all__ = [
     "SessionUrl",
     "billing_router",
     "require_entitled",
+    "require_writable",
 ]
 
 ENTITLEMENT_REQUIRED_ERROR_CODE: Final = "entitlement_required"
@@ -61,6 +74,17 @@ BILLING_UNAVAILABLE_ERROR_CODE: Final = "billing_unavailable"
 
 INVALID_SIGNATURE_ERROR_CODE: Final = "invalid_signature"
 """The error code of the 400 for a webhook delivery whose signature does not verify."""
+
+BILLING_LAPSED_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    402: {
+        "model": ErrorResponse,
+        "description": (
+            f"`{BILLING_LAPSED_ERROR_CODE}`: the org's subscription lapsed, so it is read-only until "
+            "billing is fixed. Reads are unaffected."
+        ),
+    },
+}
+"""The OpenAPI `responses` entry for a route guarded by `require_writable`, to pass as `responses=`."""
 
 _PAYMENT_REQUIRED_MESSAGE: Final = "Your plan does not include this. Update billing to continue."
 
@@ -149,7 +173,7 @@ class SessionUrl(BaseModel):
 
 
 class EntitlementSource(Protocol):
-    """Where `require_entitled` reads an org's entitlements; `BillingService` satisfies it."""
+    """Where `require_entitled` and `require_writable` read an org's entitlements; `BillingService` satisfies it."""
 
     async def entitlements(self, org_id: OrgId) -> Entitlements:
         """The org's entitlements now."""
@@ -189,6 +213,46 @@ def require_entitled(
         return ctx
 
     dependency.__name__ = "require_entitled"
+    return dependency
+
+
+def require_writable(
+    source: EntitlementSource,
+    *,
+    context_dependency: Callable[..., Awaitable[OrgContext]],
+) -> Callable[..., Awaitable[OrgContext]]:
+    """Build a dependency making a lapsed org read-only, refusing its writes with 402 `billing_lapsed`.
+
+    A write is any method outside `SAFE_METHODS`. It is refused only when the org's entitlement
+    state is `lapsed`; `entitled`, `grace` and `none` (never subscribed, so on the free plan)
+    write as usual. Reads never read billing state. A write that `allows_suspended_write` lets
+    into a suspended org, such as a read-only `POST`, a `billing:manage` route or a route marked
+    `allow_when_suspended`, is let through without reading billing state either, so a lapsed org
+    can still query, pay and revoke credentials.
+
+    The guard covers a `past_due` subscription running past its grace period, which fires no
+    webhook and so leaves the org `active`. Once a webhook has suspended the org for billing,
+    `org_context_dependency` refuses the write itself with the same 402 `billing_lapsed`.
+    Declare `BILLING_LAPSED_RESPONSES` on the guarded routes so OpenAPI documents the 402.
+
+    Args:
+        source: Where the org's entitlements are read.
+        context_dependency: The dependency `org_context_dependency` built.
+
+    Returns:
+        An `async def` dependency returning the `OrgContext` it checked.
+    """
+
+    async def dependency(request: Request, ctx: OrgContext = Depends(context_dependency)) -> OrgContext:
+        """Return the context unless the request writes to a lapsed org, which raises a 402."""
+        if request.method.upper() in SAFE_METHODS or allows_suspended_write(request.scope.get("route"), ctx.role):
+            return ctx
+        granted = await source.entitlements(ctx.org_id)
+        if granted.state == "lapsed":
+            raise _refusal(402, BILLING_LAPSED_MESSAGE, BILLING_LAPSED_ERROR_CODE)
+        return ctx
+
+    dependency.__name__ = "require_writable"
     return dependency
 
 

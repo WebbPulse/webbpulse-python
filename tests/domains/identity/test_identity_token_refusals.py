@@ -67,7 +67,7 @@ class TestMinting:
 
 
 class TestVerification:
-    """Tokens `verify_access_token` and `verify_mfa_ticket` refuse."""
+    """Tokens `verify_access_token`, `verify_mfa_ticket` and `verify_second_factor_ticket` refuse."""
 
     def test_a_token_with_no_kid_is_refused(self, tokens: TokenService) -> None:
         """Without a `kid` there is no key to select."""
@@ -118,6 +118,19 @@ class TestVerification:
         token = KmsSigner(fake_kms, KEY_A).encode(claims)
         with pytest.raises(InvalidToken, match="expected typ"):
             tokens.verify_mfa_ticket(token)
+
+    def test_both_ticket_verifiers_return_the_same_claims(self, tokens: TokenService) -> None:
+        """`verify_second_factor_ticket` and `verify_mfa_ticket` accept a ticket alike."""
+        ticket = tokens.mint_mfa_ticket(SUBJECT, factors=["pwd"], jti="ticket-2")
+        claims = tokens.verify_second_factor_ticket(ticket)
+        assert claims["jti"] == "ticket-2"
+        assert claims["sub"] == SUBJECT
+        assert tokens.verify_mfa_ticket(ticket) == claims
+
+    def test_the_second_factor_verifier_refuses_an_access_token(self, tokens: TokenService) -> None:
+        """An access token is not a ticket under either name."""
+        with pytest.raises(InvalidToken):
+            tokens.verify_second_factor_ticket(tokens.mint_access_token(SUBJECT))
 
 
 @pytest.mark.parametrize(
