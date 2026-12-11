@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.142.0
+
+### Changed
+
+- `webbpulse.identity` re-exports its names lazily: each submodule is imported on first access instead of with the package. Importing one submodule, such as `webbpulse.identity.claims`, `webbpulse.identity.verifier` or `webbpulse.identity.scopes`, no longer loads the identity router, flows, settings, OAuth server, SSO, MFA and passkey services, which a Lambda paid for on every cold start. Every name stays importable from `webbpulse.identity`, and type checkers still see them through `TYPE_CHECKING` imports (PLAT-475).
+- `webbpulse.tenancy` imports only `webbpulse.tenancy.core` with the package; the `sealed`, `crypto`, `kms` and `lifecycle` names load their submodule on first access. Every name stays importable from `webbpulse.tenancy` (PLAT-475).
+
+### Added
+
+- `webbpulse.identity.amr` holds the `amr` values for password, TOTP, MFA, recovery code, hardware key, passkey and PIN, so `webbpulse.identity.recent_auth` and `webbpulse.identity.scopes` name the second factors without loading the MFA and passkey services. `webbpulse.identity.mfa` and `webbpulse.identity.passkeys` still export them under the same names (PLAT-475).
+
 ## 0.141.0
 
 ### Added

@@ -12,8 +12,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Final
 
-from webbpulse.identity.mfa import AMR_HARDWARE_KEY, AMR_OTP, AMR_RECOVERY
-from webbpulse.identity.passkeys import AMR_PASSKEY
+from webbpulse.identity.amr import AMR_HARDWARE_KEY, AMR_OTP, AMR_PASSKEY, AMR_RECOVERY
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Iterable, Mapping

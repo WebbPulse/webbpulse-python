@@ -14,6 +14,15 @@ from typing import TYPE_CHECKING, Any, Final
 
 from webbpulse.dynamodb import now_iso, ttl_in
 from webbpulse.identity import totp
+from webbpulse.identity.amr import (
+    AMR_HARDWARE_KEY,
+    AMR_MFA,
+    AMR_OTP,
+    AMR_PASSKEY,
+    AMR_PASSWORD,
+    AMR_PIN,
+    AMR_RECOVERY,
+)
 from webbpulse.identity.crypto import (
     EnvelopeCipher,
     EnvelopeDecryptionFailed,
@@ -22,7 +31,6 @@ from webbpulse.identity.crypto import (
     TotpCipher,
 )
 from webbpulse.identity.oauth import AMR_OAUTH
-from webbpulse.identity.passkeys import AMR_PASSKEY, AMR_PIN
 from webbpulse.identity.sso import AMR_SSO, SSO_CONNECTION_AMR_PREFIX
 from webbpulse.identity.storage import (
     IdentityTokenRecord,
@@ -60,14 +68,6 @@ __all__ = [
 ]
 
 _log = logging.getLogger(__name__)
-
-AMR_PASSWORD: Final = "pwd"
-AMR_OTP: Final = "otp"
-AMR_MFA: Final = "mfa"
-
-AMR_RECOVERY: Final = "recovery"
-
-AMR_HARDWARE_KEY: Final = "hwk"
 
 AMR_FACTOR_METHODS: Final[frozenset[str]] = frozenset(
     {AMR_PASSWORD, AMR_OTP, AMR_RECOVERY, AMR_PASSKEY, AMR_HARDWARE_KEY, AMR_PIN, AMR_OAUTH, AMR_SSO}
