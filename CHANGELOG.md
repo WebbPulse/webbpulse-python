@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.145.0
+
+### Added
+
+- `DesktopHandoffService` takes a `redirect_policy=`, a `RedirectPolicy` that decides which targets a handoff code may be bound to. `DesktopRedirectPolicy`, the default, keeps the custom URL scheme behaviour over `desktop_handoff_schemes` unchanged (PLAT-202).
+- `ChromeExtensionRedirectPolicy(allowed_ids)` binds codes to a Chrome extension's `redirect_uri`: `chrome-extension://<id>/...` or `https://<id>.chromiumapp.org/...`, only for allow-listed ids, and only without credentials, a port, a query, a fragment, percent escapes or dot segments. It takes an iterable of ids or one comma separated string such as CarModPicker's `CHROME_EXTENSION_IDS`, and raises `ValueError` on a malformed id. `mint` and `redeem` take `redirect_uri=` beside `scheme=`, matching the `@webbpulse/auth` extension handoff (PLAT-189) request fields, and the PKCE S256 verifier is checked at redeem as for a desktop code. `RedeemedHandoff.redirect_uri` reports the bound URI, and a code minted under one policy cannot be redeemed under the other (PLAT-202).
+
 ## 0.144.0
 
 ### Added
