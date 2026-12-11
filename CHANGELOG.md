@@ -5,6 +5,11 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.143.1
+
+### Fixed
+
+- `IdentityFlows.register` no longer tells an anonymous caller whether an address has an account when `email_verification_required` is on and `unverified_sessions` is off. A taken address used to answer 200 `{"registered": true}` while a new one answered 403 `EMAIL_VERIFICATION_REQUIRED`; a taken address now raises the identical `LoginRejected` (same message, error code and status), after hashing the submitted password with the same bcrypt hasher and discarding the result, so the timing matches too. The account owner gets no verification email. With verification off, both paths answer as before (SEC-52).
 ## 0.143.0
 
 ### Added
