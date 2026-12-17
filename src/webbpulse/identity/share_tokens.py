@@ -36,6 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
 
     from webbpulse.dynamodb import Repository
+    from webbpulse.identity.scopes import ClaimsDependency, ClaimsSource
 
 __all__ = [
     "ACTOR_SHARE_TOKEN",
@@ -810,9 +811,9 @@ def claims_or_credential(
     *,
     share_store: ShareTokenStore | None = None,
     share_path_param: str = "token",
-    claims_dependency: Any | None = None,
+    claims_dependency: ClaimsSource | None = None,
     **kwargs: Any,
-) -> Any:
+) -> ClaimsDependency:
     """Build the dependency resolving all three credential kinds into one claims object.
 
     A JWT the authorizer already verified, one of this package's API keys, or a share token,
