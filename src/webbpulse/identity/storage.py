@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from webbpulse.dynamodb import DEFAULT_BILLING_MODE, ConditionFailed, IndexSpec, KeyAttribute, TableSpec, now_iso
 from webbpulse.identity.crypto import SCHEME_KMS_ENVELOPE
 from webbpulse.identity.event_sink import deliver
+from webbpulse.pagination import iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -1079,8 +1080,11 @@ class DynamoCredentialStore(CredentialStore):
 
         keys = [
             {"user_id": user_id, "credential_type": str(item["credential_type"])}
-            for item in self._repo.iter_query(
-                KeyCondition("user_id").eq(user_id), consistent=True, projection="credential_type"
+            for item in iter_all(
+                self._repo.query_pages(
+                    KeyCondition("user_id").eq(user_id), consistent=True, projection="credential_type"
+                ),
+                reason="cleanup-sweep",
             )
         ]
         return self._repo.delete_many(keys)
@@ -1185,9 +1189,9 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         events = self._events
         before = self._live_newest(family_id) if events is not None else None
         revoked = self._revoke(
-            self._repo.iter_query(
-                Key("family_id").eq(family_id),
-                index_name=REFRESH_FAMILY_INDEX,
+            iter_all(
+                self._repo.query_pages(Key("family_id").eq(family_id), index_name=REFRESH_FAMILY_INDEX),
+                reason="bulk-edit",
             )
         )
         if events is not None and revoked and before is not None:
@@ -1236,7 +1240,10 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         from boto3.dynamodb.conditions import Attr, Key  # noqa: PLC0415
 
         count = 0
-        for item in self._repo.iter_query(Key("family_id").eq(family_id), index_name=REFRESH_FAMILY_INDEX):
+        for item in iter_all(
+            self._repo.query_pages(Key("family_id").eq(family_id), index_name=REFRESH_FAMILY_INDEX),
+            reason="bulk-edit",
+        ):
             try:
                 self._repo.update(
                     {"token_hash": item["token_hash"]},
@@ -1259,7 +1266,10 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         first_hash = ""
-        for item in self._repo.iter_query(Key("family_id").eq(family_id), index_name=REFRESH_FAMILY_INDEX):
+        for item in iter_all(
+            self._repo.query_pages(Key("family_id").eq(family_id), index_name=REFRESH_FAMILY_INDEX),
+            reason="lookup-without-index",
+        ):
             if item.get("amr"):
                 return tuple(str(method) for method in item["amr"])
             first_hash = first_hash or str(item.get("token_hash", ""))
@@ -1292,7 +1302,10 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
         live = self._live_families(user_id, except_family_id) if events is not None else []
         revoked = self._revoke(
             item
-            for item in self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index)
+            for item in iter_all(
+                self._repo.query_pages(Key("user_id").eq(user_id), index_name=self._user_index),
+                reason="bulk-edit",
+            )
             if item.get("family_id") != except_family_id
         )
         if events is not None and revoked:
@@ -1317,7 +1330,10 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
             raise NotImplementedError(msg)
 
         family_ids: list[str] = []
-        for item in self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index):
+        for item in iter_all(
+            self._repo.query_pages(Key("user_id").eq(user_id), index_name=self._user_index),
+            reason="client-side-aggregate",
+        ):
             family_id = str(item.get("family_id", ""))
             if family_id and family_id not in family_ids:
                 family_ids.append(family_id)
@@ -1355,7 +1371,10 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
             raise NotImplementedError(msg)
 
         first_hash_by_family: dict[str, str] = {}
-        for item in self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index):
+        for item in iter_all(
+            self._repo.query_pages(Key("user_id").eq(user_id), index_name=self._user_index),
+            reason="bulk-edit",
+        ):
             first_hash_by_family.setdefault(str(item.get("family_id", "")), str(item["token_hash"]))
 
         revoked = 0
@@ -1383,7 +1402,10 @@ class DynamoRefreshTokenStore(RefreshTokenStore):
 
         keys = [
             {"token_hash": str(item["token_hash"])}
-            for item in self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index)
+            for item in iter_all(
+                self._repo.query_pages(Key("user_id").eq(user_id), index_name=self._user_index),
+                reason="cleanup-sweep",
+            )
         ]
         return self._repo.delete_many(keys)
 
@@ -1584,7 +1606,10 @@ class DynamoRecoveryCodeStore(RecoveryCodeStore):
 
         return [
             _recovery_code_from_item(item)
-            for item in self._repo.iter_query(KeyCondition("user_id").eq(user_id), consistent=True)
+            for item in iter_all(
+                self._repo.query_pages(KeyCondition("user_id").eq(user_id), consistent=True),
+                reason="client-side-aggregate",
+            )
         ]
 
     def consume(self, user_id: str, code_hash: str, *, used_at: str | None = None) -> bool:
@@ -1608,8 +1633,9 @@ class DynamoRecoveryCodeStore(RecoveryCodeStore):
 
         hashes = [
             str(item["code_hash"])
-            for item in self._repo.iter_query(
-                KeyCondition("user_id").eq(user_id), consistent=True, projection="code_hash"
+            for item in iter_all(
+                self._repo.query_pages(KeyCondition("user_id").eq(user_id), consistent=True, projection="code_hash"),
+                reason="cleanup-sweep",
             )
         ]
         return self._repo.delete_many([{"user_id": user_id, "code_hash": code_hash} for code_hash in hashes])
@@ -1647,7 +1673,10 @@ class DynamoPasskeyStore(PasskeyStore):
 
         return [
             _passkey_from_item(item)
-            for item in self._repo.iter_query(KeyCondition("user_id").eq(user_id), consistent=True)
+            for item in iter_all(
+                self._repo.query_pages(KeyCondition("user_id").eq(user_id), consistent=True),
+                reason="completeness-check",
+            )
         ]
 
     def put(self, record: PasskeyRecord) -> None:
@@ -1723,8 +1752,11 @@ class DynamoPasskeyStore(PasskeyStore):
 
         keys = [
             {"user_id": user_id, "credential_id": str(item["credential_id"])}
-            for item in self._repo.iter_query(
-                KeyCondition("user_id").eq(user_id), consistent=True, projection="credential_id"
+            for item in iter_all(
+                self._repo.query_pages(
+                    KeyCondition("user_id").eq(user_id), consistent=True, projection="credential_id"
+                ),
+                reason="cleanup-sweep",
             )
         ]
         return self._repo.delete_many(keys)

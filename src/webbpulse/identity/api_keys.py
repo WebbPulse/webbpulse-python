@@ -39,6 +39,7 @@ from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.storage import (
     constant_time_equals,
 )
+from webbpulse.pagination import iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -778,7 +779,10 @@ class DynamoApiKeyStore(ApiKeyStore):
 
         return [
             _record_from_item(item)
-            for item in self._repo.iter_query(KeyCondition("user_id").eq(user_id), index_name=API_KEY_USER_INDEX)
+            for item in iter_all(
+                self._repo.query_pages(KeyCondition("user_id").eq(user_id), index_name=API_KEY_USER_INDEX),
+                reason="operator-listing",
+            )
         ]
 
     def revoke(self, key_hash: str, *, revoked_at: str | None = None) -> ApiKeyRecord | None:
@@ -875,10 +879,13 @@ class DynamoApiKeyStore(ApiKeyStore):
 
         keys = [
             {"key_hash": str(item["key_hash"])}
-            for item in self._repo.iter_query(
-                KeyCondition("user_id").eq(user_id),
-                index_name=API_KEY_USER_INDEX,
-                projection="key_hash",
+            for item in iter_all(
+                self._repo.query_pages(
+                    KeyCondition("user_id").eq(user_id),
+                    index_name=API_KEY_USER_INDEX,
+                    projection="key_hash",
+                ),
+                reason="cleanup-sweep",
             )
         ]
         if not keys:
@@ -896,7 +903,10 @@ class DynamoApiKeyStore(ApiKeyStore):
 
         return [
             _record_from_item(item)
-            for item in self._repo.iter_query(KeyCondition("tenant_id").eq(tenant_id), index_name=API_KEY_TENANT_INDEX)
+            for item in iter_all(
+                self._repo.query_pages(KeyCondition("tenant_id").eq(tenant_id), index_name=API_KEY_TENANT_INDEX),
+                reason="operator-listing",
+            )
         ]
 
     def count_for_tenant(self, tenant_id: str) -> int:
@@ -952,10 +962,13 @@ class DynamoApiKeyStore(ApiKeyStore):
             return 0
         keys = [
             {"key_hash": str(item["key_hash"])}
-            for item in self._repo.iter_query(
-                KeyCondition("tenant_id").eq(tenant_id),
-                index_name=API_KEY_TENANT_INDEX,
-                projection="key_hash",
+            for item in iter_all(
+                self._repo.query_pages(
+                    KeyCondition("tenant_id").eq(tenant_id),
+                    index_name=API_KEY_TENANT_INDEX,
+                    projection="key_hash",
+                ),
+                reason="cleanup-sweep",
             )
         ]
         if not keys:

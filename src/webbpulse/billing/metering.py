@@ -47,6 +47,7 @@ from webbpulse.billing.core import (
 )
 from webbpulse.dynamodb import ConditionFailed, TransactionCanceled, new_ulid, ttl_at
 from webbpulse.metrics import emit
+from webbpulse.pagination import iter_all
 from webbpulse.tenancy.core import OrgContext, OrgId, parse_org_id, partition_key
 
 if TYPE_CHECKING:
@@ -911,7 +912,11 @@ class DynamoUsageCounter:
             closed = cached[1]
         else:
             condition = Key(_PK).eq(self._usage_pk(org_id, period)) & Key(_SK).begins_with(f"COUNT#{meter}#")
-            items = await asyncio.to_thread(lambda: list(self.repository.iter_query(condition, consistent=True)))
+            items = await asyncio.to_thread(
+                lambda: list(
+                    iter_all(self.repository.query_pages(condition, consistent=True), reason="client-side-aggregate")
+                )
+            )
             closed = sum(_as_int(item.get(_VALUE)) for item in items if item.get(_SK) != open_sk)
             self._closed[closed_key] = (current, closed)
         if open_window is None:
@@ -929,7 +934,11 @@ class DynamoUsageCounter:
         from boto3.dynamodb.conditions import Attr, Key  # noqa: PLC0415
 
         pk = self._reserve_pk(org_id, meter)
-        items = await asyncio.to_thread(lambda: list(self.repository.iter_query(Key(_PK).eq(pk), consistent=True)))
+        items = await asyncio.to_thread(
+            lambda: list(
+                iter_all(self.repository.query_pages(Key(_PK).eq(pk), consistent=True), reason="cleanup-sweep")
+            )
+        )
         for item in items:
             sk = str(item.get(_SK, ""))
             if sk.startswith(_HELD_PREFIX) or item.get(_RELEASED):

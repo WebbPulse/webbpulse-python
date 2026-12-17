@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.190.0
+
+### Changed
+
+- The package's own full fetches move off the deprecated `Repository.iter_query` and `iter_scan` onto `query_pages` or `scan_pages` walked with `webbpulse.pagination.iter_all` and a named `FullFetchReason`, in `webbpulse.identity` (API keys, OAuth links, share tokens, credentials, refresh tokens, recovery codes, passkeys, OAuth consents, device codes and grants, the ephemeral-user sweep), `webbpulse.status_page`, `webbpulse.tenancy`, `webbpulse.billing.metering` and `webbpulse.ops.admin` (PLAT-698). Results, order and stopping are unchanged, and no public signature changes.
+- The ephemeral-user sweep finds the users table to scan by its `scan_pages` method instead of `iter_scan`. A product whose users repository is, or wraps, a package `Repository` is unaffected; a hand-written stand-in that offered only `iter_scan` now needs `scan_pages` or the `list_ephemeral_users` hook (PLAT-698).
+
 ## 0.189.0
 
 ### Changed

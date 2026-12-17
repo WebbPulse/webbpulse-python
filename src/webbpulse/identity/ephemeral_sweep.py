@@ -21,6 +21,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Final
 
+from webbpulse.pagination import iter_all
+
 __all__ = [
     "EPHEMERAL_EMAIL_DOMAIN",
     "EPHEMERAL_EMAIL_PREFIX",
@@ -99,11 +101,11 @@ def users_scan_source(user_repository: Any) -> Any | None:
     The object itself when it can scan, otherwise the first wrapped repository that can,
     which covers the product repositories that hold a package `Repository` as an attribute.
     """
-    if callable(getattr(user_repository, "iter_scan", None)):
+    if callable(getattr(user_repository, "scan_pages", None)):
         return user_repository
     for attribute in _WRAPPED_REPOSITORY_ATTRIBUTES:
         wrapped = getattr(user_repository, attribute, None)
-        if wrapped is not None and callable(getattr(wrapped, "iter_scan", None)):
+        if wrapped is not None and callable(getattr(wrapped, "scan_pages", None)):
             return wrapped
     return None
 
@@ -142,7 +144,10 @@ def ephemeral_candidates(hooks: Any, *, created_before: datetime) -> Iterable[Ma
         from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
         marker = f"@{EPHEMERAL_EMAIL_DOMAIN}"
-        rows = source.iter_scan(filter_expression=Attr("email").contains(marker) | Attr("email_lower").contains(marker))
+        rows = iter_all(
+            source.scan_pages(filter_expression=Attr("email").contains(marker) | Attr("email_lower").contains(marker)),
+            reason="cleanup-sweep",
+        )
 
     for row in rows:
         if not isinstance(row, Mapping):

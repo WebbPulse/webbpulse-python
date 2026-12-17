@@ -55,6 +55,7 @@ from webbpulse.identity.ephemeral_sweep import (
 )
 from webbpulse.identity.flows import E2E_USER_ATTRIBUTE, EPHEMERAL_VIA, IdentityFlows, LoginRejected, is_e2e_user
 from webbpulse.identity.users import User
+from webbpulse.pagination import PageResult, PageSource
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Mapping
@@ -900,10 +901,16 @@ class FakeScanRepository:
         self.rows = rows
         self.filters: list[Any] = []
 
-    def iter_scan(self, *, filter_expression: Any = None) -> list[dict[str, Any]]:
-        """Return every row, recording the filter it was given."""
+    def scan_pages(self, *, filter_expression: Any = None) -> PageSource[dict[str, Any], dict[str, Any]]:
+        """A source answering every row as one page, recording the filter it was given."""
         self.filters.append(filter_expression)
-        return list(self.rows.values())
+        rows = list(self.rows.values())
+
+        def read_page(_cursor: dict[str, Any] | None) -> PageResult[dict[str, Any], dict[str, Any]]:
+            """Every row, with no next page."""
+            return PageResult(items=rows, next_cursor=None)
+
+        return read_page
 
 
 class WrappedRepository:

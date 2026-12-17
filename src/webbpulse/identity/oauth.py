@@ -20,6 +20,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from webbpulse.dynamodb import ConditionFailed, now_iso, ttl_in
 from webbpulse.identity.crypto import EnvelopeCipher, SealedSecret, SecretMasterKeyCipher, resolve_totp_master_key
 from webbpulse.identity.storage import constant_time_equals, is_expired
+from webbpulse.pagination import iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Callable, Mapping
@@ -545,7 +546,10 @@ class DynamoOAuthLinkStore(OAuthLinkStore):
 
         return [
             _link_from_item(item)
-            for item in self._repo.iter_query(KeyCondition("user_id").eq(user_id), index_name=OAUTH_LINK_USER_INDEX)
+            for item in iter_all(
+                self._repo.query_pages(KeyCondition("user_id").eq(user_id), index_name=OAUTH_LINK_USER_INDEX),
+                reason="operator-listing",
+            )
         ]
 
     def delete(self, provider_subject: str) -> None:
@@ -575,10 +579,13 @@ class DynamoOAuthLinkStore(OAuthLinkStore):
 
         keys = [
             {"provider_subject": str(item["provider_subject"])}
-            for item in self._repo.iter_query(
-                KeyCondition("user_id").eq(user_id),
-                index_name=OAUTH_LINK_USER_INDEX,
-                projection="provider_subject",
+            for item in iter_all(
+                self._repo.query_pages(
+                    KeyCondition("user_id").eq(user_id),
+                    index_name=OAUTH_LINK_USER_INDEX,
+                    projection="provider_subject",
+                ),
+                reason="cleanup-sweep",
             )
         ]
         return self._repo.delete_many(keys)

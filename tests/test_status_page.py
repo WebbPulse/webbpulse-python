@@ -21,7 +21,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
-from webbpulse.dynamodb import Repository, TransactionCanceled
+from webbpulse.dynamodb import Page, Repository, TransactionCanceled
 from webbpulse.status_page import service as service_module
 from webbpulse.status_page import store as store_module
 from webbpulse.status_page.config import MAX_COMPONENTS
@@ -1150,14 +1150,14 @@ def test_an_open_incident_the_index_does_not_show_still_overrides_its_component(
 ) -> None:
     """A run that did not write the incident reads open incidents consistently, not from the index."""
     _open_incident("major_outage", ["web"], title="Unindexed")
-    real = Repository.iter_query
+    real = Repository.query
 
-    def iter_query(self: Repository, key_condition: Any, **kwargs: Any) -> Iterator[dict[str, Any]]:
+    def query(self: Repository, key_condition: Any, **kwargs: Any) -> Page:
         if kwargs.get("index_name") == "gsi1":
-            return iter(())
+            return Page(items=[], last_evaluated_key=None, count=0, scanned_count=0)
         return real(self, key_condition, **kwargs)
 
-    monkeypatch.setattr(Repository, "iter_query", iter_query)
+    monkeypatch.setattr(Repository, "query", query)
 
     result = refresh()
 
