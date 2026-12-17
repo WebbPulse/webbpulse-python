@@ -17,6 +17,8 @@ from webbpulse.e2e.gateway import concrete_path
 
 pytest_plugins = ["pytester"]
 
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
+
 LOCAL: Final[Mapping[str, str]] = {
     "E2E_ENVIRONMENT": "local",
     "E2E_API_BASE_URL": "http://127.0.0.1:8000",
