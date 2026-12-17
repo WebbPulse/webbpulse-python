@@ -103,6 +103,7 @@ import os
 import sys
 import threading
 import time
+import warnings
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -112,6 +113,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
     from fastapi import FastAPI
     from opentelemetry.context import Context
+    from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
     from opentelemetry.sdk.trace.export import SpanExporter
     from opentelemetry.sdk.trace.sampling import Sampler, SamplingResult
@@ -146,6 +148,8 @@ OTEL_DISABLED_ENV: Final = "WEBBPULSE_OTEL_DISABLED"
 SAMPLE_RATIO_ENV: Final = "WEBBPULSE_OTEL_SAMPLE_RATIO"
 
 SHUTDOWN_FLUSH_TIMEOUT_ENV: Final = "WEBBPULSE_OTEL_SHUTDOWN_FLUSH_TIMEOUT_MILLIS"
+
+_LEGACY_LOGS_DEPRECATION: Final = r"The opentelemetry\._logs module is deprecated"
 
 _TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 
@@ -1595,14 +1599,31 @@ def _register_shutdown_atexit() -> None:
     _ATEXIT_REGISTERED = True
 
 
+def _botocore_instrumentor() -> BotocoreInstrumentor | None:
+    """The process-wide botocore instrumentor, imported without its upstream deprecation warning.
+
+    The botocore instrumentation still imports `opentelemetry._logs`, which warns on import from
+    OpenTelemetry 1.46. Only that one warning is silenced, so a service whose tests turn warnings
+    into errors can still configure tracing.
+
+    Returns:
+        The instrumentor, or None when the botocore instrumentation is not installed.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=_LEGACY_LOGS_DEPRECATION, category=DeprecationWarning)
+        try:
+            from opentelemetry.instrumentation.botocore import (  # noqa: PLC0415
+                BotocoreInstrumentor as Instrumentor,
+            )
+        except ImportError:
+            return None
+    return Instrumentor()  # type: ignore[no-untyped-call]
+
+
 def _instrument_botocore() -> None:
     """Instrument boto3 and botocore so DynamoDB and Secrets Manager calls become spans."""
-    try:
-        from opentelemetry.instrumentation.botocore import BotocoreInstrumentor  # noqa: PLC0415
-    except ImportError:
-        return
-    instrumentor = BotocoreInstrumentor()  # type: ignore[no-untyped-call]
-    if not instrumentor.is_instrumented_by_opentelemetry:
+    instrumentor = _botocore_instrumentor()
+    if instrumentor is not None and not instrumentor.is_instrumented_by_opentelemetry:
         instrumentor.instrument()
 
 

@@ -842,10 +842,14 @@ class TestLoadgroupScheduling:
         return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-n", "2", "--dist", "loadgroup", "-v")
 
     def test_shared_state_cases_share_one_worker(self, pytester: pytest.Pytester) -> None:
-        """TestIdentity and a product's `e2e_writes` case carry the group suffix and one worker.
+        """TestIdentity and a product's `e2e_writes` case are scheduled as one unit on one worker.
 
         Run with no `E2E_*` set, so every case skips for want of an environment; the report
-        still names the worker each was scheduled on, which is what is under test.
+        still names the worker each was scheduled on, which is what is under test. xdist 3.9
+        hands the group to its scheduler beside the node id rather than as an `@group` suffix
+        on it, so the grouping shows only in placement. That placement is deterministic: left
+        ungrouped, the first two cases are each their own unit and the initial round sends
+        one to each worker, so the two identity cases sharing a worker proves the group.
         """
         result = self.run(pytester)
         result.assert_outcomes(skipped=6)
@@ -854,12 +858,12 @@ class TestLoadgroupScheduling:
             for line in result.outlines
             if (match := re.search(r"\[(gw\d+)\].*SKIPPED test_grouping\.py::(\S+)", line))
         }
-        grouped = [name for name in workers if name.endswith(f"@{SHARED_STATE_GROUP}")]
-        assert sorted(name.split("@")[0] for name in grouped) == [
+        grouped = [
             "TestIdentity::test_identity_one",
             "TestIdentity::test_identity_two",
             "TestOwnThing::test_product_write",
         ]
+        assert set(workers) == {*grouped, "test_free_one", "test_free_two", "test_free_three"}
         assert len({workers[name] for name in grouped}) == 1
 
 
