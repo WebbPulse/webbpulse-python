@@ -5,11 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.195.0
+## 0.193.0
 
 ### Fixed
 
 - `webbpulse-gh pr checks --watch` waits for a just-opened pull request's checks to register instead of stopping at once with "no checks reported", which a caller could read as a finished watch (PLAT-562). Before it starts the watch it lists the pull request's checks with `gh pr checks --json name`, and while none are reported it looks again every `--interval` seconds (`CHECKS_POLL_SECONDS`, 120, when none is given) for up to `CHECKS_GRACE_SECONDS` (300). When none register it exits `EXIT_NO_CHECKS` (69) without watching. A listing that fails for any other reason starts the watch at once, which reports the error itself.
+
+## 0.192.0
+
+### Added
+
+- `webbpulse.pagination.aiter_all(source, *, reason, max_items=None, start=None)`, the async twin of `iter_all`, and `AsyncPageSource`, a callable that takes the cursor to resume from and answers an awaitable `PageResult` (PLAT-723). An async full fetch now names its `FullFetchReason` the same way a sync one does: an unknown reason or a negative `max_items` raises on the first iteration before any page is read, pages are awaited lazily one at a time, and an empty page that still carries a cursor does not end the walk. The package has no async DynamoDB layer, so there is no async `query_pages` or `scan_pages`; a product wraps its own async reader as an `AsyncPageSource`.
 
 ## 0.191.0
 
