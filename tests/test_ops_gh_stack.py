@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from webbpulse.integrations.github import InstallationToken
+from webbpulse.ops import gh_stack
 from webbpulse.ops.gh import main
 from webbpulse.ops.gh import refusal as gh_refusal
 from webbpulse.ops.gh_stack import EXIT_USAGE, MERGE_POLL_SECONDS, GitResult, TokenSource, run
@@ -29,6 +30,11 @@ SHA = {21: "a" * 40, 22: "b" * 40, 23: "c" * 40}
 BRANCH = {21: "tw/demo-01-alpha", 22: "tw/demo-02-beta", 23: "tw/demo-03-gamma"}
 OLD = {21: "1" * 40, 22: "2" * 40, 23: "3" * 40}
 UUID = "f1e2d3c4"
+MERGED_AT = "2027-01-15T07:59:00Z"
+BEFORE_MERGE = "2027-01-15T07:58:00Z"
+AFTER_MERGE = "2027-01-15T07:59:30Z"
+MERGE_SHA = {21: "e" * 40, 22: "f" * 40, 23: "9" * 40}
+CI_APP = 15368
 
 
 @dataclass
@@ -50,7 +56,12 @@ class FakeGitHub:
     in_stack: bool = True
     states: dict[int, str] = field(default_factory=dict)
     drafts: set[int] = field(default_factory=set)
-    runs: dict[int, list[dict[str, str | None]]] = field(default_factory=dict)
+    runs: dict[int, list[dict[str, object]]] = field(default_factory=lambda: {number: [_run()] for number in SHA})
+    required: list[dict[str, object]] = field(default_factory=lambda: [_rule(("all-checks-passed", CI_APP))])
+    protected: set[str] = field(default_factory=lambda: {"main"})
+    bases: dict[int, str] = field(default_factory=dict)
+    rule_suites: list[dict[str, object]] = field(default_factory=list)
+    merged_at: dict[int, str] = field(default_factory=dict)
     statuses: dict[int, list[dict[str, str]]] = field(default_factory=dict)
     merge_answers: list[tuple[int, dict[str, object]]] = field(
         default_factory=lambda: [
@@ -98,7 +109,27 @@ class FakeGitHub:
             "draft": number in self.drafts,
             "mergeable_state": self.states.get(number, "clean"),
             "head": {"ref": BRANCH[number], "sha": SHA[number], "repo": {"full_name": REPO}},
+            "base": {"ref": self.bases.get(number, "main")},
+            "merged_at": self.merged_at.get(number),
+            "merge_commit_sha": MERGE_SHA[number] if number in self.merged_at else None,
         }
+
+    def answer_merge(self, number: int) -> httpx.Response:
+        """Answer the next scripted async merge response, merging the run up to `number` when it says so.
+
+        Args:
+            number: The pull request the merge was requested on.
+
+        Returns:
+            The scripted response.
+        """
+        status, answer = self.merge_answers.pop(0)
+        if answer.get("status") == "merged":
+            for merged in (21, 22, 23):
+                if merged <= number and merged not in self.merged:
+                    self.merged.add(merged)
+                    self.merged_at.setdefault(merged, MERGED_AT)
+        return httpx.Response(status, json=answer)
 
     def number_for(self, sha: str) -> int:
         """The pull request whose head is `sha`.
@@ -149,11 +180,14 @@ class FakeGitHub:
         if request.method == "GET" and segments[0] == "pulls" and len(segments) == 2:
             return httpx.Response(200, json=self.pull_json(int(segments[1])))
         if request.method == "PUT" and segments[-1] == "merge-async":
-            status, answer = self.merge_answers.pop(0)
-            return httpx.Response(status, json=answer)
+            return self.answer_merge(int(segments[1]))
         if request.method == "GET" and segments[-2:-1] == ["merge-async"]:
-            status, answer = self.merge_answers.pop(0)
-            return httpx.Response(status, json=answer)
+            return self.answer_merge(int(segments[1]))
+        if request.method == "GET" and path.startswith("/rules/branches/"):
+            protected = path.removeprefix("/rules/branches/") in self.protected
+            return httpx.Response(200, json=self.required if protected else [])
+        if request.method == "GET" and path == "/rulesets/rule-suites":
+            return httpx.Response(200, json=self.rule_suites)
         if request.method == "GET" and segments[-1] == "check-runs":
             return httpx.Response(200, json={"check_runs": self.runs.get(self.number_for(segments[1]), [])})
         if request.method == "GET" and segments[-1] == "status":
@@ -378,7 +412,7 @@ def test_list_prints_each_stack_and_says_when_there_are_none(stack: Harness) -> 
 
 def test_merge_bottom_uses_the_async_endpoint_then_deletes_the_branch(stack: Harness) -> None:
     """The bottom PR merges by squash through merge-async, is polled to `merged`, then its branch goes."""
-    stack.github.runs = {21: [{"name": "ci", "status": "completed", "conclusion": "success"}]}
+    stack.github.runs = {21: [_run(), {"name": "ci", "status": "completed", "conclusion": "success"}]}
     stack.github.statuses = {21: [{"context": "lint", "state": "success"}]}
 
     outcome = stack("merge", "21")
@@ -460,7 +494,7 @@ def test_merge_through_refuses_when_a_lower_pull_request_is_blocked(stack: Harne
     ],
 )
 def test_merge_refuses_red_or_pending_checks(
-    stack: Harness, runs: list[dict[str, str | None]], statuses: list[dict[str, str]], expected: str
+    stack: Harness, runs: list[dict[str, object]], statuses: list[dict[str, str]], expected: str
 ) -> None:
     """A check run or commit status that is not green blocks the merge."""
     stack.github.runs = {21: runs}
@@ -477,6 +511,7 @@ def test_merge_accepts_neutral_and_skipped_checks(stack: Harness) -> None:
     """Neutral and skipped conclusions count as green, as the required-check rules do."""
     stack.github.runs = {
         21: [
+            _run(),
             {"name": "plan", "status": "completed", "conclusion": "neutral"},
             {"name": "e2e", "status": "completed", "conclusion": "skipped"},
         ]
@@ -671,6 +706,308 @@ def test_a_token_near_expiry_is_replaced_before_each_request(stack: Harness) -> 
 
     assert stack("merge", "21").code == EXIT_OK
     assert stack.tokens.calls == len(stack.github.requests)
+
+
+def _rule(*contexts: tuple[str, int | None]) -> dict[str, object]:
+    """A `required_status_checks` rule as `GET /rules/branches` describes it.
+
+    Args:
+        *contexts: Each required context and its integration id.
+
+    Returns:
+        The rule JSON.
+    """
+    checks: list[dict[str, object]] = [
+        {"context": context} if integration is None else {"context": context, "integration_id": integration}
+        for context, integration in contexts
+    ]
+    return {
+        "type": "required_status_checks",
+        "ruleset_id": 1,
+        "parameters": {"strict_required_status_checks_policy": False, "required_status_checks": checks},
+    }
+
+
+def _run(
+    name: str = "all-checks-passed",
+    *,
+    run_id: int = 1,
+    status: str = "completed",
+    conclusion: str | None = "success",
+    started_at: str = BEFORE_MERGE,
+    completed_at: str | None = BEFORE_MERGE,
+    app: int = CI_APP,
+) -> dict[str, object]:
+    """A check run as the check-runs endpoint describes it.
+
+    Args:
+        name: The check name.
+        run_id: The check run id.
+        status: The run status.
+        conclusion: The run conclusion.
+        started_at: When it started.
+        completed_at: When it completed.
+        app: The id of the App that reported it.
+
+    Returns:
+        The check run JSON.
+    """
+    return {
+        "id": run_id,
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "app": {"id": app},
+    }
+
+
+def test_merge_verifies_required_checks_green_at_merge_and_prints_the_verdict(stack: Harness) -> None:
+    """After merging, the required context is read from the base's rules and proven green before merged_at."""
+    stack.github.required = [{"type": "deletion"}, _rule(("all-checks-passed", CI_APP))]
+    stack.github.runs = {21: [_run()]}
+
+    outcome = stack("merge", "21")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    [put] = stack.github.calls("PUT", "/pulls/21/merge-async")
+    assert isinstance(put.body, dict)
+    assert "bypass_rules" not in put.body
+    assert stack.github.calls("GET", "/rules/branches/main")
+    assert "verified: checks 1/1 green at merge, bypass_rules=false (#21 as eeeeeeeeeeee onto main, no rule suite)" in (
+        outcome.stdout
+    )
+
+
+def test_merge_through_verifies_every_merged_pull_request(stack: Harness) -> None:
+    """Each pull request in a `--through` run gets its own verdict."""
+    stack.github.required = [_rule(("all-checks-passed", CI_APP))]
+    stack.github.runs = {21: [_run()], 22: [_run()]}
+
+    outcome = stack("merge", "--through", "22")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    assert outcome.stdout.count("verified: checks 1/1 green at merge, bypass_rules=false") == 2
+    assert "#22 as ffffffffffff" in outcome.stdout
+
+
+def test_merge_fails_when_a_required_context_has_no_result(stack: Harness) -> None:
+    """A required context with no check run lets GitHub merge nothing green; the verdict fails and names it."""
+    stack.github.runs = {}
+
+    outcome = stack("merge", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert "merge verification failed: #21: required check all-checks-passed has no result" in outcome.stderr
+    assert "verified:" not in outcome.stdout
+
+
+def test_merge_fails_when_the_required_check_completed_after_the_merge(stack: Harness) -> None:
+    """A required check that was still running at merge time fails the verdict."""
+    stack.github.required = [_rule(("all-checks-passed", CI_APP))]
+    stack.github.runs = {21: [_run(completed_at=AFTER_MERGE)]}
+
+    outcome = stack("merge", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert f"required check all-checks-passed completed after the merge, at {AFTER_MERGE}" in outcome.stderr
+
+
+def test_merge_fails_when_the_request_set_bypass_rules(stack: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A merge body that carried bypass_rules true never verifies."""
+    monkeypatch.setattr(
+        gh_stack, "MERGE_BODY", {"merge_method": "squash", "merge_action": "direct_merge", "bypass_rules": True}
+    )
+
+    outcome = stack("merge", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert "the merge request set bypass_rules" in outcome.stderr
+
+
+@pytest.mark.parametrize(
+    ("runs", "expected"),
+    [
+        ([_run(conclusion="failure")], "required check all-checks-passed concluded failure"),
+        ([_run(status="in_progress", conclusion=None, completed_at=None)], "all-checks-passed is still pending"),
+        ([], "required check all-checks-passed has no result on aaaaaaaaaaaa"),
+        ([_run(completed_at=AFTER_MERGE)], "all-checks-passed completed after the merge"),
+        ([_run(started_at=AFTER_MERGE, completed_at=AFTER_MERGE)], "all-checks-passed only started after the merge"),
+        ([_run(app=999)], "required check all-checks-passed has no result"),
+        ([_run(conclusion="failure"), _run(run_id=2)], None),
+        ([_run(run_id=2, conclusion="failure"), _run(run_id=1)], "concluded failure"),
+        ([_run(conclusion="skipped")], None),
+    ],
+)
+def test_verify_judges_the_latest_required_run_started_before_the_merge(
+    stack: Harness, runs: list[dict[str, object]], expected: str | None
+) -> None:
+    """Red, pending, missing, late and wrong-App results fail; the latest run before merge decides."""
+    stack.github.merged = {21}
+    stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = [_rule(("all-checks-passed", CI_APP))]
+    stack.github.runs = {21: runs}
+
+    outcome = stack("verify", "21")
+
+    if expected is None:
+        assert outcome.code == EXIT_OK, outcome.stderr
+        assert "verified: checks 1/1 green at merge, bypass_rules=not recorded (#21" in outcome.stdout
+    else:
+        assert outcome.code == EXIT_FAILURE
+        assert expected in outcome.stderr
+    assert not stack.github.calls("PUT")
+    assert not stack.github.calls("DELETE")
+
+
+@pytest.mark.parametrize(
+    ("state", "updated_at", "code"),
+    [
+        ("success", BEFORE_MERGE, EXIT_OK),
+        ("pending", BEFORE_MERGE, EXIT_FAILURE),
+        ("success", AFTER_MERGE, EXIT_FAILURE),
+    ],
+)
+def test_verify_accepts_a_commit_status_only_for_a_context_with_no_integration(
+    stack: Harness, state: str, updated_at: str, code: int
+) -> None:
+    """A required context with no integration id may be satisfied by a commit status reported before merge."""
+    stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = [_rule(("deploy", None))]
+    stack.github.statuses = {21: [{"context": "deploy", "state": state, "updated_at": updated_at}]}
+
+    assert stack("verify", "21").code == code
+
+
+def test_verify_counts_each_required_context_and_names_the_failing_one(stack: Harness) -> None:
+    """Every required context is checked, and the failure names the one that was not green."""
+    stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = [_rule(("all-checks-passed", CI_APP)), _rule(("plan", None))]
+    stack.github.runs = {21: [_run(), _run("plan", run_id=2, conclusion="failure")]}
+
+    outcome = stack("verify", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert "#21: required check plan concluded failure" in outcome.stderr
+    assert "all-checks-passed" not in outcome.stderr
+
+
+@pytest.mark.parametrize(("result", "code"), [("pass", EXIT_OK), ("fail", EXIT_FAILURE), ("bypass", EXIT_FAILURE)])
+def test_verify_requires_a_present_rule_suite_entry_to_pass(stack: Harness, result: str, code: int) -> None:
+    """A rule-suite entry for the merge commit must say pass; other entries are ignored."""
+    stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = [_rule(("all-checks-passed", CI_APP))]
+    stack.github.runs = {21: [_run()]}
+    stack.github.rule_suites = [
+        {"after_sha": "0" * 40, "result": "fail"},
+        {"after_sha": MERGE_SHA[21], "result": result},
+    ]
+
+    outcome = stack("verify", "21")
+
+    assert outcome.code == code
+    [lookup] = stack.github.calls("GET", "/rulesets/rule-suites")
+    assert lookup.params["ref"] == "main"
+    assert lookup.params["time_period"] == "hour"
+    if code == EXIT_OK:
+        assert "(#21 as eeeeeeeeeeee onto main, rule suite pass)" in outcome.stdout
+    else:
+        assert f"the rule suite for eeeeeeeeeeee says {result}" in outcome.stderr
+
+
+def test_verify_skips_the_rule_suite_lookup_for_a_merge_older_than_a_month(stack: Harness) -> None:
+    """GitHub keeps rule suites for a month at most, so an older merge rests on its checks alone."""
+    stack.github.merged_at = {21: "2026-11-01T00:00:00Z"}
+    stack.github.runs = {21: [_run(started_at="2026-10-31T23:50:00Z", completed_at="2026-10-31T23:58:00Z")]}
+
+    outcome = stack("verify", "21")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    assert not stack.github.calls("GET", "/rulesets/rule-suites")
+    assert "checks 1/1" in outcome.stdout
+
+
+def test_verify_refuses_a_pull_request_that_is_not_merged(stack: Harness) -> None:
+    """An open pull request has no merge to verify."""
+    outcome = stack("verify", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert "#21: GitHub does not say it merged" in outcome.stderr
+
+
+def test_verify_reads_the_rules_of_the_named_base(stack: Harness) -> None:
+    """`--base` reads another branch's rules, for a pull request whose base was a stack branch."""
+    stack.github.merged_at = {21: MERGED_AT}
+
+    stack("verify", "21", "--base", "staging")
+
+    assert stack.github.calls("GET", "/rules/branches/staging")
+    assert not stack.github.calls("GET", "/rules/branches/main")
+
+
+def test_verify_defaults_to_the_stack_base_over_the_pull_requests_own_base(stack: Harness) -> None:
+    """A stacked PR whose own base was the branch below it is verified against the stack's bottom target."""
+    stack.github.merged_at = {22: MERGED_AT}
+    stack.github.bases = {22: BRANCH[21]}
+
+    outcome = stack("verify", "22")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    assert stack.github.calls("GET", "/rules/branches/main")
+    assert not stack.github.calls("GET", f"/rules/branches/{BRANCH[21]}")
+    assert "(#22 as ffffffffffff onto main," in outcome.stdout
+
+
+def test_verify_outside_a_stack_uses_the_pull_requests_own_base(stack: Harness) -> None:
+    """A PR in no stack is verified against the branch it merged into, which must have required checks."""
+    stack.github.in_stack = False
+    stack.github.merged_at = {21: MERGED_AT}
+    stack.github.bases = {21: "release"}
+
+    outcome = stack("verify", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert "#21: base release has no required status checks" in outcome.stderr
+
+
+@pytest.mark.parametrize("command", [("verify", "21"), ("merge", "21")])
+def test_a_base_with_no_required_checks_fails_verification(stack: Harness, command: tuple[str, ...]) -> None:
+    """Zero required contexts prove nothing, so verify and merge both exit non-zero naming the base."""
+    if command[0] == "verify":
+        stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = []
+
+    outcome = stack(*command)
+
+    assert outcome.code == EXIT_FAILURE
+    assert "#21: base main has no required status checks" in outcome.stderr
+    assert "--allow-unprotected" in outcome.stderr
+    assert "verified:" not in outcome.stdout
+
+
+@pytest.mark.parametrize("command", [("verify", "21"), ("merge", "21")])
+def test_allow_unprotected_accepts_a_base_with_no_required_checks_and_says_so(
+    stack: Harness, command: tuple[str, ...]
+) -> None:
+    """`--allow-unprotected` lets a 0/0 verdict pass, and the verdict line says it was allowed."""
+    if command[0] == "verify":
+        stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = []
+
+    outcome = stack(*command, "--allow-unprotected")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    assert "verified: checks 0/0 green at merge" in outcome.stdout
+    assert "main has no required checks: allowed by --allow-unprotected" in outcome.stdout
+
+
+def test_verify_needs_a_pull_request(stack: Harness) -> None:
+    """`verify` with no pull request is a usage error that calls nothing."""
+    outcome = stack("verify")
+
+    assert outcome.code == EXIT_USAGE
+    assert not stack.github.requests
 
 
 @dataclass
