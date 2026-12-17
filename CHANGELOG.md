@@ -5,11 +5,43 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.167.0
+## 0.166.0
 
 ### Fixed
 
 - `import webbpulse.e2e.isolation` works with only the `testing` extra installed. The `webbpulse.e2e` package and its `client`, `gateway` and `frontend` modules now import `httpx` only when they build a client or send a request, so a product's unit tests can load the isolation kit without `httpx`, which the `testing` extra does not ship (it ships `httpx2` for Starlette's `TestClient`). The `e2e` extra still installs `httpx` for the post-deploy suite (PLAT-583).
+
+## 0.165.0
+
+### Added
+
+- `webbpulse.e2e.page_budget` gates a staging e2e case on a page load's API request count and critical-path waterfall depth, hoisted from Standupless's STUP-1009 harness. `PageBudget(max_requests, max_depth)` is the gate; duplicates and per-entity fan-outs are reported alongside; timings go to `GITHUB_STEP_SUMMARY` as trend data and never fail a run. List `webbpulse.e2e.page_budget` after `webbpulse.e2e` in `pytest_plugins` for the `page_budget` fixture, whose `measure(context, path, ready, name=...)` opens a page cold and whose `check(report, budget)` records and gates it. URL classification is the product's: override `page_budget_templater` with `PathTemplater().with_patterns(...)` for its id shapes and `page_budget_request_filter` for which requests count. Ceilings load from the nearest `page-budget.json` (`{"pages": {"<page>": {"max_requests", "max_depth"}}}`) through the `page_budget_ceilings` fixture, and `check` falls back on them; a gated page with no ceiling fails. When `PERF_RESULTS_PATH` is set, `check` appends one JSON line per page with at least `page`, `request_count` and `waterfall_depth`, the contract the shared e2e workflow gate reads. `E2E_PERF_NETWORK=fast4g` throttles measurements. Gating is off on a local stack (PLAT-595).
+
+## 0.164.0
+
+### Security
+
+- `github_install_router`'s setup callback no longer binds an `installation_id` taken on trust from the redirect. Anyone could mint a state for their own org and name a victim's fresh installation, and the victim's webhooks and installation token would then route to the attacker's org. The callback now exchanges the user authorization `code` GitHub sends beside the `installation_id` for a user access token, pages `GET /user/installations` with it, and binds only when that installation is listed. A missing, malformed or refused `code`, or an installation not listed, redirects with `forbidden`; no answer from GitHub, or no OAuth client pair, redirects with `unavailable`. Nothing is bound in any of those cases. The token is revoked best effort after the read and is never stored, logged or returned. The state, App-JWT read and freshness checks stay as defence in depth (PLAT-610).
+
+### Added
+
+- `webbpulse.integrations.github.GitHubUserAccess(oauth_client, *, api_url, oauth_token_url, timeout, client, max_pages)`, with `user_can_access(code, installation_id) -> bool`, and `GitHubUserAccess.from_settings(settings)`, which reads the pair from `GitHubAppSettings` on each check. The pair is read per check, never at construction, and each check builds and closes its own `httpx.Client` unless one is handed in. A refused code raises `GitHubUnauthorized`; no answer raises `GitHubUnavailable` (PLAT-610).
+- `webbpulse.integrations.github.GitHubOAuthClient(client_id, client_secret)`, the App's OAuth client pair, with `from_settings(settings)` raising `GitHubNotConfigured` when `GITHUB_CLIENT_ID` or `GITHUB_CLIENT_SECRET` is unset (PLAT-610).
+- `webbpulse.integrations.github_install.UserInstallationAccess`, the protocol the setup callback's proof satisfies (PLAT-610).
+
+### Changed
+
+- **Breaking:** `github_install_router` takes a required `user_access: UserInstallationAccess`. No product mounts the router yet. A product that adopts it must (PLAT-610):
+  - turn on "Request user authorization (OAuth) during installation" on its GitHub App and set the App's Callback URL to the setup route, `/integrations/github/setup`;
+  - store the App's OAuth client id and secret in its `app` secret as `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`;
+  - pass `user_access=GitHubUserAccess.from_settings(<cached load_github_app_settings>)`.
+
+## 0.163.0
+
+### Changed
+
+- Adopts OpenTelemetry 1.46.1 (API, SDK and OTLP HTTP exporter) and the 0.67b1 FastAPI and botocore instrumentations. The botocore instrumentation still imports `opentelemetry._logs`, which OpenTelemetry 1.46 deprecates with a `DeprecationWarning` on import, so `configure_tracing` now imports it with that one warning silenced. A service whose tests turn warnings into errors can configure tracing again; nothing else is filtered (PLAT-603).
+- The dev group requires `pytest-xdist>=3.9`. pytest 9.2 derives `Item.nodeid` from a structured id and ignores writes to `_nodeid`, so xdist 3.8 under pytest 9.2 silently drops every `xdist_group` and `--dist loadgroup` scatters the shared-state e2e cases. xdist 3.9 passes the group to its scheduler beside the node id instead, so reports no longer carry the `@group` suffix. Consumers that run the e2e plugin under `--dist loadgroup` and move to pytest 9.2 must take xdist 3.9 in the same bump (PLAT-603).
 
 ## 0.162.0
 
