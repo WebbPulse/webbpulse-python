@@ -29,6 +29,7 @@ from webbpulse.billing.stripe import (
     QuantityNotAllowed,
     WebhookOutcome,
 )
+from webbpulse.billing.usage import UsageReader
 from webbpulse.http import ErrorResponse
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.integrations.stripe import StripeNotConfigured, StripeSignatureError
@@ -274,6 +275,7 @@ def billing_router(
     urls: BillingUrls,
     claims_dependency: Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]] | None = None,
     org_prefix: str = "",
+    usage: UsageReader | None = None,
 ) -> APIRouter:
     """Build the billing routes for one product.
 
@@ -293,6 +295,8 @@ def billing_router(
             `org_context_dependency`.
         org_prefix: A path prefix for the three org routes only, such as `/v1` when only
             `/v1/orgs/...` sits behind the product's authorizer. Empty by default.
+        usage: What fills the summary's `usage`, such as a `CounterUsageReader`, in place of
+            the service's own reader; None uses the service's.
 
     Returns:
         The router, to include in the product's app.
@@ -309,7 +313,7 @@ def billing_router(
     @router.get(org_billing, response_model=BillingSummary)
     async def get_billing(ctx: OrgContext = Depends(can_read)) -> BillingSummary:
         """Answer the org's billing summary."""
-        return await service.billing_summary(ctx)
+        return await service.billing_summary(ctx, usage=usage)
 
     @router.post(f"{org_billing}/checkout-session", response_model=SessionUrl)
     async def create_checkout_session(body: CheckoutRequest, ctx: OrgContext = Depends(can_manage)) -> SessionUrl:

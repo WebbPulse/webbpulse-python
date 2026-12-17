@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.171.0
+
+### Added
+
+- `BillingService(..., usage=)` and `billing_router(..., usage=)` take a `UsageReader`, `async (org_id, plan) -> tuple[UsageView, ...]`, and `BillingService.billing_summary` (so `GET /orgs/{org_id}/billing`) fills `BillingSummary.usage` from it, called with the plan in force; the router's reader, when given, takes the place of the service's. Without one the summary is unchanged. `CounterUsageReader(counter, meters=None, clock=None)` is the ready-made reader: it reads each meter's month total from a `UsageCounter` such as `DynamoUsageCounter` for the current `usage_period`, takes `included` from the plan's limit on the meter (`queue` ceilings are left out; with `meters=None` it reports every meter the plan limits per period), and reports `period_end` as the end of the calendar month in UTC, the period the counters are keyed by, via the new `period_end(moment)`. It reads only DynamoDB, so it works with Stripe unconfigured, and imports `webbpulse.billing.metering` only when it first runs (PLAT-578).
+
 ## 0.170.0
 
 ### Fixed
