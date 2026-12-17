@@ -10,6 +10,7 @@
     wp-tf confirm run-01M3...
     wp-tf discard run-01M3...
     wp-tf logs run-01M3... --phase plan --follow
+    wp-tf logs run-01M3... --phase apply --tail 200
     wp-tf status run-01M3...
     wp-tf workspaces
     wp-tf var list -w platform-staging
@@ -143,6 +144,17 @@ DRAIN_EMPTY_PAGES = 2
 runner's last lines can reach the log group a moment after the status changes."""
 
 
+EMPTY_LOG_PAGE_LIMIT = 20
+"""Consecutive empty log pages `logs` reads before it stops, since CloudWatch can answer an
+empty page mid-stream with a token that moves on, and a token that never settles must not spin."""
+
+DEFAULT_TAIL = 100
+"""The lines `logs --tail` prints when given no count."""
+
+MAX_TAIL = 10000
+"""The most lines `logs --tail` asks for."""
+
+
 class UsageError(Exception):
     """A command line the tool refuses before any request."""
 
@@ -153,6 +165,28 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         """Raise instead of exiting 2."""
         raise UsageError(message)
+
+
+def _tail_count(value: str) -> int:
+    """Parse a `--tail` count.
+
+    Args:
+        value: The count as typed.
+
+    Returns:
+        The count.
+
+    Raises:
+        argparse.ArgumentTypeError: The value is not a whole number from 1 to `MAX_TAIL`.
+    """
+    try:
+        count = int(value)
+    except ValueError:
+        count = 0
+    if not 1 <= count <= MAX_TAIL:
+        message = f"--tail takes a whole number from 1 to {MAX_TAIL}, not {value!r}"
+        raise argparse.ArgumentTypeError(message)
+    return count
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -206,6 +240,14 @@ def build_parser() -> argparse.ArgumentParser:
     logs.add_argument("run_id")
     logs.add_argument("--phase", choices=("plan", "apply"), default="plan")
     logs.add_argument("-f", "--follow", action="store_true", help="keep streaming until the run finishes")
+    logs.add_argument(
+        "--tail",
+        nargs="?",
+        const=DEFAULT_TAIL,
+        type=_tail_count,
+        metavar="N",
+        help=f"print only the last N lines so far (default {DEFAULT_TAIL}, at most {MAX_TAIL}); with -f, then follow",
+    )
 
     status = commands.add_parser("status", help="print a run as JSON")
     status.add_argument("run_id")
@@ -298,9 +340,10 @@ def follow_run(
     sleep: Callable[[float], None] = time.sleep,
     poll_seconds: float = POLL_SECONDS,
     until: frozenset[str] | None = None,
+    tail: int | None = None,
 ) -> dict[str, Any]:
     """Stream a phase's log until the run reaches a status in `until`, by default one that ends
-    it, then return the run."""
+    it, then return the run. With `tail`, the stream starts from the last `tail` lines so far."""
     from .client import TERMINAL_STATUSES  # noqa: PLC0415
 
     stop = TERMINAL_STATUSES if until is None else until
@@ -313,7 +356,8 @@ def follow_run(
             behind = f" (queued behind {run['queued_behind']})" if run.get("queued_behind") else ""
             print(f"{PROG}: {run_id} is {status}{behind}", file=stderr, flush=True)
             last_status = status
-        lines, after = plane.logs(run_id, phase, after)
+        lines, after = plane.logs(run_id, phase, after, tail=tail)
+        tail = None
         for line in lines:
             print(line, file=stdout, flush=True)
         if status in stop:
@@ -329,15 +373,28 @@ def follow_run(
 
 
 def _print_all_logs(plane: ControlPlane, run_id: str, phase: str, stdout: IO[str]) -> None:
-    """Print every log line the phase has so far."""
+    """Print every log line the phase has so far.
+
+    Pages until the continuation token stops moving, reading past empty pages, which
+    CloudWatch can return mid-stream, but no more than `EMPTY_LOG_PAGE_LIMIT` in a row.
+    """
     after: str | None = None
+    empty = 0
     while True:
         lines, next_after = plane.logs(run_id, phase, after)
         for line in lines:
             print(line, file=stdout, flush=True)
-        if not lines or next_after == after:
+        empty = 0 if lines else empty + 1
+        if next_after == after or empty >= EMPTY_LOG_PAGE_LIMIT:
             return
         after = next_after
+
+
+def _print_tail(plane: ControlPlane, run_id: str, phase: str, tail: int, stdout: IO[str]) -> None:
+    """Print the last `tail` log lines the phase has so far."""
+    lines, _ = plane.logs(run_id, phase, None, tail=tail)
+    for line in lines:
+        print(line, file=stdout, flush=True)
 
 
 def _start_run(
@@ -897,7 +954,9 @@ def main(
                 return EXIT_OK
             if args.command == "logs":
                 if args.follow:
-                    follow_run(plane, args.run_id, args.phase, out, err, sleep=sleep)
+                    follow_run(plane, args.run_id, args.phase, out, err, sleep=sleep, tail=args.tail)
+                elif args.tail is not None:
+                    _print_tail(plane, args.run_id, args.phase, args.tail, out)
                 else:
                     _print_all_logs(plane, args.run_id, args.phase, out)
                 return EXIT_OK

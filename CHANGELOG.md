@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.176.0
+
+### Added
+
+- `wp-tf logs RUN --tail [N]` prints only the last N lines of the phase's log so far (default 100, from 1 to 10000); with `-f` it starts from that tail and then follows the run as before. `ControlPlane.logs(..., tail=N)` sends `tail=N` on `GET /runs/{id}/logs` for the first page only, and continues with `after` (TF-343).
+
+### Fixed
+
+- `wp-tf logs RUN` without `-f` no longer stops at the first empty page, which cut long logs off at about 500 lines because CloudWatch can return empty pages mid-stream. It now pages until the continuation token stops changing, reading through at most 20 empty pages in a row (TF-343).
+
 ## 0.175.0
 
 ### Added
