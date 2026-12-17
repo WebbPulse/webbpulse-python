@@ -83,13 +83,13 @@ its dev dependencies.
 | `webbpulse.identity.sso` | `SsoService`, `SsoConnection`, `SsoHooks`, `OidcSsoClient`, `PublicUrlGuard` and the DNS TXT domain verification helpers: per-tenant OIDC and SAML single sign-on issuing sessions whose `amr` carries `sso` | [Single sign-on](https://standupless.dev/w/webbpulse/documents/01M9CKDJRJTMST83049BH2S1FW) |
 | `webbpulse.identity.scim` | `build_scim_router`, `ScimService`, `ScimHooks`, `mint_scim_token`: SCIM 2.0 user and group provisioning for Okta and Entra ID, with per-tenant bearer tokens | [SCIM provisioning](https://standupless.dev/w/webbpulse/documents/01M9CKDJ6T44ZMJRFAV22S5N7Y) |
 | `webbpulse.identity.oauth_server` | An OAuth 2.1 authorization server for hosting a remote MCP server: discovery, PKCE code grant, dynamic registration, consent | [Identity: the OAuth 2.1 authorization server](https://standupless.dev/w/webbpulse/documents/01M9CKDNA69CXKX9YJ10SDVT0D) |
-| `webbpulse.integrations.github` | `GitHubAppClient`: the App JWT, cached installation tokens, check runs, commit statuses, issue comments, releases, deployments and installation reads, with an optional per-call hook for metering; `load_github_app_settings` for the standard `GITHUB_*` keys; `convert_manifest_code` for the App manifest flow | [GitHub App client](#github-app-client) |
-| `webbpulse.integrations.github_install` | Multi-tenant GitHub App installs: a signed single-redeem install `state`, `InstallationStore` binding an installation to one org, and `github_install_router` (install start, setup callback, signed webhook ingress) that hands `(org_id, event)` to `GitHubInstallHooks` and drops unknown, revoked or suspended installations; it needs the `github`, `fastapi` and `tenancy` extras | |
+| `webbpulse.integrations.github` | `GitHubAppClient`: the App JWT, cached installation tokens, check runs, commit statuses, issue comments, releases, deployments and installation reads, with an optional per-call hook for metering; `load_github_app_settings` for the standard `GITHUB_*` keys; `convert_manifest_code` for the App manifest flow; `GitHubUserAccess`, which proves from the install's user authorization `code` which installations a user can reach | [GitHub App client](#github-app-client) |
+| `webbpulse.integrations.github_install` | Multi-tenant GitHub App installs: a signed single-redeem install `state`, `InstallationStore` binding an installation to one org, and `github_install_router` (install start, a setup callback that binds only an installation GitHub lists for the installing user through the OAuth `code`, signed webhook ingress) that hands `(org_id, event)` to `GitHubInstallHooks` and drops unknown, revoked or suspended installations; it needs the `github`, `fastapi` and `tenancy` extras | |
 | `webbpulse.integrations.stripe` | `load_stripe_settings` for the standard `STRIPE_*` keys; `stripe_client` for a `stripe.StripeClient`; `verify_webhook_event` and `claim_webhook_event` for a verified, exactly-once webhook receiver; `StripeGateway` for checkout, portal, one customer per owner, seats and cancel on delete | [Stripe](#stripe), [Stripe billing gateway](https://standupless.dev/w/webbpulse/documents/01M9CKDQQ7FCRR5C38BN927Q7Z) |
 | `webbpulse.billing` | `PlanCatalogue`, `Entitlements` and the frontend's `BillingSummary` (with `is_free`) in the vendorable `billing/core.py`; `BillingService` for Checkout, the portal, comp grants and verified, out-of-order-safe Stripe webhook plan sync that keeps the `METERED` list; `load_billing_stripe_settings` reads the Stripe secrets from SSM SecureStrings. `webbpulse.billing.fastapi` adds `billing_router` and `require_entitled` (402); it needs the `tenancy` extra, and Stripe calls need `stripe` | [Shared multi-tenant interface](https://standupless.dev/w/webbpulse/documents/01M9CXXND7YSGM5B902176N6F0) |
 | `webbpulse.abuse` | The `Detector` protocol over an org's `SignalWindow`, answering a `Verdict` (allow, flag or suspend) with a reason; `SignupVelocityDetector` per IP or card fingerprint on a `RateLimiter`, and `WebhookFloodDetector`; `SuspensionService` suspends and unsuspends through the org directory with a `webbpulse.audit` event (merge `ABUSE_AUDIT_ACTIONS` into the catalogue) and an `OrgSuspended` EMF count to alarm on. `webbpulse.abuse.fastapi` adds `abuse_admin_router` for operator suspend and unsuspend; it needs the `tenancy` extra | [Shared multi-tenant interface](https://standupless.dev/w/webbpulse/documents/01M9CXXND7YSGM5B902176N6F0) |
 | `webbpulse.lambda_entry` | `run_uvicorn`, `is_lambda`, `resolve_port`: the AWS Lambda Web Adapter entrypoint, with no Mangum and no handler | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
-| `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
+| `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does; `count_dynamodb_reads` (or the `dynamodb_reads` fixture) counts a block's DynamoDB reads and `assert_at_most(n)` gates N+1 reads | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
 | `webbpulse.e2e` | A pytest plugin and generic post-deploy suite: route cut, coverage, reachability, identity, frontend and hygiene against a real stage | [End to end tests: the `webbpulse.e2e` plugin](https://standupless.dev/w/webbpulse/documents/01M9CKDADKB8D2BRGPVF0V9ZZS) |
 | `webbpulse.ops.config` | The `webbpulse-config` console script: operators set keys in the `<prefix>/app` secret and the `/<prefix>/config` parameter | [Operator config CLI](#operator-config-cli) |
 | `webbpulse.ops.gh` | The `webbpulse-gh` console script: runs `gh` with the App token, failing closed when no usable token can be obtained | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
@@ -624,6 +624,72 @@ refreshing never counts as signing in again. In an e2e suite, `webbpulse.e2e.ste
 password)` or the `stepped_up_session` fixture steps up the run's user and refreshes onto the
 new `auth_time`. Tokens minted by the OAuth authorization server for MCP clients carry no
 `auth_time`, so the gate refuses them by design.
+
+## Page-load budget
+
+`webbpulse.e2e.page_budget` gates a staging e2e case on how many API requests a page load
+makes and how deep they chain. Request count and critical-path depth are structural, so they
+are the gate. Timings go to the GitHub job summary as trend data and never fail a run. Each
+report also names duplicate requests and per-entity fan-outs, so a regression points at its
+cause.
+
+Adopt it in one PR. List the plugin after `webbpulse.e2e` in `e2e/conftest.py`, and override
+the templater when your URLs carry ids of your own shape:
+
+```python
+from webbpulse.e2e.page_budget import PathTemplater
+
+pytest_plugins = ["webbpulse.e2e", "webbpulse.e2e.page_budget"]
+
+
+@pytest.fixture(scope="session")
+def page_budget_templater() -> PathTemplater:
+    return PathTemplater().with_patterns(r"[A-Z][A-Z0-9]{1,9}-\d+")
+```
+
+Put the per-page ceilings in `page-budget.json` at the repository root. The fixture reads the
+nearest one at or above the pytest root, and the shared e2e workflow gate reads the same file:
+
+```json
+{"pages": {"home": {"max_requests": 32, "max_depth": 7}, "issue_list": {"max_requests": 31, "max_depth": 6}}}
+```
+
+Then measure each page with a signed-in browser context and check it:
+
+```python
+from webbpulse.e2e.page_budget import PageBudgetHarness
+
+
+def test_home_page_load(page_budget: PageBudgetHarness, signed_in_context) -> None:
+    report = page_budget.measure(signed_in_context, "/w/acme", "Shipped this week", name="home")
+    page_budget.check(report)
+```
+
+`check(report, budget)` also takes an explicit `PageBudget`. A gated page with no ceiling fails.
+When `PERF_RESULTS_PATH` is set, `check` appends one JSON line per page carrying at least
+`page`, `request_count` and `waterfall_depth`; the shared workflow gate reads those names, so
+they do not change.
+
+`ready` is the exact text whose appearance means the page is usable, or a callable that takes
+the Playwright page and returns once it is. Set each ceiling from your own staging baseline:
+the observed request count plus about 15 percent, and the deepest observed waterfall plus
+one, since depth is inferred from request timing. Lower a ceiling when a fix lands, so the
+gain cannot quietly regress.
+
+| Fixture | Default | Override to |
+|---|---|---|
+| `page_budget` | A `PageBudgetHarness` that gates deployed stages and only reports on a local stack | Use as is |
+| `page_budget_templater` | ULIDs, UUIDs, numbers and long hex ids become `{id}`; query values are dropped | Add your id shapes with `PathTemplater().with_patterns(...)`, or return any `Callable[[str], str]` |
+| `page_budget_request_filter` | Requests to the host of `E2E_API_BASE_URL`, CORS preflights aside | Narrow to a path prefix with any `Callable[[method, url], bool]` |
+| `page_budget_ceilings` | The nearest `page-budget.json` at or above the pytest root, or none | Return a mapping of page name to `PageBudget` |
+| `page_budget_summary_title` | `Page-load budget` | Name the product in the job summary |
+
+`E2E_PERF_NETWORK=fast4g` throttles every measurement through the DevTools protocol, which
+needs a Chromium browser; the default is `none`. A check fails when the page made no API call
+at all, because that means the filter matched nothing. Without the fixture, `summarize`,
+`budget_breaches`, `critical_path`, `duplicates`, `fan_outs`, `trend_row`,
+`write_step_summary` and `append_result` work on any list of `ApiCall`s. Importing the module
+does not import Playwright.
 
 ## Hooks a consuming project implements
 

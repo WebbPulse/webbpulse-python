@@ -34,6 +34,7 @@ from webbpulse.integrations.github_install import (
     InstallationStore,
     InstallStateError,
     InstallStateSigner,
+    UserInstallationAccess,
     github_install_router,
     service_context,
 )
@@ -127,6 +128,23 @@ class FakeGitHub:
 
 
 @dataclass
+class AnyUserAccess:
+    """A `UserInstallationAccess` that vouches for every `code`, for tests about the rest of the flow."""
+
+    def user_can_access(self, code: str, installation_id: int) -> bool:
+        """Vouch for any installation.
+
+        Args:
+            code: The user authorization code.
+            installation_id: The installation.
+
+        Returns:
+            Always `True`.
+        """
+        return bool(code) and installation_id > 0
+
+
+@dataclass
 class Recorder:
     """Product hooks that record every call they receive."""
 
@@ -196,8 +214,12 @@ def header_claims(request: Request) -> AuthorizerClaims:
 class App:
     """A product app with the install router over moto tables and a fake GitHub."""
 
-    def __init__(self) -> None:
-        """Build the store, signer and router; the caller has created the tables."""
+    def __init__(self, user_access: UserInstallationAccess | None = None) -> None:
+        """Build the store, signer and router; the caller has created the tables.
+
+        Args:
+            user_access: The user access proof, `AnyUserAccess` by default.
+        """
         self.clock = Clock()
         self.secret: str | None = WEBHOOK_SECRET
         self.directory = DynamoOrgDirectory(
@@ -222,6 +244,7 @@ class App:
                 signer=self.signer,
                 store=self.store,
                 github=self.github,
+                user_access=user_access if user_access is not None else AnyUserAccess(),
                 webhook_secret=lambda: self.secret,
                 hooks=self.recorder.hooks(),
                 urls=URLS,
@@ -266,18 +289,27 @@ class App:
         assert isinstance(state, str)
         return state
 
-    def setup(self, installation_id: int | str | None, state: str | None, action: str = "install") -> Response:
+    def setup(
+        self,
+        installation_id: int | str | None,
+        state: str | None,
+        action: str = "install",
+        code: str | None = "user-code",
+    ) -> Response:
         """Follow GitHub's redirect to the setup callback.
 
         Args:
             installation_id: The installation id GitHub names.
             state: The `state`.
             action: The `setup_action`.
+            code: The user authorization `code`, left out when `None`.
 
         Returns:
             The callback's response.
         """
         params: dict[str, str] = {"setup_action": action}
+        if code is not None:
+            params["code"] = code
         if installation_id is not None:
             params["installation_id"] = str(installation_id)
         if state is not None:
@@ -609,6 +641,7 @@ def test_configuration_is_validated(app: App) -> None:
             signer=app.signer,
             store=app.store,
             github=app.github,
+            user_access=AnyUserAccess(),
             webhook_secret=lambda: WEBHOOK_SECRET,
             hooks=app.recorder.hooks(),
             urls=URLS,

@@ -33,7 +33,6 @@ from moto import mock_aws
 from opentelemetry import metrics, trace
 from opentelemetry import trace as trace_api
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
@@ -251,6 +250,28 @@ def test_an_xray_endpoint_gets_the_http_exporter_with_a_signing_session() -> Non
     assert isinstance(signing, SigV4Session)
     assert signing.region == "eu-west-1"
     assert signing.service == "xray"
+
+
+def test_configure_tracing_survives_warnings_as_errors() -> None:
+    """A fresh process that turns deprecation warnings into errors can still instrument botocore."""
+    code = (
+        "from webbpulse import otel\n"
+        "otel.configure_tracing('cars', endpoint='http://localhost:4318/v1/traces')\n"
+        "from opentelemetry.instrumentation.botocore import BotocoreInstrumentor\n"
+        "print(BotocoreInstrumentor().is_instrumented_by_opentelemetry)\n"
+    )
+    dropped = {OTEL_DISABLED_ENV, "AWS_LAMBDA_FUNCTION_NAME"}
+    env = {key: value for key, value in os.environ.items() if key not in dropped}
+    result = subprocess.run(
+        [sys.executable, "-W", "error::DeprecationWarning", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "True"
 
 
 def test_the_aws_otel_path_never_loads_grpc() -> None:
@@ -3548,7 +3569,8 @@ def _instrumented_botocore(monkeypatch: MonkeyPatch) -> Any:
         ("AWS_DEFAULT_REGION", "us-west-2"),
     ):
         monkeypatch.setenv(name, value)
-    instrumentor = BotocoreInstrumentor()  # type: ignore[no-untyped-call]
+    instrumentor = otel._botocore_instrumentor()
+    assert instrumentor is not None
     if instrumentor.is_instrumented_by_opentelemetry:
         instrumentor.uninstrument()
     configure_tracing("cars", endpoint="http://localhost:4318/v1/traces")
