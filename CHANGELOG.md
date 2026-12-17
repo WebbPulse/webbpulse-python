@@ -5,6 +5,22 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.169.0
+
+### Changed
+
+- **Breaking:** `webbpulse.e2e.page_budget` no longer fails a run on any budget. Per Tyler's 2026-12-16 decision, performance budgets fail only on outcome timings, and the shared e2e workflow gate (PLAT-606, PLAT-623) owns that failure by taking per-page medians over several runs. The module now measures and records: `PageBudgetHarness.check` returns the run's overages instead of raising, and a gated page with no ceiling no longer fails. The one failure left is a page that recorded no API call, which now raises `PageMeasurementError`; `PageBudgetExceededError` and the harness's `gate` attribute are removed (PLAT-624).
+- **Breaking:** every measurement runs under one fixed profile, `slow4g`, Lighthouse's Slow 4G: 150 ms RTT, 1.6 Mbps down (1638.4 kbps), 750 kbps up, applied through `Network.emulateNetworkConditions`, plus a 4x CPU slowdown through `Emulation.setCPUThrottlingRate`. It is the `E2E_PERF_NETWORK` default; `none` stays as the local override, and `fast4g` is gone (PLAT-624).
+- **Breaking:** `PageLoadReport.time_to_usable_ms` is renamed `ready_ms`, and `PageBudget` is keyword-only with every ceiling optional: `max_ready_ms`, `max_lcp_ms`, `max_inp_ms`, `max_requests`, `max_depth`. Counts are report-only (PLAT-624).
+
+### Added
+
+- `measure_navigation` reads Largest Contentful Paint through a buffered `largest-contentful-paint` PerformanceObserver once the page settles, and `PageLoadReport` carries `ready_ms`, `lcp_ms`, `inp_ms` (null until interactions are driven) and `run`. `PageBudgetHarness.record(context, path, ready, name=..., runs=N)` measures a page N times and writes one result line per run; N defaults to `PERF_RUNS`, which the shared `e2e.yml` exports from its `runs` input from 3.103.0, then `runs` in `page-budget.json`, then 5 (`DEFAULT_RUNS`); `perf_runs()` reads it. `load_budget_file` returns the file's ceilings and run count as a `PageBudgetFile`, and the new `page_budget_file` and `page_budget_runs` fixtures expose them. The job summary row now leads with run, ready and LCP and names each overage (PLAT-624).
+
+### Consumer notes
+
+- Each `$PERF_RESULTS_PATH` line now carries `page`, `run`, `ready_ms`, `lcp_ms`, `inp_ms`, `request_count`, `waterfall_depth` and `network`, with null for a timing that was not measured. `page-budget.json` takes `max_ready_ms`, `max_lcp_ms` and optional `max_inp_ms` per page and an optional top-level `runs`; a 0.165.0 file with only `max_requests` and `max_depth` still loads. PLAT-606 / PLAT-623: the gate reads these names and judges medians. STUP-1009: call `page_budget.record(...)` instead of `measure` plus `check`, set timing ceilings from the staging medians under `slow4g`, and catch `PageMeasurementError` instead of `PageBudgetExceededError` if you caught it at all.
+
 ## 0.168.0
 
 ### Added
