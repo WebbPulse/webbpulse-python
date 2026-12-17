@@ -44,6 +44,14 @@ be had it says the App token expired and exits `EXIT_TOKEN_EXPIRED`, which no `g
 answers, so the caller can tell it from failed checks. Otherwise the child's exit code is the
 exit code.
 
+`gh pr checks --watch` on a pull request whose checks have not registered yet, such as one
+opened seconds earlier, says "no checks reported" and stops at once, which a caller can read
+as a finished watch (PLAT-562). So before it starts that watch the wrapper asks `gh pr checks
+--json name` for the same pull request, and while none are reported it asks again every
+`--interval` seconds (`CHECKS_POLL_SECONDS` when none is given) for up to
+`CHECKS_GRACE_SECONDS`. When none register in that time it says so and exits `EXIT_NO_CHECKS`,
+which no `gh` command answers, without starting the watch.
+
 `webbpulse-gh stack ...` never reaches `gh`: `stack` is not a `gh` built-in, so `refusal` still
 refuses it and every route to the `gh stack` extension, and the wrapper instead runs its own
 `webbpulse.ops.gh_stack` command, which calls GitHub's stack endpoints in-process with the App
@@ -52,6 +60,7 @@ token (PLAT-630).
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -83,7 +92,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BUILTIN_COMMANDS",
+    "CHECKS_GRACE_SECONDS",
+    "CHECKS_POLL_SECONDS",
     "EXIT_INTERRUPTED",
+    "EXIT_NO_CHECKS",
     "EXIT_TOKEN_EXPIRED",
     "GH_EXECUTABLE",
     "ORGANIZATION_VARIABLE",
@@ -98,13 +110,17 @@ __all__ = [
     "Child",
     "Executor",
     "PathFinder",
+    "Prober",
     "Spawner",
+    "await_checks",
+    "checks_listing",
     "child_environment",
     "main",
     "refusal",
     "require_usable_token",
     "supervise",
     "watches",
+    "watches_checks",
 ]
 
 PROG: Final = "webbpulse-gh"
@@ -176,6 +192,13 @@ EXIT_INTERRUPTED: Final = 130
 EXIT_TOKEN_EXPIRED: Final = 75
 SIGNAL_EXIT_BASE: Final = 128
 WATCH_FLAG: Final = "--watch"
+FAIL_FAST_FLAG: Final = "--fail-fast"
+INTERVAL_FLAG: Final = "--interval"
+SHORT_INTERVAL_FLAG: Final = "-i"
+CHECKS_GRACE_SECONDS: Final = 300
+CHECKS_POLL_SECONDS: Final = 120
+EXIT_NO_CHECKS: Final = 69
+NO_CHECKS_MESSAGE: Final = "no checks reported"
 
 
 class Executor(Protocol):
@@ -259,6 +282,35 @@ def _popen(args: list[str], env: Mapping[str, str], /) -> Child:
         The running child.
     """
     return subprocess.Popen(args, env=dict(env))
+
+
+class Prober(Protocol):
+    """Run a program to completion and capture its output, the shape of `subprocess.run`."""
+
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> subprocess.CompletedProcess[str]:
+        """Run `args` with `env` and wait for it to exit.
+
+        Args:
+            args: Its full argv, program name first.
+            env: Its whole environment.
+
+        Returns:
+            Its return code and its captured standard output and error, as text.
+        """
+        ...
+
+
+def _capture(args: list[str], env: Mapping[str, str], /) -> subprocess.CompletedProcess[str]:
+    """Run `args` with `env` through `subprocess.run`, capturing its output as text.
+
+    Args:
+        args: Its full argv, program name first.
+        env: Its whole environment.
+
+    Returns:
+        Its return code and its captured standard output and error.
+    """
+    return subprocess.run(args, env=dict(env), capture_output=True, text=True, check=False)
 
 
 def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]) -> str:
@@ -372,17 +424,166 @@ def watches(args: Sequence[str]) -> bool:
         True for `run watch`, and for `pr checks` with `--watch` set; False for every other
         command, including any whose subcommand is not the second command word.
     """
-    words = list(args)
-    if "--" in words:
-        words = words[: words.index("--")]
+    words = _before_end(args)
     commands = [word for word in words if not word.startswith("-")]
-    if commands[:2] == ["run", "watch"]:
-        return True
+    return commands[:2] == ["run", "watch"] or watches_checks(args)
+
+
+def _before_end(args: Sequence[str]) -> list[str]:
+    """The arguments before a `--` that ends `gh`'s flags.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        Every argument when there is no `--`, otherwise those before the first one.
+    """
+    words = list(args)
+    return words[: words.index("--")] if "--" in words else words
+
+
+def watches_checks(args: Sequence[str]) -> bool:
+    """Whether `args` ask `gh` to watch a pull request's checks.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        True for `pr checks` with `--watch` set; False for every other command, `run watch`
+        included.
+    """
+    words = _before_end(args)
+    commands = [word for word in words if not word.startswith("-")]
     if commands[:2] != ["pr", "checks"]:
         return False
     return any(
         word == WATCH_FLAG or (word.startswith(f"{WATCH_FLAG}=") and word != f"{WATCH_FLAG}=false") for word in words
     )
+
+
+def _poll_seconds(args: Sequence[str]) -> int:
+    """How often to ask whether a pull request's checks have registered.
+
+    Args:
+        args: The arguments for `gh pr checks --watch`.
+
+    Returns:
+        The watch's own `--interval` or `-i` when it gives a positive whole number of
+        seconds, otherwise `CHECKS_POLL_SECONDS`.
+    """
+    words = _before_end(args)
+    value: str | None = None
+    for index, word in enumerate(words):
+        following = words[index + 1] if index + 1 < len(words) else None
+        if word in {INTERVAL_FLAG, SHORT_INTERVAL_FLAG}:
+            value = following
+        elif word.startswith(f"{INTERVAL_FLAG}="):
+            value = word.removeprefix(f"{INTERVAL_FLAG}=")
+        elif word.startswith(SHORT_INTERVAL_FLAG) and not word.startswith("--"):
+            value = word.removeprefix(SHORT_INTERVAL_FLAG).removeprefix("=")
+    if value is None or not value.isdigit() or int(value) <= 0:
+        return CHECKS_POLL_SECONDS
+    return int(value)
+
+
+def checks_listing(args: Sequence[str]) -> list[str]:
+    """The `gh` arguments that list, once and as JSON, the checks a `pr checks --watch` would watch.
+
+    Args:
+        args: The arguments for `gh pr checks --watch`.
+
+    Returns:
+        `args` without `--watch`, `--fail-fast` and the interval, with `--json name` added
+        before any `--`.
+    """
+    words = _before_end(args)
+    rest = list(args)[len(words) :]
+    kept: list[str] = []
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+        elif word in {INTERVAL_FLAG, SHORT_INTERVAL_FLAG}:
+            skip = True
+        elif not (
+            word in {WATCH_FLAG, FAIL_FAST_FLAG}
+            or word.startswith((f"{WATCH_FLAG}=", f"{FAIL_FAST_FLAG}=", f"{INTERVAL_FLAG}=", SHORT_INTERVAL_FLAG))
+        ):
+            kept.append(word)
+    return [*kept, "--json", "name", *rest]
+
+
+def _no_checks_yet(result: subprocess.CompletedProcess[str]) -> bool:
+    """Whether a checks listing found the pull request but no checks on it.
+
+    Args:
+        result: The finished `gh pr checks --json name`.
+
+    Returns:
+        True when `gh` said "no checks reported" or printed an empty JSON list; False when it
+        listed checks or failed for any other reason, which the watch itself then reports.
+    """
+    if NO_CHECKS_MESSAGE in result.stderr or NO_CHECKS_MESSAGE in result.stdout:
+        return True
+    try:
+        listed: object = json.loads(result.stdout)
+    except ValueError:
+        return False
+    return listed == []
+
+
+def await_checks(
+    command: list[str],
+    environ: Mapping[str, str],
+    token: InstallationToken,
+    *,
+    probe: Prober,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    stderr: IO[str],
+) -> int | None:
+    """Wait, for at most `CHECKS_GRACE_SECONDS`, until a pull request reports at least one check.
+
+    Args:
+        command: The full `gh pr checks --watch` argv, program first.
+        environ: The parent environment the listing's is built from.
+        token: The usable token to list the checks with.
+        probe: Runs the checks listing and captures its output.
+        clock: The epoch-seconds clock the grace period is measured on.
+        sleep: Waits a number of seconds between listings.
+        stderr: Where diagnostics go.
+
+    Returns:
+        None once a check is reported, or when the listing fails for another reason and the
+        watch should report it; `EXIT_NO_CHECKS` when none registered in the grace period; or
+        `EXIT_INTERRUPTED` when the wrapper is interrupted while it waits.
+    """
+    program, args = command[0], command[1:]
+    listing = [program, *checks_listing(args)]
+    poll = _poll_seconds(args)
+    deadline = clock() + CHECKS_GRACE_SECONDS
+    announced = False
+    while _no_checks_yet(probe(listing, child_environment(environ, token.token))):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            print(
+                f"{PROG}: no checks registered on the pull request within {CHECKS_GRACE_SECONDS}s, so there is"
+                f" nothing to watch. This is not a passing result: confirm its workflows run on this branch",
+                file=stderr,
+            )
+            return EXIT_NO_CHECKS
+        if not announced:
+            print(
+                f"{PROG}: no checks reported yet; waiting up to {CHECKS_GRACE_SECONDS}s for them to register,"
+                f" looking every {poll}s",
+                file=stderr,
+            )
+            announced = True
+        try:
+            sleep(min(poll, remaining))
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
+    return None
 
 
 def _refresh_deadline(token: InstallationToken) -> float | None:
@@ -551,10 +752,13 @@ def main(
     which: PathFinder = shutil.which,
     spawn: Spawner = _popen,
     stack: StackRunner = run_stack,
+    probe: Prober = _capture,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Obtain the App token and replace this process with `gh`, or fail without starting it.
 
-    A watch command (see `watches`) runs under `supervise` instead, so it outlives one token, and
+    A watch command (see `watches`) runs under `supervise` instead, so it outlives one token,
+    after `await_checks` gives a `pr checks --watch` time for its checks to register, and
     `stack ...` runs the wrapper's own `stack` command without starting `gh`.
 
     Args:
@@ -568,9 +772,12 @@ def main(
         which: The `PATH` lookup, for tests.
         spawn: Starts `gh` as a child for a watch command, for tests.
         stack: Runs a `stack` command, for tests.
+        probe: Lists a pull request's checks before its watch starts, for tests.
+        sleep: Waits between those listings, for tests.
 
     Returns:
         `EXIT_FAILURE` when `gh` was not started; the `stack` command's exit code for `stack`;
+        `EXIT_NO_CHECKS` when a `pr checks --watch` found no checks to watch;
         the watch's exit code for a watch command;
         otherwise `EXIT_OK` only when `execute` returns, which `os.execvpe` never does.
     """
@@ -630,6 +837,10 @@ def main(
         print(f"{PROG}: {exc}; not running {GH_EXECUTABLE}", file=err)
         return EXIT_FAILURE
     try:
+        if watches_checks(args):
+            waited = await_checks([gh, *args], env, token, probe=probe, clock=clock, sleep=sleep, stderr=err)
+            if waited is not None:
+                return waited
         if watches(args):
             return supervise([gh, *args], env, token, refresh=mint, spawn=spawn, clock=clock, stderr=err)
         execute(gh, [gh, *args], child_environment(env, token.token))

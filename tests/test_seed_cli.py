@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from webbpulse.seed.__main__ import EXIT_FAILED, EXIT_OK, EXIT_REFUSED, main
+from webbpulse.seed.__main__ import EXIT_FAILED, EXIT_OK, EXIT_REFUSED, build_parser, main
 from webbpulse.testing import create_table
 
 if TYPE_CHECKING:
@@ -174,3 +174,11 @@ def test_importing_the_package_and_cli_loads_no_aws_sdk() -> None:
     )
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=60)
     assert result.stdout.strip() == "[]"
+
+
+def test_help_names_the_aws_profile_for_each_mode() -> None:
+    """`--help` says AWS credentials come from `AWS_PROFILE` and names the profile per mode."""
+    text = " ".join(build_parser().format_help().split())
+    assert "AWS credentials come from AWS_PROFILE" in text
+    assert "<Account>/AgentToolkit for --dry-run" in text
+    assert "<Account>/AdministratorAccess for a run that writes" in text

@@ -29,6 +29,7 @@ from webbpulse.ops.admin import (
     AdminStore,
     UsageError,
     _SessionRepository,
+    build_parser,
     main,
     mask_email,
     resolve_table_name,
@@ -224,6 +225,13 @@ def test_list_prints_admins_masked() -> None:
     assert out.splitlines() == ["u-2\ta***@e***.org", "u-3\tb***@e***.net"]
     assert "2 admin(s)" in err
     assert "alice" not in out and "bob" not in out
+
+
+def test_help_names_the_profile_for_each_mode() -> None:
+    """`--help` names AgentToolkit for list and dry runs and AdministratorAccess for writes."""
+    text = " ".join(build_parser().format_help().split())
+    assert "<Account>/AgentToolkit for list and --dry-run" in text
+    assert "<Account>/AdministratorAccess for a grant or revoke that writes" in text
 
 
 @pytest.mark.usefixtures("table")

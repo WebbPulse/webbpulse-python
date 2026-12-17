@@ -304,26 +304,30 @@ expires within the hour (SEC-13). Install it with the `gh-token` extra and hand 
 to `gh` through `GH_TOKEN`:
 
 ```bash
-uv tool install "webbpulse[gh-token,tf]"
 export GH_TOKEN="$(webbpulse-gh-token)"
 GH_TOKEN="$(webbpulse-gh-token)" gh pr checks 123 --watch
 eval "$(webbpulse-gh-token --shell)"   # also exports GH_TOKEN_EXPIRES_AT
 ```
 
-Install and upgrade with one command. It pins the version and authenticates to CodeArtifact
-through the `keyring` CLI with the `keyrings.codeartifact` backend, named in the environment
-because the global `keyringrc.cfg` no longer defaults to it (PLAT-465). A bare `uv tool upgrade
-webbpulse` does not authenticate: the tool receipt keeps the index URL but drops both the
-keyring provider and the `aws@` username (PLAT-468). A 401 whose trace ends in
-`TokenRetrievalError` means the SSO session expired: run `aws sso login --sso-session webbpulse`
-and retry.
+Install and upgrade with the same command. It authenticates to CodeArtifact through the
+`keyring` CLI with the `keyrings.codeartifact` backend, named in the environment because the
+global `keyringrc.cfg` no longer defaults to it (PLAT-465). Give a `>=` version floor, never an
+exact `==` pin, and `--refresh` skips a cached index page that predates the release. A 401 whose trace ends in `TokenRetrievalError`
+means the SSO session expired: run `aws sso login --sso-session webbpulse` and retry.
 
 ```bash
 PYTHON_KEYRING_BACKEND=keyrings.codeartifact.CodeArtifactBackend \
-  uv tool install --force --keyring-provider subprocess \
+  uv tool install --force --refresh --keyring-provider subprocess \
   --index-url https://aws@webbpulse-432410731887.d.codeartifact.us-west-2.amazonaws.com/pypi/python/simple/ \
-  "webbpulse[gh-token,tf]==<version>"
+  "webbpulse[gh-token,tf]>=<version>"
 ```
+
+A bare `uv tool upgrade webbpulse`, or `uv tool install` without these flags, stays on the old
+version (PLAT-468, PLAT-695). uv never writes credentials into the tool receipt, the `aws@`
+username included, so a command that falls back to the receipt's index URL gets a 401, and
+`uv tool upgrade` reports that as "Nothing to upgrade". An exact `==` pin in the receipt holds
+the tool at that version even when the flags are right. The command above replaces both: it
+supplies the username on every run and rewrites the receipt with the floor.
 
 It reads the App id and private key from the Management account's
 `webbpulse-platform/agent-github-app` secret with the `WebbPulse-Management/AgentToolkit` SSO
@@ -402,7 +406,7 @@ path), `confirm`, `discard`, `status` and `logs` on VCS-triggered runs, `workspa
 `wp-tf apply` is legacy: it keeps working but gets no new features.
 
 `plan` tars a directory, starts a run on a control plane workspace and streams the log. Install it with the `tf`
-extra (`uv tool install "webbpulse[tf]"` against the CodeArtifact index, or add the extra to a
+extra (the CodeArtifact `uv tool install` command under the GitHub token CLI, or add the extra to a
 project).
 
 ```bash
