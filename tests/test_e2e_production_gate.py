@@ -203,7 +203,7 @@ class TestSigner:
             decode_safe_base64(cookies.signature),
             decode_safe_base64(cookies.policy),
             padding.PKCS1v15(),
-            hashes.SHA1(),
+            hashes.SHA256(),
         )
 
 

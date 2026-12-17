@@ -122,18 +122,18 @@ class TestSafeBase64:
 
 
 class TestSignature:
-    """Tests for the RSA-SHA1 PKCS1 v1.5 signature CloudFront verifies."""
+    """Tests for the RSA PKCS1 v1.5 signature CloudFront verifies, SHA256 by default."""
 
     def test_the_signature_verifies_with_the_public_half(
         self, signing_pem: str, signing_key: rsa.RSAPrivateKey
     ) -> None:
-        """The only scheme CloudFront signed cookies accept, checked the way it checks."""
+        """The default scheme is RSA-SHA256, checked the way CloudFront checks it."""
         policy, signature = sign_gate_policy(signing_pem, DOMAIN, EXPIRES)
         signing_key.public_key().verify(
             decode_safe_base64(signature),
             decode_safe_base64(policy),
             padding.PKCS1v15(),
-            hashes.SHA1(),
+            hashes.SHA256(),
         )
 
     def test_the_signed_bytes_are_the_policy_itself(self, signing_pem: str) -> None:
@@ -172,8 +172,10 @@ class TestGateCookies:
     """Tests for the shapes the two clients take."""
 
     def test_the_three_cookie_names_are_the_gates_own(self) -> None:
-        """The viewer function checks exactly these three names and no others."""
-        cookies = GateCookies(policy="p", signature="s", key_pair_id="K1", domain=DOMAIN, expires=EXPIRES)
+        """A SHA1 session sends exactly the three names the viewer function checks."""
+        cookies = GateCookies(
+            policy="p", signature="s", key_pair_id="K1", domain=DOMAIN, expires=EXPIRES, hash_algorithm="SHA1"
+        )
         assert tuple(cookies.values) == COOKIE_NAMES
 
     def test_httpx_cookies_are_a_plain_name_to_value_mapping(self) -> None:
@@ -183,13 +185,14 @@ class TestGateCookies:
             "CloudFront-Policy": "p",
             "CloudFront-Signature": "s",
             "CloudFront-Key-Pair-Id": "K1",
+            "CloudFront-Hash-Algorithm": "SHA256",
         }
 
     def test_playwright_cookies_are_scoped_to_the_apex(self) -> None:
         """A leading dot so every host under the staging apex sends them, as `Domain=` does."""
         cookies = GateCookies(policy="p", signature="s", key_pair_id="K1", domain=DOMAIN, expires=EXPIRES)
         entries = cookies.as_playwright_cookies()
-        assert len(entries) == 3
+        assert len(entries) == 4
         for entry in entries:
             assert entry["domain"] == f".{DOMAIN}"
             assert entry["path"] == "/"
@@ -271,7 +274,7 @@ class TestMinting:
             decode_safe_base64(cookies.signature),
             decode_safe_base64(cookies.policy),
             padding.PKCS1v15(),
-            hashes.SHA1(),
+            hashes.SHA256(),
         )
 
     def test_production_is_refused(self, signing_pem: str) -> None:
