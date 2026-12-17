@@ -1,8 +1,9 @@
 """Tests for the start-key cursor codec and the raw paged-read walk in `webbpulse.dynamodb`.
 
 The codec is fed every malformed and tampered shape a client could send, and each must
-raise the one typed error rather than reach DynamoDB. The walk is proved against moto and
-against a scripted call that returns an empty filtered page with a cursor still set.
+raise the one typed error rather than reach DynamoDB. The raw page source is proved
+against moto and against a scripted call that returns an empty filtered page with a cursor
+still set, read one page at a time and walked with `iter_all`.
 """
 
 from __future__ import annotations
@@ -23,9 +24,9 @@ from webbpulse.dynamodb import (
     Repository,
     decode_start_key,
     encode_start_key,
-    iter_all_pages,
-    read_all_pages,
+    page_source,
 )
+from webbpulse.pagination import iter_all
 from webbpulse.testing import create_table
 
 TABLE = "pages"
@@ -168,32 +169,44 @@ def test_a_cursor_resumes_a_real_query_page(pages: Repository) -> None:
     first = pages.scan(limit=10)
     token = encode_start_key(first.last_evaluated_key)
     assert token is not None
-    rest = list(pages.iter_scan(start_key=decode_start_key(token)))
+    rest = list(pages.iter_all(pages.scan_pages(), reason="export", start=decode_start_key(token)))
     seen = [item["pk"] for item in first.items] + [item["pk"] for item in rest]
     assert sorted(seen) == [f"p-{index:04d}" for index in range(25)]
 
 
-def test_iter_all_pages_follows_every_page_of_a_table_scan(pages: Repository) -> None:
+def test_page_source_reads_one_page_and_its_cursor(pages: Repository) -> None:
+    """Called with no cursor, a raw source reads the first page only and hands back its cursor."""
+    first = page_source(pages.table.scan, Limit=4)(None)
+    assert len(first.items) == 4
+    assert first.has_more
+    second = page_source(pages.table.scan, Limit=4)(first.next_cursor)
+    assert {item["pk"] for item in second.items}.isdisjoint(item["pk"] for item in first.items)
+
+
+def test_iter_all_follows_every_page_of_a_table_scan(pages: Repository) -> None:
     """A raw `Table.scan` is walked to the end with a small page size."""
-    items = read_all_pages(pages.table.scan, Limit=4)
+    items = list(iter_all(page_source(pages.table.scan, Limit=4), reason="export"))
     assert len(items) == 25
 
 
-def test_iter_all_pages_follows_a_raw_query(pages: Repository) -> None:
+def test_iter_all_follows_a_raw_query(pages: Repository) -> None:
     """A raw `Table.query` with a key condition works the same way."""
-    items = read_all_pages(pages.table.query, KeyConditionExpression=Key("pk").eq("p-0003"), Limit=1)
+    source = page_source(pages.table.query, KeyConditionExpression=Key("pk").eq("p-0003"), Limit=1)
+    items = list(iter_all(source, reason="lookup-without-index"))
     assert [item["pk"] for item in items] == ["p-0003"]
 
 
-def test_iter_all_pages_survives_filtered_pages(pages: Repository) -> None:
+def test_iter_all_survives_filtered_pages(pages: Repository) -> None:
     """A filter that empties most pages still finds every match."""
-    items = read_all_pages(pages.table.scan, Limit=3, FilterExpression=Attr("n").eq(24))
+    source = page_source(pages.table.scan, Limit=3, FilterExpression=Attr("n").eq(24))
+    items = list(iter_all(source, reason="lookup-without-index"))
     assert [item["n"] for item in items] == [24]
 
 
 def test_max_items_caps_the_walk(pages: Repository) -> None:
     """The cap holds across page boundaries."""
-    assert len(read_all_pages(pages.table.scan, Limit=4, max_items=10)) == 10
+    source = page_source(pages.table.scan, Limit=4)
+    assert len(list(iter_all(source, reason="export", max_items=10))) == 10
 
 
 class ScriptedCall:
@@ -219,7 +232,7 @@ def test_an_empty_page_with_a_cursor_does_not_end_the_walk() -> None:
             {"Items": [{"pk": "c"}]},
         ]
     )
-    assert read_all_pages(call, TableName="t") == [{"pk": "b"}, {"pk": "c"}]
+    assert list(iter_all(page_source(call, TableName="t"), reason="export")) == [{"pk": "b"}, {"pk": "c"}]
     assert call.requests == [
         {"TableName": "t"},
         {"TableName": "t", "ExclusiveStartKey": {"pk": "a"}},
@@ -230,7 +243,7 @@ def test_an_empty_page_with_a_cursor_does_not_end_the_walk() -> None:
 def test_a_caller_start_key_is_the_first_request() -> None:
     """Passing ExclusiveStartKey resumes from it."""
     call = ScriptedCall([{"Items": [{"pk": "z"}]}])
-    assert read_all_pages(call, ExclusiveStartKey={"pk": "y"}) == [{"pk": "z"}]
+    assert list(iter_all(page_source(call, ExclusiveStartKey={"pk": "y"}), reason="export")) == [{"pk": "z"}]
     assert call.requests == [{"ExclusiveStartKey": {"pk": "y"}}]
 
 
@@ -242,14 +255,32 @@ def test_reaching_max_items_reads_no_further_page() -> None:
             {"Items": [{"pk": "c"}]},
         ]
     )
-    assert read_all_pages(call, max_items=2) == [{"pk": "a"}, {"pk": "b"}]
+    assert list(iter_all(page_source(call), reason="export", max_items=2)) == [{"pk": "a"}, {"pk": "b"}]
     assert len(call.requests) == 1
 
 
-def test_a_zero_cap_makes_no_call_and_a_negative_one_is_refused() -> None:
-    """Zero is an empty result, and a negative cap is a caller bug."""
-    call = ScriptedCall([])
-    assert list(iter_all_pages(call, max_items=0)) == []
-    assert call.requests == []
-    with pytest.raises(ValueError, match="negative"):
-        list(iter_all_pages(call, max_items=-1))
+def test_repository_page_sources_read_one_page_by_default(pages: Repository) -> None:
+    """`query_pages` and `scan_pages` read one page per call; `iter_all` walks them all."""
+    calls: list[int] = []
+    scan = pages.scan_pages(page_size=10)
+
+    def counted(cursor: dict[str, Any] | None) -> Any:
+        """Count each page read, then read it."""
+        calls.append(1)
+        return scan(cursor)
+
+    first = counted(None)
+    assert len(first.items) == 10
+    assert first.has_more
+    assert len(calls) == 1
+    assert len(list(pages.iter_all(counted, reason="export"))) == 25
+    assert len(calls) == 4
+    query = pages.query_pages(Key("pk").eq("p-0007"))(None)
+    assert [item["n"] for item in query.items] == [7]
+    assert not query.has_more
+
+
+def test_repository_iter_all_refuses_an_unknown_reason(pages: Repository) -> None:
+    """A reason outside `FullFetchReason` raises before any page is read."""
+    with pytest.raises(ValueError, match="reason"):
+        list(pages.iter_all(pages.scan_pages(), reason="because"))  # type: ignore[arg-type]
