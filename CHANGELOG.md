@@ -143,6 +143,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `org_context_dependency` refuses a write to an org suspended with cause `billing` with 402 `billing_lapsed`, not 403 `org_suspended`, so a product answers one code for a lapsed subscription whether or not the webhook has suspended the org yet. `abuse` and `operator` suspensions, and suspensions recorded without a cause, keep 403 `org_suspended`. Reads and the suspended-org exemptions are unchanged (PLAT-568).
 - Consumers: bump the pin. A client that keyed on 403 `org_suspended` for a billing suspension should handle 402 `billing_lapsed`. A product with its own lapsed-write guard can replace it with `require_writable`; Flagvane's `backend/app/write_guard.py` (FLAG-62) is the first (PLAT-568).
+- Server code that catches `org_suspended` to lift a refusal misses billing suspensions, which now raise `billing_lapsed`; see the consumer note under 0.168.0 (PLAT-588).
 
 ## 0.154.0
 
