@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.194.0
+
+### Added
+
+- `webbpulse.jose`, the JWK, JWKS and OIDC discovery builders with no dependency outside the standard library: `jwk(der, *, kid=None)`, `build_jwks`, `build_discovery_document(issuer, **extra)`, `kid_for_der`, `rsa_public_numbers`, `b64url`, `JWS_ALGORITHM`, `JWKS_PATH` and `DISCOVERY_PATH` (PLAT-199). Importing it loads neither `webbpulse.identity`, boto3, FastAPI, pydantic nor `cryptography`, and the file runs vendored on its own, so a stdlib-only OIDC issuer Lambda such as WebbPulse Terraform's can use the shared builders instead of its own copies. `build_discovery_document` takes extra metadata members, such as `claims_supported`, and a member sharing a default's name replaces it.
+- `KmsSigner(client, key_id, *, kid=None)` and `public_jwk_from_kms(client, key_id, *, kid=None)` take an explicit `kid`, for an issuer whose relying parties already trust another value, such as the KMS key id. An explicit `kid` costs no `kms:GetPublicKey` call in the signer. Left out, both still use `kid_for_der`, so existing tokens and JWKS are unchanged (PLAT-199).
+
+### Changed
+
+- `webbpulse.identity.tokens` imports `build_jwks`, `build_discovery_document`, `kid_for_der`, `JWS_ALGORITHM`, `JWKS_PATH` and `DISCOVERY_PATH` from `webbpulse.jose` and re-exports them with `jwk`, `rsa_public_numbers` and `b64url`, so every existing import path keeps working. `public_jwk_from_kms` reads `n` and `e` with a strict standard-library DER parse instead of `cryptography`; the JWK it builds is byte-identical, and a non-RSA key still raises `ValueError` (PLAT-199).
+
 ## 0.192.0
 
 ### Added

@@ -1,37 +1,54 @@
 """KMS-backed RS256 token signing, plus the JWKS and OIDC discovery documents.
 
 RS256 is forced: the API Gateway HTTP API JWT authorizer supports only RSA-based
-algorithms. The signer holds no key material and derives `kid` from the public key.
+algorithms. The signer holds no key material and derives `kid` from the public key unless
+one is given. The JWK, JWKS and discovery builders live in the dependency-free
+`webbpulse.jose` and are re-exported here.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Protocol
+
+from webbpulse.jose import (
+    DISCOVERY_PATH,
+    JWKS_PATH,
+    JWS_ALGORITHM,
+    b64url,
+    build_discovery_document,
+    build_jwks,
+    jwk,
+    kid_for_der,
+    rsa_public_numbers,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import APIRouter
 
 __all__ = [
     "DIGEST_MESSAGE_TYPE",
+    "DISCOVERY_PATH",
+    "JWKS_PATH",
     "JWS_ALGORITHM",
     "KMS_KEY_SPEC",
     "KMS_SIGNING_ALGORITHM",
     "KmsSigner",
     "TokenMintingDisabled",
+    "b64url",
     "build_discovery_document",
     "build_jwks",
     "identity_router",
+    "jwk",
+    "kid_for_der",
     "mint_test_token",
     "public_jwk_from_kms",
+    "rsa_public_numbers",
 ]
-
-JWS_ALGORITHM: Final = "RS256"
 
 KMS_SIGNING_ALGORITHM: Final = "RSASSA_PKCS1_V1_5_SHA_256"
 
@@ -41,15 +58,6 @@ KMS_KEY_SPEC: Final = "RSA_2048"
 
 _REFUSED_ENVIRONMENTS: Final = frozenset({"production", "prod"})
 
-DISCOVERY_PATH: Final = "/.well-known/openid-configuration"
-
-JWKS_PATH: Final = "/.well-known/jwks.json"
-
-
-def _b64u(raw: bytes) -> str:
-    """Encode bytes as unpadded base64url, which every JWS and JWK field uses."""
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
 
 def _b64u_json(value: Mapping[str, Any]) -> str:
     """Encode one JWS header or payload segment.
@@ -57,7 +65,7 @@ def _b64u_json(value: Mapping[str, Any]) -> str:
     No canonicalisation: JWS signs the exact bytes of the segment, and the same string is
     used for signing and sending.
     """
-    return _b64u(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+    return b64url(json.dumps(value, separators=(",", ":")).encode("utf-8"))
 
 
 class TokenMintingDisabled(RuntimeError):
@@ -94,15 +102,24 @@ class KmsClient(Protocol):
 class KmsSigner:
     """Signs a JWS with a KMS asymmetric key, holding no key material.
 
-    The private half never leaves KMS. `kid` is derived from the public key rather than
-    passed in, so the token header and the JWKS cannot disagree.
+    The private half never leaves KMS. By default `kid` is derived from the public key, so
+    the token header and a JWKS built by `public_jwk_from_kms` cannot disagree. A caller whose
+    relying parties already trust another value, such as the KMS key id, passes it as `kid`
+    and must publish the same value in its JWKS.
     """
 
-    def __init__(self, client: KmsClient, key_id: str) -> None:
-        """Bind the signer to one KMS key id and a client, deferring the `kid` lookup."""
+    def __init__(self, client: KmsClient, key_id: str, *, kid: str | None = None) -> None:
+        """Bind the signer to one KMS key id and a client, deferring any `kid` lookup.
+
+        Args:
+            client: The KMS client that signs and serves the public key.
+            key_id: The KMS key id or ARN to sign with.
+            kid: The `kid` to put in every token header. Defaults to `kid_for_der` of the
+                key's public half, fetched on first use.
+        """
         self._client = client
         self._key_id = key_id
-        self._kid: str | None = None
+        self._kid: str | None = kid
 
     @property
     def key_id(self) -> str:
@@ -111,10 +128,11 @@ class KmsSigner:
 
     @property
     def kid(self) -> str:
-        """The `kid` for this key, computed once and held.
+        """The `kid` for this key: the explicit one, or computed once and held.
 
-        A pure function of key material, which cannot change under one KMS key id because
-        signing keys are rotated by adding a second key rather than in place.
+        The computed value is a pure function of key material, which cannot change under one
+        KMS key id because signing keys are rotated by adding a second key rather than in
+        place.
         """
         if self._kid is None:
             self._kid = kid_for_der(self._der_public_key())
@@ -155,33 +173,26 @@ class KmsSigner:
         """
         header = {"alg": JWS_ALGORITHM, "typ": "JWT", "kid": self.kid}
         signing_input = f"{_b64u_json(header)}.{_b64u_json(claims)}".encode("ascii")
-        return f"{signing_input.decode('ascii')}.{_b64u(self.sign(signing_input))}"
+        return f"{signing_input.decode('ascii')}.{b64url(self.sign(signing_input))}"
 
 
-def kid_for_der(der_spki: bytes) -> str:
-    """Compute the `kid` for a DER SubjectPublicKeyInfo: base64url of its SHA-256.
-
-    Separate from `KmsSigner` so a verifier holding only the public key computes the same
-    value without a KMS client.
-    """
-    return _b64u(hashlib.sha256(der_spki).digest())
-
-
-def _int_to_b64u(value: int) -> str:
-    """Encode a JWK integer field: big-endian, minimum length, unpadded base64url.
-
-    RFC 7518 requires the minimum-length octet sequence with no leading zero, so the DER
-    encoding's padding byte must not be carried into `n`.
-    """
-    length = max(1, (value.bit_length() + 7) // 8)
-    return _b64u(value.to_bytes(length, "big"))
-
-
-def public_jwk_from_kms(client: KmsClient, key_id: str) -> dict[str, str]:
+def public_jwk_from_kms(client: KmsClient, key_id: str, *, kid: str | None = None) -> dict[str, str]:
     """Build the public JWK for a KMS RSA signing key, as it appears in the JWKS.
 
     The key spec is checked rather than trusted, so a key of the wrong spec fails loudly
     instead of producing a JWK claiming `RS256` that verifies nothing.
+
+    Args:
+        client: The KMS client to fetch the public key with.
+        key_id: The KMS key id or ARN.
+        kid: The `kid` to publish. Defaults to `kid_for_der` of the public key; pass the
+            same value a `KmsSigner` was given.
+
+    Returns:
+        The JWK.
+
+    Raises:
+        ValueError: The key is not `RSA_2048`, or its public key is not RSA.
     """
     response = client.get_public_key(KeyId=key_id)
     spec = response.get("KeySpec")
@@ -192,62 +203,7 @@ def public_jwk_from_kms(client: KmsClient, key_id: str) -> dict[str, str]:
             "RSA-based algorithms."
         )
         raise ValueError(msg)
-    der = response["PublicKey"]
-    modulus, exponent = _rsa_numbers_from_spki(der)
-    return {
-        "kty": "RSA",
-        "use": "sig",
-        "alg": JWS_ALGORITHM,
-        "kid": kid_for_der(der),
-        "n": _int_to_b64u(modulus),
-        "e": _int_to_b64u(exponent),
-    }
-
-
-def _rsa_numbers_from_spki(der: bytes) -> tuple[int, int]:
-    """Read `(n, e)` from a DER SubjectPublicKeyInfo, via `cryptography`.
-
-    `cryptography` already arrives with `PyJWT[crypto]`, so no hand-rolled DER walk over
-    attacker-adjacent input is needed.
-    """
-    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey  # noqa: PLC0415
-    from cryptography.hazmat.primitives.serialization import load_der_public_key  # noqa: PLC0415
-
-    key = load_der_public_key(der)
-    if not isinstance(key, RSAPublicKey):
-        msg = (
-            "kms:GetPublicKey returned a non-RSA public key. The identity standard "
-            "requires RSA_2048, because the HTTP API JWT authorizer supports only "
-            "RSA-based algorithms."
-        )
-        raise ValueError(msg)  # noqa: TRY004
-    numbers = key.public_numbers()
-    return numbers.n, numbers.e
-
-
-def build_jwks(jwks: Sequence[Mapping[str, str]]) -> dict[str, Any]:
-    """Build the JWKS document body: a `keys` array, per RFC 7517.
-
-    Takes a sequence because rotation serves two keys at once; order is convention only,
-    since a verifier selects by `kid`.
-    """
-    return {"keys": list(jwks)}
-
-
-def build_discovery_document(issuer: str) -> dict[str, Any]:
-    """Build the OIDC discovery document body.
-
-    `issuer` is normalised here because it must be byte-identical to the `iss` claim and to
-    the authorizer's configured issuer; a stray trailing slash denies every request.
-    """
-    normalised = issuer.rstrip("/")
-    return {
-        "issuer": normalised,
-        "jwks_uri": f"{normalised}{JWKS_PATH}",
-        "response_types_supported": ["token"],
-        "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": [JWS_ALGORITHM],
-    }
+    return jwk(response["PublicKey"], kid=kid)
 
 
 def mint_test_token(
