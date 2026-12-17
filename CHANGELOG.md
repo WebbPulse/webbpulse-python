@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.210.0
+
+### Added
+
+- `webbpulse.tenancy.export`, the queued whole-tenant data export hoisted from Standupless (PLAT-216). `TenantExporter.start_export(job)` refuses a second export while one of the tenant's is queued or running (`ExportInProgress`, until `stale_after`, an hour), writes the `ExportJob` and enqueues only its tenant and export ids as a `tenant.export` event; with no `queue_url` it builds inline for local development. The worker (`handle_batch` for a plain Lambda, `register_consumer` for a FastAPI consumer route) walks every registered `ExportSource`, each yielding `(file, row)` pairs into the declared NDJSON files, and uploads a zip of `manifest.json` plus one file per declared entity. A redelivered message builds nothing twice, and a source error marks the job failed instead of retrying. `read_export(tenant_id, export_id)` holds the read to its tenant and mints a fresh presigned link with a 900-second TTL on every read of a ready job, and none once the seven-day retention has passed. `S3ExportStore` keeps `job.json` beside `bundle.zip` under `exports/<tenant_id>/<export_id>/`, the layout Standupless already uses, and `ExportJob.tenant_id` also reads a stored `workspace_id`, so existing Standupless jobs and queued messages stay readable. Products subclass `ExportJob` for their own fields and keep their own routes and authorization.
+
 ## 0.193.0
 
 ### Fixed
