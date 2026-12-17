@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.172.0
+
+### Security
+
+- The `github_install_router` setup callback binds an installation only when the signed-in session completing it is the admin who started the install. It resolves the browser's session with `claims_dependency` (default `claims_or_api_key()`) and, when there is no session, the dependency refuses, or the session's `sub` is not the `state`'s `user_id`, it spends the `state`, binds nothing and redirects to `fallback_url` with `forbidden`. Before this, a forwarded install link let whoever followed it install the App on their own GitHub account and bind it to the sender's org (PLAT-615).
+- `GitHubUserAccess.user_can_access` raises `GitHubUnavailable` when GitHub answers the user's installation list with a 2xx whose body is not JSON, so the setup callback refuses with `unavailable` instead of answering a 500 (PLAT-615).
+- A `GitHubUnavailable` for a call GitHub did not answer is raised `from None`, as the code exchange already was, so the transport error, which holds the request and its bearer token, is not chained as its cause (PLAT-615).
+- Consumers: a product mounting `github_install_router` must make the setup callback, a top-level browser redirect from GitHub with no `Authorization` header, carry the user's session, normally by passing a `claims_dependency` that reads the session cookie. A product that only reads bearer claims refuses every install with `forbidden`. No product mounts the router yet (PLAT-615).
+
 ## 0.168.0
 
 ### Added
