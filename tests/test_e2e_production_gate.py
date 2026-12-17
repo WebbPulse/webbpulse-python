@@ -27,6 +27,8 @@ from webbpulse.e2e.gate import GateCookies, gate_cookies, mint_gate_cookies
 
 pytest_plugins = ["pytester"]
 
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
+
 PRODUCTION_REFUSAL = (
     "mint_gate_cookies refuses production. Production has no web gate, so there is "
     "no session to mint and no signing key that should be readable there."

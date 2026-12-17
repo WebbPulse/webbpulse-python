@@ -43,6 +43,11 @@ failed), so the wrapper starts it once more on a fresh token (PLAT-625). When no
 be had it says the App token expired and exits `EXIT_TOKEN_EXPIRED`, which no `gh` command
 answers, so the caller can tell it from failed checks. Otherwise the child's exit code is the
 exit code.
+
+`webbpulse-gh stack ...` never reaches `gh`: `stack` is not a `gh` built-in, so `refusal` still
+refuses it and every route to the `gh stack` extension, and the wrapper instead runs its own
+`webbpulse.ops.gh_stack` command, which calls GitHub's stack endpoints in-process with the App
+token (PLAT-630).
 """
 
 from __future__ import annotations
@@ -58,6 +63,8 @@ from typing import IO, TYPE_CHECKING, Final, Protocol
 import httpx
 
 from webbpulse.integrations.github import GitHubError, InstallationToken
+from webbpulse.ops.gh_stack import STACK_COMMAND, StackRunner
+from webbpulse.ops.gh_stack import run as run_stack
 from webbpulse.ops.gh_token import (
     DEFAULT_ORGANIZATION,
     DEFAULT_PROFILE,
@@ -543,10 +550,12 @@ def main(
     execute: Executor = os.execvpe,
     which: PathFinder = shutil.which,
     spawn: Spawner = _popen,
+    stack: StackRunner = run_stack,
 ) -> int:
     """Obtain the App token and replace this process with `gh`, or fail without starting it.
 
-    A watch command (see `watches`) runs under `supervise` instead, so it outlives one token.
+    A watch command (see `watches`) runs under `supervise` instead, so it outlives one token, and
+    `stack ...` runs the wrapper's own `stack` command without starting `gh`.
 
     Args:
         argv: The arguments for `gh`, defaulting to `sys.argv[1:]`.
@@ -558,21 +567,20 @@ def main(
         execute: The exec call, for tests.
         which: The `PATH` lookup, for tests.
         spawn: Starts `gh` as a child for a watch command, for tests.
+        stack: Runs a `stack` command, for tests.
 
     Returns:
-        `EXIT_FAILURE` when `gh` was not started; the watch's exit code for a watch command;
+        `EXIT_FAILURE` when `gh` was not started; the `stack` command's exit code for `stack`;
+        the watch's exit code for a watch command;
         otherwise `EXIT_OK` only when `execute` returns, which `os.execvpe` never does.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     env: Mapping[str, str] = os.environ if environ is None else environ
     err: IO[str] = stderr if stderr is not None else sys.stderr
-    reason = refusal(args)
+    stacked = args[:1] == [STACK_COMMAND]
+    reason = None if stacked else refusal(args)
     if reason is not None:
         print(f"{PROG}: {reason}; not running {GH_EXECUTABLE}", file=err)
-        return EXIT_FAILURE
-    gh = which(GH_EXECUTABLE)
-    if gh is None:
-        print(f"{PROG}: {GH_EXECUTABLE} is not on PATH; install the GitHub CLI", file=err)
         return EXIT_FAILURE
     try:
         from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
@@ -610,6 +618,12 @@ def main(
             raise TokenMintError(msg) from None
         return token
 
+    if stacked:
+        return stack(args[1:], token_source=mint, http=http, clock=clock, stderr=err)
+    gh = which(GH_EXECUTABLE)
+    if gh is None:
+        print(f"{PROG}: {GH_EXECUTABLE} is not on PATH; install the GitHub CLI", file=err)
+        return EXIT_FAILURE
     try:
         token = mint()
     except TokenMintError as exc:

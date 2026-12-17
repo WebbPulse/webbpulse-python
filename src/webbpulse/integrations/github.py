@@ -2408,13 +2408,13 @@ def _send(
             json=dict(json) if json is not None else None,
             params=dict(params) if params is not None else None,
         )
-    except httpx.HTTPError as exc:
+    except httpx.HTTPError:
         _log.warning(
             "GitHub did not answer.",
             extra={"event": "integrations.github.unavailable", "method": method, "path": path},
         )
         msg = f"{method} {path} did not answer"
-        raise GitHubUnavailable(msg, method=method, path=path) from exc
+        raise GitHubUnavailable(msg, method=method, path=path) from None
     if hook is not None and call is not None:
         hook.after_call(call, response.status_code, response.headers)
     if not 200 <= response.status_code < 300:
@@ -2723,16 +2723,31 @@ class GitHubUserAccess:
 
         Returns:
             Whether it is listed within `max_pages` pages.
+
+        Raises:
+            GitHubUnavailable: When GitHub does not answer, or answers a 2xx that is not JSON.
         """
         for page in range(1, self._max_pages + 1):
-            body = _send(
-                http,
-                self._api_url,
-                "GET",
-                _USER_INSTALLATIONS_PATH,
-                token=token,
-                params={"per_page": _PAGE_SIZE, "page": page},
-            )
+            try:
+                body = _send(
+                    http,
+                    self._api_url,
+                    "GET",
+                    _USER_INSTALLATIONS_PATH,
+                    token=token,
+                    params={"per_page": _PAGE_SIZE, "page": page},
+                )
+            except ValueError:
+                _log.warning(
+                    "GitHub answered the user's installations with a body that is not JSON.",
+                    extra={
+                        "event": "integrations.github.unavailable",
+                        "method": "GET",
+                        "path": _USER_INSTALLATIONS_PATH,
+                    },
+                )
+                msg = f"GET {_USER_INSTALLATIONS_PATH} answered a body that is not JSON"
+                raise GitHubUnavailable(msg, method="GET", path=_USER_INSTALLATIONS_PATH) from None
             batch = body.get("installations") if isinstance(body, dict) else None
             items = batch if isinstance(batch, list) else []
             for item in items:

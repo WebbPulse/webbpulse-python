@@ -21,6 +21,7 @@ from webbpulse.integrations.github import (
     GitHubAppSettings,
     GitHubNotConfigured,
     GitHubOAuthClient,
+    GitHubUnavailable,
     GitHubUserAccess,
 )
 from webbpulse.tenancy.core import Org
@@ -42,6 +43,8 @@ class UserGitHub:
     token_body: dict[str, Any] | None = None
     token_down: bool = False
     list_status: int = 200
+    list_down: bool = False
+    list_body: bytes | None = None
     requests: list[httpx.Request] = field(default_factory=list)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -54,7 +57,8 @@ class UserGitHub:
             The scripted response.
 
         Raises:
-            httpx.ConnectError: For the code exchange while `token_down` is set.
+            httpx.ConnectError: For the code exchange while `token_down` is set, and for the
+                list while `list_down` is set.
         """
         self.requests.append(request)
         path = request.url.path
@@ -66,6 +70,11 @@ class UserGitHub:
             return httpx.Response(self.token_status, json=body)
         if path == "/user/installations":
             assert request.headers["authorization"] == f"Bearer {USER_TOKEN}"
+            if self.list_down:
+                msg = "down"
+                raise httpx.ConnectError(msg, request=request)
+            if self.list_body is not None:
+                return httpx.Response(200, content=self.list_body, headers={"content-type": "text/html"})
             if self.list_status != 200:
                 return httpx.Response(self.list_status, json={"message": "nope"})
             page = int(request.url.params["page"])
@@ -220,6 +229,29 @@ def test_a_failed_installation_read_is_refused(harness: Harness, list_status: in
     assert harness.callback(org, INSTALLATION) == (org.org_id, expected)
     assert harness.bound(INSTALLATION) is None
     assert harness.github.calls()[-1] == f"DELETE /applications/{CLIENT_ID}/token"
+
+
+def test_a_list_answered_with_a_body_that_is_not_json_is_unavailable(harness: Harness) -> None:
+    """A 2xx list GitHub garbled is no answer: the callback refuses as unavailable, not a 500."""
+    org = harness.app.org("alpha")
+    harness.github.list_body = b"<html>unicorn</html>"
+    assert harness.callback(org, INSTALLATION) == (org.org_id, "unavailable")
+    assert harness.bound(INSTALLATION) is None
+    assert harness.github.calls()[-1] == f"DELETE /applications/{CLIENT_ID}/token"
+
+
+def test_an_unanswered_list_raises_without_chaining_the_request() -> None:
+    """The transport error carries the request and its user token, so it is not chained onto the refusal."""
+    github = UserGitHub(list_down=True)
+    access = GitHubUserAccess(
+        lambda: GitHubOAuthClient(client_id=CLIENT_ID, client_secret=SecretStr(CLIENT_SECRET)),
+        client=httpx.Client(transport=httpx.MockTransport(github.handler)),
+    )
+    with pytest.raises(GitHubUnavailable) as caught:
+        access.user_can_access(CODE, INSTALLATION)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+    assert github.calls()[-1] == f"DELETE /applications/{CLIENT_ID}/token"
 
 
 def test_an_unanswered_or_failing_exchange_is_unavailable(harness: Harness) -> None:
