@@ -81,6 +81,11 @@ class FakePlane:
         if path == "/api/v1/runs/run-1/logs":
             self.phases.append(request.url.params.get("phase", ""))
             after = request.url.params.get("after")
+            tail = request.url.params.get("tail")
+            if tail is not None:
+                every = [line for page in self.log_pages for line in page]
+                events = [{"timestamp": 0, "message": line} for line in every[-int(tail) :]]
+                return httpx.Response(200, json={"events": events, "next_after": str(len(self.log_pages))})
             index = int(after) if after else 0
             if index < len(self.log_pages):
                 events = [{"timestamp": 0, "message": line} for line in self.log_pages[index]]
@@ -223,6 +228,81 @@ def test_logs_status_and_workspaces() -> None:
     assert json.loads(out)["status"] == "planned"
     code, out, _ = _run(FakePlane(["pending"]), ["workspaces"])
     assert out.strip().split("\t")[:2] == [WS_ID, "demo"]
+
+
+def _log_params(plane: FakePlane) -> list[dict[str, str]]:
+    """The query parameters of every log request the plane answered, in order."""
+    return [dict(request.url.params) for request in plane.requests if request.url.path.endswith("/logs")]
+
+
+def test_logs_pages_past_empty_pages_until_the_token_stops_moving() -> None:
+    """`logs` keeps reading through empty pages mid-stream and stops when the token settles."""
+    plane = FakePlane(["planned_and_finished"])
+    plane.log_pages = [["first"], [], [], ["second"], [], ["third"]]
+    code, out, _ = _run(plane, ["logs", "run-1"])
+    assert code == 0
+    assert out.splitlines() == ["first", "second", "third"]
+    assert _log_params(plane)[-1]["after"] == "6"
+
+
+def test_logs_stops_after_too_many_empty_pages_in_a_row() -> None:
+    """A token that keeps moving over empty pages stops after the empty-page limit."""
+    plane = FakePlane(["planned_and_finished"])
+    plane.log_pages = [["first"], *([[]] * cli.EMPTY_LOG_PAGE_LIMIT), ["unreached"]]
+    code, out, _ = _run(plane, ["logs", "run-1"])
+    assert code == 0
+    assert out.splitlines() == ["first"]
+    assert len(_log_params(plane)) == 1 + cli.EMPTY_LOG_PAGE_LIMIT
+
+
+def test_logs_prints_more_than_one_page_of_lines() -> None:
+    """Many full pages are all printed, with no cap on the line count."""
+    plane = FakePlane(["planned_and_finished"])
+    plane.log_pages = [[f"line {page}-{n}" for n in range(500)] for page in range(3)]
+    code, out, _ = _run(plane, ["logs", "run-1"])
+    assert code == 0
+    assert len(out.splitlines()) == 1500
+
+
+def test_logs_tail_prints_only_the_last_lines() -> None:
+    """`--tail N` asks the plane for the last N lines once and prints just that page."""
+    plane = FakePlane(["planned_and_finished"])
+    plane.log_pages = [["one", "two"], ["three", "four"]]
+    code, out, _ = _run(plane, ["logs", "run-1", "--phase", "apply", "--tail", "3"])
+    assert code == 0
+    assert out.splitlines() == ["two", "three", "four"]
+    assert _log_params(plane) == [{"phase": "apply", "tail": "3"}]
+
+
+def test_logs_bare_tail_asks_for_the_default_count() -> None:
+    """A bare `--tail` asks for the default count."""
+    plane = FakePlane(["planned_and_finished"])
+    code, _, _ = _run(plane, ["logs", "run-1", "--tail"])
+    assert code == 0
+    assert _log_params(plane) == [{"phase": "plan", "tail": str(cli.DEFAULT_TAIL)}]
+
+
+def test_logs_tail_follow_starts_from_the_tail_then_continues() -> None:
+    """`--tail -f` starts from the tail page and then follows with the continuation token."""
+    plane = FakePlane(["applying", "applied"])
+    plane.log_pages = [["one", "two"], ["three"]]
+    code, out, _ = _run(plane, ["logs", "run-1", "--tail", "1", "-f"])
+    assert code == 0
+    assert out.splitlines() == ["three"]
+    params = _log_params(plane)
+    assert params[0] == {"phase": "plan", "tail": "1"}
+    assert all("tail" not in later and later["after"] == "2" for later in params[1:])
+    assert len(params) > 1
+
+
+@pytest.mark.parametrize("count", ["0", "10001", "many", "-5"])
+def test_logs_tail_refuses_counts_out_of_range(count: str) -> None:
+    """A `--tail` count outside 1 to 10000 exits 1 before any request."""
+    plane = FakePlane(["planned_and_finished"])
+    code, _, err = _run(plane, ["logs", "run-1", f"--tail={count}"])
+    assert code == 1
+    assert "--tail" in err
+    assert not plane.requests
 
 
 def test_api_errors_carry_code_and_scope_hint() -> None:

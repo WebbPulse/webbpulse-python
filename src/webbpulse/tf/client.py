@@ -331,11 +331,27 @@ class ControlPlane:
         """Delete one variable."""
         self._request("DELETE", f"/workspaces/{workspace_id}/variables/{quote(key, safe='')}")
 
-    def logs(self, run_id: str, phase: str, after: str | None) -> tuple[list[str], str | None]:
-        """One page of a phase's log lines and the token that continues after them."""
+    def logs(
+        self, run_id: str, phase: str, after: str | None, *, tail: int | None = None
+    ) -> tuple[list[str], str | None]:
+        """One page of a phase's log lines and the token that continues after them.
+
+        Args:
+            run_id: The run whose log to read.
+            phase: `plan` or `apply`.
+            after: The token a previous page returned, or None to start from the beginning.
+            tail: Ask for only the last `tail` lines so far. Sent only when `after` is None,
+                since a continuation token already fixes where the page starts.
+
+        Returns:
+            The page's lines in order, and the token that continues forward after them, or
+            `after` when the plane returned none.
+        """
         params = {"phase": phase}
         if after:
             params["after"] = after
+        elif tail is not None:
+            params["tail"] = str(tail)
         body = self._request("GET", f"/runs/{run_id}/logs", params=params)
         lines = [str(event.get("message", "")).rstrip("\n") for event in body.get("events", [])]
         next_after = body.get("next_after")
