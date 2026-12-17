@@ -4,6 +4,10 @@
 and callers keep passing DynamoDB's own vocabulary. `TableSpec` declares a table once for
 every environment, `create_tables` builds the declared tables on DynamoDB Local, and
 `TableResolver` turns logical names into prefixed tables. Nothing opens a connection at import.
+
+`query` and `scan` answer one page, the default list read. `query_pages`, `scan_pages` and
+`page_source` turn a read into a `webbpulse.pagination.PageSource`, and
+`webbpulse.pagination.iter_all` is the one way to read every page; it needs a reason.
 """
 
 from __future__ import annotations
@@ -21,6 +25,9 @@ from decimal import Decimal, InvalidOperation
 from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit
+from warnings import deprecated
+
+from webbpulse.pagination import FULL_FETCH_REASONS, FullFetchReason, PageResult, PageSource, iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from boto3.dynamodb.conditions import ConditionBase
@@ -83,10 +90,9 @@ __all__ = [
     "ensure_time_to_live",
     "gather_reads",
     "is_aws_endpoint",
-    "iter_all_pages",
     "new_ulid",
     "now_iso",
-    "read_all_pages",
+    "page_source",
     "reset_resource_cache",
     "retry_transaction",
     "table_name",
@@ -556,44 +562,49 @@ type PageCall = Callable[..., Mapping[str, Any]]
 """A raw paged read, such as `table.query` or `table.scan`, taking DynamoDB's own arguments."""
 
 
-def iter_all_pages(call: PageCall, *, max_items: int | None = None, **kwargs: Any) -> Iterator[Item]:
-    """Yield every item a paged read returns, following `LastEvaluatedKey` across pages.
+def page_source(call: PageCall, **kwargs: Any) -> PageSource[Item, Item]:
+    """A raw paged read as a `PageSource`, so `iter_all` can walk it or a caller can read one page.
 
     `call` is the raw operation, a boto3 `Table.query` or `Table.scan` or anything with that
-    shape, and `kwargs` are its arguments verbatim, `ExclusiveStartKey` included to resume.
-    An empty page that still carries a cursor is normal after a `FilterExpression`, so only a
-    missing `LastEvaluatedKey` ends the walk. `max_items` stops it once that many items have
-    been yielded, without reading another page; `Limit` in `kwargs` stays the page size.
+    shape, and `kwargs` are its arguments verbatim; `Limit` in `kwargs` is the page size. The
+    cursor is the `LastEvaluatedKey`, sent back as `ExclusiveStartKey`. An empty page that
+    still carries a cursor is normal after a `FilterExpression`, so only a missing
+    `LastEvaluatedKey` ends the list:
 
-    `Repository.iter_query` and `iter_scan` are the same walk over a repository; this is the
-    one for a caller that holds a table or builds its own request.
+    ```python
+    first = page_source(table.query, KeyConditionExpression=condition, Limit=50)(None)
+    every = list(iter_all(page_source(table.scan), reason="export"))
+    ```
 
-    Raises:
-        ValueError: When `max_items` is negative.
+    `Repository.query_pages` and `scan_pages` are the same source over a repository.
+
+    Args:
+        call: The raw paged read.
+        **kwargs: Its arguments, sent with every page.
+
+    Returns:
+        A source that reads the page after the cursor it is given, or the first page from
+        `None` or from an `ExclusiveStartKey` in `kwargs`.
     """
-    if max_items is not None and max_items < 0:
-        msg = f"max_items cannot be negative, got {max_items}."
-        raise ValueError(msg)
-    if max_items == 0:
-        return
-    yielded = 0
     request = dict(kwargs)
-    while True:
-        response = call(**request)
-        for item in response.get("Items", []):
-            yield dict(item)
-            yielded += 1
-            if max_items is not None and yielded >= max_items:
-                return
+
+    def read_page(cursor: Item | None) -> PageResult[Item, Item]:
+        """One page after `cursor`.
+
+        Args:
+            cursor: The `LastEvaluatedKey` to resume after, or `None` for the first page.
+
+        Returns:
+            The page's items and its `LastEvaluatedKey`, `None` at the end.
+        """
+        response = call(**request) if cursor is None else call(**{**request, "ExclusiveStartKey": cursor})
         last_key = response.get("LastEvaluatedKey")
-        if not last_key:
-            return
-        request["ExclusiveStartKey"] = last_key
+        return PageResult(
+            items=[dict(item) for item in response.get("Items", [])],
+            next_cursor=dict(last_key) if last_key else None,
+        )
 
-
-def read_all_pages(call: PageCall, *, max_items: int | None = None, **kwargs: Any) -> list[Item]:
-    """Every item `iter_all_pages` yields, as a list."""
-    return list(iter_all_pages(call, max_items=max_items, **kwargs))
+    return read_page
 
 
 def gather_reads[T](calls: Sequence[Callable[[], T]], *, max_concurrency: int = DEFAULT_READ_CONCURRENCY) -> list[T]:
@@ -1522,11 +1533,12 @@ class Repository:
         consistent: bool = False,
         projection: str | None = None,
     ) -> Page:
-        """Run one query and return a single `Page`.
+        """Run one query and return a single `Page`, the default list read.
 
-        `limit` bounds the items DynamoDB reads, not the items left after a filter, so
-        prefer `iter_query` unless you are paginating for a client. `None` sends no `Limit`,
-        so the page ends at DynamoDB's 1 MB response cap instead.
+        `limit` bounds the items DynamoDB reads, not the items left after a filter, so a
+        filtered page can hold fewer items, even none, and still carry a cursor. `None` sends
+        no `Limit`, so the page ends at DynamoDB's 1 MB response cap instead. To read every
+        page, walk `query_pages` with `webbpulse.pagination.iter_all` and name the reason.
         """
         kwargs: dict[str, Any] = {
             "KeyConditionExpression": key_condition,
@@ -1553,6 +1565,99 @@ class Repository:
             scanned_count=int(response.get("ScannedCount", 0)),
         )
 
+    def query_pages(
+        self,
+        key_condition: Any,
+        *,
+        page_size: int | None = DEFAULT_PAGE_SIZE,
+        **kwargs: Any,
+    ) -> PageSource[Item, Item]:
+        """A `PageSource` over one query, for `iter_all` or for reading one page at a time.
+
+        ```python
+        items = list(repo.iter_all(repo.query_pages(Key("pk").eq(pk)), reason="export"))
+        ```
+
+        Args:
+            key_condition: The key condition, as for `query`.
+            page_size: The `Limit` of each page, or `None` for DynamoDB's 1 MB page.
+            **kwargs: Any other `query` argument except `limit` and `start_key`.
+
+        Returns:
+            A source whose cursor is the page's `last_evaluated_key`.
+        """
+
+        def read_page(cursor: Item | None) -> PageResult[Item, Item]:
+            """One query page after `cursor`.
+
+            Args:
+                cursor: The `LastEvaluatedKey` to resume after, or `None` for the first page.
+
+            Returns:
+                The page's items and its `LastEvaluatedKey`.
+            """
+            page = self.query(key_condition, limit=page_size, start_key=cursor, **kwargs)
+            return PageResult(items=page.items, next_cursor=page.last_evaluated_key)
+
+        return read_page
+
+    def scan_pages(self, *, page_size: int | None = DEFAULT_PAGE_SIZE, **kwargs: Any) -> PageSource[Item, Item]:
+        """A `PageSource` over a scan of the table or an index, for `iter_all` or one page at a time.
+
+        Args:
+            page_size: The `Limit` of each page, or `None` for DynamoDB's 1 MB page.
+            **kwargs: Any other `scan` argument except `limit` and `start_key`.
+
+        Returns:
+            A source whose cursor is the page's `last_evaluated_key`.
+        """
+
+        def read_page(cursor: Item | None) -> PageResult[Item, Item]:
+            """One scan page after `cursor`.
+
+            Args:
+                cursor: The `LastEvaluatedKey` to resume after, or `None` for the first page.
+
+            Returns:
+                The page's items and its `LastEvaluatedKey`.
+            """
+            page = self.scan(limit=page_size, start_key=cursor, **kwargs)
+            return PageResult(items=page.items, next_cursor=page.last_evaluated_key)
+
+        return read_page
+
+    @staticmethod
+    def iter_all(
+        source: PageSource[Item, Item],
+        *,
+        reason: FullFetchReason,
+        max_items: int | None = None,
+        start: Item | None = None,
+    ) -> Iterator[Item]:
+        """Yield every item of `source`, as `webbpulse.pagination.iter_all` does.
+
+        Here so a repository caller reaches the walk without a second import.
+
+        Args:
+            source: A `query_pages` or `scan_pages` source.
+            reason: Why every page is needed, one of `FullFetchReason`.
+            max_items: Stop once this many items have been yielded, or `None` for no bound.
+            start: The `LastEvaluatedKey` to resume after, or `None` for the first page.
+
+        Returns:
+            The items, page by page.
+
+        Raises:
+            ValueError: On the first iteration, when `reason` is not a `FullFetchReason` or
+                `max_items` is negative.
+        """
+        return iter_all(source, reason=reason, max_items=max_items, start=start)
+
+    @deprecated(
+        "iter_query fetches every page without naming why. Read one page with query, or walk "
+        "query_pages with iter_all(..., reason=...).",
+        category=None,
+    )
     def iter_query(
         self,
         key_condition: Any,
@@ -1563,10 +1668,11 @@ class Repository:
     ) -> Iterator[Item]:
         """Yield every matching item, following `LastEvaluatedKey` across pages.
 
-        The default read path: it handles empty filtered pages, and `max_items` bounds the
-        work so an unfiltered call cannot walk an entire partition. With `page_size=None` each
-        page asks for no more than the items still wanted, so `max_items` bounds the read too.
-        A `max_items` of 0 yields nothing and sends no request.
+        Deprecated for new code: it fetches every page without naming why. Read one page
+        with `query`, or walk `query_pages` with `iter_all` and a `reason`. It keeps working,
+        with no runtime warning, until its remaining callers move. `max_items` bounds the
+        work, and with `page_size=None` each page asks for no more than the items still
+        wanted. A `max_items` of 0 yields nothing and sends no request.
 
         Raises:
             ValueError: When `max_items` is negative.
@@ -1596,6 +1702,7 @@ class Repository:
         partition_values: Iterable[V],
         *,
         partition_key: str,
+        reason: FullFetchReason,
         index_name: str | None = None,
         filter_expression: ConditionBase | None = None,
         max_items: int | None = None,
@@ -1609,9 +1716,9 @@ class Repository:
 
         The read behind "the reactions on each of these comments" or "the parts of each of
         these build lists", where the partition is the parent, which a caller otherwise
-        writes as a loop of `iter_query` calls whose latency grows with the list. Each
-        partition is walked across every page as `iter_query` walks it, and the queries run
-        through `gather_reads`.
+        writes as a loop of queries whose latency grows with the list. Each partition is
+        walked across every page with `iter_all`, so the caller names why in `reason`, and
+        the queries run through `gather_reads`.
 
         Values are de-duplicated, and empty strings and bytes are dropped rather than sent,
         since DynamoDB rejects an empty key value.
@@ -1619,10 +1726,11 @@ class Repository:
         Args:
             partition_values: The partition key values to read.
             partition_key: The partition key attribute of the table, or of `index_name`.
+            reason: Why every page of each partition is needed, one of `FullFetchReason`.
             index_name: A secondary index to query instead of the table.
             filter_expression: A filter applied to each partition's items.
             max_items: The most items read from each partition, or `None` for all of them.
-            page_size: The `Limit` of each page, as for `iter_query`.
+            page_size: The `Limit` of each page, as for `query_pages`.
             ascending: Return each partition's items in ascending sort key order.
             consistent: Use strongly consistent reads. Ignored on an index.
             projection: A `ProjectionExpression` naming the attributes to return.
@@ -1633,10 +1741,14 @@ class Repository:
             were first given. A value whose partition is empty maps to an empty list.
 
         Raises:
-            ValueError: When `max_concurrency` is below one or `max_items` is negative.
+            ValueError: When `max_concurrency` is below one, `max_items` is negative, or
+                `reason` is not a `FullFetchReason`.
         """
         from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
 
+        if reason not in FULL_FETCH_REASONS:
+            msg = f"query_many needs a reason from FullFetchReason, got {reason!r}."
+            raise ValueError(msg)
         if max_items is not None and max_items < 0:
             msg = f"max_items cannot be negative, got {max_items}."
             raise ValueError(msg)
@@ -1654,18 +1766,16 @@ class Repository:
             Returns:
                 The partition's items in sort key order.
             """
-            return list(
-                self.iter_query(
-                    KeyCondition(partition_key).eq(value),
-                    max_items=max_items,
-                    page_size=page_size,
-                    index_name=index_name,
-                    filter_expression=filter_expression,
-                    ascending=ascending,
-                    consistent=consistent,
-                    projection=projection,
-                )
+            source = self.query_pages(
+                KeyCondition(partition_key).eq(value),
+                page_size=page_size,
+                index_name=index_name,
+                filter_expression=filter_expression,
+                ascending=ascending,
+                consistent=consistent,
+                projection=projection,
             )
+            return list(iter_all(source, reason=reason, max_items=max_items))
 
         results = gather_reads([partial(read_partition, value) for value in wanted], max_concurrency=max_concurrency)
         return dict(zip(wanted, results, strict=True))
@@ -2132,6 +2242,11 @@ class Repository:
             scanned_count=int(response.get("ScannedCount", 0)),
         )
 
+    @deprecated(
+        "iter_scan fetches every page without naming why. Read one page with scan, or walk "
+        "scan_pages with iter_all(..., reason=...).",
+        category=None,
+    )
     def iter_scan(
         self,
         *,
@@ -2141,9 +2256,9 @@ class Repository:
     ) -> Iterator[Item]:
         """Yield every item in the table or index, following `LastEvaluatedKey` across pages.
 
-        The scan counterpart of `iter_query`, and the reason neither product should keep its
-        own paging loop: an empty page with a cursor still set is normal after a filter and
-        is the bug a hand-rolled loop reliably has. `max_items` bounds the work, since an
+        Deprecated for new code, as `iter_query` is: read one page with `scan`, or walk
+        `scan_pages` with `iter_all` and a `reason`. It keeps working, with no runtime
+        warning, until its remaining callers move. `max_items` bounds the work, since an
         unbounded scan of a large table is rarely what was wanted, and with `page_size=None`
         each page asks for no more than the items still wanted. A `max_items` of 0 yields
         nothing and sends no request.

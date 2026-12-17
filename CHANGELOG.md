@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.184.0
+## 0.185.0
 
 ### Added
 
@@ -14,6 +14,53 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `claims_or_api_key`, `require_scopes`, `require_tenant`, `require_recent_auth` and `share_tokens.claims_or_credential` return `ClaimsDependency` instead of `Any`, and their `claims_dependency` parameter is `ClaimsSource | None` instead of `Any | None`. `claims_or_api_key(device_grants=...)` is typed `DeviceGrantStore | DeviceGrantLiveness | None`. A consumer wrapping these factories annotates its own return as `ClaimsDependency` and drops its `# noqa: ANN401`. Runtime behaviour is unchanged; a caller that passed a `claims_dependency` returning something other than claims now gets a type error (PLAT-525).
+
+## 0.184.0
+
+### Changed (breaking for callers)
+
+- List reads fetch the first page first, and fetching every page is an explicit opt-in that names why (PLAT-698). The new `webbpulse.pagination` module holds `PageResult` (a page's `items` and its `next_cursor`, `None` at the end), `PageSource` (reads the page after a cursor, the first page from `None`) and `iter_all(source, *, reason, max_items=None, start=None)`, the one walk across every page. `reason` has no default and must be a `FullFetchReason`: `"export"`, `"bulk-edit"`, `"client-side-aggregate"`, `"lookup-without-index"`, `"completeness-check"`, `"operator-listing"` or `"cleanup-sweep"`. Leaving it out fails the type check and raises `TypeError`; an unknown string fails the type check and raises `ValueError` before any page is read. Every full fetch is found by searching for `iter_all(`.
+- Breaking: `webbpulse.dynamodb.iter_all_pages` and `read_all_pages` are removed, so an import of either fails. Build the source with `page_source(call, **kwargs)` and walk it: `list(iter_all(page_source(table.scan, Limit=100), reason="export"))`. Called once, `page_source(...)(None)` reads only the first page.
+- Breaking: `Repository.query_many` now requires `reason`, since it reads every page of each partition. Existing calls fail the type check and raise `TypeError` until they name one.
+- `Repository.query` and `scan` stay the default list reads and answer one `Page`. The new `Repository.query_pages` and `scan_pages` return a `PageSource` over the same reads, and `Repository.iter_all` is `webbpulse.pagination.iter_all` reachable from a repository.
+- `Repository.iter_query` and `iter_scan` are marked `@deprecated` for type checkers and editors. They keep working with no runtime warning until their remaining callers in `webbpulse.identity`, `webbpulse.tenancy`, `webbpulse.status_page`, `webbpulse.billing` and `webbpulse.ops` move to `query_pages` or `scan_pages` with `iter_all`.
+- The e2e helpers that must see every page (`fetch_routes`, `fetch_authorizers`, and the access log window scan and per-id read) and `wp-tf`'s workspace listing now walk through `iter_all` with a named reason. Their results are unchanged; a list API that answers the token it was sent now ends the walk instead of looping.
+- `webbpulse.http`'s `CursorPage`, `cursor_page`, `encode_cursor` and `decode_cursor` already answer one page and a `next_cursor`, and are unchanged.
+
+## 0.183.0
+
+### Added
+
+- `webbpulse.integrations.stripe_sync`, the Stripe subscription sync layer that Standupless and CarModPicker each built on top of the gateway (PLAT-200). It works for any kind of billing owner, such as a user or a workspace. The product supplies two things through protocols: a `BillingOwnerStore` that reads and writes its owners, and a `PriceCatalogue` that maps a Stripe price to a plan. `LookupKeyCatalogue` is a ready-made catalogue that maps price lookup keys.
+  - `SubscriptionSync.ensure_customer` creates the owner's one customer at most once and stores the id only when it changed. `SubscriptionSync.start_checkout` looks up a price by lookup key, raising `PriceNotFound` when none carries it, and opens a Checkout Session. The session names the owner in its reference and its metadata.
+  - `SubscriptionSync.apply_event` handles the events in `HANDLED_EVENTS`. It re-fetches the subscription from Stripe, validates it into a `StripeSubscription` (`StripeSubscriptionInvalid` when it cannot be read), and finds the owner by subscription metadata, then the Checkout reference, then the stored customer id. It skips an unpaid subscription other than the one the owner holds, so a late event for an old subscription never downgrades an owner that has since resubscribed.
+  - `SubscriptionSync.process_webhook_event` claims the event id, applies the event, and releases the claim if applying fails, so Stripe's retry does the work. It answers a `WebhookResult(handled, duplicate)` named tuple.
+  - `subscription_state` maps a subscription to a `SubscriptionState`. A state is paid only when its status is in `PAID_STATUSES` (`active`, `trialing`) and the catalogue knows its price, so an unknown price never grants a plan. The plan, price, quantity and item come from the first item whose price the catalogue knows. The period end is the latest item period end, falling back to the subscription-level field.
+
+## 0.182.0
+
+### Added
+
+- `webbpulse-tables` (also `python -m webbpulse.ops.tables`), one CLI for the local DynamoDB chores each product kept its own script for, in the new `webbpulse.ops.tables` module (PLAT-192). Every command reads the product's `webbpulse.dynamodb.TableSpec` list from `--specs module:ATTR` (repeatable; `ATTR` may be a spec, an iterable of specs, or a zero-argument callable returning them).
+  - `create-local` creates missing tables and converges every declared TTL against DynamoDB Local, then does the same for the identity package's tables (`storage.TABLES`, `users`, the authorization server's and the device grant's), unless `--no-identity`. A product table with an identity table's logical name, such as a product's own `users`, replaces it; `--identity-prefix` names the identity tables apart from `--prefix`. It refuses to run without `--endpoint-url` or `DYNAMODB_ENDPOINT_URL`, and refuses an endpoint that names an AWS host.
+  - `export-json --out PATH` writes the table definitions Terraform reads, keyed by logical name, sorted and two-space indented, in the shape the Standupless and CarModPicker exporters write. `--check` writes nothing and exits 4 when the file is out of date; `--no-stream-view-type` leaves `stream_view_type` out for a module that predates streams. `export_table_definitions` and `render_table_definitions` are importable for a product's up-to-date test.
+  - `seed-user` creates or updates a verified user with a bcrypt password credential through `DynamoUsersRepository` and `DynamoCredentialStore`. The password is read from the variable `--password-env` names (`E2E_USER_PASSWORD` by default), never from argv; the address defaults to `E2E_USER_EMAIL` and is printed masked. `--admin` makes the user an admin and `--set KEY=VALUE` adds a string attribute a product's own model requires. It carries the same endpoint guard as `create-local`.
+
+## 0.181.0
+
+### Changed
+
+- `webbpulse.e2e.gate` signs staging gate cookies with RSA-SHA256 by default. `sign_gate_policy` and `mint_gate_cookies` take a keyword `hash_algorithm` (`GateHashAlgorithm`, `"SHA256"` or `"SHA1"`, default `DEFAULT_HASH_ALGORITHM = "SHA256"`), and `GateCookies` records it in a new `hash_algorithm` field. A SHA256 session adds a fourth cookie, `CloudFront-Hash-Algorithm=SHA256` (`HASH_ALGORITHM_COOKIE`), to `values`, `as_httpx_cookies()` and `as_playwright_cookies()`; a SHA1 session keeps the original three cookies exactly. CloudFront accepts either per cookie set with no distribution or key group change. The policy bytes are unchanged (PLAT-556).
+- The `gate_cookies` fixture signs with `FIXTURE_HASH_ALGORITHM`, which stays `"SHA1"` for now, because its cookies also reach the `staging-access-gate` API authorizer, which verifies only RSA-SHA1 until that module ships dual-algorithm verification. A caller that builds `GateCookies` by hand around a SHA1 signature must now pass `hash_algorithm="SHA1"`.
+
+## 0.180.0
+
+### Added
+
+- `GitHubAppClient.list_pull_requests(repo, *, base, state="open")` lists the pull requests whose base branch is `base`, following every page up to `max_pages`. Listing by a pull request's head branch finds the pull requests stacked directly on it (PLAT-633).
+- Read-only calls for GitHub native stacks: `GitHubAppClient.list_stacks(repo, *, pull_request=None)` (`GET /repos/{o}/{r}/stacks`, optionally only the stack holding one pull request) and `get_stack(repo, number)` (`GET /repos/{o}/{r}/stacks/{n}`). Both answer the new `Stack` model (`number`, `base_ref`, `open`, `members`, and `pending` for the open unmerged members) of `StackMember`s, bottom first (PLAT-633).
+- `PullRequest.stack: PullRequestStack | None`, read from the `stack` field of a REST answer or webhook payload. `PullRequestStack` carries `base_ref` (the stack's trunk, not the pull request's own base), `position` (1 at the bottom) and `size`. It is None for a pull request in no stack. The field defaults to None, so code that builds a `PullRequest` itself is unaffected (PLAT-633).
+- `parse_pull_request_event(payload)` reads a `pull_request` webhook payload, such as `GitHubEvent.payload`, into a `PullRequestEvent` (`action`, `pull_request`), so the `stacked` action and the stack on every stacked delivery come through typed. `PullRequestStateFilter` names the `state` values (PLAT-633).
 
 ## 0.179.0
 

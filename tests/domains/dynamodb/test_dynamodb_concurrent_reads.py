@@ -218,7 +218,9 @@ def reactions(dynamodb_resource: Any) -> Repository:
 
 def test_query_many_reads_every_page_of_each_partition(reactions: Repository) -> None:
     """With one item per page, every partition is still read whole and in sort key order."""
-    result = reactions.query_many(["t-1", "t-2", "t-3"], partition_key="pk", page_size=1)
+    result = reactions.query_many(
+        ["t-1", "t-2", "t-3"], partition_key="pk", reason="client-side-aggregate", page_size=1
+    )
 
     assert {target: [item["sk"] for item in items] for target, items in result.items()} == {
         "t-1": ["r-00", "r-01", "r-02", "r-03", "r-04"],
@@ -229,14 +231,16 @@ def test_query_many_reads_every_page_of_each_partition(reactions: Repository) ->
 
 def test_query_many_keys_results_in_input_order_and_collapses_duplicates(reactions: Repository) -> None:
     """The result follows the order values were first given, each value once."""
-    result = reactions.query_many(["t-3", "t-1", "t-3", "t-2", "t-1"], partition_key="pk")
+    result = reactions.query_many(
+        ["t-3", "t-1", "t-3", "t-2", "t-1"], partition_key="pk", reason="client-side-aggregate"
+    )
 
     assert list(result) == ["t-3", "t-1", "t-2"]
 
 
 def test_query_many_maps_an_empty_partition_to_an_empty_list(reactions: Repository) -> None:
     """A value with no items is present with no items, so the caller need not check membership."""
-    assert reactions.query_many(["t-9", "t-3"], partition_key="pk") == {
+    assert reactions.query_many(["t-9", "t-3"], partition_key="pk", reason="client-side-aggregate") == {
         "t-9": [],
         "t-3": [{"pk": "t-3", "sk": "r-00", "owner": "o-t-3", "n": Decimal(0), "kind": "even"}],
     }
@@ -244,9 +248,9 @@ def test_query_many_maps_an_empty_partition_to_an_empty_list(reactions: Reposito
 
 def test_query_many_drops_blank_values_and_answers_nothing_for_no_values(reactions: Repository) -> None:
     """Empty strings are never sent, and no values means no queries and an empty dict."""
-    assert reactions.query_many([], partition_key="pk") == {}
-    assert reactions.query_many(["", ""], partition_key="pk") == {}
-    assert list(reactions.query_many(["", "t-2"], partition_key="pk")) == ["t-2"]
+    assert reactions.query_many([], partition_key="pk", reason="client-side-aggregate") == {}
+    assert reactions.query_many(["", ""], partition_key="pk", reason="client-side-aggregate") == {}
+    assert list(reactions.query_many(["", "t-2"], partition_key="pk", reason="client-side-aggregate")) == ["t-2"]
 
 
 def test_query_many_applies_the_query_options_to_every_partition(reactions: Repository) -> None:
@@ -254,6 +258,7 @@ def test_query_many_applies_the_query_options_to_every_partition(reactions: Repo
     result = reactions.query_many(
         ["o-t-1", "o-t-2"],
         partition_key="owner",
+        reason="client-side-aggregate",
         index_name="owner-index",
         filter_expression=Attr("kind").eq("even"),
         max_items=2,
@@ -271,7 +276,7 @@ def test_query_many_applies_the_query_options_to_every_partition(reactions: Repo
 def test_query_many_rejects_a_negative_max_items(reactions: Repository) -> None:
     """A negative per-partition bound is a caller error."""
     with pytest.raises(ValueError, match="max_items"):
-        reactions.query_many(["t-1"], partition_key="pk", max_items=-1)
+        reactions.query_many(["t-1"], partition_key="pk", reason="client-side-aggregate", max_items=-1)
 
 
 def test_query_many_propagates_a_failed_query(reactions: Repository) -> None:
@@ -279,7 +284,9 @@ def test_query_many_propagates_a_failed_query(reactions: Repository) -> None:
     from botocore.exceptions import ClientError  # noqa: PLC0415
 
     with pytest.raises(ClientError):
-        reactions.query_many(["t-1", "t-2"], partition_key="pk", index_name="missing-index")
+        reactions.query_many(
+            ["t-1", "t-2"], partition_key="pk", reason="client-side-aggregate", index_name="missing-index"
+        )
 
 
 def test_query_many_renders_compound_filters_for_each_concurrent_query(reactions: Repository) -> None:
@@ -288,6 +295,7 @@ def test_query_many_renders_compound_filters_for_each_concurrent_query(reactions
         result = reactions.query_many(
             ["t-1", "t-2", "t-3"],
             partition_key="pk",
+            reason="client-side-aggregate",
             filter_expression=Attr("kind").eq("odd") & Attr("n").gte(1),
             max_concurrency=MAX_READ_CONCURRENCY,
         )
@@ -302,4 +310,14 @@ def test_query_many_works_on_a_read_only_repository(reactions: Repository) -> No
     """`query_many` is a read, so a repository built with `read_only=True` serves it."""
     read_only = Repository("reactions", prefix="", region_name="us-west-2", read_only=True)
 
-    assert [item["sk"] for item in read_only.query_many(["t-2"], partition_key="pk")["t-2"]] == ["r-00", "r-01", "r-02"]
+    assert [
+        item["sk"] for item in read_only.query_many(["t-2"], partition_key="pk", reason="client-side-aggregate")["t-2"]
+    ] == ["r-00", "r-01", "r-02"]
+
+
+def test_query_many_needs_a_reason_because_it_reads_every_page(reactions: Repository) -> None:
+    """`query_many` walks every page, so it refuses to run without a known reason."""
+    with pytest.raises(TypeError, match="reason"):
+        reactions.query_many(["t-1"], partition_key="pk")  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="FullFetchReason"):
+        reactions.query_many(["t-1"], partition_key="pk", reason="just-because")  # type: ignore[arg-type]
