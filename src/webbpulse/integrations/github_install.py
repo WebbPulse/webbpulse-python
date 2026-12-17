@@ -3,8 +3,9 @@
 One App serves every org. An org admin starts an install, which mints a signed, audience
 pinned `state` naming the org and the admin; GitHub sends the browser back to the setup
 callback with that `state`, an `installation_id` and a user authorization `code`. The
-callback redeems the `state` once, then proves with the `code` that the person who installed
-can reach that installation on GitHub, since the `installation_id` is only a query parameter
+callback redeems the `state` once, refuses unless the signed-in session completing it is the
+admin who started it, then proves with the `code` that the person who installed can reach
+that installation on GitHub, since the `installation_id` is only a query parameter
 anyone can forge. It reads the installation with the App JWT, so an id that is not this
 App's is refused, and binds it to the org in an `InstallationStore`. A webhook delivery is verified with
 `webbpulse.http.verify_hmac_signature`, resolved from its installation to the one org that
@@ -32,6 +33,8 @@ This module needs the `github`, `fastapi` and `tenancy` extras.
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import logging
 import re
 import secrets
@@ -48,6 +51,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationEr
 from webbpulse.http import SignatureMismatch, verify_hmac_signature
 from webbpulse.http.webhook_signature import GITHUB_MAX_PAYLOAD_BYTES
 from webbpulse.identity.claims import AuthorizerClaims
+from webbpulse.identity.scopes import claims_or_api_key
 from webbpulse.integrations.github import (
     AppInstallation,
     GitHubError,
@@ -665,6 +669,43 @@ type EventHandler = Callable[[OrgId, GitHubEvent], Awaitable[None]]
 type InstallationHook = Callable[[OrgId, InstallationRecord], Awaitable[None]]
 
 
+def _session_claims(
+    resolver: Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]],
+) -> Callable[..., Awaitable[AuthorizerClaims | None]]:
+    """Wrap a claims dependency so a refused credential answers `None` instead of raising.
+
+    The wrapper takes `resolver`'s own parameters, so FastAPI resolves whatever it depends
+    on, and any `HTTPException` it raises, its 401 for no session included, becomes `None`.
+    The setup callback then answers a browser with its usual redirect rather than an error
+    page, and still refuses.
+
+    Args:
+        resolver: The product's claims dependency.
+
+    Returns:
+        An `async def` dependency answering the claims, or `None` when there are none.
+    """
+
+    @functools.wraps(resolver)
+    async def dependency(*args: object, **kwargs: object) -> AuthorizerClaims | None:
+        """The caller's verified claims, or `None` when the resolver refused them.
+
+        Args:
+            *args: The resolver's positional parameters.
+            **kwargs: The resolver's keyword parameters.
+
+        Returns:
+            The claims, or `None`.
+        """
+        try:
+            resolved = resolver(*args, **kwargs)
+            return await resolved if inspect.isawaitable(resolved) else resolved
+        except HTTPException:
+            return None
+
+    return dependency
+
+
 async def _ignore(org_id: OrgId, record: InstallationRecord) -> None:
     """The default hook, which does nothing.
 
@@ -954,13 +995,26 @@ class _Setup:
             return "unavailable"
         return None if reachable else "forbidden"
 
-    async def complete(self, installation_id: str | None, state: str | None, code: str | None) -> RedirectResponse:
+    async def complete(
+        self,
+        installation_id: str | None,
+        state: str | None,
+        code: str | None,
+        session_user: str,
+    ) -> RedirectResponse:
         """Redeem the `state`, prove the user can reach the installation, and bind it to its org.
+
+        Fails closed when the signed-in user is not the admin the `state` names: a `state`
+        is a link anyone can forward, so without this an admin could send their own install
+        link to someone who then installs the App on their own GitHub account and binds it
+        to the sender's org. The `state` is spent either way, and the refusal goes to the
+        fallback page so the forwarded link names no org.
 
         Args:
             installation_id: The id GitHub put in the redirect, which anyone can forge.
             state: The `state` GitHub sent back.
             code: The user authorization `code` GitHub sent back.
+            session_user: The signed-in user completing the callback, `""` for none.
 
         Returns:
             The redirect carrying the outcome.
@@ -969,6 +1023,8 @@ class _Setup:
             claims = await self.signer.redeem(state)
         except InstallStateError:
             return self.redirect(None, "invalid_state")
+        if not session_user or session_user != claims.user_id:
+            return self.redirect(None, "forbidden")
         if installation_id is None or not _INSTALLATION_ID.match(installation_id):
             return self.redirect(claims.org_id, "not_found")
         org = await self.allowed(claims)
@@ -1096,8 +1152,10 @@ def github_install_router(
 
     - `POST /orgs/{org_id}/integrations/github/install` (`org:manage`) answers `{url}`, the
       App's install page carrying a fresh `state`.
-    - `GET /integrations/github/setup` is the App's Setup URL. It redeems the `state`, checks
-      the admin still holds `org:manage`, and proves through `user_access` with the
+    - `GET /integrations/github/setup` is the App's Setup URL. It resolves the caller's
+      session through `claims_dependency` and redeems the `state`, refusing with `forbidden`
+      unless a session is signed in as the admin who started the install. It checks the
+      admin still holds `org:manage`, and proves through `user_access` with the
       redirect's `code` that the installing user can reach the installation on GitHub,
       refusing with `forbidden` when there is no `code`, GitHub refuses it or does not list
       the installation for the user, and with `unavailable` when GitHub does not answer. It
@@ -1122,7 +1180,9 @@ def github_install_router(
         hooks: What the product does with routed deliveries and lifecycle changes.
         urls: Where the setup callback sends the browser back to.
         claims_dependency: The dependency producing the verified claims, passed to
-            `org_context_dependency`.
+            `org_context_dependency`. The setup callback resolves the browser's session with
+            it too, so it must accept the session a browser carries on a top-level redirect
+            from GitHub, normally a cookie, not only a bearer header.
         max_body_bytes: The largest webhook body accepted.
 
     Returns:
@@ -1141,6 +1201,7 @@ def github_install_router(
     router = APIRouter()
     org_context = org_context_dependency(store.directory, claims_dependency=claims_dependency)
     can_install = require_org_permission(INSTALL_PERMISSION, context_dependency=org_context)
+    session = _session_claims(claims_dependency if claims_dependency is not None else claims_or_api_key())
     setup = _Setup(signer=signer, store=store, github=github, user_access=user_access, hooks=hooks, urls=urls)
     ingress = _Ingress(store=store, hooks=hooks)
 
@@ -1163,6 +1224,7 @@ def github_install_router(
         setup_action: str | None = None,
         state: str | None = None,
         code: str | None = None,
+        claims: AuthorizerClaims | None = Depends(session),
     ) -> RedirectResponse:
         """Bind the installation GitHub redirected back with to the `state`'s org.
 
@@ -1171,13 +1233,15 @@ def github_install_router(
             setup_action: `install`, `update` or `request`.
             state: The signed `state`.
             code: The user authorization `code`, the proof the user can reach the installation.
+            claims: The signed-in session's claims, or `None` without one.
 
         Returns:
             A redirect carrying the outcome.
         """
         if setup_action == "request" and installation_id is None:
             return await setup.requested(state)
-        return await setup.complete(installation_id, state, code)
+        session_user = str(claims.get("sub", "") or "") if claims is not None else ""
+        return await setup.complete(installation_id, state, code, session_user)
 
     @router.post("/integrations/github/webhook", response_model=WebhookDisposition)
     async def webhook(
