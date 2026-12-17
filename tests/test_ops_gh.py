@@ -32,12 +32,16 @@ from pytest import MonkeyPatch
 import webbpulse.ops.gh_token as gh_token
 from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh import (
+    CHECKS_GRACE_SECONDS,
+    CHECKS_POLL_SECONDS,
     EXIT_INTERRUPTED,
+    EXIT_NO_CHECKS,
     EXIT_TOKEN_EXPIRED,
     PINNED_PROGRAMS,
     PROFILE_VARIABLE,
     REFRESH_MARGIN_SECONDS,
     REFRESH_RETRY_SECONDS,
+    checks_listing,
     main,
     refusal,
     supervise,
@@ -321,6 +325,57 @@ class Spawn:
         return child
 
 
+LISTED = '[{"name":"lint"},{"name":"test"}]'
+NONE_LISTED = "[]"
+NO_CHECKS_STDERR = "no checks reported on the 'tw/x' branch\n"
+
+
+@dataclass
+class Probe:
+    """A recorded checks listing answering scripted outputs, then checks from there on."""
+
+    outputs: list[tuple[int, str, str]] = field(default_factory=list)
+    calls: list[tuple[list[str], dict[str, str]]] = field(default_factory=list)
+
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> subprocess.CompletedProcess[str]:
+        """Answer the next scripted listing.
+
+        Args:
+            args: Its argv.
+            env: Its environment.
+
+        Returns:
+            The next scripted return code, stdout and stderr, or two listed checks once the
+            script runs out.
+        """
+        self.calls.append((list(args), dict(env)))
+        code, out, err = self.outputs.pop(0) if self.outputs else (0, LISTED, "")
+        return subprocess.CompletedProcess(args, code, out, err)
+
+
+@dataclass
+class Sleep:
+    """A recorded sleep that advances the fake clock instead of waiting."""
+
+    clock: Clock
+    calls: list[float] = field(default_factory=list)
+    interrupt: bool = False
+
+    def __call__(self, seconds: float) -> None:
+        """Advance the clock by `seconds`.
+
+        Args:
+            seconds: How long the caller asked to wait.
+
+        Raises:
+            KeyboardInterrupt: `interrupt` is set.
+        """
+        self.calls.append(seconds)
+        if self.interrupt:
+            raise KeyboardInterrupt
+        self.clock.now += seconds
+
+
 @dataclass(frozen=True)
 class Result:
     """One wrapper run's exit code and stderr."""
@@ -437,6 +492,8 @@ class Wrapper:
     execute: Exec
     which: Which
     spawn: Spawn
+    probe: Probe = field(default_factory=Probe)
+    sleep: Sleep | None = None
 
     def __call__(
         self,
@@ -467,6 +524,8 @@ class Wrapper:
             execute=self.execute,
             which=self.which,
             spawn=self.spawn,
+            probe=self.probe,
+            sleep=self.sleep or Sleep(clock=self.clock),
         )
         return Result(code=code, stderr=err.getvalue())
 
@@ -1356,6 +1415,140 @@ def test_a_watch_runs_a_real_child_by_default(run: Wrapper) -> None:
         clock=run.clock,
         execute=run.execute,
         which=lambda _cmd: true,
+    )
+
+    assert result == EXIT_OK
+    assert err.getvalue() == ""
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["pr", "checks", "12", "--watch"], ["pr", "checks", "12", "--json", "name"]),
+        (
+            ["pr", "checks", "-R", "WebbPulse/x", "12", "--watch", "--interval", "120", "--fail-fast"],
+            ["pr", "checks", "-R", "WebbPulse/x", "12", "--json", "name"],
+        ),
+        (
+            ["pr", "checks", "--watch=true", "--interval=30", "--required"],
+            ["pr", "checks", "--required", "--json", "name"],
+        ),
+        (["pr", "checks", "12", "--watch", "-i", "30"], ["pr", "checks", "12", "--json", "name"]),
+        (["pr", "checks", "12", "--watch", "-i30"], ["pr", "checks", "12", "--json", "name"]),
+        (["pr", "checks", "--watch", "--", "12"], ["pr", "checks", "--json", "name", "--", "12"]),
+    ],
+)
+def test_a_checks_listing_drops_the_watch_flags_and_asks_for_json(argv: list[str], expected: list[str]) -> None:
+    """The listing names the same pull request and filters, once, as JSON."""
+    assert checks_listing(argv) == expected
+
+
+def test_a_checks_watch_with_checks_starts_at_once(run: Wrapper, spawn: Spawn) -> None:
+    """A pull request that already reports checks is listed once and watched without waiting."""
+    _store_secret()
+    run.sleep = Sleep(clock=run.clock)
+
+    result = run("pr", "checks", "12", "--watch", "--interval", "120")
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    [(argv, env)] = run.probe.calls
+    assert argv == [GH_PATH, "pr", "checks", "12", "--json", "name"]
+    assert env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+    assert run.sleep.calls == []
+    assert [argv for argv, _ in spawn.calls] == [[GH_PATH, "pr", "checks", "12", "--watch", "--interval", "120"]]
+
+
+@pytest.mark.parametrize(
+    ("none_yet", "interval", "polls"),
+    [
+        ((1, "", NO_CHECKS_STDERR), [], CHECKS_POLL_SECONDS),
+        ((0, "", NO_CHECKS_STDERR), ["--interval", "150"], 150),
+        ((0, NONE_LISTED, ""), ["-i", "30"], 30),
+    ],
+)
+def test_a_just_opened_pull_request_is_watched_once_its_checks_register(
+    run: Wrapper, spawn: Spawn, none_yet: tuple[int, str, str], interval: list[str], polls: int
+) -> None:
+    """With no checks yet the wrapper looks again every interval, then starts the watch (PLAT-562)."""
+    _store_secret()
+    run.probe.outputs = [none_yet, none_yet]
+    run.sleep = Sleep(clock=run.clock)
+
+    result = run("pr", "checks", "12", "--watch", *interval)
+
+    assert result.code == EXIT_OK
+    assert "no checks reported yet" in result.stderr
+    assert run.sleep.calls == [polls, polls]
+    assert len(run.probe.calls) == 3
+    assert len(spawn.calls) == 1
+
+
+def test_a_pull_request_whose_checks_never_register_fails_without_watching(run: Wrapper, spawn: Spawn) -> None:
+    """No checks within the grace period is a distinct failure, never a finished watch."""
+    _store_secret()
+    run.probe.outputs = [(1, "", NO_CHECKS_STDERR)] * 10
+    run.sleep = Sleep(clock=run.clock)
+
+    result = run("pr", "checks", "12", "--watch")
+
+    assert result.code == EXIT_NO_CHECKS
+    assert f"no checks registered on the pull request within {CHECKS_GRACE_SECONDS}s" in result.stderr
+    assert "This is not a passing result" in result.stderr
+    assert sum(run.sleep.calls) == CHECKS_GRACE_SECONDS
+    assert max(run.sleep.calls) <= CHECKS_POLL_SECONDS
+    assert spawn.calls == []
+
+
+def test_a_listing_that_fails_otherwise_leaves_the_error_to_the_watch(run: Wrapper, spawn: Spawn) -> None:
+    """A listing error other than no checks starts the watch at once, which reports it itself."""
+    _store_secret()
+    run.probe.outputs = [(1, "", 'no pull requests found for branch "x"\n')]
+    run.sleep = Sleep(clock=run.clock)
+
+    result = run("pr", "checks", "--watch")
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    assert run.sleep.calls == []
+    assert len(spawn.calls) == 1
+
+
+def test_an_interrupt_while_waiting_for_checks_stops_without_watching(run: Wrapper, spawn: Spawn) -> None:
+    """Ctrl-C during the grace period exits as an interrupted shell command would."""
+    _store_secret()
+    run.probe.outputs = [(1, "", NO_CHECKS_STDERR)]
+    run.sleep = Sleep(clock=run.clock, interrupt=True)
+
+    result = run("pr", "checks", "12", "--watch")
+
+    assert result.code == EXIT_INTERRUPTED
+    assert spawn.calls == []
+
+
+@pytest.mark.parametrize("argv", [["run", "watch"], ["pr", "checks", "12"], ["pr", "view", "12"]])
+def test_only_a_checks_watch_lists_checks_first(run: Wrapper, argv: list[str]) -> None:
+    """Other watches and one-shot commands start without a checks listing."""
+    _store_secret()
+
+    run(*argv)
+
+    assert run.probe.calls == []
+
+
+def test_a_checks_watch_lists_with_a_real_child_by_default(run: Wrapper) -> None:
+    """Without a probe fake the listing runs a real program, and output that is not a listing starts the watch."""
+    _store_secret()
+    echo = shutil.which("echo")
+    assert echo is not None
+
+    result = main(
+        ["pr", "checks", "12", "--watch"],
+        environ={},
+        stderr=(err := io.StringIO()),
+        http=httpx.Client(transport=httpx.MockTransport(run.github.handler)),
+        keyring_backend=run.keyring,
+        clock=run.clock,
+        execute=run.execute,
+        which=lambda _cmd: echo,
     )
 
     assert result == EXIT_OK
