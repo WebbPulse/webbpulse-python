@@ -705,14 +705,17 @@ def build_device_grant_router(
     cannot approve another device. The approval POST must carry an `Origin` equal to the
     issuer's, and revoking a login from `/device/grants` one equal to the issuer's or
     `frontend_base_url`'s, so no other site can drive either through an ambient cookie.
-    Raises `DeviceGrantKeyMissing` at build time when no master key can be resolved.
+
+    Building the router reads no secret and builds no AWS client, so it costs a cold start
+    nothing. The master key is resolved on the first request that needs it and cached on the
+    service; when none can be found, that request answers a 500 `server_error` and the reason
+    is logged, and every later request tries again.
     """
     from fastapi import APIRouter  # noqa: PLC0415
     from fastapi.responses import JSONResponse, RedirectResponse, Response  # noqa: PLC0415
 
     _bind_fastapi_request()
     service = DeviceGrantService(settings, hooks, stores, tokens)
-    service.require_keys()
     router = APIRouter(tags=["identity", "device-grant"])
 
     def route_limits(*specs: tuple[str, tuple[int, int], str]) -> list[Any]:
@@ -726,6 +729,17 @@ def build_device_grant_router(
             status_code=exc.status,
             headers={"Cache-Control": "no-store"},
         )
+
+    def keys_unavailable() -> JSONResponse | None:
+        """A 500 when the master key cannot be resolved, logging why, else `None`."""
+        try:
+            service.require_keys()
+        except DeviceGrantKeyMissing as exc:
+            _log.error("Device grant request refused: %s", exc)
+            return error_response(
+                OAuthServerError("server_error", "Device login is not configured on this server.", status=500)
+            )
+        return None
 
     issuer_origin = _origin_of(settings.issuer)
     revoke_origins = {issuer_origin}
@@ -824,6 +838,9 @@ def build_device_grant_router(
     )
     async def device_code(request: Request) -> JSONResponse:
         """Start a device login (RFC 8628 section 3.1)."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         try:
             body = service.start(await _form_params(request))
         except OAuthServerError as exc:
@@ -837,6 +854,9 @@ def build_device_grant_router(
     )
     async def device_token(request: Request) -> JSONResponse:
         """Poll a device code, or rotate a device refresh token."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         params = await _form_params(request)
         grant_type = params.get("grant_type", "")
         if grant_type not in (DEVICE_CODE_GRANT_TYPE, "refresh_token"):
@@ -858,6 +878,9 @@ def build_device_grant_router(
     )
     async def device_verify(request: Request) -> Any:
         """Show the code entry form, or the approval page for a code already typed."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         user_code = request.query_params.get("user_code", "")
         subject = person(request)
         if subject is None or is_stale(subject):
@@ -899,6 +922,9 @@ def build_device_grant_router(
     )
     async def device_approve(request: Request) -> Any:
         """Record the approval or denial, re-checking the origin, the step-up and the signed form."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         refused = origin_refused(request, {issuer_origin})
         if refused is not None:
             return refused

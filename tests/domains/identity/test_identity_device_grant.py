@@ -1285,23 +1285,6 @@ class TestLivenessCache:
         assert not live(claims)
 
 
-class TestMasterKey:
-    """The approval and refresh keys need a real master key."""
-
-    def test_the_router_refuses_to_build_without_one(self, fake_kms: Any) -> None:
-        """No master key, no device grant: the failure is at startup, not on the first login."""
-        settings = build_settings(totp_master_key="")
-        with pytest.raises(DeviceGrantKeyMissing):
-            build_identity_router(
-                settings,
-                Hooks(),
-                IdentityStores(credentials=InMemoryCredentialStore(), refresh_tokens=InMemoryRefreshTokenStore()),
-                tokens=TokenService(settings, fake_kms),
-                device_grant_stores=build_stores(),
-                limiter_enabled=False,
-            )
-
-
 class TestStoredUserCode:
     """A stored user code cannot be recovered offline without the server's master key."""
 

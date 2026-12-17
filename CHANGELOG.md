@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.167.0
+
+### Fixed
+
+- `build_device_grant_router`, mounted by `build_identity_router` when `device_grant_enabled` is on, no longer resolves the device grant master key while the router is built. With `IDENTITY_TOTP_MASTER_KEY` unset, as on every deployed product, that meant a Secrets Manager client and a `GetSecretValue` call in every Lambda cold start (about 70 ms of init on Flagvane). The key is now resolved on the first device code, token, verify or approve request and cached on the service (PLAT-585).
+- Behaviour change: a missing or malformed master key no longer raises `DeviceGrantKeyMissing` from `build_identity_router`. The router builds, and each device request that needs the key answers 500 `{"error": "server_error"}` and logs the reason at ERROR on `webbpulse.identity.device_grant`. `/device/revoke` and `/device/grants` need no key and keep working. A product that relied on the build-time failure as a fail-fast check should exercise device login in its deploy smoke instead (PLAT-585).
+
 ## 0.166.0
 
 ### Fixed
