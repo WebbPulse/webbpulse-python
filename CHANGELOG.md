@@ -5,11 +5,21 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.200.0
+## 0.195.0
 
 ### Changed
 
 - The `gate_cookies` e2e fixture signs staging gate cookies with RSA-SHA256 and sends `CloudFront-Hash-Algorithm=SHA256` (`FIXTURE_HASH_ALGORITHM`), instead of RSA-SHA1 (PLAT-556). A product must pin `staging-access-gate` 2.89.0 or later, whose API authorizer verifies both algorithms, before it takes this release; an older authorizer refuses the fixture's cookies with a 401.
+
+## 0.194.0
+
+### Changed
+
+- `webbpulse-admin` and the seed CLI name the AWS profile they need in their help and errors: `<Account>/AgentToolkit` for `list` and `--dry-run`, `<Account>/AdministratorAccess` only for a grant or revoke that writes (SEC-59).
+
+### Documentation
+
+- The README's GitHub token CLI section documents one command that installs and upgrades the agent tool to the newest CodeArtifact release: `uv tool install --force --refresh` with the `aws@` index URL, the subprocess keyring provider and a `>=` version floor (PLAT-695). A bare `uv tool upgrade webbpulse` stayed on the old version because uv drops the `aws@` username from the tool receipt, and an exact `==` pin in the receipt froze upgrades.
 
 ## 0.193.0
 
