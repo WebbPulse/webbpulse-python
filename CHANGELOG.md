@@ -12,6 +12,37 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The package's own full fetches move off the deprecated `Repository.iter_query` and `iter_scan` onto `query_pages` or `scan_pages` walked with `webbpulse.pagination.iter_all` and a named `FullFetchReason`, in `webbpulse.identity` (API keys, OAuth links, share tokens, credentials, refresh tokens, recovery codes, passkeys, OAuth consents, device codes and grants, the ephemeral-user sweep), `webbpulse.status_page`, `webbpulse.tenancy`, `webbpulse.billing.metering` and `webbpulse.ops.admin` (PLAT-698). Results, order and stopping are unchanged, and no public signature changes.
 - The ephemeral-user sweep finds the users table to scan by its `scan_pages` method instead of `iter_scan`. A product whose users repository is, or wraps, a package `Repository` is unaffected; a hand-written stand-in that offered only `iter_scan` now needs `scan_pages` or the `list_ephemeral_users` hook (PLAT-698).
 
+## 0.189.0
+
+### Changed
+
+- `uv lock` in this repository resolves third-party dependencies under a 7-day release-age window: `[tool.uv]` gains `exclude-newer = "7 days"` and `exclude-newer-package`, merged from the `.github` `templates/pyproject.toml` baseline (v3.111.0). `webbpulse` itself is exempt. `pytest-xdist` carries a dated cutoff of `2026-12-12T00:00:00Z` so the lock keeps 3.9.0, the floor the `e2e` extra requires since 0.174.0, until that release ages past the window on 2026-12-18. The relock stepped no version back. Installed packages and the published metadata are unchanged (PLAT-697).
+
+## 0.188.0
+
+### Changed
+
+- `webbpulse-gh stack merge` refuses a base branch with no required status checks before it sends the merge request, instead of noticing only in the verification after the merge had already landed (PLAT-693). It reads the effective rules of the stack's base (`GET /rules/branches/{base}`), or of the bottom pull request's own base when GitHub names no stack base, and exits 1 naming the base without merging or deleting any branch. `--allow-unprotected` still merges onto such a base, and the verdict line still says it was allowed. `stack verify` and the per-PR `verified:` line are unchanged.
+- `webbpulse.ops.gh_stack` uses the shared `Stack`, `StackMember` and `PullRequest` models from `webbpulse.integrations.github` in place of its own copies, and reads pull requests through `parse_pull_request_event`. `stack verify` takes the stack's base from a pull request's own `stack` field when GitHub sends it, and asks the stacks endpoint only when it does not (PLAT-693).
+
+## 0.187.0
+
+### Added
+
+- `webbpulse.security.app_secrets` takes `ttl_seconds`, `cache_misses` and `clock` (PLAT-203). `ttl_seconds` is the oldest cached read a call accepts, measured on the monotonic clock, so a warm function sees a secret the application wrote at runtime within that time; each call applies its own TTL to the age of the cached read. `cache_misses=True` reads a secret that does not exist, or has no current value (`ResourceNotFoundException`), as `{}` and caches that like any other read instead of raising; other errors and malformed secrets still raise. With none of them given the behaviour is unchanged: one read per ARN for the life of the process.
+- `webbpulse.security.invalidate_secret(arn | None)` drops the cached read of one secret, or of all of them, for the function that just wrote it. A read already in flight when it runs is not cached, so it cannot put the old value back.
+- `webbpulse.config.fetch_json_secret(arn, region_name)` reads one JSON secret through the shared client without the per-ARN cache.
+
+### Changed
+
+- `app_secrets` now reads through `fetch_json_secret` and keeps its own per-ARN cache as the only one, instead of layering it over `load_json_secret`'s, so an expiry or an `invalidate_secret` reaches Secrets Manager rather than an older parsed copy. `load_json_secret` itself is unchanged.
+
+## 0.186.0
+
+### Added
+
+- `webbpulse.seed` and `python -m webbpulse.seed --profile module:obj [--dry-run] [--report PATH]`, an idempotent DynamoDB seeder for staging-scale load profiles, hoisted from Standupless's prod-scale e2e seeding (PLAT-713). A `Profile` declares entity types, counts and size distributions (`Fixed`, `Uniform`, `LongTail`, `Weighted`); `generate` expands it into entities with deterministic ULIDs, so growing a profile only appends; a `SeedJob` maps each entity to `SeedItem`s through per-type writers. `run` reads one manifest item and stops there when the profile's version and content hash are current, so a rerun costs one GetItem; otherwise it batch-reads the planned keys and writes only the missing items, so a version bump or an interrupted run writes the delta. Every item carries `seed_profile`, `seed_version` and `seed_id` tags, and `purge` deletes everything a profile tagged. A guard fails closed: it refuses unless `ENVIRONMENT` is exactly `local`, `test` or `staging`, and refuses any account listed in `SeedJob.production_account_ids`. The CLI exits 0 on success, no-op or dry run, 2 when the guard refuses and 1 on any other error, prints a one-line summary to stderr, and writes a Markdown report only when `--report` is given. Needs the `dynamodb` extra.
+
 ## 0.185.0
 
 ### Added

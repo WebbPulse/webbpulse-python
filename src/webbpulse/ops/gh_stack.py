@@ -23,7 +23,9 @@ request below it in one atomic step, and in a repository whose workspaces auto-a
 apply, so `merge` takes only the bottom open pull request unless `--through` names the top of
 the run to merge on purpose. Before it asks GitHub to merge, it refuses when any pull request in
 that run is a draft, is not CLEAN (BLOCKED included), or has a check run or commit status that is
-pending or not green. It never sets `bypass_rules`. The async merge leaves head branches in
+pending or not green. It also refuses, before it sends any merge request, a base branch whose
+effective rules require no status check, unless `--allow-unprotected` accepts it: such a merge
+could never be verified afterwards. It never sets `bypass_rules`. The async merge leaves head branches in
 place, so once GitHub reports `merged` it deletes each merged head branch; the pull requests
 above retarget rather than close.
 
@@ -66,7 +68,16 @@ from typing import IO, Final, NoReturn, Protocol
 
 import httpx
 
-from webbpulse.integrations.github import ACCEPT, API_ROOT, API_VERSION, InstallationToken
+from webbpulse.integrations.github import (
+    ACCEPT,
+    API_ROOT,
+    API_VERSION,
+    InstallationToken,
+    PullRequest,
+    Stack,
+    StackMember,
+    parse_pull_request_event,
+)
 from webbpulse.ops.gh_token import EXIT_FAILURE, EXIT_OK, TokenMintError
 
 __all__ = [
@@ -109,7 +120,10 @@ PENDING: Final = "pending"
 REMOTE: Final = "origin"
 REQUIRED_STATUS_CHECKS: Final = "required_status_checks"
 RULE_SUITE_PASS: Final = "pass"
-UNPROTECTED_HELP: Final = "accept a base branch with no required status checks instead of failing verification"
+UNPROTECTED_HELP: Final = (
+    "accept a base branch with no required status checks instead of refusing or failing verification"
+)
+PULL_READ_ACTION: Final = "read"
 MERGED_AT_ATTEMPTS: Final = 3
 RULE_SUITE_PERIODS: Final = (("hour", 3600.0), ("day", 86400.0), ("week", 604800.0), ("month", 2678400.0))
 MISSING_REF_STATUSES: Final = frozenset({404, 422})
@@ -196,48 +210,18 @@ def _run_git(args: Sequence[str], /) -> GitResult:
 
 
 @dataclass(frozen=True)
-class StackMember:
-    """One pull request in a stack, as the stacks endpoints describe it."""
+class _PullDetails:
+    """A pull request, with the two fields a merge decision reads that `PullRequest` does not carry.
 
-    number: int
-    open: bool
-    merged: bool
-    head_ref: str
-    head_sha: str
+    Attributes:
+        pull: The pull request as the shared GitHub client reads it.
+        mergeable_state: GitHub's `mergeable_state`, such as `clean` or `blocked`.
+        head_repository: The `owner/name` the head branch lives in, or None when it is gone.
+    """
 
-
-@dataclass(frozen=True)
-class Stack:
-    """A stack of pull requests, bottom first."""
-
-    number: int
-    base: str
-    open: bool
-    members: tuple[StackMember, ...]
-
-    @property
-    def pending(self) -> tuple[StackMember, ...]:
-        """The members still open and unmerged, bottom first.
-
-        Returns:
-            The open members in stack order.
-        """
-        return tuple(member for member in self.members if member.open and not member.merged)
-
-
-@dataclass(frozen=True)
-class PullRequest:
-    """The parts of a pull request a merge decision reads."""
-
-    number: int
-    draft: bool
+    pull: PullRequest
     mergeable_state: str
-    head_ref: str
-    head_sha: str
     head_repository: str | None
-    base_ref: str = ""
-    merged_at: str = ""
-    merge_commit_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -393,7 +377,7 @@ def _number(data: Mapping[str, object], key: str, what: str) -> int:
 
 
 def _parse_stack(value: object) -> Stack:
-    """A `Stack` from a stacks-endpoint answer.
+    """The shared `Stack` from a stacks-endpoint answer, refusing a malformed one.
 
     Args:
         value: The decoded JSON for one stack.
@@ -418,35 +402,32 @@ def _parse_stack(value: object) -> Stack:
     base = _mapping(data.get("base", {}), "a stack's base")
     return Stack(
         number=_number(data, "number", "a stack"),
-        base=_text(base, "ref"),
+        base_ref=_text(base, "ref"),
         open=data.get("open") is True,
         members=tuple(members),
     )
 
 
-def _parse_pull(value: object) -> PullRequest:
-    """A `PullRequest` from `GET /pulls/{n}`.
+def _parse_pull(value: object) -> _PullDetails:
+    """A pull request from `GET /pulls/{n}`, read by the shared client's parser.
 
     Args:
         value: The decoded JSON.
 
     Returns:
-        The pull request.
+        The shared `PullRequest` with its merge state and head repository.
     """
-    data = _mapping(value, "a pull request")
+    data = dict(_mapping(value, "a pull request"))
+    _number(data, "number", "a pull request")
     head = _mapping(data.get("head", {}), "a pull request's head")
+    _mapping(data.get("base", {}), "a pull request's base")
     repository = head.get("repo")
     head_repository = _text(_mapping(repository, "a head repository"), "full_name") if repository else None
-    return PullRequest(
-        number=_number(data, "number", "a pull request"),
-        draft=data.get("draft") is True,
+    event = parse_pull_request_event({"action": PULL_READ_ACTION, "pull_request": data})
+    return _PullDetails(
+        pull=event.pull_request,
         mergeable_state=_text(data, "mergeable_state") or "unknown",
-        head_ref=_text(head, "ref"),
-        head_sha=_text(head, "sha"),
         head_repository=head_repository,
-        base_ref=_text(_mapping(data.get("base", {}), "a pull request's base"), "ref"),
-        merged_at=_text(data, "merged_at"),
-        merge_commit_sha=_text(data, "merge_commit_sha"),
     )
 
 
@@ -654,14 +635,14 @@ class StackApi:
         """
         return _parse_stack(self._request("POST", f"/stacks/{stack}/add", body={"pull_requests": list(numbers)}).json())
 
-    def pull(self, number: int) -> PullRequest:
+    def pull(self, number: int) -> _PullDetails:
         """One pull request.
 
         Args:
             number: The pull request number.
 
         Returns:
-            The pull request.
+            The pull request with its merge state and head repository.
         """
         return _parse_pull(self._request("GET", f"/pulls/{number}").json())
 
@@ -977,7 +958,7 @@ def _describe(stack: Stack) -> str:
         for member in stack.members
     )
     state = "open" if stack.open else "closed"
-    return f"stack #{stack.number} onto {stack.base or 'unknown'} ({state}): {members or 'no pull requests'}"
+    return f"stack #{stack.number} onto {stack.base_ref or 'unknown'} ({state}): {members or 'no pull requests'}"
 
 
 def _create(ctx: _Context, pulls: Sequence[int], stack: int | None) -> int:
@@ -1013,22 +994,23 @@ def _list(ctx: _Context) -> int:
     return EXIT_OK
 
 
-def _require_mergeable(ctx: _Context, pull: PullRequest) -> None:
+def _require_mergeable(ctx: _Context, details: _PullDetails) -> None:
     """Refuse a pull request that is a draft, not CLEAN, or not green.
 
     Args:
         ctx: The command context.
-        pull: The pull request.
+        details: The pull request.
 
     Raises:
         StackError: It must not be merged now.
     """
+    pull = details.pull
     if pull.draft:
         msg = f"refusing to merge #{pull.number}: it is a draft"
         raise StackError(msg)
-    if pull.mergeable_state not in MERGEABLE_STATES:
+    if details.mergeable_state not in MERGEABLE_STATES:
         msg = (
-            f"refusing to merge #{pull.number}: its merge state is {pull.mergeable_state.upper()}, not CLEAN;"
+            f"refusing to merge #{pull.number}: its merge state is {details.mergeable_state.upper()}, not CLEAN;"
             " a required review, check or rule is not satisfied, and this command never bypasses"
         )
         raise StackError(msg)
@@ -1036,6 +1018,27 @@ def _require_mergeable(ctx: _Context, pull: PullRequest) -> None:
     if problems:
         msg = f"refusing to merge #{pull.number}: not every check is green: {'; '.join(problems)}"
         raise StackError(msg)
+
+
+def _require_protected(ctx: _Context, base: str, target: int, *, allow_unprotected: bool) -> None:
+    """Refuse to merge onto a base whose effective rules require no status check.
+
+    Args:
+        ctx: The command context.
+        base: The branch the merge lands on.
+        target: The pull request the merge would be requested on.
+        allow_unprotected: Accept such a base instead of refusing.
+
+    Raises:
+        StackError: The base requires no status check and `allow_unprotected` is False.
+    """
+    if allow_unprotected or ctx.api.required_checks(base):
+        return
+    msg = (
+        f"refusing to merge #{target}: base {base} has no required status checks, so nothing would prove"
+        " the merge was green; pass --allow-unprotected to merge anyway"
+    )
+    raise StackError(msg)
 
 
 def _await_merge(ctx: _Context, number: int, result: MergeResult) -> MergeResult:
@@ -1075,7 +1078,8 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
         ctx: The command context.
         pull: The pull request to merge, which must be the bottom.
         through: The top of the run to merge deliberately.
-        allow_unprotected: Accept a base with no required status checks in the verification.
+        allow_unprotected: Merge onto a base with no required status checks, and accept it in the
+            verification, instead of refusing before the merge request.
 
     Returns:
         `EXIT_OK` once merged and its branches deleted.
@@ -1109,8 +1113,10 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
     pulls = [ctx.api.pull(number) for number in pending[: pending.index(target) + 1]]
     for candidate in pulls:
         _require_mergeable(ctx, candidate)
-    names = ", ".join(f"#{candidate.number}" for candidate in pulls)
-    print(f"merging {names} into {stack.base or 'the stack base'} by squash", file=ctx.out)
+    base = stack.base_ref or pulls[0].pull.base_ref
+    _require_protected(ctx, base, target, allow_unprotected=allow_unprotected)
+    names = ", ".join(f"#{candidate.pull.number}" for candidate in pulls)
+    print(f"merging {names} into {stack.base_ref or 'the stack base'} by squash", file=ctx.out)
     result = _await_merge(ctx, target, ctx.api.merge_async(target))
     if result.status != MERGED:
         msg = (
@@ -1120,20 +1126,21 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
         raise StackError(msg)
     print(f"merged {names}{' as ' + result.sha[:SHA_DISPLAY_LENGTH] if result.sha else ''}", file=ctx.out)
     for merged in pulls:
+        head_ref = merged.pull.head_ref
         if merged.head_repository != ctx.api.repository:
-            print(f"left {merged.head_ref} alone: it is not a branch of {ctx.api.repository}", file=ctx.out)
-        elif ctx.api.delete_branch(merged.head_ref):
-            print(f"deleted branch {merged.head_ref}", file=ctx.out)
+            print(f"left {head_ref} alone: it is not a branch of {ctx.api.repository}", file=ctx.out)
+        elif ctx.api.delete_branch(head_ref):
+            print(f"deleted branch {head_ref}", file=ctx.out)
         else:
-            print(f"branch {merged.head_ref} was already gone", file=ctx.out)
+            print(f"branch {head_ref} was already gone", file=ctx.out)
     verifications: list[Verification] = []
     for candidate in pulls:
-        after = _merged_pull(ctx, candidate.number)
+        after = _merged_pull(ctx, candidate.pull.number)
         verifications.append(
             _verify(
                 ctx,
                 after,
-                base=stack.base or after.base_ref,
+                base=stack.base_ref or after.pull.base_ref,
                 before=candidate,
                 sent_body=ctx.api.sent_merge_body,
                 allow_unprotected=allow_unprotected,
@@ -1142,7 +1149,7 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
     return _report(ctx, verifications)
 
 
-def _merged_pull(ctx: _Context, number: int) -> PullRequest:
+def _merged_pull(ctx: _Context, number: int) -> _PullDetails:
     """Read a pull request just merged, waiting briefly for GitHub to record `merged_at`.
 
     Args:
@@ -1154,7 +1161,7 @@ def _merged_pull(ctx: _Context, number: int) -> PullRequest:
     """
     pull = ctx.api.pull(number)
     for _ in range(MERGED_AT_ATTEMPTS - 1):
-        if pull.merged_at:
+        if pull.pull.merged_at is not None:
             break
         ctx.sleep(MERGE_POLL_SECONDS)
         pull = ctx.api.pull(number)
@@ -1225,10 +1232,10 @@ def _required_failure(
 
 def _verify(
     ctx: _Context,
-    after: PullRequest,
+    after: _PullDetails,
     *,
     base: str,
-    before: PullRequest | None,
+    before: _PullDetails | None,
     sent_body: Mapping[str, object] | None,
     allow_unprotected: bool,
 ) -> Verification:
@@ -1249,18 +1256,20 @@ def _verify(
     failures: list[str] = []
     if sent_body is not None and sent_body.get("bypass_rules", False) is not False:
         failures.append("the merge request set bypass_rules")
-    if before is not None and before.draft:
+    if before is not None and before.pull.draft:
         failures.append("it was a draft before the merge")
     if before is not None and before.mergeable_state not in MERGEABLE_STATES:
         failures.append(f"it was {before.mergeable_state.upper()} before the merge, not CLEAN")
-    if after.draft:
+    merged = after.pull
+    if merged.draft:
         failures.append("it is a draft")
-    merged_at = _timestamp(after.merged_at)
+    merged_at = merged.merged_at
+    merge_sha = merged.merge_commit_sha or ""
     if merged_at is None:
         failures.append("GitHub does not say it merged")
         return Verification(
-            number=after.number,
-            merge_sha=after.merge_commit_sha,
+            number=merged.number,
+            merge_sha=merge_sha,
             base=base,
             unprotected=False,
             required=0,
@@ -1269,7 +1278,7 @@ def _verify(
             rule_suite=None,
             failures=tuple(failures),
         )
-    head_sha = before.head_sha if before is not None else after.head_sha
+    head_sha = before.pull.head_sha if before is not None else merged.head_sha
     required = ctx.api.required_checks(base)
     if not required and not allow_unprotected:
         failures.append(
@@ -1286,13 +1295,13 @@ def _verify(
     failures.extend(check_failures)
     suite: str | None = None
     period = _rule_suite_period(ctx, merged_at)
-    if after.merge_commit_sha and period is not None:
-        suite = ctx.api.rule_suite_result(base, after.merge_commit_sha, period)
+    if merge_sha and period is not None:
+        suite = ctx.api.rule_suite_result(base, merge_sha, period)
         if suite is not None and suite != RULE_SUITE_PASS:
-            failures.append(f"the rule suite for {after.merge_commit_sha[:SHA_DISPLAY_LENGTH]} says {suite}")
+            failures.append(f"the rule suite for {merge_sha[:SHA_DISPLAY_LENGTH]} says {suite}")
     return Verification(
-        number=after.number,
-        merge_sha=after.merge_commit_sha,
+        number=merged.number,
+        merge_sha=merge_sha,
         base=base,
         unprotected=not required,
         required=len(required),
@@ -1330,6 +1339,9 @@ def _report(ctx: _Context, verifications: Sequence[Verification]) -> int:
 def _resolve_base(ctx: _Context, pull: PullRequest) -> str:
     """The branch whose rules a merged pull request answered to, as `merge` resolves it.
 
+    The pull request's own `stack` field names the stack's base when GitHub sends it; otherwise
+    the stacks endpoint is asked for the stack holding it.
+
     Args:
         ctx: The command context.
         pull: The merged pull request.
@@ -1337,8 +1349,10 @@ def _resolve_base(ctx: _Context, pull: PullRequest) -> str:
     Returns:
         The stack's base when the pull request is in a native stack, otherwise its own base.
     """
+    if pull.stack is not None and pull.stack.base_ref:
+        return pull.stack.base_ref
     stack = ctx.api.stack_for(pull.number)
-    return stack.base if stack is not None and stack.base else pull.base_ref
+    return stack.base_ref if stack is not None and stack.base_ref else pull.base_ref
 
 
 def _verify_command(ctx: _Context, pulls: Sequence[int], base: str | None, *, allow_unprotected: bool) -> int:
@@ -1360,7 +1374,7 @@ def _verify_command(ctx: _Context, pulls: Sequence[int], base: str | None, *, al
             _verify(
                 ctx,
                 after,
-                base=base or _resolve_base(ctx, after),
+                base=base or _resolve_base(ctx, after.pull),
                 before=None,
                 sent_body=None,
                 allow_unprotected=allow_unprotected,
