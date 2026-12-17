@@ -5,12 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.177.0
+## 0.178.0
 
 ### Added
 
 - `webbpulse-gh stack merge` verifies every merge it makes, because an async merge leaves no `rulesets/rule-suites` entry for the post-merge check to read (PLAT-643). For each merged pull request it confirms the request body it sent had no `bypass_rules`, the pull request was not a draft and was CLEAN before the request, GitHub reports it merged, and every required status check context of the stack base's effective rules (`GET /rules/branches/{base}`) concluded green on the head commit no later than `merged_at`: the latest run started before the merge decides, from the rule's `integration_id` when it names one, and a commit status counts only for a context with no integration. A rule-suite entry for the merge commit, when GitHub has one, must say `pass`. It prints `verified: checks <n>/<n> green at merge, bypass_rules=false` per pull request and exits 1 naming the failing context otherwise; the merge and the branch deletions have already happened by then.
 - `webbpulse-gh stack verify PR... [--base BRANCH]` runs the same verification on pull requests already merged by any route, reporting `bypass_rules=not recorded` since it did not send the request (PLAT-643).
+
+## 0.177.0
+
+### Changed
+
+- `webbpulse.billing` now re-exports `webbpulse.billing.metering` lazily: the metering module is imported on first access to one of its names, instead of whenever the package is imported. A process that only imports `webbpulse.billing` and builds `billing_router` no longer loads it, which takes it off the cold start of every billing API Lambda (about 72 ms on a Flagvane staging clone, arm64, 1024 MB; about 17 ms locally). Every name `webbpulse.billing` exports is unchanged and resolves to the same object (PLAT-609).
 
 ## 0.176.0
 
