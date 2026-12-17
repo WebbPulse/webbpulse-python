@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.184.0
+
+### Added
+
+- `webbpulse.identity.ClaimsDependency`, the type of the `async def` dependency every identity factory returns (`Callable[..., Awaitable[AuthorizerClaims]]`), and `webbpulse.identity.ClaimsSource`, the type a `claims_dependency` parameter accepts (`Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]]`) (PLAT-525).
+
+### Changed
+
+- `claims_or_api_key`, `require_scopes`, `require_tenant`, `require_recent_auth` and `share_tokens.claims_or_credential` return `ClaimsDependency` instead of `Any`, and their `claims_dependency` parameter is `ClaimsSource | None` instead of `Any | None`. `claims_or_api_key(device_grants=...)` is typed `DeviceGrantStore | DeviceGrantLiveness | None`. A consumer wrapping these factories annotates its own return as `ClaimsDependency` and drops its `# noqa: ANN401`. Runtime behaviour is unchanged; a caller that passed a `claims_dependency` returning something other than claims now gets a type error (PLAT-525).
+
 ## 0.179.0
 
 ### Changed
