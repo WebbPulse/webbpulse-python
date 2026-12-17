@@ -36,6 +36,8 @@ if TYPE_CHECKING:  # pragma: no cover
     from starlette.responses import Response
 
 __all__ = [
+    "DEFAULT_EXEMPT_PATHS",
+    "DEFAULT_EXEMPT_PREFIXES",
     "FAILED_OPEN_METRIC",
     "RATE_LIMIT_METRICS_NAMESPACE",
     "RATE_LIMIT_TABLE",
@@ -73,6 +75,16 @@ _TTL_GRACE_SECONDS: Final = 60
 RATE_LIMIT_METRICS_NAMESPACE: Final = "WebbPulse/RateLimit"
 
 FAILED_OPEN_METRIC: Final = "RateLimitFailedOpen"
+
+DEFAULT_EXEMPT_PATHS: Final[tuple[str, ...]] = ("/", "/health", "/ready", "/openapi.json")
+"""The paths no product counts: the root, the two probes and the OpenAPI document.
+
+Pass as `rate_limit_middleware(exempt_paths=...)`, which matches them exactly, so `"/"`
+exempts only itself. Not the parameter's default, which stays empty.
+"""
+
+DEFAULT_EXEMPT_PREFIXES: Final[tuple[str, ...]] = ("/docs", "/redoc")
+"""The subtrees no product counts: the interactive docs. Pass as `exempt_prefixes`."""
 
 type Anchor = Literal["clock", "first_request"]
 

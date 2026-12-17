@@ -28,6 +28,7 @@ ENTRY_MODULES: Final[tuple[str, ...]] = (
     "webbpulse.ratelimit",
     "webbpulse.security",
     "webbpulse.lambda_entry",
+    "webbpulse.composition",
     "webbpulse.identity.claims",
     "webbpulse.identity.verifier",
     "webbpulse.identity.scopes",

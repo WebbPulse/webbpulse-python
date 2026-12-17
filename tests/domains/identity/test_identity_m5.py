@@ -339,6 +339,9 @@ def kms(module_key: rsa.RSAPrivateKey) -> FakeKms:
     return FakeKms({KEY_A: module_key})
 
 
+MFA_MASTER_KEY = base64.b64encode(bytes(range(32))).decode("ascii")
+
+
 def make_settings(**overrides: Any) -> IdentitySettings:
     """Identity settings for this module, with per-test overrides applied."""
     base: dict[str, Any] = {
@@ -349,6 +352,7 @@ def make_settings(**overrides: Any) -> IdentitySettings:
         "data_key_arn": DATA_KEY,
         "email_verification_required": False,
         "frontend_base_url": FRONTEND,
+        "totp_master_key": MFA_MASTER_KEY,
         "product_name": "Example",
         "support_email": "support@example.com",
         "rp_id": RP_ID,

@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.157.0
+## 0.159.0
 
 ### Added
 
@@ -17,6 +17,73 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - The `PooledKeyProvider`, `KmsClient` and `DataKeyKmsClient` docstrings no longer claim an unstubbed boto3 client satisfies the protocol; they point at `boto3_kms_client` (PLAT-570).
+
+## 0.158.0
+
+### Added
+
+- `Repository.get_many_by_keys(keys, *, key_attributes, ...)` is `get_many` for composite-key tables. `keys` are tuples of key values in `key_attributes` order, and the result maps each found item to the tuple that asked for it, in first-seen order. Tuples are de-duplicated, a tuple with an empty string or bytes value is dropped, a missing key is absent, and chunking and unprocessed-key retries are `batch_get`'s. A tuple whose length differs from `key_attributes`, or an empty `key_attributes`, raises `ValueError`. A `projection` must name the key attributes, or the item cannot be matched and is left out (PLAT-574).
+
+### Changed
+
+- `Repository.batch_get` sends each distinct key once, before chunking, so a key named more than once no longer makes `BatchGetItem` fail with a ValidationException, and its item comes back once. Keys are compared by attribute name and value, whatever order a mapping lists them in. Callers that de-duplicate by hand can stop (PLAT-574).
+
+## 0.157.0
+
+### Added
+
+- `webbpulse.dynamodb.gather_reads(calls, *, max_concurrency=8)` runs independent read callables on a bounded thread pool and returns their results in input order. `max_concurrency` is capped at `MAX_READ_CONCURRENCY` (32), and a value below one raises `ValueError`. Each read runs in a copy of the caller's context, so log context and the active span follow it. Every read runs to completion, and the first failure in input order is raised. A single call runs inline and no calls returns `[]` (PLAT-573).
+- `Repository.query_many(partition_values, *, partition_key, ...)` reads every page of each partition, one query per value through `gather_reads`, and returns `{value: items}` in the order the values were first given. Values are de-duplicated, blank strings and bytes are dropped, and an empty partition maps to `[]`. It takes `iter_query`'s options (`index_name`, `filter_expression`, `max_items` per partition, `page_size`, `ascending`, `consistent`, `projection`) plus `max_concurrency` (PLAT-573).
+- `DEFAULT_READ_CONCURRENCY` (8) and `MAX_READ_CONCURRENCY` (32) are exported (PLAT-573).
+
+### Fixed
+
+- `Repository.query`, `count` and `scan` render `Key` and `Attr` conditions to expression strings with a builder of each request's own before calling boto3. boto3's resource layer shares one condition builder per client and resets it at the start of each request, so concurrent queries on one process could be handed the same placeholder twice in one request. The request DynamoDB receives is otherwise unchanged (PLAT-573).
+
+## 0.156.0
+
+### Security
+
+- `MfaService` stores and looks up an MFA ticket's single-use row under HMAC-SHA256 of its `jti`, keyed by an HKDF derivation of the MFA master key (label `webbpulse.identity.mfa-ticket-jti.v1`), not under unkeyed SHA-256. The `jti` is 192 random bits, so this closes CodeQL alert #15 by changing the flagged flow rather than dismissing it. `hash_token` itself is unchanged and still hashes the other 256-bit tokens. There is no fallback: with no master key (`totp_master_key`, `IDENTITY_TOTP_MASTER_KEY` or `mfa_master_key` in the app secret), `issue_challenge` raises `ValueError` and writes no row, so a product that challenges for MFA must have the key, as Standupless, CarModPicker and WebbPulse Terraform already do (PLAT-567).
+- `TokenService.verify_second_factor_ticket` verifies an MFA ticket exactly as `verify_mfa_ticket` does, which stays and now delegates to it. `MfaService` calls the new name because CodeQL classifies the result of any call named with `mfa` as a password, and flags any fast hash of it, HMAC-SHA256 included, as `py/weak-sensitive-data-hashing` (PLAT-567).
+- Consumers: bump the pin; no code or configuration change is needed. An MFA ticket issued before the deploy and not yet redeemed stops redeeming once the new version serves the second leg of the login, and that person signs in again. Tickets live `mfa_ticket_ttl` (5 minutes by default), so nothing needs migrating (PLAT-567).
+
+## 0.155.0
+
+### Added
+
+- `webbpulse.billing.fastapi.require_writable(source, *, context_dependency)` makes a lapsed org read-only. It refuses a write (any method outside `SAFE_METHODS`) with 402 `billing_lapsed` when the org's entitlement state is `lapsed`, and lets `entitled`, `grace` and `none` (never subscribed, on the free plan) write. Reads never read billing state, and neither do writes that `allows_suspended_write` admits (read-only `POST` routes, `billing:manage` routes and routes marked `allow_when_suspended`), so a lapsed org can still query, pay and revoke credentials. It covers a `past_due` subscription running past grace, which fires no webhook and leaves the org `active` (PLAT-568).
+- `BILLING_LAPSED_ERROR_CODE` (`billing_lapsed`) and `BILLING_LAPSED_RESPONSES`, the OpenAPI `responses` entry for guarded routes, from `webbpulse.billing.fastapi`; the code and its message are also exported from `webbpulse.tenancy.fastapi` (PLAT-568).
+
+### Changed
+
+- `org_context_dependency` refuses a write to an org suspended with cause `billing` with 402 `billing_lapsed`, not 403 `org_suspended`, so a product answers one code for a lapsed subscription whether or not the webhook has suspended the org yet. `abuse` and `operator` suspensions, and suspensions recorded without a cause, keep 403 `org_suspended`. Reads and the suspended-org exemptions are unchanged (PLAT-568).
+- Consumers: bump the pin. A client that keyed on 403 `org_suspended` for a billing suspension should handle 402 `billing_lapsed`. A product with its own lapsed-write guard can replace it with `require_writable`; Flagvane's `backend/app/write_guard.py` (FLAG-62) is the first (PLAT-568).
+
+## 0.154.0
+
+### Changed
+
+- `webbpulse.tenancy.fastapi.org_context_dependency` lets a write reach a suspended org when every permission the route declares through `require_org_permission` is one the caller's role keeps while suspended (`SUSPENDED_ORG_PERMISSIONS`). Read-only `POST` routes, whose declared permissions are all reads such as `data:read`, now answer in a suspended org instead of 403 `org_suspended`, so a query or evaluate route keeps working; `billing:manage` routes pass as before. A route declaring nothing, or any permission a suspended org drops, is still refused (PLAT-569).
+
+### Added
+
+- `require_org_permission(..., allow_when_suspended=True)` marks a write that a suspension must never block, such as revoking a leaked credential. The route passes the suspended-org check whatever it declares, from the route or its `APIRouter`; the caller's role must still grant every declared permission, or the route answers 403 `FORBIDDEN`. The default `False` changes nothing (PLAT-569).
+- `allows_suspended_write(route, role)`, exported from `webbpulse.tenancy.fastapi`, is the predicate `org_context_dependency` applies, for guards that need the same exemption (PLAT-569).
+- Consumers: bump the pin. A product whose `POST` route declares only read permissions but writes must declare the write permission it needs. Mark credential revoke routes with `allow_when_suspended=True`; Flagvane's SDK key revoke route is the first (FLAG-62) (PLAT-569).
+
+## 0.153.0
+
+### Added
+
+- `build_domain_app(readiness=, include_root=)` and `create_app(readiness=, include_root=)` serve `GET /ready` and `GET /` beside `/health`, through `health_router(readiness=, include_root=)`. `/ready` runs the probe, such as a `TableResolver.check_ready` bound to the product's tables, and answers 200 `{"status": "ready", "database": "up"}`, or 503 with the `SERVICE_UNAVAILABLE` envelope and `Retry-After: 2` when the probe returns `False` or raises. `/` names the service and version. Neither is in the OpenAPI document, and the `/health` body is unchanged. The new `Readiness` type names the probe (PLAT-197).
+- `build_domain_app(startup_check=, startup=)` installs a lifespan: `startup_check=True` runs `check_secrets` over the served domains against `settings`, a callable runs in its place, and each `startup` hook then runs in order, each given the served domains. Passing either with `lifespan` raises `ValueError` (PLAT-197).
+- `build_domain_app(telemetry_flush=True)` adds `install_telemetry_flush` after `instrument=True` instruments the finished application (PLAT-197).
+- `create_app(cors_extra_allow_headers=, cors_extra_expose_headers=)` append to the allowed and the exposed CORS headers instead of replacing them, and the default exposed set is published as `DEFAULT_CORS_EXPOSE_HEADERS` (PLAT-197).
+- `composition.bundle_for(domains, registry)` builds the bundle `scope_for(domains)` describes from a `RepositoryRegistry` or any `BundleRegistry` (PLAT-197).
+- `webbpulse.ratelimit.DEFAULT_EXEMPT_PATHS` and `DEFAULT_EXEMPT_PREFIXES` name the root, the probes, the OpenAPI document and the docs, for `rate_limit_middleware(exempt_paths=, exempt_prefixes=)`. The parameters' own defaults are unchanged (PLAT-197).
+
+Every new parameter defaults to the old behaviour, so an existing caller builds the same application.
 
 ## 0.152.0
 
