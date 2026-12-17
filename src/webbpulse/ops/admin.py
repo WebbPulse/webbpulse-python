@@ -32,6 +32,7 @@ from webbpulse.dynamodb import ConditionFailed, Repository
 from webbpulse.dynamodb import table_name as prefixed_table_name
 from webbpulse.identity.storage import USERS_TABLE
 from webbpulse.identity.users import DynamoUsersRepository, User
+from webbpulse.pagination import iter_all
 
 if TYPE_CHECKING:
     from botocore.exceptions import ClientError
@@ -190,7 +191,10 @@ class AdminStore:
         """Every admin as `(user_id, masked_email)`, sorted by id."""
         from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
 
-        rows = self._users.repository.iter_scan(filter_expression=Attr("is_admin").eq(True))
+        rows = iter_all(
+            self._users.repository.scan_pages(filter_expression=Attr("is_admin").eq(True)),
+            reason="operator-listing",
+        )
         return sorted((str(row.get("id", "")), mask_email(str(row.get("email", "")))) for row in rows)
 
     def _apply(self, action: str, user: User, *, dry_run: bool) -> AdminChange:

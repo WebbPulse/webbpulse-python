@@ -31,6 +31,7 @@ from webbpulse.dynamodb import (
     retry_transaction,
     ttl_in,
 )
+from webbpulse.pagination import iter_all
 from webbpulse.tenancy.core import (
     ExternalIdConflict,
     ExternalKind,
@@ -714,7 +715,9 @@ class DynamoOrgDirectory(OrgDirectory):
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         condition = Key(_PK).eq(f"USER#{user_id}") & Key(_SK).begins_with("ORG#")
-        items = await asyncio.to_thread(lambda: list(self.directory.iter_query(condition)))
+        items = await asyncio.to_thread(
+            lambda: list(iter_all(self.directory.query_pages(condition), reason="operator-listing"))
+        )
         return tuple(self._membership_from_item(item) for item in items)
 
     async def get_membership(self, org_id: OrgId, user_id: str) -> Membership | None:
@@ -742,7 +745,9 @@ class DynamoOrgDirectory(OrgDirectory):
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
         condition = Key(_PK).eq(partition_key(parse_org_id(org_id), MEMBER_ENTITY))
-        items = await asyncio.to_thread(lambda: list(self.members.iter_query(condition, consistent=True)))
+        items = await asyncio.to_thread(
+            lambda: list(iter_all(self.members.query_pages(condition, consistent=True), reason="completeness-check"))
+        )
         return tuple(self._membership_from_item(item) for item in items)
 
     async def set_status(
@@ -1055,7 +1060,9 @@ class DynamoOrgDirectory(OrgDirectory):
         """
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
-        items = await asyncio.to_thread(lambda: list(self.directory.iter_query(Key(_PK).eq(_METERED_PK))))
+        items = await asyncio.to_thread(
+            lambda: list(iter_all(self.directory.query_pages(Key(_PK).eq(_METERED_PK)), reason="completeness-check"))
+        )
         return tuple(parse_org_id(item[_SK]) for item in items)
 
     async def put_usage_report(self, meter: str, window_start: datetime, report: Mapping[str, object]) -> None:
@@ -1296,7 +1303,10 @@ class DynamoKekStore(KekStore):
 
         def keys() -> list[Mapping[str, Any]]:
             """Every KEK version item key of the org, the tombstone excluded."""
-            items = self.repository.iter_query(Key(_PK).eq(pk), consistent=True, projection=f"{_PK}, {_SK}")
+            items = iter_all(
+                self.repository.query_pages(Key(_PK).eq(pk), consistent=True, projection=f"{_PK}, {_SK}"),
+                reason="cleanup-sweep",
+            )
             return [{_PK: item[_PK], _SK: item[_SK]} for item in items if item[_SK] != _SHREDDED_SK]
 
         await asyncio.to_thread(self.repository.put, tombstone)

@@ -28,6 +28,7 @@ from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 from webbpulse.dynamodb import ConditionFailed, Item, Repository, TransactionCanceled, new_ulid, ttl_at
+from webbpulse.pagination import iter_all
 from webbpulse.status_page.models import (
     SEVERITY,
     ComponentStatus,
@@ -262,7 +263,12 @@ class StatusPageStore(Repository):
         Returns:
             The incident, or `None` when there is none.
         """
-        items = list(self.iter_query(Key("pk").eq(f"{INCIDENT_PREFIX}{incident_id}"), consistent=True))
+        items = list(
+            iter_all(
+                self.query_pages(Key("pk").eq(f"{INCIDENT_PREFIX}{incident_id}"), consistent=True),
+                reason="completeness-check",
+            )
+        )
         meta = next((item for item in items if item["sk"] == META_SK), None)
         if meta is None:
             return None
@@ -473,10 +479,13 @@ class StatusPageStore(Repository):
         Returns:
             At most `MAX_RESOLVED_INCIDENTS` ids.
         """
-        items = self.iter_query(
-            Key("gsi1pk").eq(RESOLVED_INCIDENT_INDEX_PK) & Key("gsi1sk").gte(resolved_since),
-            index_name=GSI1,
-            ascending=False,
+        items = iter_all(
+            self.query_pages(
+                Key("gsi1pk").eq(RESOLVED_INCIDENT_INDEX_PK) & Key("gsi1sk").gte(resolved_since),
+                index_name=GSI1,
+                ascending=False,
+            ),
+            reason="export",
             max_items=MAX_RESOLVED_INCIDENTS,
         )
         return [str(item["pk"]).removeprefix(INCIDENT_PREFIX) for item in items]

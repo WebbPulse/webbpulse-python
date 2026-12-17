@@ -31,6 +31,7 @@ from webbpulse.identity.storage import (
     IDENTITY_TTL_ATTRIBUTE,
     constant_time_equals,
 )
+from webbpulse.pagination import iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
@@ -509,8 +510,9 @@ class DynamoShareTokenStore(ShareTokenStore):
 
         return [
             _record_from_item(item)
-            for item in self._repo.iter_query(
-                KeyCondition("tenant_id").eq(tenant_id), index_name=SHARE_TOKEN_TENANT_INDEX
+            for item in iter_all(
+                self._repo.query_pages(KeyCondition("tenant_id").eq(tenant_id), index_name=SHARE_TOKEN_TENANT_INDEX),
+                reason="operator-listing",
             )
         ]
 
@@ -559,10 +561,13 @@ class DynamoShareTokenStore(ShareTokenStore):
 
         keys = [
             {"token_hash": str(item["token_hash"])}
-            for item in self._repo.iter_query(
-                KeyCondition("tenant_id").eq(tenant_id),
-                index_name=SHARE_TOKEN_TENANT_INDEX,
-                projection="token_hash",
+            for item in iter_all(
+                self._repo.query_pages(
+                    KeyCondition("tenant_id").eq(tenant_id),
+                    index_name=SHARE_TOKEN_TENANT_INDEX,
+                    projection="token_hash",
+                ),
+                reason="cleanup-sweep",
             )
         ]
         if not keys:
@@ -588,7 +593,10 @@ class DynamoShareTokenStore(ShareTokenStore):
             return []
         condition = KeyCondition("tenant_id").eq(tenant_id) & KeyCondition("target_key").eq(wanted.key)
         records = [
-            _record_from_item(item) for item in self._repo.iter_query(condition, index_name=SHARE_TOKEN_TARGET_INDEX)
+            _record_from_item(item)
+            for item in iter_all(
+                self._repo.query_pages(condition, index_name=SHARE_TOKEN_TARGET_INDEX), reason="operator-listing"
+            )
         ]
         return sorted(records, key=lambda record: record.created_at)
 

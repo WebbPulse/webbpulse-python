@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Final
 from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec, now_iso
 from webbpulse.identity.event_sink import deliver
 from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, is_expired
+from webbpulse.pagination import iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -507,7 +508,10 @@ class DynamoConsentStore(ConsentStore):
         """Every consent this user has granted, through the GSI."""
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
-        items = self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index)
+        items = iter_all(
+            self._repo.query_pages(Key("user_id").eq(user_id), index_name=self._user_index),
+            reason="operator-listing",
+        )
         return [_consent_from_item(item) for item in items]
 
     def delete(self, consent_id: str) -> None:

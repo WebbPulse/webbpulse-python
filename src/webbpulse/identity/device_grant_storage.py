@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from webbpulse.dynamodb import IndexSpec, KeyAttribute, TableSpec, TransactionCanceled, retry_transaction
 from webbpulse.identity.event_sink import deliver
 from webbpulse.identity.storage import IDENTITY_TTL_ATTRIBUTE, is_expired
+from webbpulse.pagination import iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -430,7 +431,10 @@ class DynamoDeviceCodeStore(DeviceCodeStore):
         """The live request a user code names, read back consistently from the table."""
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
-        for item in self._repo.iter_query(Key("user_code_hash").eq(user_code_hash), index_name=self._index):
+        for item in iter_all(
+            self._repo.query_pages(Key("user_code_hash").eq(user_code_hash), index_name=self._index),
+            reason="lookup-without-index",
+        ):
             record = self.get(str(item["device_code_hash"]))
             if record is not None:
                 return record
@@ -699,7 +703,10 @@ class DynamoDeviceGrantStore(DeviceGrantStore):
         """Every grant this user holds, through the GSI."""
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
-        items = self._repo.iter_query(Key("user_id").eq(user_id), index_name=self._user_index)
+        items = iter_all(
+            self._repo.query_pages(Key("user_id").eq(user_id), index_name=self._user_index),
+            reason="operator-listing",
+        )
         return [_grant_from_item(item) for item in items]
 
 
