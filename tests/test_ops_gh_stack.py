@@ -71,6 +71,8 @@ class FakeGitHub:
     )
     existing_branches: set[str] = field(default_factory=lambda: set(BRANCH.values()))
     stacks_listed: list[dict[str, object]] | None = None
+    stack_base: str | None = "main"
+    pull_stacks: dict[int, dict[str, object]] = field(default_factory=dict)
     requests: list[Request] = field(default_factory=list)
 
     def stack_json(self) -> dict[str, object]:
@@ -79,10 +81,11 @@ class FakeGitHub:
         Returns:
             The stack JSON.
         """
+        base: dict[str, object] = {} if self.stack_base is None else {"base": {"ref": self.stack_base}}
         return {
             "id": 9001,
             "number": 24,
-            "base": {"ref": "main"},
+            **base,
             "open": True,
             "pull_requests": [
                 {
@@ -104,7 +107,9 @@ class FakeGitHub:
         Returns:
             The pull request JSON.
         """
+        stacked = {"stack": self.pull_stacks[number]} if number in self.pull_stacks else {}
         return {
+            **stacked,
             "number": number,
             "draft": number in self.drafts,
             "mergeable_state": self.states.get(number, "clean"),
@@ -971,19 +976,57 @@ def test_verify_outside_a_stack_uses_the_pull_requests_own_base(stack: Harness) 
     assert "#21: base release has no required status checks" in outcome.stderr
 
 
-@pytest.mark.parametrize("command", [("verify", "21"), ("merge", "21")])
-def test_a_base_with_no_required_checks_fails_verification(stack: Harness, command: tuple[str, ...]) -> None:
-    """Zero required contexts prove nothing, so verify and merge both exit non-zero naming the base."""
-    if command[0] == "verify":
-        stack.github.merged_at = {21: MERGED_AT}
+def test_a_base_with_no_required_checks_fails_verification() -> None:
+    """Zero required contexts prove nothing, so verify exits non-zero naming the base."""
+    stack = Harness()
+    stack.github.merged_at = {21: MERGED_AT}
     stack.github.required = []
 
-    outcome = stack(*command)
+    outcome = stack("verify", "21")
 
     assert outcome.code == EXIT_FAILURE
     assert "#21: base main has no required status checks" in outcome.stderr
     assert "--allow-unprotected" in outcome.stderr
     assert "verified:" not in outcome.stdout
+
+
+@pytest.mark.parametrize("command", [("merge", "21"), ("merge", "--through", "22")])
+def test_merge_refuses_an_unprotected_base_before_any_merge_request(stack: Harness, command: tuple[str, ...]) -> None:
+    """A base with no required checks is refused before the merge request, so nothing merges or is deleted."""
+    stack.github.required = []
+
+    outcome = stack(*command)
+
+    assert outcome.code == EXIT_FAILURE
+    assert "base main has no required status checks" in outcome.stderr
+    assert "--allow-unprotected" in outcome.stderr
+    assert stack.github.calls("GET", "/rules/branches/main")
+    assert not stack.github.calls("PUT")
+    assert not stack.github.calls("DELETE")
+    assert not stack.github.merged
+    assert "merging" not in outcome.stdout
+
+
+def test_merge_reads_the_base_rules_before_the_merge_request(stack: Harness) -> None:
+    """A protected base proceeds, and its rules were read before the merge request went out."""
+    outcome = stack("merge", "21")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    paths = [f"{request.method} {request.path}" for request in stack.github.requests]
+    assert paths.index("GET /rules/branches/main") < paths.index("PUT /pulls/21/merge-async")
+    assert "verified: checks 1/1 green at merge, bypass_rules=false (#21 as eeeeeeeeeeee onto main" in outcome.stdout
+
+
+def test_merge_outside_the_stack_base_guards_the_bottom_pull_requests_base(stack: Harness) -> None:
+    """When GitHub names no stack base, the guard reads the rules of the bottom pull request's own base."""
+    stack.github.bases = {21: "release"}
+    stack.github.stack_base = None
+
+    outcome = stack("merge", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert "base release has no required status checks" in outcome.stderr
+    assert not stack.github.calls("PUT")
 
 
 @pytest.mark.parametrize("command", [("verify", "21"), ("merge", "21")])
@@ -1000,6 +1043,23 @@ def test_allow_unprotected_accepts_a_base_with_no_required_checks_and_says_so(
     assert outcome.code == EXIT_OK, outcome.stderr
     assert "verified: checks 0/0 green at merge" in outcome.stdout
     assert "main has no required checks: allowed by --allow-unprotected" in outcome.stdout
+    if command[0] == "merge":
+        assert [request.path for request in stack.github.calls("PUT")] == ["/pulls/21/merge-async"]
+        assert f"deleted branch {BRANCH[21]}" in outcome.stdout
+
+
+def test_verify_takes_the_stack_base_from_the_pull_requests_own_stack_field(stack: Harness) -> None:
+    """A pull request whose `stack` field names the stack's base is verified against it without a stack lookup."""
+    stack.github.merged_at = {22: MERGED_AT}
+    stack.github.bases = {22: BRANCH[21]}
+    stack.github.pull_stacks = {22: {"base": {"ref": "main"}, "position": 2, "size": 3}}
+
+    outcome = stack("verify", "22")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    assert not stack.github.calls("GET", "/stacks")
+    assert stack.github.calls("GET", "/rules/branches/main")
+    assert "(#22 as ffffffffffff onto main," in outcome.stdout
 
 
 def test_verify_needs_a_pull_request(stack: Harness) -> None:

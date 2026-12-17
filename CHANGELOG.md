@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.188.0
+
+### Changed
+
+- `webbpulse-gh stack merge` refuses a base branch with no required status checks before it sends the merge request, instead of noticing only in the verification after the merge had already landed (PLAT-693). It reads the effective rules of the stack's base (`GET /rules/branches/{base}`), or of the bottom pull request's own base when GitHub names no stack base, and exits 1 naming the base without merging or deleting any branch. `--allow-unprotected` still merges onto such a base, and the verdict line still says it was allowed. `stack verify` and the per-PR `verified:` line are unchanged.
+- `webbpulse.ops.gh_stack` uses the shared `Stack`, `StackMember` and `PullRequest` models from `webbpulse.integrations.github` in place of its own copies, and reads pull requests through `parse_pull_request_event`. `stack verify` takes the stack's base from a pull request's own `stack` field when GitHub sends it, and asks the stacks endpoint only when it does not (PLAT-693).
+
 ## 0.187.0
 
 ### Added
