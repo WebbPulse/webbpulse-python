@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.195.0
+
+### Changed
+
+- The `gate_cookies` e2e fixture signs staging gate cookies with RSA-SHA256 and sends `CloudFront-Hash-Algorithm=SHA256` (`FIXTURE_HASH_ALGORITHM`), instead of RSA-SHA1 (PLAT-556). A product must pin `staging-access-gate` 2.89.0 or later, whose API authorizer verifies both algorithms, before it takes this release; an older authorizer refuses the fixture's cookies with a 401.
+
 ## 0.194.0
 
 ### Changed

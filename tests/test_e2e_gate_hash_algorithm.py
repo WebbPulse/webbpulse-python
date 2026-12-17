@@ -261,5 +261,6 @@ class TestMinting:
         )
         cookies = next(generator)
         assert cookies is not None
-        assert cookies.hash_algorithm == FIXTURE_HASH_ALGORITHM
-        verify(signing_key, cookies.policy, cookies.signature, FIXTURE_HASH_ALGORITHM)
+        assert cookies.hash_algorithm == "SHA256"
+        assert FIXTURE_HASH_ALGORITHM == "SHA256"
+        verify(signing_key, cookies.policy, cookies.signature, "SHA256")
