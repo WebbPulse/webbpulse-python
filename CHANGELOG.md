@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.194.0
+
+### Changed
+
+- `webbpulse-admin` and the seed CLI name the AWS profile they need in their help and errors: `<Account>/AgentToolkit` for `list` and `--dry-run`, `<Account>/AdministratorAccess` only for a grant or revoke that writes (SEC-59).
+
+### Documentation
+
+- The README's GitHub token CLI section documents one command that installs and upgrades the agent tool to the newest CodeArtifact release: `uv tool install --force --refresh` with the `aws@` index URL, the subprocess keyring provider and a `>=` version floor (PLAT-695). A bare `uv tool upgrade webbpulse` stayed on the old version because uv drops the `aws@` username from the tool receipt, and an exact `==` pin in the receipt froze upgrades.
+
 ## 0.193.0
 
 ### Fixed
