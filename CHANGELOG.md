@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.168.0
+
+### Added
+
+- `webbpulse.e2e.page_budget` gates a staging e2e case on a page load's API request count and critical-path waterfall depth, hoisted from Standupless's STUP-1009 harness. `PageBudget(max_requests, max_depth)` is the gate; duplicates and per-entity fan-outs are reported alongside; timings go to `GITHUB_STEP_SUMMARY` as trend data and never fail a run. List `webbpulse.e2e.page_budget` after `webbpulse.e2e` in `pytest_plugins` for the `page_budget` fixture, whose `measure(context, path, ready, name=...)` opens a page cold and whose `check(report, budget)` records and gates it. URL classification is the product's: override `page_budget_templater` with `PathTemplater().with_patterns(...)` for its id shapes and `page_budget_request_filter` for which requests count. `E2E_PERF_NETWORK=fast4g` throttles measurements. Gating is off on a local stack (PLAT-595).
+
 ## 0.162.0
 
 ### Added
