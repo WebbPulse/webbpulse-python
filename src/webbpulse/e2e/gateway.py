@@ -17,6 +17,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from webbpulse.pagination import PageResult, PageSource, iter_all
+
 __all__ = [
     "ABSENT_ID",
     "GATE_AUTHORIZER_SUFFIX",
@@ -158,31 +160,49 @@ class Authorizer:
         return self.kind.upper() == "REQUEST" and self.name.endswith(GATE_AUTHORIZER_SUFFIX)
 
 
+def _token_pages(call: Callable[..., Mapping[str, Any]], **kwargs: Any) -> PageSource[Mapping[str, Any], str]:
+    """An `apigatewayv2` list call as a page source, its cursor the response's `NextToken`.
+
+    Args:
+        call: The client method, such as `get_routes`.
+        **kwargs: Its arguments, sent with every page.
+
+    Returns:
+        A source that reads the page after a `NextToken`, or the first page from `None`.
+    """
+
+    def read_page(token: str | None) -> PageResult[Mapping[str, Any], str]:
+        """One page after `token`.
+
+        Args:
+            token: The `NextToken` to resume from, or `None` for the first page.
+
+        Returns:
+            The page's items and its `NextToken`, `None` at the end.
+        """
+        response = call(**kwargs, NextToken=token) if token else call(**kwargs)
+        next_token = response.get("NextToken")
+        return PageResult(items=list(response.get("Items", [])), next_cursor=str(next_token) if next_token else None)
+
+    return read_page
+
+
 def fetch_authorizers(client: Any, api_id: str) -> tuple[Authorizer, ...]:
     """Every authorizer declared on the API, read through `apigatewayv2 get-authorizers`.
 
     Paginated by hand for the same reason `fetch_routes` is: botocore ships no paginator
     for the operation, and a partial list would misclassify the authorizers it did not see.
     """
-    authorizers: list[Authorizer] = []
-    next_token: str | None = None
-    while True:
-        kwargs: dict[str, Any] = {"ApiId": api_id, "MaxResults": "100"}
-        if next_token:
-            kwargs["NextToken"] = next_token
-        response = client.get_authorizers(**kwargs)
-        for item in response.get("Items", []):
-            authorizers.append(
-                Authorizer(
-                    authorizer_id=str(item.get("AuthorizerId", "")),
-                    name=str(item.get("Name", "")),
-                    kind=str(item.get("AuthorizerType", "")),
-                    authorizer_uri=str(item.get("AuthorizerUri", "")),
-                )
-            )
-        next_token = response.get("NextToken")
-        if not next_token:
-            break
+    source = _token_pages(client.get_authorizers, ApiId=api_id, MaxResults="100")
+    authorizers = [
+        Authorizer(
+            authorizer_id=str(item.get("AuthorizerId", "")),
+            name=str(item.get("Name", "")),
+            kind=str(item.get("AuthorizerType", "")),
+            authorizer_uri=str(item.get("AuthorizerUri", "")),
+        )
+        for item in iter_all(source, reason="completeness-check")
+    ]
     return tuple(sorted(authorizers, key=lambda authorizer: authorizer.name))
 
 
@@ -686,25 +706,16 @@ def fetch_routes(client: Any, api_id: str) -> tuple[Route, ...]:
     for this operation and a partial route list would silently weaken every assertion
     derived from it.
     """
-    routes: list[Route] = []
-    next_token: str | None = None
-    while True:
-        kwargs: dict[str, Any] = {"ApiId": api_id, "MaxResults": "100"}
-        if next_token:
-            kwargs["NextToken"] = next_token
-        response = client.get_routes(**kwargs)
-        for item in response.get("Items", []):
-            routes.append(
-                Route(
-                    route_key=str(item.get("RouteKey", "")),
-                    target=str(item.get("Target", "")),
-                    authorizer_id=str(item.get("AuthorizerId", "")),
-                    authorization_type=str(item.get("AuthorizationType", "NONE")),
-                )
-            )
-        next_token = response.get("NextToken")
-        if not next_token:
-            break
+    source = _token_pages(client.get_routes, ApiId=api_id, MaxResults="100")
+    routes = [
+        Route(
+            route_key=str(item.get("RouteKey", "")),
+            target=str(item.get("Target", "")),
+            authorizer_id=str(item.get("AuthorizerId", "")),
+            authorization_type=str(item.get("AuthorizationType", "NONE")),
+        )
+        for item in iter_all(source, reason="completeness-check")
+    ]
     return tuple(sorted(routes, key=lambda route: route.route_key))
 
 

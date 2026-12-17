@@ -715,11 +715,14 @@ _READ_METHODS: frozenset[str] = frozenset(
         "get",
         "get_many",
         "get_many_by_keys",
+        "iter_all",
         "iter_query",
         "iter_scan",
         "query",
         "query_many",
+        "query_pages",
         "scan",
+        "scan_pages",
     }
 )
 
