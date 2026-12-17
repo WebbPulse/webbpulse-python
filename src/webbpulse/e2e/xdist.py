@@ -128,13 +128,16 @@ def apply_groups(items: Sequence[GroupableItem]) -> int:
 
 
 class GroupingPlugin:
-    """Applies the `xdist_group` markers before xdist reads them.
+    """Applies the `xdist_group` markers during collection, before xdist reads them.
 
-    xdist's worker turns each `xdist_group` marker into the `@group` suffix on the node id
-    in its own `pytest_collection_modifyitems`, and `--dist loadgroup` schedules by that
-    suffix alone. That hook is registered after every conftest and entry point plugin, so
-    pluggy calls it first; a marker added by an ordinary hook of this plugin arrived after
-    the suffix was written and grouped nothing. `tryfirst` puts this pass ahead of it.
+    The `e2e` extra requires pytest-xdist 3.9, whose worker reads each item's
+    `xdist_group` markers in `pytest_collection_finish`, after every
+    `pytest_collection_modifyitems` hook has run, and sends the group names to the
+    scheduler beside the node ids. Any marker added during `pytest_collection_modifyitems`
+    is therefore seen, whatever the hook order. Older xdist wrote an `@group` suffix onto
+    the node id in its own `pytest_collection_modifyitems`, which pytest 9.2 ignores, so
+    grouping needs 3.9 rather than a hook ordering. `tryfirst` stays so a product's own
+    `pytest_collection_modifyitems` hooks see the markers too.
     """
 
     @pytest.hookimpl(tryfirst=True)
