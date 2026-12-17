@@ -7,10 +7,13 @@ per installation until shortly before it expires, and makes the handful of calls
 reports through: check runs, commit statuses and issue comments. It also reads an
 installation's own record, the repositories it covers, and the installation a repository
 belongs to. Through an installation it reads repositories, accounts, commits, comparisons,
-pull requests with their commits and files, check runs and check suites, deployments and
-their statuses, issue comments, tags and releases, and downloads repository archives and
-release assets. It creates, updates, reads and lists issues, creates and updates releases,
-manages a repository's labels, and adds and removes the labels on an issue. A repository is named
+pull requests with their commits and files, pull requests by base branch, GitHub native
+stacks of pull requests, check runs and check suites, deployments and their statuses, issue
+comments, tags and releases, and downloads repository archives and release assets. A pull
+request carries its place in a native stack, and `parse_pull_request_event` reads a
+`pull_request` webhook payload, the `stacked` action included, into the same model. It
+creates, updates, reads and lists issues, creates and updates releases, manages a repository's
+labels, and adds and removes the labels on an issue. A repository is named
 `owner/name`, or by its numeric id when the call names its installation, which survives a
 rename. Reads retry a transport failure, a 5xx or a refused token with
 backoff, and listings page to a bounded number of pages. `convert_manifest_code` finishes
@@ -106,13 +109,19 @@ __all__ = [
     "IssueStateReason",
     "Label",
     "PullRequest",
+    "PullRequestEvent",
     "PullRequestFile",
+    "PullRequestStack",
+    "PullRequestStateFilter",
     "Release",
     "ReleaseAsset",
     "Repository",
+    "Stack",
+    "StackMember",
     "Tag",
     "convert_manifest_code",
     "load_github_app_settings",
+    "parse_pull_request_event",
 ]
 
 _log = logging.getLogger(__name__)
@@ -215,6 +224,8 @@ IssueState = Literal["open", "closed"]
 IssueStateFilter = Literal["open", "closed", "all"]
 
 IssueStateReason = Literal["completed", "not_planned", "reopened"]
+
+PullRequestStateFilter = Literal["open", "closed", "all"]
 
 
 class GitHubError(Exception):
@@ -514,11 +525,26 @@ class CommitComparison:
 
 
 @dataclass(frozen=True, slots=True)
+class PullRequestStack:
+    """Where a pull request sits in a GitHub native stack, read from its `stack` field.
+
+    `base_ref` is the stack's base, the trunk the bottom pull request targets, and not the
+    pull request's own `base_ref`, which stays the branch directly below it. `position` counts
+    from 1 at the bottom, and `size` is how many pull requests the stack holds.
+    """
+
+    base_ref: str
+    position: int
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
 class PullRequest:
     """A pull request as GitHub answered it.
 
     `mergeable` is None while GitHub is still computing the merge, and `merge_commit_sha`
     names the test merge commit of an open pull request or the merge of a merged one.
+    `stack` is None when the pull request is in no native stack.
     """
 
     number: int
@@ -531,6 +557,49 @@ class PullRequest:
     mergeable: bool | None
     merged_at: datetime | None
     draft: bool
+    stack: PullRequestStack | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequestEvent:
+    """A `pull_request` webhook delivery: its action and the pull request it carries.
+
+    `action` is GitHub's, such as `opened`, `synchronize` or `stacked`, the action a pull
+    request gets when it is linked into a native stack.
+    """
+
+    action: str
+    pull_request: PullRequest
+
+
+@dataclass(frozen=True, slots=True)
+class StackMember:
+    """One pull request in a native stack, as the stacks endpoints describe it."""
+
+    number: int
+    open: bool
+    merged: bool
+    head_ref: str
+    head_sha: str
+
+
+@dataclass(frozen=True, slots=True)
+class Stack:
+    """A GitHub native stack of pull requests, bottom first, onto the trunk `base_ref`."""
+
+    number: int
+    base_ref: str
+    open: bool
+    members: tuple[StackMember, ...]
+
+    @property
+    def pending(self) -> tuple[StackMember, ...]:
+        """The members still open and unmerged, bottom first.
+
+        Returns:
+            The open members in stack order.
+        """
+        return tuple(member for member in self.members if member.open and not member.merged)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1652,6 +1721,84 @@ class GitHubAppClient:
         """One pull request by number."""
         body = self._read(repository, installation_id, f"/pulls/{_identifier(number, 'number')}")
         return _pull_request(body)
+
+    def list_pull_requests(
+        self,
+        repository: str,
+        *,
+        base: str,
+        state: PullRequestStateFilter = "open",
+        max_pages: int = DEFAULT_MAX_PAGES,
+        installation_id: int | str | None = None,
+    ) -> list[PullRequest]:
+        """The pull requests whose base branch is `base`, following every page up to `max_pages`.
+
+        A native stack's upper pull requests each name the branch below as their base, so
+        listing by a pull request's head branch finds the pull requests stacked directly on it.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            base: The base branch name.
+            state: `open`, `closed` or `all`.
+            max_pages: The most pages of 100 to read.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The pull requests, in GitHub's order.
+
+        Raises:
+            ValueError: When `base` is not a valid branch name, `max_pages` is below 1 or the
+                repository is malformed.
+        """
+        params = {"base": _ref(base), "state": state}
+        listed = self._read_pages(repository, installation_id, "/pulls", params=params, max_pages=max_pages)
+        return [_pull_request(item) for item in listed]
+
+    def list_stacks(
+        self,
+        repository: str,
+        *,
+        pull_request: int | str | None = None,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        installation_id: int | str | None = None,
+    ) -> list[Stack]:
+        """The repository's native stacks, or only the one holding `pull_request`.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            pull_request: A pull request number to find the stack of, or None for every stack.
+            max_pages: The most pages of 100 to read.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The stacks, in GitHub's order; empty when the pull request is in none.
+
+        Raises:
+            ValueError: When `pull_request` is not a positive number, `max_pages` is below 1 or
+                the repository is malformed.
+        """
+        params: dict[str, Any] = {}
+        if pull_request is not None:
+            params["pull_request"] = _identifier(pull_request, "pull_request")
+        listed = self._read_pages(repository, installation_id, "/stacks", params=params, max_pages=max_pages)
+        return [_stack(item) for item in listed]
+
+    def get_stack(self, repository: str, number: int | str, *, installation_id: int | str | None = None) -> Stack:
+        """One native stack by its number.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            number: The stack number.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The stack.
+
+        Raises:
+            ValueError: When `number` is not a positive number or the repository is malformed.
+        """
+        body = self._read(repository, installation_id, f"/stacks/{_identifier(number, 'number')}")
+        return _stack(body)
 
     def list_pull_request_commits(
         self,
@@ -3071,7 +3218,78 @@ def _pull_request(body: Any) -> PullRequest:
         mergeable=mergeable if isinstance(mergeable, bool) else None,
         merged_at=_timestamp(mapping.get("merged_at")),
         draft=mapping.get("draft") is True,
+        stack=_pull_request_stack(mapping.get("stack")),
     )
+
+
+def _pull_request_stack(value: Any) -> PullRequestStack | None:
+    """Read a pull request's `stack` field, None when it is absent or not an object.
+
+    GitHub documents the base as an object with a `ref`; a bare branch name reads the same.
+    """
+    if not isinstance(value, dict):
+        return None
+    return PullRequestStack(
+        base_ref=_base_ref(value.get("base")),
+        position=_int(value.get("position")),
+        size=_int(value.get("size")),
+    )
+
+
+def _stack(body: Any) -> Stack:
+    """Read a stacks-endpoint answer into `Stack`."""
+    mapping = _object(body)
+    pulls = mapping.get("pull_requests")
+    return Stack(
+        number=_int(mapping.get("number")),
+        base_ref=_base_ref(mapping.get("base")),
+        open=mapping.get("open") is True,
+        members=tuple(
+            _stack_member(item) for item in (pulls if isinstance(pulls, list) else []) if isinstance(item, dict)
+        ),
+    )
+
+
+def _stack_member(item: dict[str, Any]) -> StackMember:
+    """Read one pull request of a stacks-endpoint answer into `StackMember`."""
+    head = _object(item.get("head"))
+    return StackMember(
+        number=_int(item.get("number")),
+        open=item.get("state") == "open",
+        merged=_optional_str(item.get("merged_at")) is not None,
+        head_ref=str(head.get("ref") or ""),
+        head_sha=str(head.get("sha") or ""),
+    )
+
+
+def _base_ref(value: Any) -> str:
+    """A stack's base branch, given as an object with a `ref` or as a bare branch name."""
+    ref = value if isinstance(value, str) else _object(value).get("ref")
+    return ref if isinstance(ref, str) else ""
+
+
+def parse_pull_request_event(payload: Mapping[str, object]) -> PullRequestEvent:
+    """Read a `pull_request` webhook payload into its action and typed pull request.
+
+    The pull request is read exactly as a REST answer is, so a delivery's `stack` field, which
+    every action on a stacked pull request carries and the `stacked` action introduces, lands
+    on `PullRequest.stack`.
+
+    Args:
+        payload: The parsed webhook body, such as `GitHubEvent.payload`.
+
+    Returns:
+        The event.
+
+    Raises:
+        ValueError: When the payload has no `action` string or no `pull_request` object.
+    """
+    action = payload.get("action")
+    pull = payload.get("pull_request")
+    if not isinstance(action, str) or not action or not isinstance(pull, dict):
+        msg = "pull_request payload needs an action and a pull_request object"
+        raise ValueError(msg)
+    return PullRequestEvent(action=action, pull_request=_pull_request(pull))
 
 
 def _release(body: Any) -> Release:
