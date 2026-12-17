@@ -73,7 +73,7 @@ dev = [
   "mypy>=1.13",
   "pip-audit>=2.9",
   "pytest-cov>=6",
-  "pytest-xdist>=3",
+  "pytest-xdist>=3.9",
   "ruff>=0.8",
 ]
 
