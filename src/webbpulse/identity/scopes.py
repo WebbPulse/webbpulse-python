@@ -30,6 +30,7 @@ from webbpulse.identity.api_keys import (
     verify,
 )
 from webbpulse.identity.claims import AuthorizerClaims, ClaimsUnavailable, identity_claims
+from webbpulse.identity.device_liveness import DeviceGrantLiveness
 from webbpulse.identity.recent_auth import amr_of, auth_time_of, is_recently_authenticated
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -221,8 +222,6 @@ def claims_or_api_key(
     _bind_fastapi_request()
     liveness: Callable[[Mapping[str, Any]], bool] | None = None
     if device_grants is not None:
-        from webbpulse.identity.device_grant import DeviceGrantLiveness  # noqa: PLC0415
-
         liveness = (
             device_grants if isinstance(device_grants, DeviceGrantLiveness) else DeviceGrantLiveness(device_grants)
         )
