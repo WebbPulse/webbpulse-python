@@ -92,7 +92,7 @@ its dev dependencies.
 | `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does; `count_dynamodb_reads` (or the `dynamodb_reads` fixture) counts a block's DynamoDB reads and `assert_at_most(n)` gates N+1 reads | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
 | `webbpulse.e2e` | A pytest plugin and generic post-deploy suite: route cut, coverage, reachability, identity, frontend and hygiene against a real stage | [End to end tests: the `webbpulse.e2e` plugin](https://standupless.dev/w/webbpulse/documents/01M9CKDADKB8D2BRGPVF0V9ZZS) |
 | `webbpulse.ops.config` | The `webbpulse-config` console script: operators set keys in the `<prefix>/app` secret and the `/<prefix>/config` parameter | [Operator config CLI](#operator-config-cli) |
-| `webbpulse.ops.gh` | The `webbpulse-gh` console script: runs `gh` with the App token, failing closed when no usable token can be obtained | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
+| `webbpulse.ops.gh` | The `webbpulse-gh` console script: runs `gh` with the App token, failing closed when no usable token can be obtained, plus its own `stack` command (`webbpulse.ops.gh_stack`) for native stacked pull requests | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
 | `webbpulse.ops.gh_token` | The `webbpulse-gh-token` console script: mints a short-lived WebbPulse Agent GitHub App installation token for an agent session | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
 | `webbpulse.ops.admin` | The `webbpulse-admin` console script: operators grant, revoke and list admins in a product's identity `users` table | [Operator admin CLI](#operator-admin-cli) |
 | `webbpulse.tf` | The `wp-tf` console script: device-flow login, speculative plans and run operations on the WebbPulse Terraform control plane, for what stock `terraform` cannot do | [Terraform CLI](#terraform-cli-wp-tf) |
@@ -355,6 +355,37 @@ leaves the watch on its current token.
 
 ```bash
 webbpulse-gh pr checks 123 --watch
+```
+
+`webbpulse-gh stack` is the wrapper's own command for GitHub native stacked pull requests
+(PLAT-630), run in-process with the App token in a request header, never passed to `gh`: the
+`gh stack` extension stays refused. `create` links open pull requests into a stack (or appends
+with `--stack N`) and `list` shows the repository's stacks. `merge` squash-merges through the
+async merge endpoint and then deletes each merged head branch; it takes only the bottom open pull
+request unless `--through PR` names the top of a run to merge together, and it refuses a draft, a
+merge state other than CLEAN (BLOCKED included) and any pending or red check or status. It never
+bypasses rules. `sync` fetches `origin` and moves each local stack branch to the head GitHub
+rebased it to, refusing a dirty worktree or a branch with unpushed commits; it never stashes.
+Every command takes `--repo OWNER/NAME`, defaulting to the `origin` remote.
+
+An async merge leaves no rule-suite entry, so `merge` proves each merge itself (PLAT-643): the
+request had no `bypass_rules`, the pull request was CLEAN and not a draft beforehand, GitHub says
+it merged, and every required status check of the base branch's effective rules concluded green
+on the head commit before `merged_at`. A rule-suite entry for the merge commit, if GitHub has one,
+must say `pass`. Each merged pull request prints
+`verified: checks <n>/<n> green at merge, bypass_rules=false`; any failure exits non-zero and names
+the context. A base with no required status checks fails verification, naming the base, unless
+`--allow-unprotected` accepts it and the verdict says so. `verify PR...` runs the same checks on
+pull requests already merged, by any route, against the stack's base for a stacked pull request
+and the branch it merged into otherwise; `--base BRANCH` reads another branch's rules. Treat
+that line, not `rulesets/rule-suites`, as the post-merge check for an async merge.
+
+```bash
+webbpulse-gh stack create 21 22 23
+webbpulse-gh stack merge 21
+webbpulse-gh stack merge --through 23
+webbpulse-gh stack sync
+webbpulse-gh stack verify 21 22
 ```
 
 ## Terraform CLI (`wp-tf`)
