@@ -12,6 +12,22 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Adopts OpenTelemetry 1.46.1 (API, SDK and OTLP HTTP exporter) and the 0.67b1 FastAPI and botocore instrumentations. The botocore instrumentation still imports `opentelemetry._logs`, which OpenTelemetry 1.46 deprecates with a `DeprecationWarning` on import, so `configure_tracing` now imports it with that one warning silenced. A service whose tests turn warnings into errors can configure tracing again; nothing else is filtered (PLAT-603).
 - The dev group requires `pytest-xdist>=3.9`. pytest 9.2 derives `Item.nodeid` from a structured id and ignores writes to `_nodeid`, so xdist 3.8 under pytest 9.2 silently drops every `xdist_group` and `--dist loadgroup` scatters the shared-state e2e cases. xdist 3.9 passes the group to its scheduler beside the node id instead, so reports no longer carry the `@group` suffix. Consumers that run the e2e plugin under `--dist loadgroup` and move to pytest 9.2 must take xdist 3.9 in the same bump (PLAT-603).
 
+## 0.162.0
+
+### Added
+
+- The `webbpulse.e2e` browser fixture reads `E2E_BROWSER_CHANNEL` and passes it to Playwright's `launch(channel=...)`, so a run can launch `chromium` (Chrome for Testing) or an installed `chrome` instead of the headless shell. Unset, the launch is unchanged. `E2EEnvironment.browser_channel` carries the value, lowercased, and the parse refuses a channel alongside an `E2E_BROWSER` other than `chromium` (PLAT-575).
+- `browser_is_available(..., channel=)` checks the full Chromium build for the `chromium` channel, headless or not, and skips the cache check for a channel installed outside Playwright, such as `chrome`. The default `""` changes nothing (PLAT-575).
+
+## 0.161.0
+
+### Added
+
+- `webbpulse.testing.count_dynamodb_reads()` is a context manager that records every DynamoDB read request made inside it, and `dynamodb_reads` is its fixture. It records `GetItem`, `BatchGetItem`, `Query`, `Scan` and `TransactGetItems`, one entry per request, so a paginated `Query` or `Scan` counts once per page and a retried `BatchGetItem` once per attempt. Each entry is a `DynamoDBRead` carrying its operation, tables, index and key count. It hooks botocore's `before-parameter-build` event the way `enforce_primary_keys` does, so it sees calls from a `Repository`, a boto3 `Table` or a bare client, on any thread, with or without moto (PLAT-594).
+- `DynamoDBReads.assert_at_most(budget, *, operation=None, table=None)` fails when a block made more reads than its budget, overall, of one operation or naming one table, and `assert_operations({"BatchGetItem": 1, "GetItem": 0})` pins exact per-operation counts. Each failure lists every read in call order and then each read repeated with the same operation, tables and index, the shape of an N+1. `count`, `keys`, `by_operation()`, `of(operation)` and `describe()` expose the same record, and `total`, `operations` (a `Counter`) and `snapshot()` keep the names of Standupless's own STUP-1009 counter, so it swaps to this one with `from webbpulse.testing import DynamoDBReads as DynamoCalls, count_dynamodb_reads as count_dynamo_calls` (PLAT-594).
+- `assert_reads_constant(run, *, sizes=(2, 8))` catches an N+1 without a hand-tuned budget. `run(size)` seeds that many items and makes the request, and each larger run must make no more of any operation than the run before it; `DynamoDBReads.assert_no_growth_over(baseline)` is the same comparison for two runs a test counted itself. It returns each run's reads, and fewer than two sizes or sizes that do not increase raise `ValueError` (PLAT-594).
+- Consumers: bump the pin and wrap one `TestClient` request in `count_dynamodb_reads()` to hold a page-load endpoint to a read budget in CI. Nothing changes for a suite that does not use it (PLAT-594).
+
 ## 0.160.0
 
 ### Changed

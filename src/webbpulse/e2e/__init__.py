@@ -219,6 +219,11 @@ class E2EEnvironment:
     `rate_limit_per_minute` is only the fallback the pacer uses for answers that carry no
     `X-RateLimit-Remaining-Minute` header, and it is read from `E2E_RATE_LIMIT_PER_MINUTE`.
     It is ignored entirely where the target does not rate limit.
+
+    `browser_channel` is the Playwright channel named by `E2E_BROWSER_CHANNEL`, such as
+    `chromium` for Chrome for Testing or `chrome` for an installed Google Chrome. Empty keeps
+    Playwright's default, which for a headless Chromium is the headless shell. A channel is a
+    Chromium build, so the parse refuses one alongside any other `E2E_BROWSER`.
     """
 
     environment: str
@@ -236,6 +241,7 @@ class E2EEnvironment:
     gate_cookie_domain: str = ""
     browser_name: str = "chromium"
     headless: bool = True
+    browser_channel: str = ""
     browser_artifacts_dir: str = ""
     browser_timeout_ms: int = DEFAULT_BROWSER_TIMEOUT_MS
     read_only: bool = False
@@ -334,6 +340,13 @@ class E2EEnvironment:
         if browser_name not in BROWSER_NAMES:
             msg = f"E2E_BROWSER is {browser_name!r}, which is not one of {', '.join(BROWSER_NAMES)}."
             raise MissingEnvironment(msg)
+        browser_channel = source.get("E2E_BROWSER_CHANNEL", "").strip().lower()
+        if browser_channel and browser_name != "chromium":
+            msg = (
+                f"E2E_BROWSER_CHANNEL is {browser_channel!r}, but a Playwright channel is a "
+                f"Chromium build and E2E_BROWSER is {browser_name!r}."
+            )
+            raise MissingEnvironment(msg)
 
         raw_legacy = source.get("E2E_LEGACY_ROUTE_NAMES", "")
         legacy = tuple(name.strip() for name in raw_legacy.split(",") if name.strip())
@@ -353,6 +366,7 @@ class E2EEnvironment:
             gate_cookie_domain=gate_values["E2E_GATE_COOKIE_DOMAIN"],
             browser_name=browser_name,
             headless=_truthy(source.get("E2E_HEADLESS", "true")),
+            browser_channel=browser_channel,
             browser_artifacts_dir=source.get("E2E_BROWSER_ARTIFACTS_DIR", "").strip(),
             browser_timeout_ms=_positive_int(source.get("E2E_BROWSER_TIMEOUT_MS", ""), DEFAULT_BROWSER_TIMEOUT_MS),
             read_only=read_only,
