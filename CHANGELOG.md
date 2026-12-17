@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.174.0
+
+### Changed
+
+- The `e2e` extra requires `pytest-xdist>=3.9`. Under pytest 9.2, xdist 3.8 silently drops every `xdist_group`, so `--dist loadgroup` scatters the shared-state e2e cases across workers with no error. 0.163.0 raised the floor only in this package's dev group; the extra did not require xdist at all, so a product could resolve pytest 9.2 beside an older xdist (PLAT-613).
+- Consumers: a product that installs `webbpulse[e2e]` now resolves pytest-xdist 3.9 or later; re-lock in the same bump. Under xdist 3.9, test reports no longer carry the `@group` suffix on node ids, so anything that parses that suffix must read the group from the `xdist_group` marker instead (PLAT-613).
+
 ## 0.173.0
 
 ### Security
