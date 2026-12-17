@@ -50,7 +50,7 @@ from typing import IO, Final, NoReturn, Protocol
 
 import httpx
 
-from webbpulse.integrations.github import ACCEPT, API_ROOT, API_VERSION, InstallationToken, Stack, StackMember
+from webbpulse.integrations.github import ACCEPT, API_ROOT, API_VERSION, InstallationToken
 from webbpulse.ops.gh_token import EXIT_FAILURE, EXIT_OK, TokenMintError
 
 __all__ = [
@@ -170,6 +170,36 @@ def _run_git(args: Sequence[str], /) -> GitResult:
     """
     completed = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
     return GitResult(returncode=completed.returncode, stdout=completed.stdout, stderr=completed.stderr)
+
+
+@dataclass(frozen=True)
+class StackMember:
+    """One pull request in a stack, as the stacks endpoints describe it."""
+
+    number: int
+    open: bool
+    merged: bool
+    head_ref: str
+    head_sha: str
+
+
+@dataclass(frozen=True)
+class Stack:
+    """A stack of pull requests, bottom first."""
+
+    number: int
+    base: str
+    open: bool
+    members: tuple[StackMember, ...]
+
+    @property
+    def pending(self) -> tuple[StackMember, ...]:
+        """The members still open and unmerged, bottom first.
+
+        Returns:
+            The open members in stack order.
+        """
+        return tuple(member for member in self.members if member.open and not member.merged)
 
 
 @dataclass(frozen=True)
@@ -293,7 +323,7 @@ def _parse_stack(value: object) -> Stack:
     base = _mapping(data.get("base", {}), "a stack's base")
     return Stack(
         number=_number(data, "number", "a stack"),
-        base_ref=_text(base, "ref"),
+        base=_text(base, "ref"),
         open=data.get("open") is True,
         members=tuple(members),
     )
@@ -707,7 +737,7 @@ def _describe(stack: Stack) -> str:
         for member in stack.members
     )
     state = "open" if stack.open else "closed"
-    return f"stack #{stack.number} onto {stack.base_ref or 'unknown'} ({state}): {members or 'no pull requests'}"
+    return f"stack #{stack.number} onto {stack.base or 'unknown'} ({state}): {members or 'no pull requests'}"
 
 
 def _create(ctx: _Context, pulls: Sequence[int], stack: int | None) -> int:
@@ -839,7 +869,7 @@ def _merge(ctx: _Context, pull: int | None, through: int | None) -> int:
     for candidate in pulls:
         _require_mergeable(ctx, candidate)
     names = ", ".join(f"#{candidate.number}" for candidate in pulls)
-    print(f"merging {names} into {stack.base_ref or 'the stack base'} by squash", file=ctx.out)
+    print(f"merging {names} into {stack.base or 'the stack base'} by squash", file=ctx.out)
     result = _await_merge(ctx, target, ctx.api.merge_async(target))
     if result.status != MERGED:
         msg = (

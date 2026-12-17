@@ -14,10 +14,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `PullRequest.stack: PullRequestStack | None`, read from the `stack` field of a REST answer or webhook payload. `PullRequestStack` carries `base_ref` (the stack's trunk, not the pull request's own base), `position` (1 at the bottom) and `size`. It is None for a pull request in no stack. The field defaults to None, so code that builds a `PullRequest` itself is unaffected (PLAT-633).
 - `parse_pull_request_event(payload)` reads a `pull_request` webhook payload, such as `GitHubEvent.payload`, into a `PullRequestEvent` (`action`, `pull_request`), so the `stacked` action and the stack on every stacked delivery come through typed. `PullRequestStateFilter` names the `state` values (PLAT-633).
 
-### Changed
-
-- `webbpulse.ops.gh_stack` uses the shared `Stack` and `StackMember` models from `webbpulse.integrations.github` instead of its own copies. `Stack.base` is now `Stack.base_ref`; `webbpulse-gh stack` output is unchanged (PLAT-633).
-
 ## 0.175.0
 
 ### Added
