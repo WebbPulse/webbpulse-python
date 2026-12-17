@@ -156,9 +156,9 @@ def test_create_shows_the_plaintext_once_and_stores_only_its_hash(store: InMemor
     assert listed.status_code == 200
     assert secret not in listed.text
     assert hash_key(secret) not in listed.text
-    assert [item["key_id"] for item in listed.json()] == [created["key_id"]]
-    assert listed.json()[0]["prefix"] == secret[:12]
-    assert "secret" not in listed.json()[0]
+    assert [item["key_id"] for item in listed.json()["items"]] == [created["key_id"]]
+    assert listed.json()["items"][0]["prefix"] == secret[:12]
+    assert "secret" not in listed.json()["items"][0]
     assert verify(secret, store) is not None
 
 
@@ -202,7 +202,7 @@ def test_another_tenant_cannot_list_or_revoke_or_rotate(store: InMemoryApiKeySto
     client = build(store)
     created = create(client).json()
     intruder = {**ADMIN, "x-tenant": "t2"}
-    assert client.get("/api-keys", headers=intruder).json() == []
+    assert client.get("/api-keys", headers=intruder).json() == {"items": [], "next_cursor": None}
     assert client.delete(f"/api-keys/{created['key_id']}", headers=intruder).status_code == 404
     assert client.post(f"/api-keys/{created['key_id']}/rotate", headers=intruder).status_code == 404
     assert verify(created["secret"], store) is not None
@@ -212,10 +212,12 @@ def test_another_owner_cannot_list_or_revoke_or_rotate(store: InMemoryApiKeyStor
     client = build(store, owner=True)
     created = create(client, "/projects/p1/api-keys").json()
     assert created["owner_id"] == "p1"
-    assert client.get("/projects/p2/api-keys", headers=ADMIN).json() == []
+    assert client.get("/projects/p2/api-keys", headers=ADMIN).json()["items"] == []
     assert client.delete(f"/projects/p2/api-keys/{created['key_id']}", headers=ADMIN).status_code == 404
     assert client.post(f"/projects/p2/api-keys/{created['key_id']}/rotate", headers=ADMIN).status_code == 404
-    assert [item["key_id"] for item in client.get("/projects/p1/api-keys", headers=ADMIN).json()] == [created["key_id"]]
+    assert [item["key_id"] for item in client.get("/projects/p1/api-keys", headers=ADMIN).json()["items"]] == [
+        created["key_id"]
+    ]
     resolved = resolve(created["secret"], store)
     assert resolved is not None
     assert (resolved.tenant_id, resolved.owner_id) == ("t1", "p1")
@@ -233,7 +235,7 @@ def test_an_owner_check_refusal_is_404(store: InMemoryApiKeyStore) -> None:
 def test_tenant_router_does_not_reach_owner_bound_keys(store: InMemoryApiKeyStore) -> None:
     owned = mint(user_id="alice", tenant_id="t1", scopes=["ingest:write"], owner_id="p1", store=store)
     client = build(store)
-    assert client.get("/api-keys", headers=ADMIN).json() == []
+    assert client.get("/api-keys", headers=ADMIN).json()["items"] == []
     assert client.delete(f"/api-keys/{owned.record.key_id}", headers=ADMIN).status_code == 404
 
 
@@ -246,7 +248,7 @@ def test_revocation_is_effective_on_the_next_verify(store: InMemoryApiKeyStore) 
     assert resolve(created["secret"], store) is None
     assert client.delete(f"/api-keys/{created['key_id']}", headers=ADMIN).status_code == 404
     assert client.delete("/api-keys/no-such-key", headers=ADMIN).status_code == 404
-    assert client.get("/api-keys", headers=ADMIN).json()[0]["revoked_at"]
+    assert client.get("/api-keys", headers=ADMIN).json()["items"][0]["revoked_at"]
 
 
 def test_hooks_fire_before_and_after_each_change(store: InMemoryApiKeyStore) -> None:

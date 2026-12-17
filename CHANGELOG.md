@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.193.0
+
+### Added
+
+- `ApiKeyStore.list_page_for_tenant(tenant_id, *, cursor=None, limit=TENANT_PAGE_SIZE, owner_id=None)` and `ShareTokenStore.list_page_for_tenant(tenant_id, *, cursor=None, limit=TENANT_PAGE_SIZE)` answer one page of a tenant's records, oldest first, as a `webbpulse.pagination.PageResult` with an opaque string cursor, so a settings page draws the first page without the rest of the tenant being read (PLAT-725). `DynamoApiKeyStore` and `DynamoShareTokenStore` read one bounded page of the tenant index; an API key owner filter reads on from the cursor until the page is full, up to `MAX_TENANT_PAGE_READS` queries, so a page can stop short and still carry a cursor. The cursor is bound to the table, tenant and owner filter it was minted for, and any other cursor raises `webbpulse.dynamodb.InvalidStartKey`. `limit` runs from 1 to `MAX_TENANT_PAGE_SIZE` (100) and defaults to `TENANT_PAGE_SIZE` (50); both are exported from `webbpulse.identity.api_keys` and `webbpulse.identity.share_tokens`. The base-class methods are concrete: a store that implements only `list_for_tenant` pages that full listing in memory, and one with no tenant listing answers an empty page.
+- `webbpulse.identity.api_key_routes.ApiKeyPage`, a `CursorPage[ApiKeyView]`, the body of `GET /api-keys`.
+
+### Changed
+
+- `GET /api-keys` from `webbpulse.identity.api_key_routes.router` answers one page as `{"items": [...], "next_cursor": ...}` instead of a bare JSON array of every key, and takes optional `limit` and `cursor` query parameters (PLAT-725). A malformed cursor, or one minted for another tenant or owner, is a 422 with `VALIDATION_ERROR`. No product in the estate mounts this router today, so no deployed client reads the old array. `router(...)`'s signature is unchanged.
+- `list_for_tenant` on both stores is unchanged and still walks every page with `iter_all(..., reason="operator-listing")`, because `count_for_tenant`, `get_by_id`, `revoke_all_for_tenant` and `delete_all_for_tenant` rely on the full list.
+
 ## 0.191.0
 
 ### Added

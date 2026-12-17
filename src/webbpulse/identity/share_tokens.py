@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import logging
 import secrets
 from abc import ABC, abstractmethod
@@ -25,13 +26,23 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
-from webbpulse.dynamodb import ConditionFailed, IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
+from webbpulse.dynamodb import (
+    ConditionFailed,
+    IndexSpec,
+    InvalidStartKey,
+    KeyAttribute,
+    ReadOnlyTable,
+    TableSpec,
+    decode_start_key,
+    encode_start_key,
+    now_iso,
+)
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.storage import (
     IDENTITY_TTL_ATTRIBUTE,
     constant_time_equals,
 )
-from webbpulse.pagination import iter_all
+from webbpulse.pagination import PageResult, iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
@@ -42,6 +53,7 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = [
     "ACTOR_SHARE_TOKEN",
     "CAPABILITY_CLAIM",
+    "MAX_TENANT_PAGE_SIZE",
     "SHARE_TOKENS_TABLE",
     "SHARE_TOKEN_BYTES",
     "SHARE_TOKEN_PREFIX",
@@ -49,6 +61,7 @@ __all__ = [
     "SHARE_TOKEN_TABLE",
     "SHARE_TOKEN_TARGET_INDEX",
     "SHARE_TOKEN_TENANT_INDEX",
+    "TENANT_PAGE_SIZE",
     "DynamoShareTokenStore",
     "FakeShareTokenStore",
     "InMemoryShareTokenStore",
@@ -74,6 +87,12 @@ _log = logging.getLogger(__name__)
 
 SHARE_TOKENS_TABLE: Final = "share-tokens"
 """The logical table name, prefixed by the environment like every other identity table."""
+
+TENANT_PAGE_SIZE: Final = 50
+"""The page `ShareTokenStore.list_page_for_tenant` answers when the caller names no `limit`."""
+
+MAX_TENANT_PAGE_SIZE: Final = 100
+"""The largest page `ShareTokenStore.list_page_for_tenant` answers, so one request stays bounded."""
 
 SHARE_TOKEN_TENANT_INDEX: Final = "tenant_id-created_at-index"
 """The GSI listing one tenant's share tokens, newest last, for a settings page and for purge.
@@ -303,6 +322,57 @@ class ShareTokenStore(ABC):
     def list_for_tenant(self, tenant_id: str) -> list[ShareTokenRecord]:
         """Every share token issued inside one tenant. Never carries a plaintext."""
 
+    def list_page_for_tenant(
+        self,
+        tenant_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = TENANT_PAGE_SIZE,
+    ) -> PageResult[ShareTokenRecord, str]:
+        """One page of a tenant's share tokens, oldest first, and the cursor for the next page.
+
+        The listing a settings page reads: the first page answers without the rest of the
+        tenant being read, and `next_cursor` fetches the next. Revoked and expired tokens the
+        TTL has not yet swept are included, as `list_for_tenant` includes them. The cursor is
+        opaque and bound to the tenant it was minted for.
+
+        Concrete rather than abstract so a store written before this method existed keeps
+        satisfying the protocol. The default pages `list_for_tenant` in memory, so it is exact
+        but reads the whole tenant on every call. `DynamoShareTokenStore` overrides it with one
+        bounded index query.
+
+        Args:
+            tenant_id: The tenant to list. An empty one answers an empty page.
+            cursor: The `next_cursor` of the previous page, or `None` for the first page.
+            limit: The most tokens the page holds, from 1 to `MAX_TENANT_PAGE_SIZE`.
+
+        Returns:
+            The page's tokens and the cursor for the next page, `None` at the end.
+
+        Raises:
+            ValueError: When `limit` is outside 1 to `MAX_TENANT_PAGE_SIZE`.
+            InvalidStartKey: When `cursor` is malformed or was minted for another tenant.
+        """
+        _check_page_size(limit)
+        if not tenant_id:
+            return PageResult(items=[], next_cursor=None)
+        scope = _tenant_page_scope(tenant_id)
+        resume = _resume_position(decode_start_key(cursor, scope=scope), tenant_id)
+        remaining = sorted(
+            (
+                record
+                for record in self.list_for_tenant(tenant_id)
+                if record.tenant_id == tenant_id and (resume is None or _listing_position(record) > resume)
+            ),
+            key=_listing_position,
+        )
+        page = remaining[:limit]
+        if len(remaining) <= limit:
+            return PageResult(items=page, next_cursor=None)
+        created_at, token_hash = _listing_position(page[-1])
+        last = {"tenant_id": tenant_id, "created_at": created_at, "token_hash": token_hash}
+        return PageResult(items=page, next_cursor=encode_start_key(last, scope=scope))
+
     @abstractmethod
     def revoke(self, token_hash: str, *, revoked_at: str | None = None) -> ShareTokenRecord | None:
         """Mark a token revoked, returning it as it was, or `None` when it was already gone."""
@@ -371,6 +441,69 @@ class ShareTokenStore(ABC):
             if not record.is_revoked and self.revoke(record.token_hash, revoked_at=revoked_at) is not None:
                 revoked += 1
         return revoked
+
+
+def _check_page_size(limit: int) -> None:
+    """Refuse a page size outside 1 to `MAX_TENANT_PAGE_SIZE`.
+
+    Args:
+        limit: The requested page size.
+
+    Raises:
+        ValueError: When `limit` is out of range.
+    """
+    if not 1 <= limit <= MAX_TENANT_PAGE_SIZE:
+        msg = f"limit must be between 1 and {MAX_TENANT_PAGE_SIZE}, got {limit}."
+        raise ValueError(msg)
+
+
+def _tenant_page_scope(tenant_id: str) -> str:
+    """The scope a tenant listing's cursor is minted under: the table and the tenant.
+
+    Args:
+        tenant_id: The tenant listed.
+
+    Returns:
+        An unambiguous scope string, distinct from any other table's listing.
+    """
+    return json.dumps([SHARE_TOKENS_TABLE, tenant_id], separators=(",", ":"))
+
+
+def _listing_position(record: ShareTokenRecord) -> tuple[str, str]:
+    """Where a record sits in a tenant listing: by `created_at`, ties broken by hash.
+
+    Args:
+        record: The record.
+
+    Returns:
+        Its sort position.
+    """
+    return (record.created_at, record.token_hash)
+
+
+def _resume_position(start: Mapping[str, Any] | None, tenant_id: str) -> tuple[str, str] | None:
+    """The position a decoded cursor resumes after, refusing one that names another tenant.
+
+    The cursor carries the tenant index's key, `tenant_id`, `created_at` and `token_hash`,
+    which is what DynamoDB returns as the index's `LastEvaluatedKey`.
+
+    Args:
+        start: The decoded cursor, or `None` for the first page.
+        tenant_id: The tenant being listed.
+
+    Returns:
+        The `(created_at, token_hash)` to resume after, or `None` for the first page.
+
+    Raises:
+        InvalidStartKey: When the cursor is not a tenant index key of this tenant.
+    """
+    if start is None:
+        return None
+    created_at = start.get("created_at")
+    token_hash = start.get("token_hash")
+    if start.get("tenant_id") != tenant_id or not isinstance(created_at, str) or not isinstance(token_hash, str):
+        raise InvalidStartKey
+    return (created_at, token_hash)
 
 
 class InMemoryShareTokenStore(ShareTokenStore):
@@ -515,6 +648,52 @@ class DynamoShareTokenStore(ShareTokenStore):
                 reason="operator-listing",
             )
         ]
+
+    def list_page_for_tenant(
+        self,
+        tenant_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = TENANT_PAGE_SIZE,
+    ) -> PageResult[ShareTokenRecord, str]:
+        """One page of a tenant's share tokens from `SHARE_TOKEN_TENANT_INDEX`, oldest first.
+
+        One query of at most `limit` index entries, so the first page costs the same however
+        many tokens the tenant holds. The last full page can carry a cursor to an empty page;
+        only a `None` cursor ends the listing. The index is eventually consistent, as for
+        `list_for_tenant`.
+
+        Args:
+            tenant_id: The tenant to list. An empty one answers an empty page and is never
+                queried, since DynamoDB refuses an empty key value.
+            cursor: The `next_cursor` of the previous page, or `None` for the first page.
+            limit: The most tokens the page holds, from 1 to `MAX_TENANT_PAGE_SIZE`.
+
+        Returns:
+            The page's tokens and the cursor for the next page, `None` at the end.
+
+        Raises:
+            ValueError: When `limit` is outside 1 to `MAX_TENANT_PAGE_SIZE`.
+            InvalidStartKey: When `cursor` is malformed or was minted for another tenant.
+        """
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
+
+        _check_page_size(limit)
+        if not tenant_id:
+            return PageResult(items=[], next_cursor=None)
+        scope = _tenant_page_scope(tenant_id)
+        start = decode_start_key(cursor, scope=scope)
+        _resume_position(start, tenant_id)
+        page = self._repo.query(
+            KeyCondition("tenant_id").eq(tenant_id),
+            index_name=SHARE_TOKEN_TENANT_INDEX,
+            limit=limit,
+            start_key=start,
+        )
+        return PageResult(
+            items=[_record_from_item(item) for item in page.items],
+            next_cursor=encode_start_key(page.last_evaluated_key, scope=scope),
+        )
 
     def revoke(self, token_hash: str, *, revoked_at: str | None = None) -> ShareTokenRecord | None:
         """Atomically mark a token revoked, returning it as it was, or `None` if already revoked."""
