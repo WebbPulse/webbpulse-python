@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.177.0
+
+### Changed
+
+- `webbpulse.billing` now re-exports `webbpulse.billing.metering` lazily: the metering module is imported on first access to one of its names, instead of whenever the package is imported. A process that only imports `webbpulse.billing` and builds `billing_router` no longer loads it, which takes it off the cold start of every billing API Lambda (about 72 ms on a Flagvane staging clone, arm64, 1024 MB; about 17 ms locally). Every name `webbpulse.billing` exports is unchanged and resolves to the same object (PLAT-609).
+
 ## 0.171.0
 
 ### Added
