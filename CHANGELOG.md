@@ -9,7 +9,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `webbpulse.http.health_router`, and so `create_app`'s `/health`, reports `commit`, the deployed git commit, when the `DEPLOY_COMMIT_SHA` environment variable holds exactly 40 lowercase hex characters (PLAT-737). The deploy and e2e workflows compare it with the commit they target, so a frontend never goes live ahead of its backend unnoticed. The variable is read once when the router is built; when it is unset or malformed (wrong length, non-hex, uppercase, surrounding whitespace) the field is omitted and the body is byte-identical to before. `version` is unchanged and remains the app version.
+- `webbpulse.http.health_router`, and so `create_app`'s `/health`, reports `commit`, the deployed git commit (PLAT-737). The deploy and e2e workflows compare it with the commit they target, so a frontend never goes live ahead of its backend unnoticed. It is resolved once when the router is built: the `DEPLOY_COMMIT_SHA` environment variable if valid (container images), otherwise the `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA` file with surrounding whitespace stripped (Lambda zips carry it at the package root). Both must be exactly 40 lowercase hex characters; uppercase, wrong-length and non-hex values are rejected, and a missing or unreadable file counts as absent. With no valid source `commit` is `null`; the field is always present, so a client asserting the exact `/health` body sees one new key. `version` is unchanged and remains the app version.
+
 ## 0.193.0
 
 ### Fixed
