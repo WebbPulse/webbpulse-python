@@ -15,6 +15,8 @@ from webbpulse.e2e import READ_ONLY_REASON, WRITES_MARKER
 
 pytest_plugins = ["pytester"]
 
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
+
 READ_ONLY_ENVIRONMENT = """
 import os
 

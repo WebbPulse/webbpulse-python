@@ -12,6 +12,52 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `e2e` extra requires `pytest-xdist>=3.9`. Under pytest 9.2, xdist 3.8 silently drops every `xdist_group`, so `--dist loadgroup` scatters the shared-state e2e cases across workers with no error. 0.163.0 raised the floor only in this package's dev group; the extra did not require xdist at all, so a product could resolve pytest 9.2 beside an older xdist (PLAT-613).
 - Consumers: a product that installs `webbpulse[e2e]` now resolves pytest-xdist 3.9 or later; re-lock in the same bump. Under xdist 3.9, test reports no longer carry the `@group` suffix on node ids, so anything that parses that suffix must read the group from the `xdist_group` marker instead (PLAT-613).
 
+## 0.173.0
+
+### Security
+
+- The `github_install_router` setup callback binds an installation only when the signed-in session completing it is the admin who started the install. It resolves the browser's session with `claims_dependency` (default `claims_or_api_key()`) and, when there is no session, the dependency refuses, or the session's `sub` is not the `state`'s `user_id`, it spends the `state`, binds nothing and redirects to `fallback_url` with `forbidden`. Before this, a forwarded install link let whoever followed it install the App on their own GitHub account and bind it to the sender's org (PLAT-615).
+- `GitHubUserAccess.user_can_access` raises `GitHubUnavailable` when GitHub answers the user's installation list with a 2xx whose body is not JSON, so the setup callback refuses with `unavailable` instead of answering a 500 (PLAT-615).
+- A `GitHubUnavailable` for a call GitHub did not answer is raised `from None`, as the code exchange already was, so the transport error, which holds the request and its bearer token, is not chained as its cause (PLAT-615).
+- Consumers: a product mounting `github_install_router` must make the setup callback, a top-level browser redirect from GitHub with no `Authorization` header, carry the user's session, normally by passing a `claims_dependency` that reads the session cookie. A product that only reads bearer claims refuses every install with `forbidden`. No product mounts the router yet (PLAT-615).
+
+## 0.172.0
+
+### Added
+
+- `subject_dependency(bearer_fallback=True)` verifies the request's `Authorization: Bearer` token in process when the authorizer supplied no subject, for an optional auth route the gateway publishes no claims on and for a local or test run with no gateway. The token is checked against the issuer, audience and keys the `IDENTITY_` environment names: the token service where `IDENTITY_SIGNING_KEY_ARNS` is set (the identity function), otherwise the issuer's published key set at `IDENTITY_JWKS_URL` or its default, so the fallback never accepts a token the authorizer would refuse. `verifier=` supplies a product's own verifier source instead, and `detail=` its own 401 body. The default `bearer_fallback=False` reads the authorizer alone, so every existing dependency answers exactly as before (PLAT-201).
+- `webbpulse.identity.claims` exports the pieces: `verify_bearer_subject(request, *, verifier=)` and `caller_subject(request, *, verifier=)`, which answer `""` rather than raise; `subject_verifier()`, the process-wide verifier built on first use with its failure remembered; `reset_subject_verifier()` for tests; the `VerifyToken` and `VerifierSource` types; the `ISSUER_ENV`, `AUDIENCE_ENV`, `JWKS_URL_ENV` and `SIGNING_KEY_ARNS_ENV` names; and `UNAUTHENTICATED_DETAIL` (PLAT-201).
+
+## 0.171.0
+
+### Added
+
+- `BillingService(..., usage=)` and `billing_router(..., usage=)` take a `UsageReader`, `async (org_id, plan) -> tuple[UsageView, ...]`, and `BillingService.billing_summary` (so `GET /orgs/{org_id}/billing`) fills `BillingSummary.usage` from it, called with the plan in force; the router's reader, when given, takes the place of the service's. Without one the summary is unchanged. `CounterUsageReader(counter, meters=None, clock=None)` is the ready-made reader: it reads each meter's month total from a `UsageCounter` such as `DynamoUsageCounter` for the current `usage_period`, takes `included` from the plan's limit on the meter (`queue` ceilings are left out; with `meters=None` it reports every meter the plan limits per period), and reports `period_end` as the end of the calendar month in UTC, the period the counters are keyed by, via the new `period_end(moment)`. It reads only DynamoDB, so it works with Stripe unconfigured, and imports `webbpulse.billing.metering` only when it first runs (PLAT-578).
+
+## 0.170.0
+
+### Fixed
+
+- `webbpulse-gh` watches (`pr checks --watch`, `run watch`) no longer die on a 401 when a token refresh fails or the machine sleeps through the refresh point. A failed refresh is now retried every `REFRESH_RETRY_SECONDS` (60) instead of being abandoned for the rest of the watch, and a watch child that exits unsuccessfully once its token has reached the refresh point is started once more on a fresh token (PLAT-625).
+- When no fresh token can be had, the wrapper says the App token expired, says it is not a check failure, and exits `EXIT_TOKEN_EXPIRED` (75), a code no `gh` command answers, instead of passing on `gh`'s exit code 1 (PLAT-625).
+- Consumers: the 401s reported against PLAT-625 came from operator installs still on 0.138.2, which predates the PLAT-512 refresh (0.145.1) and execs every watch on one token. Reinstall the tool: `uv tool install --reinstall 'webbpulse[gh-token,tf]>=0.171.0'` (PLAT-625).
+
+## 0.169.0
+
+### Changed
+
+- **Breaking:** `webbpulse.e2e.page_budget` no longer fails a run on any budget. Per Tyler's 2026-12-16 decision, performance budgets fail only on outcome timings, and the shared e2e workflow gate (PLAT-606, PLAT-623) owns that failure by taking per-page medians over several runs. The module now measures and records: `PageBudgetHarness.check` returns the run's overages instead of raising, and a gated page with no ceiling no longer fails. The one failure left is a page that recorded no API call, which now raises `PageMeasurementError`; `PageBudgetExceededError` and the harness's `gate` attribute are removed (PLAT-624).
+- **Breaking:** every measurement runs under one fixed profile, `slow4g`, Lighthouse's Slow 4G: 150 ms RTT, 1.6 Mbps down (1638.4 kbps), 750 kbps up, applied through `Network.emulateNetworkConditions`, plus a 4x CPU slowdown through `Emulation.setCPUThrottlingRate`. It is the `E2E_PERF_NETWORK` default; `none` stays as the local override, and `fast4g` is gone (PLAT-624).
+- **Breaking:** `PageLoadReport.time_to_usable_ms` is renamed `ready_ms`, and `PageBudget` is keyword-only with every ceiling optional: `max_ready_ms`, `max_lcp_ms`, `max_inp_ms`, `max_requests`, `max_depth`. Counts are report-only (PLAT-624).
+
+### Added
+
+- `measure_navigation` reads Largest Contentful Paint through a buffered `largest-contentful-paint` PerformanceObserver once the page settles, and `PageLoadReport` carries `ready_ms`, `lcp_ms`, `inp_ms` (null until interactions are driven) and `run`. `PageBudgetHarness.record(context, path, ready, name=..., runs=N)` measures a page N times and writes one result line per run; N defaults to `PERF_RUNS`, which the shared `e2e.yml` exports from its `runs` input from 3.103.0, then `runs` in `page-budget.json`, then 5 (`DEFAULT_RUNS`); `perf_runs()` reads it. `load_budget_file` returns the file's ceilings and run count as a `PageBudgetFile`, and the new `page_budget_file` and `page_budget_runs` fixtures expose them. The job summary row now leads with run, ready and LCP and names each overage (PLAT-624).
+
+### Consumer notes
+
+- Each `$PERF_RESULTS_PATH` line now carries `page`, `run`, `ready_ms`, `lcp_ms`, `inp_ms`, `request_count`, `waterfall_depth` and `network`, with null for a timing that was not measured. `page-budget.json` takes `max_ready_ms`, `max_lcp_ms` and optional `max_inp_ms` per page and an optional top-level `runs`; a 0.165.0 file with only `max_requests` and `max_depth` still loads. PLAT-606 / PLAT-623: the gate reads these names and judges medians. STUP-1009: call `page_budget.record(...)` instead of `measure` plus `check`, set timing ceilings from the staging medians under `slow4g`, and catch `PageMeasurementError` instead of `PageBudgetExceededError` if you caught it at all.
+
 ## 0.168.0
 
 ### Added

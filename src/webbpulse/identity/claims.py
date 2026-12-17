@@ -9,6 +9,8 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -17,17 +19,25 @@ if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
 
 __all__ = [
+    "AUDIENCE_ENV",
     "EMAIL_NOT_VERIFIED",
     "EMAIL_NOT_VERIFIED_DETAIL",
     "EMAIL_VERIFIED_CLAIM",
     "GATE_CLAIMS_KEY",
+    "ISSUER_ENV",
+    "JWKS_URL_ENV",
+    "SIGNING_KEY_ARNS_ENV",
+    "UNAUTHENTICATED_DETAIL",
     "AuthorizerClaims",
     "ClaimsUnavailable",
     "MissingRequestContext",
     "NoClaimsSection",
     "UnparseableRequestContext",
     "UntrustedRequestContext",
+    "VerifierSource",
+    "VerifyToken",
     "authorizer_claims",
+    "caller_subject",
     "claims_unexpired",
     "coerce_claims",
     "email_unverified",
@@ -37,9 +47,12 @@ __all__ = [
     "is_browser_session",
     "read_authorizer_claims",
     "require_verified_email",
+    "reset_subject_verifier",
     "stamp_email_verified",
     "subject_dependency",
+    "subject_verifier",
     "trusted_request_context",
+    "verify_bearer_subject",
 ]
 
 _log = logging.getLogger(__name__)
@@ -98,6 +111,28 @@ GATE_CLAIMS_KEY: Final = "jwt.claims"
 It holds every claim as one JSON string. The literal dot mirrors the native authorizer's
 `authorizer.jwt.claims` as closely as a Lambda authorizer's flat context map can.
 """
+
+
+UNAUTHENTICATED_DETAIL: Final = "Not authenticated."
+"""The 401 detail `authorizer_claims` and, by default, `subject_dependency` refuse with."""
+
+ISSUER_ENV: Final = "IDENTITY_ISSUER"
+"""The environment variable naming the issuer the Bearer fallback's token must carry."""
+
+AUDIENCE_ENV: Final = "IDENTITY_AUDIENCE"
+"""The environment variable naming the audience the Bearer fallback's token must carry."""
+
+JWKS_URL_ENV: Final = "IDENTITY_JWKS_URL"
+"""The environment variable naming the key set URL; blank means the issuer's default."""
+
+SIGNING_KEY_ARNS_ENV: Final = "IDENTITY_SIGNING_KEY_ARNS"
+"""The environment variable only the identity function sets, selecting the token service."""
+
+VerifyToken = Callable[[str], Mapping[str, Any]]
+"""Verifies a token and returns its claims, raising on any token it refuses."""
+
+VerifierSource = Callable[[], VerifyToken | None]
+"""Supplies the Bearer fallback's verifier, or `None` where this function has none."""
 
 
 class ClaimsUnavailable(Exception):
@@ -666,28 +701,61 @@ def identity_subject(request: Request) -> str:
     return str(claims.get("sub", "") or "")
 
 
-def subject_dependency(*, required: bool = True) -> Any:
+def subject_dependency(
+    *,
+    required: bool = True,
+    bearer_fallback: bool = False,
+    verifier: VerifierSource | None = None,
+    detail: str | Mapping[str, str] = UNAUTHENTICATED_DETAIL,
+) -> Any:
     """Build the FastAPI dependency returning this request's verified subject.
 
+    The authorizer's claims are always tried first. With `bearer_fallback`, a request they
+    leave without a subject is answered by `verify_bearer_subject` instead, which checks the
+    `Authorization: Bearer` token in this process against the same issuer, audience and
+    keys the authorizer uses. That serves an optional auth route the gateway publishes no
+    claims on, and a local or test run with no gateway at all.
+
     Args:
-        required: When true, an absent subject raises a 401 carrying the same fixed detail
-            and `WWW-Authenticate` challenge `authorizer_claims` uses. When false, an absent
-            subject returns `""` and the route decides.
+        required: When true, an absent subject raises a 401 carrying `detail` and the
+            `WWW-Authenticate: Bearer` challenge. When false, an absent subject returns
+            `""` and the route decides.
+        bearer_fallback: Whether to verify a presented Bearer token when the authorizer
+            supplied no subject. Off by default, so a dependency built without it reads
+            the authorizer alone, exactly as before the fallback existed.
+        verifier: Where the fallback gets its token verifier. Defaults to
+            `subject_verifier`, which builds one from the `IDENTITY_` environment. Only
+            meaningful with `bearer_fallback`.
+        detail: The 401 body's `detail`, for a product whose clients read their own
+            error shape.
 
     Returns:
         An `async def` dependency suitable for `Depends`.
+
+    Raises:
+        ValueError: When `verifier` is given without `bearer_fallback`, since it would
+            never be called.
     """
     from fastapi import HTTPException  # noqa: PLC0415
+    from starlette.concurrency import run_in_threadpool  # noqa: PLC0415
 
     _bind_fastapi_request()
+
+    if verifier is not None and not bearer_fallback:
+        msg = "verifier is only used by the Bearer fallback, so pass bearer_fallback=True with it."
+        raise ValueError(msg)
+    source = verifier or subject_verifier
+    refusal = detail if isinstance(detail, str) else dict(detail)
 
     async def dependency(request: Request) -> str:
         """Return the verified subject, or raise a 401 when one is required."""
         subject = identity_subject(request)
+        if not subject and bearer_fallback:
+            subject = await run_in_threadpool(verify_bearer_subject, request, verifier=source)
         if not subject and required:
             raise HTTPException(
                 status_code=401,
-                detail="Not authenticated.",
+                detail=refusal,
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return subject
@@ -695,3 +763,132 @@ def subject_dependency(*, required: bool = True) -> Any:
     dependency.__name__ = "identity_subject"
     dependency.__doc__ = "The verified `sub` for this request, from whichever authorizer ran."
     return dependency
+
+
+def _build_subject_verifier() -> VerifyToken | None:
+    """Build the token verifier the `IDENTITY_` environment describes, or `None`.
+
+    Where `IDENTITY_SIGNING_KEY_ARNS` is set, which is only the identity function, the
+    token service verifies against those keys through `signing_client`, which is KMS in
+    every deployed environment and the in-process signer on a local stack. Everywhere else
+    the shared `cached_verifier` fetches the issuer's published key set, so a domain
+    function needs no KMS grant.
+
+    Returns:
+        A callable that verifies a token and returns its claims, or `None` when the issuer
+        or audience is blank.
+
+    Raises:
+        Exception: Whatever building the token service or its settings raised; the caller
+            remembers the failure.
+    """
+    if os.environ.get(SIGNING_KEY_ARNS_ENV, "").strip():
+        from webbpulse.identity.local_signer import signing_client  # noqa: PLC0415
+        from webbpulse.identity.service import TokenService  # noqa: PLC0415
+        from webbpulse.identity.settings import IdentitySettings  # noqa: PLC0415
+
+        settings = IdentitySettings()  # type: ignore[call-arg]
+        return TokenService(settings, signing_client(settings)).verify_access_token
+
+    from webbpulse.identity.verifier import cached_verifier  # noqa: PLC0415
+
+    jwks = cached_verifier(
+        os.environ.get(ISSUER_ENV, ""),
+        os.environ.get(AUDIENCE_ENV, ""),
+        jwks_uri=os.environ.get(JWKS_URL_ENV, ""),
+    )
+    return None if jwks is None else jwks.verify
+
+
+class _SubjectVerifierState:
+    """The memoised fallback verifier, and whether building it already failed."""
+
+    lock: Final = threading.Lock()
+    built: bool = False
+    verify: VerifyToken | None = None
+
+
+def subject_verifier() -> VerifyToken | None:
+    """The process-wide token verifier for the Bearer fallback, built on first use.
+
+    Reads `IDENTITY_ISSUER`, `IDENTITY_AUDIENCE` and `IDENTITY_JWKS_URL`, or the token
+    service's own `IDENTITY_` settings where `IDENTITY_SIGNING_KEY_ARNS` is set. The result
+    is kept for the life of the process, failure included, so a function without the
+    identity environment pays for the attempt once rather than on every request.
+
+    Returns:
+        A callable that verifies a token and returns its claims, or `None` when this
+        function's environment cannot build one.
+    """
+    with _SubjectVerifierState.lock:
+        if not _SubjectVerifierState.built:
+            try:
+                _SubjectVerifierState.verify = _build_subject_verifier()
+            except Exception:
+                _log.debug(
+                    "No in-process identity verifier on this function, so a Bearer token "
+                    "cannot be verified here and its caller reads as anonymous.",
+                    exc_info=True,
+                )
+                _SubjectVerifierState.verify = None
+            _SubjectVerifierState.built = True
+        return _SubjectVerifierState.verify
+
+
+def reset_subject_verifier() -> None:
+    """Drop the memoised fallback verifier and the shared JWKS verifiers. For tests."""
+    from webbpulse.identity.verifier import clear_verifier_cache  # noqa: PLC0415
+
+    with _SubjectVerifierState.lock:
+        _SubjectVerifierState.built = False
+        _SubjectVerifierState.verify = None
+    clear_verifier_cache()
+
+
+def verify_bearer_subject(request: Request, *, verifier: VerifierSource | None = None) -> str:
+    """The `sub` of the request's Bearer token verified in this process, or `""`.
+
+    A real verification: signature, issuer, audience, expiry and not-before. No Bearer
+    header, no verifier, or a token that does not verify all answer `""` rather than raise,
+    so a bad or expired token on an optional auth route reads as an anonymous caller. No
+    verifier is built for a request that carries no Bearer credential.
+
+    Args:
+        request: The incoming request.
+        verifier: Where the token verifier comes from. Defaults to `subject_verifier`.
+
+    Returns:
+        The verified `sub`, or `""`.
+    """
+    from webbpulse.identity.scopes import bearer_credential  # noqa: PLC0415
+
+    presented = bearer_credential(request)
+    if not presented:
+        return ""
+    verify = (verifier or subject_verifier)()
+    if verify is None:
+        return ""
+    try:
+        claims = verify(presented)
+    except Exception:
+        _log.debug("A Bearer token did not verify.", exc_info=True)
+        return ""
+    subject = claims.get("sub")
+    return subject if isinstance(subject, str) else ""
+
+
+def caller_subject(request: Request, *, verifier: VerifierSource | None = None) -> str:
+    """The verified `sub` of whoever is asking, or `""` for nobody.
+
+    Prefers `identity_subject`, the authorizer's already-checked claims, and falls back to
+    `verify_bearer_subject`. Never raises.
+
+    Args:
+        request: The incoming request.
+        verifier: Where the fallback's token verifier comes from. Defaults to
+            `subject_verifier`.
+
+    Returns:
+        The verified `sub`, or `""`.
+    """
+    return identity_subject(request) or verify_bearer_subject(request, verifier=verifier)

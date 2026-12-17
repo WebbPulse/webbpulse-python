@@ -30,6 +30,8 @@ from webbpulse.e2e.unavailable import ExpectedUnavailable, normalise_expected_un
 
 pytest_plugins = ["pytester"]
 
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
+
 
 def record(
     *,

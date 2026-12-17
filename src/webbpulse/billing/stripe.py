@@ -46,6 +46,7 @@ from webbpulse.billing.core import (
     deletion_due_at,
     entitlements,
 )
+from webbpulse.billing.usage import UsageReader
 from webbpulse.integrations.stripe import (
     BillingGateway,
     CheckoutLineItem,
@@ -386,6 +387,7 @@ class BillingService:
         audit: AuditSink,
         notifier: BillingNotifier | None = None,
         clock: Callable[[], datetime] | None = None,
+        usage: UsageReader | None = None,
     ) -> None:
         """Hold the seams the service works through.
 
@@ -397,6 +399,8 @@ class BillingService:
             audit: Where billing changes are recorded.
             notifier: Where trial-ending and payment-failure notices go, or None to only audit them.
             clock: The current time, aware; defaults to the system clock in UTC.
+            usage: What fills `BillingSummary.usage`, such as a `CounterUsageReader`, or None
+                to leave it empty.
         """
         self.gateway = gateway
         self.directory = directory
@@ -404,6 +408,7 @@ class BillingService:
         self.events = events
         self.audit = audit
         self.notifier = notifier
+        self.usage = usage
         self._clock = clock if clock is not None else _utc_now
 
     def __repr__(self) -> str:
@@ -450,20 +455,28 @@ class BillingService:
         """
         return entitlements(await self.state(org_id), self.catalogue, now=self._clock())
 
-    async def billing_summary(self, ctx: OrgContext) -> BillingSummary:
+    async def billing_summary(self, ctx: OrgContext, *, usage: UsageReader | None = None) -> BillingSummary:
         """The org's billing as the frontend reads it. Creates nothing in Stripe.
 
         Args:
             ctx: The request's org context; the caller needs `billing:read`.
+            usage: What fills `usage` for this call, in place of the service's own reader.
 
         Returns:
-            The summary.
+            The summary, with `usage` from the reader given here or to the service, and empty
+            when neither was given.
 
         Raises:
             Forbidden: When the caller's role lacks `billing:read`.
         """
         require_permission(ctx, "billing:read")
-        return billing_summary(await self.state(ctx.org_id), self.catalogue, now=self._clock())
+        state = await self.state(ctx.org_id)
+        now = self._clock()
+        reader = usage if usage is not None else self.usage
+        if reader is None:
+            return billing_summary(state, self.catalogue, now=now)
+        plan = entitlements(state, self.catalogue, now=now).plan
+        return billing_summary(state, self.catalogue, now=now, usage=await reader(ctx.org_id, plan))
 
     async def checkout_session(
         self,
