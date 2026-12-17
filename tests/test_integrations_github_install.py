@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from httpx2 import Response
 
@@ -214,13 +214,19 @@ def header_claims(request: Request) -> AuthorizerClaims:
 class App:
     """A product app with the install router over moto tables and a fake GitHub."""
 
-    def __init__(self, user_access: UserInstallationAccess | None = None) -> None:
+    def __init__(
+        self,
+        user_access: UserInstallationAccess | None = None,
+        claims_dependency: Callable[[Request], AuthorizerClaims] = header_claims,
+    ) -> None:
         """Build the store, signer and router; the caller has created the tables.
 
         Args:
             user_access: The user access proof, `AnyUserAccess` by default.
+            claims_dependency: The claims dependency, `header_claims` by default.
         """
         self.clock = Clock()
+        self.started_by: str | None = None
         self.secret: str | None = WEBHOOK_SECRET
         self.directory = DynamoOrgDirectory(
             Repository(DIRECTORY_TABLE_NAME, prefix=""), Repository(MEMBERS_TABLE, prefix="")
@@ -248,7 +254,7 @@ class App:
                 webhook_secret=lambda: self.secret,
                 hooks=self.recorder.hooks(),
                 urls=URLS,
-                claims_dependency=header_claims,
+                claims_dependency=claims_dependency,
                 max_body_bytes=64 * 1024,
             )
         )
@@ -278,9 +284,10 @@ class App:
         Returns:
             The `state`.
         """
+        self.started_by = user or f"{org.slug}-owner"
         response = self.client.post(
             f"/orgs/{org.org_id}/integrations/github/install",
-            headers={"x-sub": user or f"{org.slug}-owner"},
+            headers={"x-sub": self.started_by},
         )
         assert response.status_code == 200, response.text
         url = urlsplit(response.json()["url"])
@@ -295,18 +302,25 @@ class App:
         state: str | None,
         action: str = "install",
         code: str | None = "user-code",
+        *,
+        user: str | None = None,
+        signed_out: bool = False,
     ) -> Response:
-        """Follow GitHub's redirect to the setup callback.
+        """Follow GitHub's redirect to the setup callback, signed in as the user who last started one.
 
         Args:
             installation_id: The installation id GitHub names.
             state: The `state`.
             action: The `setup_action`.
             code: The user authorization `code`, left out when `None`.
+            user: The signed-in user, the last one to start an install by default.
+            signed_out: Send no session at all.
 
         Returns:
             The callback's response.
         """
+        session = user or self.started_by
+        headers = {"x-sub": session} if session and not signed_out else {}
         params: dict[str, str] = {"setup_action": action}
         if code is not None:
             params["code"] = code
@@ -314,7 +328,7 @@ class App:
             params["installation_id"] = str(installation_id)
         if state is not None:
             params["state"] = state
-        return self.client.get("/integrations/github/setup", params=params)
+        return self.client.get("/integrations/github/setup", params=params, headers=headers)
 
     def install(self, org: Org, installation_id: int) -> None:
         """Run the whole install flow for a fresh installation.
@@ -498,6 +512,64 @@ def test_an_admin_who_lost_the_permission_cannot_finish(app: App) -> None:
     app.github.add(101, created_at=app.clock.now)
     assert outcome(app.setup(101, state)) == (org.org_id, "forbidden")
     assert asyncio.run(app.store.owner(101)) is None
+
+
+def test_a_callback_finished_by_another_signed_in_user_is_refused(app: App) -> None:
+    """A forwarded install link binds nothing for whoever follows it, and is spent."""
+    attacker, victim = app.org("alpha"), app.org("beta")
+    state = app.start(attacker)
+    app.github.add(101, created_at=app.clock.now + timedelta(seconds=5))
+    assert outcome(app.setup(101, state, user="beta-owner")) == (None, "forbidden")
+    assert asyncio.run(app.store.owner(101)) is None
+    assert asyncio.run(app.store.list(service_context(attacker))) == ()
+    assert asyncio.run(app.store.list(service_context(victim))) == ()
+    assert app.recorder.lifecycle == []
+    assert outcome(app.setup(101, state)) == (None, "invalid_state")
+
+
+def test_a_callback_with_no_session_is_refused(app: App) -> None:
+    """A browser that is not signed in binds nothing, even with the right `state`."""
+    org = app.org("alpha")
+    state = app.start(org)
+    app.github.add(101, created_at=app.clock.now + timedelta(seconds=5))
+    assert outcome(app.setup(101, state, signed_out=True)) == (None, "forbidden")
+    assert asyncio.run(app.store.owner(101)) is None
+    assert app.github.reads == []
+
+
+def test_a_claims_dependency_that_refuses_redirects_instead_of_erroring(dynamodb_resource: Any) -> None:
+    """A real authorizer's 401 for no session still answers the browser with the refusal redirect."""
+    create_tables(
+        dynamodb_resource.meta.client,
+        [directory_table_spec(), org_scoped_table_spec(MEMBERS_TABLE), org_scoped_table_spec(INSTALLS_TABLE)],
+        "",
+        wait=False,
+        allow_aws=True,
+    )
+
+    def strict_claims(request: Request) -> AuthorizerClaims:
+        """Refuse a request without the `x-sub` header with a 401, as `authorizer_claims` does.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The claims.
+
+        Raises:
+            HTTPException: A 401 without the header.
+        """
+        if "x-sub" not in request.headers:
+            raise HTTPException(status_code=401, detail="Not authenticated.")
+        return header_claims(request)
+
+    strict = App(claims_dependency=strict_claims)
+    org = strict.org("alpha")
+    state = strict.start(org)
+    strict.github.add(101, created_at=strict.clock.now + timedelta(seconds=5))
+    assert outcome(strict.setup(101, state, signed_out=True)) == (None, "forbidden")
+    assert asyncio.run(strict.store.owner(101)) is None
+    assert outcome(strict.setup(101, strict.start(org))) == (org.org_id, "installed")
 
 
 def test_a_requested_install_returns_to_the_org(app: App) -> None:

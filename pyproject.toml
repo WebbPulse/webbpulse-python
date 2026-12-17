@@ -48,7 +48,7 @@ tenancy = ["boto3>=1.35", "botocore>=1.35", "fastapi>=0.115", "starlette>=0.40",
 tf = ["httpx>=0.27", "boto3>=1.35", "botocore>=1.35", "keyring>=25"]
 device-login = ["httpx>=0.27", "keyring>=25"]
 gh-token = ["boto3>=1.35", "botocore>=1.35", "httpx>=0.27", "PyJWT[crypto]>=2.15.1", "keyring>=25"]
-e2e = ["httpx>=0.27", "boto3>=1.35", "pytest>=8", "playwright>=1.47", "cryptography>=43"]
+e2e = ["httpx>=0.27", "boto3>=1.35", "pytest>=8", "pytest-xdist>=3.9", "playwright>=1.47", "cryptography>=43"]
 status-page = ["boto3>=1.35", "botocore>=1.35"]
 
 [project.scripts]
