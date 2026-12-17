@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.162.0
+## 0.161.0
 
 ### Added
 
@@ -13,6 +13,22 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `DynamoDBReads.assert_at_most(budget, *, operation=None, table=None)` fails when a block made more reads than its budget, overall, of one operation or naming one table, and `assert_operations({"BatchGetItem": 1, "GetItem": 0})` pins exact per-operation counts. Each failure lists every read in call order and then each read repeated with the same operation, tables and index, the shape of an N+1. `count`, `keys`, `by_operation()`, `of(operation)` and `describe()` expose the same record, and `total`, `operations` (a `Counter`) and `snapshot()` keep the names of Standupless's own STUP-1009 counter, so it swaps to this one with `from webbpulse.testing import DynamoDBReads as DynamoCalls, count_dynamodb_reads as count_dynamo_calls` (PLAT-594).
 - `assert_reads_constant(run, *, sizes=(2, 8))` catches an N+1 without a hand-tuned budget. `run(size)` seeds that many items and makes the request, and each larger run must make no more of any operation than the run before it; `DynamoDBReads.assert_no_growth_over(baseline)` is the same comparison for two runs a test counted itself. It returns each run's reads, and fewer than two sizes or sizes that do not increase raise `ValueError` (PLAT-594).
 - Consumers: bump the pin and wrap one `TestClient` request in `count_dynamodb_reads()` to hold a page-load endpoint to a read budget in CI. Nothing changes for a suite that does not use it (PLAT-594).
+
+## 0.160.0
+
+### Changed
+
+- `webbpulse.e2e.isolation` discovers routes itself. `check_app_isolation(app, tenants, seed, overrides=())` walks every route and method the app registers, included routers, mounts and routes left out of the OpenAPI document too, so a route added later is covered with no change. The product supplies one seeding hook per org that answers `{path_param_name: id}`; each route is filled with org A's ids and sent as org B, and, where the path names an org and a resource, again under org B's own org with org A's ids. A probe passes only on 403 or 404 with none of org A's identifiers in the body: its org id, slug and name, and every seeded id the request did not itself send. A route with no path parameter cannot name another org, so only its body is judged. A path parameter with no seeded value fails and names the parameter. Two orgs seeded with the same id, or an override for a route that is not served, raise `IsolationTableError`. Reads run first and deletes last (PLAT-357).
+- Exemptions are declared on the route: `openapi_extra=isolation_public()` or `openapi_extra=isolation_exempt("<reason>")`, which refuses a blank reason. The pytest terminal summary lists every exemption with its reason, under xdist too (PLAT-357).
+- The plugin adds the `isolation_app`, `isolation_seed`, `isolation_overrides` and `isolation_report` fixtures. A product overrides `isolation_app`, `isolation_seed`, `isolation_directory` and `isolation_requester`, then asserts `assert_isolated(isolation_report)` (PLAT-357).
+- A POST, PUT or PATCH probe carries a body generated from the route's Pydantic request model, so it reaches the handler instead of stopping at request validation: a field named like a path parameter or seeded id gets the owner's value, and every other required field the smallest value its schema accepts (an enum's first member, string length, pattern and format, numeric bounds, nested models and lists). `generate_body(schema, ids)` exposes the generator (PLAT-357).
+- The seeding hook may answer an `IsolationSeeding(params, bodies)` instead of a plain mapping; `bodies` supplies the request body by `(METHOD, path template)` for a route whose generated body cannot validate. A body keyed to a route the app does not serve raises `IsolationTableError` (PLAT-357).
+- A probe answered with 422 fails like any other unexpected status and says to supply a body or exempt the route; only `isolation_exempt(reason)` passes it (PLAT-357).
+- `IsolationCase` is now an optional per-route override: its `seed` adds to the hook's ids, its `body` replaces the hook's and the generated body, and `denied` and `owner_statuses` work as before (PLAT-357).
+
+### Removed
+
+- `isolation_coverage`, `assert_routes_covered` and `IsolationCoverage`, the meta-test for a hand-written case table. Auto-discovery leaves nothing uncovered to check. No product consumed them (PLAT-357).
 
 ## 0.159.0
 
