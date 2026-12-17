@@ -280,14 +280,18 @@ class Profile(_Frozen):
 
     @model_validator(mode="after")
     def _well_ordered(self) -> Profile:
-        """Require unique entity types and every parent declared before its children.
+        """Require unique entity types, parents declared before children, and an aware epoch.
 
         Returns:
             The model.
 
         Raises:
-            ValueError: When a type repeats or a parent is unknown or declared later.
+            ValueError: When a type repeats, a parent is unknown or declared later, or the
+                epoch is naive.
         """
+        if self.epoch.tzinfo is None:
+            msg = "epoch must be an aware datetime"
+            raise ValueError(msg)
         seen: set[str] = set()
         for spec in self.entities:
             if spec.type in seen:
@@ -475,7 +479,11 @@ class SeedReport(_Frozen):
         Returns:
             The summary line.
         """
-        raise NotImplementedError
+        suffix = " (dry run)" if self.dry_run else ""
+        return (
+            f"seed {self.profile} v{self.version}: {self.outcome}{suffix}; planned {self.planned}, "
+            f"written {self.written}, skipped {self.skipped}, reads {self.reads}, {self.elapsed_ms:.0f} ms"
+        )
 
     def to_markdown(self) -> str:
         """The Markdown report `--report` writes.
@@ -483,7 +491,23 @@ class SeedReport(_Frozen):
         Returns:
             A heading, the profile and version, and a table of planned, written and skipped counts.
         """
-        raise NotImplementedError
+        suffix = " (dry run)" if self.dry_run else ""
+        lines = [
+            f"## Seed profile `{self.profile}` v{self.version}",
+            "",
+            f"Outcome: **{self.outcome}**{suffix}. Content hash `{self.content_hash[:12]}`, "
+            f"{self.reads} read request(s), {self.elapsed_ms:.0f} ms.",
+            "",
+        ]
+        if self.outcome == "up_to_date":
+            lines.append("The manifest matched this version, so nothing was planned or written.")
+            return "\n".join(lines) + "\n"
+        lines += ["| Entity | Entities | Planned | Written | Skipped |", "|---|---:|---:|---:|---:|"]
+        lines += [
+            f"| {row.type} | {row.entities} | {row.planned} | {row.written} | {row.skipped} |" for row in self.entities
+        ]
+        lines.append(f"| **Total** | | {self.planned} | {self.written} | {self.skipped} |")
+        return "\n".join(lines) + "\n"
 
 
 class PurgeReport(_Frozen):
