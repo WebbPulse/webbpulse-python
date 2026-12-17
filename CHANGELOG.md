@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.185.0
+## 0.184.0
 
 ### Changed (breaking for callers)
 
@@ -16,6 +16,25 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Repository.iter_query` and `iter_scan` are marked `@deprecated` for type checkers and editors. They keep working with no runtime warning until their remaining callers in `webbpulse.identity`, `webbpulse.tenancy`, `webbpulse.status_page`, `webbpulse.billing` and `webbpulse.ops` move to `query_pages` or `scan_pages` with `iter_all`.
 - The e2e helpers that must see every page (`fetch_routes`, `fetch_authorizers`, and the access log window scan and per-id read) and `wp-tf`'s workspace listing now walk through `iter_all` with a named reason. Their results are unchanged; a list API that answers the token it was sent now ends the walk instead of looping.
 - `webbpulse.http`'s `CursorPage`, `cursor_page`, `encode_cursor` and `decode_cursor` already answer one page and a `next_cursor`, and are unchanged.
+
+## 0.183.0
+
+### Added
+
+- `webbpulse.integrations.stripe_sync`, the Stripe subscription sync layer that Standupless and CarModPicker each built on top of the gateway (PLAT-200). It works for any kind of billing owner, such as a user or a workspace. The product supplies two things through protocols: a `BillingOwnerStore` that reads and writes its owners, and a `PriceCatalogue` that maps a Stripe price to a plan. `LookupKeyCatalogue` is a ready-made catalogue that maps price lookup keys.
+  - `SubscriptionSync.ensure_customer` creates the owner's one customer at most once and stores the id only when it changed. `SubscriptionSync.start_checkout` looks up a price by lookup key, raising `PriceNotFound` when none carries it, and opens a Checkout Session. The session names the owner in its reference and its metadata.
+  - `SubscriptionSync.apply_event` handles the events in `HANDLED_EVENTS`. It re-fetches the subscription from Stripe, validates it into a `StripeSubscription` (`StripeSubscriptionInvalid` when it cannot be read), and finds the owner by subscription metadata, then the Checkout reference, then the stored customer id. It skips an unpaid subscription other than the one the owner holds, so a late event for an old subscription never downgrades an owner that has since resubscribed.
+  - `SubscriptionSync.process_webhook_event` claims the event id, applies the event, and releases the claim if applying fails, so Stripe's retry does the work. It answers a `WebhookResult(handled, duplicate)` named tuple.
+  - `subscription_state` maps a subscription to a `SubscriptionState`. A state is paid only when its status is in `PAID_STATUSES` (`active`, `trialing`) and the catalogue knows its price, so an unknown price never grants a plan. The plan, price, quantity and item come from the first item whose price the catalogue knows. The period end is the latest item period end, falling back to the subscription-level field.
+
+## 0.182.0
+
+### Added
+
+- `webbpulse-tables` (also `python -m webbpulse.ops.tables`), one CLI for the local DynamoDB chores each product kept its own script for, in the new `webbpulse.ops.tables` module (PLAT-192). Every command reads the product's `webbpulse.dynamodb.TableSpec` list from `--specs module:ATTR` (repeatable; `ATTR` may be a spec, an iterable of specs, or a zero-argument callable returning them).
+  - `create-local` creates missing tables and converges every declared TTL against DynamoDB Local, then does the same for the identity package's tables (`storage.TABLES`, `users`, the authorization server's and the device grant's), unless `--no-identity`. A product table with an identity table's logical name, such as a product's own `users`, replaces it; `--identity-prefix` names the identity tables apart from `--prefix`. It refuses to run without `--endpoint-url` or `DYNAMODB_ENDPOINT_URL`, and refuses an endpoint that names an AWS host.
+  - `export-json --out PATH` writes the table definitions Terraform reads, keyed by logical name, sorted and two-space indented, in the shape the Standupless and CarModPicker exporters write. `--check` writes nothing and exits 4 when the file is out of date; `--no-stream-view-type` leaves `stream_view_type` out for a module that predates streams. `export_table_definitions` and `render_table_definitions` are importable for a product's up-to-date test.
+  - `seed-user` creates or updates a verified user with a bcrypt password credential through `DynamoUsersRepository` and `DynamoCredentialStore`. The password is read from the variable `--password-env` names (`E2E_USER_PASSWORD` by default), never from argv; the address defaults to `E2E_USER_EMAIL` and is printed masked. `--admin` makes the user an admin and `--set KEY=VALUE` adds a string attribute a product's own model requires. It carries the same endpoint guard as `create-local`.
 
 ## 0.181.0
 
