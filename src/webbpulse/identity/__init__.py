@@ -122,17 +122,14 @@ if TYPE_CHECKING:  # pragma: no cover
         DEVICE_APPROVE_PATH,
         DEVICE_CODE_GRANT_TYPE,
         DEVICE_CODE_PATH,
-        DEVICE_GRANT_CLAIM,
         DEVICE_GRANTS_PATH,
         DEVICE_REFRESH_PREFIX,
         DEVICE_REVOKE_PATH,
         DEVICE_TOKEN_PATH,
         DEVICE_VERIFY_PATH,
         DeviceGrantKeyMissing,
-        DeviceGrantLiveness,
         DeviceGrantService,
         build_device_grant_router,
-        device_grant_is_live,
         normalize_user_code,
     )
     from webbpulse.identity.device_grant_storage import (
@@ -149,6 +146,7 @@ if TYPE_CHECKING:  # pragma: no cover
         InMemoryDeviceCodeStore,
         InMemoryDeviceGrantStore,
     )
+    from webbpulse.identity.device_liveness import DEVICE_GRANT_CLAIM, DeviceGrantLiveness, device_grant_is_live
     from webbpulse.identity.domain_verification import (
         DOMAIN_VERIFICATION_TOKEN_BYTES,
         DnsPythonTxtResolver,
@@ -772,17 +770,14 @@ _EXPORTS: Final[dict[str, tuple[str, ...]]] = {
         "DEVICE_APPROVE_PATH",
         "DEVICE_CODE_GRANT_TYPE",
         "DEVICE_CODE_PATH",
-        "DEVICE_GRANT_CLAIM",
         "DEVICE_GRANTS_PATH",
         "DEVICE_REFRESH_PREFIX",
         "DEVICE_REVOKE_PATH",
         "DEVICE_TOKEN_PATH",
         "DEVICE_VERIFY_PATH",
         "DeviceGrantKeyMissing",
-        "DeviceGrantLiveness",
         "DeviceGrantService",
         "build_device_grant_router",
-        "device_grant_is_live",
         "normalize_user_code",
     ),
     "device_grant_storage": (
@@ -799,6 +794,7 @@ _EXPORTS: Final[dict[str, tuple[str, ...]]] = {
         "InMemoryDeviceCodeStore",
         "InMemoryDeviceGrantStore",
     ),
+    "device_liveness": ("DEVICE_GRANT_CLAIM", "DeviceGrantLiveness", "device_grant_is_live"),
     "domain_verification": (
         "DOMAIN_VERIFICATION_TOKEN_BYTES",
         "DnsPythonTxtResolver",

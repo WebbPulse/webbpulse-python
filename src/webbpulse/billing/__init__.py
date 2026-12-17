@@ -6,16 +6,19 @@ exports, together with `BillingService` and its seams from `webbpulse.billing.st
 loads without the `stripe` extra because only the Stripe gateway imports `stripe`, and the
 usage readers from `webbpulse.billing.usage` that fill `BillingSummary.usage`.
 `webbpulse.billing.metering` (usage counters, Stripe meter reporting, quotas and
-reservations) is exported here too; it needs no extra at import, because it imports `stripe`
-only when its Stripe gateway runs and reaches DynamoDB only through the repository it is given.
+reservations) is exported here too, but lazily: it is imported on first access to one of its
+names, so a Lambda that only builds the billing router does not pay for loading it.
 `webbpulse.billing.fastapi` holds the routes and `require_entitled` (the `fastapi` extra);
 import it directly so this package stays free of FastAPI.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Final
+
+from webbpulse._lazy import lazy_exports
 from webbpulse.billing.core import *  # noqa: F403
 from webbpulse.billing.core import __all__ as _core_all
-from webbpulse.billing.metering import *  # noqa: F403
-from webbpulse.billing.metering import __all__ as _metering_all
 from webbpulse.billing.stripe import (
     AlreadySubscribed,
     BillingDirectory,
@@ -32,9 +35,84 @@ from webbpulse.billing.stripe import (
 )
 from webbpulse.billing.usage import CounterUsageReader, UsageReader, period_end
 
+if TYPE_CHECKING:  # pragma: no cover
+    from webbpulse.billing.metering import (
+        DEFAULT_RESERVATION_TTL_SECONDS,
+        LEDGER_TTL_DAYS,
+        MAX_REPORT_AGE,
+        METERING_EXCEPTION_MAP,
+        USAGE_TTL_DAYS,
+        BatchSink,
+        ConcurrencyLimited,
+        Drift,
+        DynamoUsageCounter,
+        Meter,
+        MeterEventGateway,
+        MeteringError,
+        MeteringRuntime,
+        QuotaExceeded,
+        QuotaStatus,
+        ReconcileSummary,
+        ReportSummary,
+        Reservation,
+        StripeMeterEventGateway,
+        UnknownMeter,
+        UsageAggregator,
+        UsageBatch,
+        UsageCounter,
+        UsageDirectory,
+        UsageEvent,
+        UsageReportIncomplete,
+        meter_index,
+        quota_status,
+        reconcile_usage_handler,
+        report_gauges_handler,
+        report_usage_handler,
+        require_quota,
+        reserve_quota,
+        usage_period,
+    )
+
+_METERING_ALL: Final[tuple[str, ...]] = (
+    "DEFAULT_RESERVATION_TTL_SECONDS",
+    "LEDGER_TTL_DAYS",
+    "MAX_REPORT_AGE",
+    "METERING_EXCEPTION_MAP",
+    "USAGE_TTL_DAYS",
+    "BatchSink",
+    "ConcurrencyLimited",
+    "Drift",
+    "DynamoUsageCounter",
+    "Meter",
+    "MeterEventGateway",
+    "MeteringError",
+    "MeteringRuntime",
+    "QuotaExceeded",
+    "QuotaStatus",
+    "ReconcileSummary",
+    "ReportSummary",
+    "Reservation",
+    "StripeMeterEventGateway",
+    "UnknownMeter",
+    "UsageAggregator",
+    "UsageBatch",
+    "UsageCounter",
+    "UsageDirectory",
+    "UsageEvent",
+    "UsageReportIncomplete",
+    "meter_index",
+    "quota_status",
+    "reconcile_usage_handler",
+    "report_gauges_handler",
+    "report_usage_handler",
+    "require_quota",
+    "reserve_quota",
+    "usage_period",
+)
+"""The names `webbpulse.billing.metering` exports, re-exported here on first access."""
+
 __all__ = [
     *_core_all,
-    *_metering_all,
     "AlreadySubscribed",
     "BillingDirectory",
     "BillingNotice",
@@ -51,3 +129,44 @@ __all__ = [
     "load_billing_stripe_settings",
     "period_end",
 ]
+
+__all__ += [
+    "DEFAULT_RESERVATION_TTL_SECONDS",
+    "LEDGER_TTL_DAYS",
+    "MAX_REPORT_AGE",
+    "METERING_EXCEPTION_MAP",
+    "USAGE_TTL_DAYS",
+    "BatchSink",
+    "ConcurrencyLimited",
+    "Drift",
+    "DynamoUsageCounter",
+    "Meter",
+    "MeterEventGateway",
+    "MeteringError",
+    "MeteringRuntime",
+    "QuotaExceeded",
+    "QuotaStatus",
+    "ReconcileSummary",
+    "ReportSummary",
+    "Reservation",
+    "StripeMeterEventGateway",
+    "UnknownMeter",
+    "UsageAggregator",
+    "UsageBatch",
+    "UsageCounter",
+    "UsageDirectory",
+    "UsageEvent",
+    "UsageReportIncomplete",
+    "meter_index",
+    "quota_status",
+    "reconcile_usage_handler",
+    "report_gauges_handler",
+    "report_usage_handler",
+    "require_quota",
+    "reserve_quota",
+    "usage_period",
+]
+"""The metering names, listed literally so linters and type checkers see the re-exports."""
+
+if not TYPE_CHECKING:  # pragma: no branch
+    __getattr__, __dir__ = lazy_exports(__name__, {"metering": _METERING_ALL})

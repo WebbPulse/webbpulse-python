@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.179.0
+## 0.180.0
 
 ### Added
 
@@ -13,6 +13,36 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Read-only calls for GitHub native stacks: `GitHubAppClient.list_stacks(repo, *, pull_request=None)` (`GET /repos/{o}/{r}/stacks`, optionally only the stack holding one pull request) and `get_stack(repo, number)` (`GET /repos/{o}/{r}/stacks/{n}`). Both answer the new `Stack` model (`number`, `base_ref`, `open`, `members`, and `pending` for the open unmerged members) of `StackMember`s, bottom first (PLAT-633).
 - `PullRequest.stack: PullRequestStack | None`, read from the `stack` field of a REST answer or webhook payload. `PullRequestStack` carries `base_ref` (the stack's trunk, not the pull request's own base), `position` (1 at the bottom) and `size`. It is None for a pull request in no stack. The field defaults to None, so code that builds a `PullRequest` itself is unaffected (PLAT-633).
 - `parse_pull_request_event(payload)` reads a `pull_request` webhook payload, such as `GitHubEvent.payload`, into a `PullRequestEvent` (`action`, `pull_request`), so the `stacked` action and the stack on every stacked delivery come through typed. `PullRequestStateFilter` names the `state` values (PLAT-633).
+
+## 0.179.0
+
+### Changed
+
+- `claims_or_api_key(device_grants=...)` no longer loads `webbpulse.identity.device_grant`, and with it `webbpulse.identity.oauth_server`, when a product builds its router. The device grant liveness check (`DeviceGrantLiveness`, `device_grant_is_live`, `DEVICE_GRANT_CLAIM` and `DEVICE_LIVENESS_MAX_CACHE_SECONDS`) moved to the new light module `webbpulse.identity.device_liveness`, which `webbpulse.identity.scopes` imports directly. The OAuth server cost about 26 ms of Lambda init on this path. `webbpulse.identity` and `webbpulse.identity.device_grant` still export every name as the same object, so no import changes. Importing `webbpulse.identity.scopes` or `webbpulse.identity.claims` loads no part of the OAuth server (PLAT-609).
+
+## 0.178.0
+
+### Added
+
+- `webbpulse-gh stack merge` verifies every merge it makes, because an async merge leaves no `rulesets/rule-suites` entry for the post-merge check to read (PLAT-643). For each merged pull request it confirms the request body it sent had no `bypass_rules`, the pull request was not a draft and was CLEAN before the request, GitHub reports it merged, and every required status check context of the stack base's effective rules (`GET /rules/branches/{base}`) concluded green on the head commit no later than `merged_at`: the latest run started before the merge decides, from the rule's `integration_id` when it names one, and a commit status counts only for a context with no integration. A rule-suite entry for the merge commit, when GitHub has one, must say `pass`. It prints `verified: checks <n>/<n> green at merge, bypass_rules=false` per pull request and exits 1 naming the failing context otherwise; the merge and the branch deletions have already happened by then.
+- `webbpulse-gh stack verify PR... [--base BRANCH]` runs the same verification on pull requests already merged by any route, reporting `bypass_rules=not recorded` since it did not send the request (PLAT-643). Without `--base` it reads the rules of the stack's base when the pull request is in a native stack, as `merge` does, and otherwise of the branch the pull request merged into.
+- A base with no required status checks proves nothing, so `stack merge` and `stack verify` fail verification for it, naming the base, unless `--allow-unprotected` is given; the verdict line then says the base has no required checks and was allowed by that flag (PLAT-643).
+
+## 0.177.0
+
+### Changed
+
+- `webbpulse.billing` now re-exports `webbpulse.billing.metering` lazily: the metering module is imported on first access to one of its names, instead of whenever the package is imported. A process that only imports `webbpulse.billing` and builds `billing_router` no longer loads it, which takes it off the cold start of every billing API Lambda (about 72 ms on a Flagvane staging clone, arm64, 1024 MB; about 17 ms locally). Every name `webbpulse.billing` exports is unchanged and resolves to the same object (PLAT-609).
+
+## 0.176.0
+
+### Added
+
+- `wp-tf logs RUN --tail [N]` prints only the last N lines of the phase's log so far (default 100, from 1 to 10000); with `-f` it starts from that tail and then follows the run as before. `ControlPlane.logs(..., tail=N)` sends `tail=N` on `GET /runs/{id}/logs` for the first page only, and continues with `after` (TF-343).
+
+### Fixed
+
+- `wp-tf logs RUN` without `-f` no longer stops at the first empty page, which cut long logs off at about 500 lines because CloudWatch can return empty pages mid-stream. It now pages until the continuation token stops changing, reading through at most 20 empty pages in a row (TF-343).
 
 ## 0.175.0
 
