@@ -14,6 +14,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The `fastapi` extra requires `starlette>=1.6`, the first release whose `GZipMiddleware` leaves `text/event-stream` alone.
+
 ## 0.190.0
 
 ### Changed
