@@ -86,6 +86,14 @@ def test_entry_modules_do_not_load_heavy_modules() -> None:
     assert sorted(loaded & set(HEAVY_MODULES)) == []
 
 
+def test_the_isolation_kit_imports_without_httpx() -> None:
+    """`webbpulse.e2e.isolation` loads with only the `testing` extra, which ships no `httpx`."""
+    loaded = _loaded_after("webbpulse.e2e.isolation")
+
+    assert "webbpulse.e2e.isolation" in loaded
+    assert "httpx" not in loaded
+
+
 def test_importing_the_identity_package_loads_no_submodule() -> None:
     """`import webbpulse.identity` defers every submodule to first use."""
     loaded = _loaded_after("webbpulse.identity")
