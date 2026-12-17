@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.178.0
+
+### Changed
+
+- `claims_or_api_key(device_grants=...)` no longer loads `webbpulse.identity.device_grant`, and with it `webbpulse.identity.oauth_server`, when a product builds its router. The device grant liveness check (`DeviceGrantLiveness`, `device_grant_is_live`, `DEVICE_GRANT_CLAIM` and `DEVICE_LIVENESS_MAX_CACHE_SECONDS`) moved to the new light module `webbpulse.identity.device_liveness`, which `webbpulse.identity.scopes` imports directly. The OAuth server cost about 26 ms of Lambda init on this path. `webbpulse.identity` and `webbpulse.identity.device_grant` still export every name as the same object, so no import changes. Importing `webbpulse.identity.scopes` or `webbpulse.identity.claims` loads no part of the OAuth server (PLAT-609).
+
 ## 0.172.0
 
 ### Added
