@@ -57,6 +57,8 @@ from webbpulse.tenancy.store import (
 
 pytest_plugins = ["pytester"]
 
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
+
 MEMBERS_TABLE = "org-members"
 
 

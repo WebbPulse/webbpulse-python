@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from webbpulse.testing import CheckedKey
 
 pytest_plugins = ["webbpulse.testing"]
@@ -33,3 +35,23 @@ def _primary_keys_only(primary_keys_only: list[CheckedKey]) -> list[CheckedKey]:
 def _cache_home(tmp_path_factory: pytest.TempPathFactory) -> None:
     """Keep device login lock files out of the real user cache directory."""
     os.environ["XDG_CACHE_HOME"] = str(tmp_path_factory.mktemp("cache"))
+
+
+@pytest.fixture
+def e2e_environment_isolated() -> Iterator[None]:
+    """Clear every `E2E_*` variable for a test and restore the whole environment after it.
+
+    Tests that run the e2e plugin in-process with `pytester` request this, because the
+    inner sessions' conftests write `os.environ` directly, so without the restore a value
+    one test set would still be there for the next test, in its file or in any file the
+    session runs later.
+
+    Yields:
+        Nothing; the test runs with no `E2E_*` variable set.
+    """
+    saved = dict(os.environ)
+    for name in [name for name in os.environ if name.startswith("E2E_")]:
+        del os.environ[name]
+    yield
+    os.environ.clear()
+    os.environ.update(saved)

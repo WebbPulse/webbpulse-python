@@ -50,26 +50,9 @@ class _Env:
 
 pytest_plugins = ["pytester"]
 
-API = "https://api.staging.example.invalid"
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
 
-E2E_NAMES = (
-    "E2E_ENVIRONMENT",
-    "E2E_API_BASE_URL",
-    "E2E_WEB_BASE_URL",
-    "E2E_AWS_REGION",
-    "E2E_API_ID",
-    "E2E_ACCESS_LOG_GROUP",
-    "E2E_USER_EMAIL",
-    "E2E_USER_PASSWORD",
-    "E2E_RUN_ID",
-    "E2E_BROWSER",
-    "E2E_HEADLESS",
-    "E2E_BROWSER_CHANNEL",
-    "E2E_BROWSER_ARTIFACTS_DIR",
-    "E2E_GATE_SIGNING_KEY_SSM_PARAMETER",
-    "E2E_GATE_KEY_PAIR_ID",
-    "E2E_GATE_COOKIE_DOMAIN",
-)
+API = "https://api.staging.example.invalid"
 
 ENVIRONMENT = """
 import os
@@ -87,13 +70,6 @@ for _name, _value in {
 }.items():
     os.environ[_name] = _value
 """
-
-
-@pytest.fixture(autouse=True)
-def _isolate_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear every `E2E_*` variable around each test, since inner sessions set them."""
-    for name in E2E_NAMES:
-        monkeypatch.delenv(name, raising=False)
 
 
 class TestConsoleErrors:
