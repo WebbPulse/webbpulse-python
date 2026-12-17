@@ -19,8 +19,9 @@ revoked CLI session stops at once rather than at expiry.
 The refresh token is opaque, rotates on every use and dies at the session cap. Presenting
 the one it replaced within `DEVICE_REFRESH_GRACE_SECONDS` of the rotation is a lost race and
 returns the same successor; presenting it later ends the grant. None of it touches the
-browser's refresh families. Approval forms and refresh successors are keyed on HKDF keys
-derived from the environment's `mfa_master_key`, and the grant refuses to run without one.
+browser's refresh families. Approval forms, refresh successors and stored user codes are
+keyed on HKDF keys derived from the environment's `mfa_master_key`, and the grant refuses to
+run without one.
 """
 
 from __future__ import annotations
@@ -114,6 +115,7 @@ USER_CODE_ATTEMPTS: Final = 5
 
 _APPROVAL_KEY_INFO: Final = "webbpulse.device-grant.approval.v1"
 _REFRESH_KEY_INFO: Final = "webbpulse.device-grant.refresh.v1"
+_USER_CODE_KEY_INFO: Final = "webbpulse.device-grant.device-user-code.v1"
 
 _FastAPIRequest: Any = None
 if not TYPE_CHECKING:
@@ -157,9 +159,21 @@ def _format_user_code(normalized: str) -> str:
     return f"{normalized[:4]}-{normalized[4:]}"
 
 
-def _user_code_hash(normalized: str) -> str:
-    """The stored form of a normalized user code."""
-    return hash_token(f"user-code:{normalized}")
+def _user_code_hash(key: bytes, normalized: str) -> str:
+    """The stored form of a normalized user code: hex HMAC-SHA256 under the user code key.
+
+    Keyed rather than a bare SHA-256 because a user code carries only about 35 bits, so
+    anyone who can read the table could brute-force an unkeyed hash offline. The HMAC is
+    still deterministic, so the code is looked up by it exactly as before.
+
+    Args:
+        key: The user code key derived from the device grant master key.
+        normalized: The user code as `normalize_user_code` returns it.
+
+    Returns:
+        The hex digest stored as `user_code_hash` and queried on `user_code_hash-index`.
+    """
+    return hmac.new(key, f"user-code:{normalized}".encode(), hashlib.sha256).hexdigest()
 
 
 def _split_refresh(token: str) -> tuple[str, str]:
@@ -293,19 +307,23 @@ class DeviceGrantService:
         self._hooks = hooks
         self._stores = stores
         self._tokens = tokens
-        self._keys: tuple[bytes, bytes] | None = None
+        self._keys: tuple[bytes, bytes, bytes] | None = None
 
     def require_keys(self) -> None:
         """Derive the keys now, raising `DeviceGrantKeyMissing` when there is no master key."""
         self._derived_keys()
 
-    def _derived_keys(self) -> tuple[bytes, bytes]:
-        """The approval and refresh keys, derived once from the master key."""
+    def _derived_keys(self) -> tuple[bytes, bytes, bytes]:
+        """The approval, refresh and user code keys, derived once from the master key."""
         if self._keys is None:
             from webbpulse.security import derive_key  # noqa: PLC0415
 
             master = device_grant_master_key(self._settings)
-            self._keys = (derive_key(master, _APPROVAL_KEY_INFO), derive_key(master, _REFRESH_KEY_INFO))
+            self._keys = (
+                derive_key(master, _APPROVAL_KEY_INFO),
+                derive_key(master, _REFRESH_KEY_INFO),
+                derive_key(master, _USER_CODE_KEY_INFO),
+            )
         return self._keys
 
     def _successor(self, grant_id: str, presented_hash: str) -> str:
@@ -357,7 +375,7 @@ class DeviceGrantService:
             stored = self._stores.codes.put(
                 DeviceCodeRecord(
                     device_code_hash=hash_token(device_code),
-                    user_code_hash=_user_code_hash(normalize_user_code(user_code)),
+                    user_code_hash=_user_code_hash(self._derived_keys()[2], normalize_user_code(user_code)),
                     client_id=client_id,
                     scopes=scopes,
                     created_at=_iso(moment),
@@ -405,7 +423,7 @@ class DeviceGrantService:
         normalized = normalize_user_code(user_code)
         if not normalized:
             return None
-        record = self._stores.codes.find_by_user_code(_user_code_hash(normalized))
+        record = self._stores.codes.find_by_user_code(_user_code_hash(self._derived_keys()[2], normalized))
         if record is None or record.status != "pending" or is_expired(record.expires_at):
             return None
         user = self._hooks.load_user_by_id(user_id)
@@ -687,14 +705,17 @@ def build_device_grant_router(
     cannot approve another device. The approval POST must carry an `Origin` equal to the
     issuer's, and revoking a login from `/device/grants` one equal to the issuer's or
     `frontend_base_url`'s, so no other site can drive either through an ambient cookie.
-    Raises `DeviceGrantKeyMissing` at build time when no master key can be resolved.
+
+    Building the router reads no secret and builds no AWS client, so it costs a cold start
+    nothing. The master key is resolved on the first request that needs it and cached on the
+    service; when none can be found, that request answers a 500 `server_error` and the reason
+    is logged, and every later request tries again.
     """
     from fastapi import APIRouter  # noqa: PLC0415
     from fastapi.responses import JSONResponse, RedirectResponse, Response  # noqa: PLC0415
 
     _bind_fastapi_request()
     service = DeviceGrantService(settings, hooks, stores, tokens)
-    service.require_keys()
     router = APIRouter(tags=["identity", "device-grant"])
 
     def route_limits(*specs: tuple[str, tuple[int, int], str]) -> list[Any]:
@@ -708,6 +729,17 @@ def build_device_grant_router(
             status_code=exc.status,
             headers={"Cache-Control": "no-store"},
         )
+
+    def keys_unavailable() -> JSONResponse | None:
+        """A 500 when the master key cannot be resolved, logging why, else `None`."""
+        try:
+            service.require_keys()
+        except DeviceGrantKeyMissing as exc:
+            _log.error("Device grant request refused: %s", exc)
+            return error_response(
+                OAuthServerError("server_error", "Device login is not configured on this server.", status=500)
+            )
+        return None
 
     issuer_origin = _origin_of(settings.issuer)
     revoke_origins = {issuer_origin}
@@ -806,6 +838,9 @@ def build_device_grant_router(
     )
     async def device_code(request: Request) -> JSONResponse:
         """Start a device login (RFC 8628 section 3.1)."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         try:
             body = service.start(await _form_params(request))
         except OAuthServerError as exc:
@@ -819,6 +854,9 @@ def build_device_grant_router(
     )
     async def device_token(request: Request) -> JSONResponse:
         """Poll a device code, or rotate a device refresh token."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         params = await _form_params(request)
         grant_type = params.get("grant_type", "")
         if grant_type not in (DEVICE_CODE_GRANT_TYPE, "refresh_token"):
@@ -840,6 +878,9 @@ def build_device_grant_router(
     )
     async def device_verify(request: Request) -> Any:
         """Show the code entry form, or the approval page for a code already typed."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         user_code = request.query_params.get("user_code", "")
         subject = person(request)
         if subject is None or is_stale(subject):
@@ -881,6 +922,9 @@ def build_device_grant_router(
     )
     async def device_approve(request: Request) -> Any:
         """Record the approval or denial, re-checking the origin, the step-up and the signed form."""
+        unavailable = keys_unavailable()
+        if unavailable is not None:
+            return unavailable
         refused = origin_refused(request, {issuer_origin})
         if refused is not None:
             return refused

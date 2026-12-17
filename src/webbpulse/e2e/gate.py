@@ -72,8 +72,10 @@ def gate_policy(domain: str, expires: float) -> str:
 def sign_gate_policy(private_key_pem: str, domain: str, expires: int) -> tuple[str, str]:
     """Sign the gate policy with an RSA private key, returning the encoded pair.
 
-    The signature is RSA PKCS1 v1.5 over SHA1 of the policy bytes, which is the only
-    scheme CloudFront signed cookies accept. Returns the safe-base64 policy and the
+    The signature is RSA PKCS1 v1.5 over SHA1 of the policy bytes, because the gate's
+    login Lambda issues and its API authorizer verifies only RSA-SHA1. CloudFront itself
+    also accepts SHA256 with a `CloudFront-Hash-Algorithm` cookie, so moving to SHA256 is a
+    change to the gate module and this function together. Returns the safe-base64 policy and the
     safe-base64 signature, in that order. The PEM never appears in a return value or a
     raised message.
     """

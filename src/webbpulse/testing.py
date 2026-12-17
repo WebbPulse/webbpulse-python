@@ -3,7 +3,9 @@
 Enable them with `pytest_plugins = ["webbpulse.testing"]`. They cover a moto-backed
 DynamoDB table, a `TestClient` whose requests carry a realistic API Gateway request
 context, and a locally signing KMS stand-in. `primary_keys_only` holds moto to DynamoDB's
-rule that a key names exactly the table's primary key. `FakeIdempotencyStore`, `FakePresigner`,
+rule that a key names exactly the table's primary key, and `count_dynamodb_reads` (or the
+`dynamodb_reads` fixture) counts the DynamoDB reads a block makes so a test can hold one
+request to a read budget. `FakeIdempotencyStore`, `FakePresigner`,
 `FakeQueue`, `FakeStripeGateway` and `FakeWebhookSender` are the doubles for the seams a
 handler reaches the outside world through, so a test needs neither moto nor a socket, and
 `sign_stripe_payload` signs a Stripe webhook body the way Stripe does. `assert_entrypoint_isolation`
@@ -30,12 +32,14 @@ import copy
 import dataclasses
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -59,6 +63,8 @@ if TYPE_CHECKING:  # pragma: no cover
 
 __all__ = [
     "CheckedKey",
+    "DynamoDBRead",
+    "DynamoDBReads",
     "EntrypointImports",
     "FakeIdempotencyStore",
     "FakeKms",
@@ -69,11 +75,14 @@ __all__ = [
     "assert_api_key_store_contract",
     "assert_audit_log_contract",
     "assert_entrypoint_isolation",
+    "assert_reads_constant",
     "assert_share_token_store_contract",
     "assert_users_repository_contract",
     "aws_credentials",
     "clear_fastapi_caches",
+    "count_dynamodb_reads",
     "create_table",
+    "dynamodb_reads",
     "dynamodb_reset_hooks",
     "dynamodb_resource",
     "enforce_primary_keys",
@@ -436,15 +445,15 @@ def _check_primary_keys(params: Mapping[str, Any], model: Any, context: Mapping[
         )
 
 
-def _install_primary_key_guard() -> None:
-    """Register the inert guard handler on every botocore session, present and future."""
-    if (_GUARD_EVENT, _check_primary_keys) not in BUILTIN_HANDLERS:
-        BUILTIN_HANDLERS.append((_GUARD_EVENT, _check_primary_keys))
+def _install_handler(handler: Callable[..., None], unique_id: str) -> None:
+    """Register an inert DynamoDB handler on every botocore session, present and future."""
+    if (_GUARD_EVENT, handler) not in BUILTIN_HANDLERS:
+        BUILTIN_HANDLERS.append((_GUARD_EVENT, handler))
     if boto3.DEFAULT_SESSION is not None:
-        boto3.DEFAULT_SESSION.events.register(_GUARD_EVENT, _check_primary_keys, unique_id=_GUARD_ID)
+        boto3.DEFAULT_SESSION.events.register(_GUARD_EVENT, handler, unique_id=unique_id)
 
 
-_install_primary_key_guard()
+_install_handler(_check_primary_keys, _GUARD_ID)
 
 
 @contextmanager
@@ -493,6 +502,330 @@ def primary_keys_only() -> Iterator[list[CheckedKey]]:
     """
     with enforce_primary_keys() as checked:
         yield checked
+
+
+_READ_OPERATIONS = frozenset({"GetItem", "BatchGetItem", "Query", "Scan", "TransactGetItems"})
+_READ_ID = "webbpulse-dynamodb-read-counter"
+_read_recorders: list[DynamoDBReads] = []
+_read_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class DynamoDBRead:
+    """One DynamoDB read request, as `count_dynamodb_reads` recorded it.
+
+    Attributes:
+        operation: The API operation, one of `GetItem`, `BatchGetItem`, `Query`, `Scan`
+            and `TransactGetItems`. A paginated `Query` or `Scan` records one read per page.
+        tables: The tables the request names, in request order and without repeats.
+        keys: The primary keys the request addresses: one for `GetItem`, every key of a
+            `BatchGetItem` or `TransactGetItems`, and none for `Query` and `Scan`.
+        index: The index a `Query` or `Scan` reads, or `None` for the base table.
+    """
+
+    operation: str
+    tables: tuple[str, ...]
+    keys: int
+    index: str | None = None
+
+    def describe(self) -> str:
+        """Render the read as one line naming its operation, tables, index and key count.
+
+        Returns:
+            Such as `BatchGetItem issues (25 keys)` or `Query issues index by-team`.
+        """
+        parts = [self.operation, ", ".join(self.tables) or "?"]
+        if self.index:
+            parts.append(f"index {self.index}")
+        if self.operation in {"BatchGetItem", "TransactGetItems"}:
+            parts.append(f"({self.keys} keys)")
+        return " ".join(parts)
+
+
+@dataclass
+class DynamoDBReads:
+    """The DynamoDB reads made inside one `count_dynamodb_reads` block, in call order.
+
+    Attributes:
+        calls: Every read request recorded so far. The list keeps growing until the block
+            exits, so an assertion made inside the block sees the reads up to that point.
+    """
+
+    calls: list[DynamoDBRead] = dataclasses.field(default_factory=list)
+
+    @property
+    def count(self) -> int:
+        """The number of read requests, each `Query` or `Scan` page counted once."""
+        return len(self.calls)
+
+    @property
+    def keys(self) -> int:
+        """The number of primary keys the `GetItem`, `BatchGetItem` and `TransactGetItems` calls addressed."""
+        return sum(call.keys for call in self.calls)
+
+    @property
+    def total(self) -> int:
+        """The number of read requests; the same as `count`, under the name STUP-1009's counter used."""
+        return self.count
+
+    @property
+    def operations(self) -> Counter[str]:
+        """The read requests counted per operation, as a `Counter`."""
+        return Counter(self.snapshot())
+
+    def snapshot(self) -> dict[str, int]:
+        """Copy the per-operation counts, safely while other threads are still reading.
+
+        Returns:
+            Each operation called so far mapped to its number of requests, for a message.
+        """
+        with _read_lock:
+            return self.by_operation()
+
+    def by_operation(self) -> dict[str, int]:
+        """Count the read requests per operation.
+
+        Returns:
+            Each operation that was called mapped to its number of requests, in the order
+            each was first called.
+        """
+        counts: dict[str, int] = {}
+        for call in self.calls:
+            counts[call.operation] = counts.get(call.operation, 0) + 1
+        return counts
+
+    def of(self, operation: str) -> list[DynamoDBRead]:
+        """The recorded read requests of one operation.
+
+        Args:
+            operation: An operation name such as `GetItem`.
+
+        Returns:
+            Those reads, in call order.
+
+        Raises:
+            ValueError: `operation` is not a DynamoDB read operation.
+        """
+        if operation not in _READ_OPERATIONS:
+            msg = f"{operation!r} is not a DynamoDB read operation; expected one of {sorted(_READ_OPERATIONS)}"
+            raise ValueError(msg)
+        return [call for call in self.calls if call.operation == operation]
+
+    def describe(self) -> str:
+        """Render every recorded read, numbered, one per line, then any repeated reads.
+
+        A read repeated with the same operation, tables and index is the shape of an N+1, so
+        each one made more than once is summarised after the list.
+
+        Returns:
+            The listing, or `no DynamoDB reads` when nothing was read.
+        """
+        if not self.calls:
+            return "no DynamoDB reads"
+        lines = [f"  {number}. {call.describe()}" for number, call in enumerate(self.calls, start=1)]
+        repeats: dict[tuple[str, tuple[str, ...], str | None], int] = {}
+        for call in self.calls:
+            shape = (call.operation, call.tables, call.index)
+            repeats[shape] = repeats.get(shape, 0) + 1
+        repeated = [
+            f"  {operation} {', '.join(tables) or '?'}{f' index {index}' if index else ''} x{times}"
+            for (operation, tables, index), times in repeats.items()
+            if times > 1
+        ]
+        if repeated:
+            lines.extend(["Repeated reads, a possible N+1:", *repeated])
+        return "\n".join(lines)
+
+    def assert_at_most(self, budget: int, *, operation: str | None = None, table: str | None = None) -> None:
+        """Fail when more read requests were made than the budget allows.
+
+        Args:
+            budget: The most read requests allowed. Zero asserts there were none.
+            operation: Count only this operation's requests, such as `GetItem`; `None`
+                counts every read.
+            table: Count only requests naming this table; `None` counts every table.
+
+        Raises:
+            AssertionError: The count is over the budget. The message lists every read.
+            ValueError: `budget` is negative, or `operation` is not a read operation.
+        """
+        if budget < 0:
+            msg = f"budget must be zero or more, got {budget}"
+            raise ValueError(msg)
+        counted = self.calls if operation is None else self.of(operation)
+        if table is not None:
+            counted = [call for call in counted if table in call.tables]
+        if len(counted) <= budget:
+            return
+        what = "DynamoDB reads" if operation is None else f"DynamoDB {operation} calls"
+        where = "" if table is None else f" of {table}"
+        message = f"made {len(counted)} {what}{where}, over the budget of {budget}:\n{self.describe()}"
+        raise AssertionError(message)
+
+    def assert_no_growth_over(self, baseline: DynamoDBReads) -> None:
+        """Fail when any operation was called more often here than in a smaller baseline run.
+
+        Run the same request over a small fixture and a larger one; a handler whose reads do
+        not depend on the number of items makes as many of each operation both times, and an
+        N+1 makes more. Comparing the two catches that without a hand-tuned absolute budget.
+
+        Args:
+            baseline: The reads of the same request over the smaller fixture.
+
+        Raises:
+            AssertionError: An operation grew. The message names each growth and lists every
+                read of this, the larger, run.
+        """
+        before = baseline.by_operation()
+        grown = [
+            f"{operation}: {before.get(operation, 0)} -> {times}"
+            for operation, times in self.by_operation().items()
+            if times > before.get(operation, 0)
+        ]
+        if grown:
+            message = f"DynamoDB reads grew with the fixture size ({'; '.join(grown)}):\n{self.describe()}"
+            raise AssertionError(message)
+
+    def assert_operations(self, expected: Mapping[str, int]) -> None:
+        """Fail unless each named operation was called exactly the given number of times.
+
+        Operations left out of `expected` are not checked, so `{"BatchGetItem": 1,
+        "GetItem": 0}` pins one batch and no single gets whatever else was read.
+
+        Args:
+            expected: Each read operation mapped to its exact number of requests.
+
+        Raises:
+            AssertionError: A count differs. The message names each difference and lists
+                every read.
+            ValueError: A key is not a DynamoDB read operation.
+        """
+        differences = [
+            f"{operation}: expected {times}, got {len(self.of(operation))}"
+            for operation, times in expected.items()
+            if len(self.of(operation)) != times
+        ]
+        if differences:
+            message = f"DynamoDB read counts differ ({'; '.join(differences)}):\n{self.describe()}"
+            raise AssertionError(message)
+
+
+def _read_from_request(operation: str, params: Mapping[str, Any]) -> DynamoDBRead:
+    """Describe one read request from its API parameters."""
+    if operation == "BatchGetItem":
+        items: Mapping[str, Any] = params.get("RequestItems") or {}
+        keys = sum(len((spec or {}).get("Keys") or ()) for spec in items.values())
+        return DynamoDBRead(operation, tuple(items), keys)
+    if operation == "TransactGetItems":
+        tables: dict[str, None] = {}
+        entries = [item.get("Get") or {} for item in params.get("TransactItems") or ()]
+        for entry in entries:
+            tables.setdefault(entry.get("TableName", ""), None)
+        return DynamoDBRead(operation, tuple(tables), len(entries))
+    table = (params.get("TableName", ""),)
+    if operation == "GetItem":
+        return DynamoDBRead(operation, table, 1)
+    return DynamoDBRead(operation, table, 0, params.get("IndexName"))
+
+
+def _record_read(params: Mapping[str, Any], model: Any, **_: Any) -> None:
+    """The botocore handler that records a DynamoDB read with every open read counter."""
+    if not _read_recorders or model.name not in _READ_OPERATIONS:
+        return
+    read = _read_from_request(model.name, params)
+    with _read_lock:
+        for recorder in _read_recorders:
+            recorder.calls.append(read)
+
+
+_install_handler(_record_read, _READ_ID)
+
+
+@contextmanager
+def count_dynamodb_reads() -> Iterator[DynamoDBReads]:
+    """Record every DynamoDB read request made inside the block.
+
+    The gate for N+1 reads: wrap one request through a `TestClient` and hold its reads to a
+    budget, so a handler that reads once per item fails in CI rather than on a page load.
+
+    ```python
+    with count_dynamodb_reads() as reads:
+        client.get("/home")
+    reads.assert_at_most(4)
+    reads.assert_operations({"GetItem": 0})
+    ```
+
+    It records `GetItem`, `BatchGetItem`, `Query`, `Scan` and `TransactGetItems`, one entry
+    per request, so a paginated `Query` counts once per page and a `BatchGetItem` retried
+    for its unprocessed keys counts once per attempt. Each entry carries its tables, index
+    and key count. It hooks botocore's `before-parameter-build` event, so it sees a call from
+    a `Repository`, a boto3 `Table` or a bare client, made on any thread, mocked by moto or
+    not. The handler is registered, inert, when this module is imported, on boto3's default
+    session and every session made afterwards, so only a client built on another session
+    before that import is missed. Blocks nest, and each records every read inside it.
+
+    Yields:
+        The `DynamoDBReads` the block's reads are appended to.
+    """
+    reads = DynamoDBReads()
+    with _read_lock:
+        _read_recorders.append(reads)
+    try:
+        yield reads
+    finally:
+        with _read_lock:
+            _read_recorders.remove(reads)
+
+
+def assert_reads_constant(run: Callable[[int], object], *, sizes: Sequence[int] = (2, 8)) -> list[DynamoDBReads]:
+    """Fail when a request's DynamoDB reads grow with the size of its fixture.
+
+    `run(size)` seeds `size` items and makes the request; only reads it makes are counted, so
+    seeding with writes costs nothing. Each run after the first is held to the one before by
+    `DynamoDBReads.assert_no_growth_over`, so an N+1 fails with every read listed whatever
+    the absolute count.
+
+    ```python
+    def load_home(size: int) -> None:
+        seed_issues(size)
+        assert client.get("/home").status_code == 200
+
+    assert_reads_constant(load_home, sizes=(2, 8))
+    ```
+
+    Args:
+        run: Seeds the given number of items and makes the request under test.
+        sizes: The fixture sizes to run, smallest first; at least two, strictly increasing.
+
+    Returns:
+        The reads of each run, in the order of `sizes`.
+
+    Raises:
+        AssertionError: A larger run made more of some operation than the run before it.
+        ValueError: `sizes` has fewer than two entries or is not strictly increasing.
+    """
+    if len(sizes) < 2 or any(later <= earlier for earlier, later in itertools.pairwise(sizes)):
+        msg = f"sizes must be at least two strictly increasing counts, got {list(sizes)}"
+        raise ValueError(msg)
+    runs: list[DynamoDBReads] = []
+    for size in sizes:
+        with count_dynamodb_reads() as reads:
+            run(size)
+        if runs:
+            reads.assert_no_growth_over(runs[-1])
+        runs.append(reads)
+    return runs
+
+
+@pytest.fixture
+def dynamodb_reads() -> Iterator[DynamoDBReads]:
+    """Run the test under `count_dynamodb_reads`, yielding the reads it made.
+
+    It counts the whole test, setup included, so for one request prefer the context manager
+    around just that call.
+    """
+    with count_dynamodb_reads() as reads:
+        yield reads
 
 
 def assert_users_repository_contract(repository: Any, *, email: str = "Someone@Example.COM") -> None:
@@ -554,13 +887,14 @@ def assert_api_key_store_contract(store: Any, *, tenant_id: str = "contract-tena
     The behaviour the identity package's verification and a settings page owe every store: a
     minted key that round trips with its id, kind, creator and metadata intact, a tenant
     listing, a count cheap enough to gate a create on, a revoke by id that needs no secret,
-    and a row written before `key_id` existed staying revocable through its hash.
+    a row written before `key_id` existed staying revocable through its hash, and a tenant
+    purge that deletes every row of one tenant and none of another's.
 
     `store` is anything with `webbpulse.identity.ApiKeyStore`'s methods, so a product's own
     class qualifies without subclassing this package's base.
 
-    The store must be empty of `tenant_id` when this is called, because the contract asserts
-    exact counts.
+    The store must be empty of `tenant_id` and of `<tenant_id>-other` when this is called,
+    because the contract asserts exact counts. It leaves both empty.
     """
     from webbpulse.identity.api_keys import ApiKeyRecord, hash_key, mint, verify  # noqa: PLC0415
 
@@ -633,6 +967,17 @@ def assert_api_key_store_contract(store: Any, *, tenant_id: str = "contract-tena
 
     adopted = dataclasses.replace(legacy, key_hash=hash_key("wpk_contract-adopted"), key_id="adopted-id")
     assert adopted.revoke_handle == "adopted-id"
+
+    other_tenant = f"{tenant_id}-other"
+    survivor = mint(user_id="contract-user", tenant_id=other_tenant, scopes=[], store=store).record
+    assert store.delete_all_for_tenant("") == 0, "An empty tenant must never delete another tenant's keys."
+    assert store.delete_all_for_tenant(tenant_id) == 2, "delete_all_for_tenant must delete revoked keys too."
+    assert store.list_for_tenant(tenant_id) == [], "A purged tenant must list empty."
+    assert store.count_for_tenant(tenant_id) == 0, "A purged tenant must count zero."
+    assert store.get(record.key_hash) is None, "A purged key must be gone, not revoked."
+    assert store.delete_all_for_tenant(tenant_id) == 0, "A second purge must report nothing to do."
+    assert store.get(survivor.key_hash) is not None, "A purge must not reach another tenant's keys."
+    assert store.delete_all_for_tenant(other_tenant) == 1
 
 
 def assert_share_token_store_contract(store: Any, *, tenant_id: str = "contract-tenant") -> None:

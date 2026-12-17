@@ -363,6 +363,9 @@ def cipher() -> SecretMasterKeyCipher:
     return SecretMasterKeyCipher(os.urandom(32))
 
 
+MFA_MASTER_KEY = base64.b64encode(bytes(range(32))).decode("ascii")
+
+
 def make_settings(**overrides: Any) -> IdentitySettings:
     """Identity settings for this module, with per-test overrides applied."""
     base: dict[str, Any] = {
@@ -372,6 +375,7 @@ def make_settings(**overrides: Any) -> IdentitySettings:
         "signing_key_arns": [KEY_A],
         "email_verification_required": False,
         "frontend_base_url": FRONTEND,
+        "totp_master_key": MFA_MASTER_KEY,
         "product_name": "Example",
         "support_email": "support@example.com",
     }

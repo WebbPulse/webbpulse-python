@@ -657,8 +657,10 @@ class KmsClient(Protocol):
     """The three KMS calls the pooled key provider makes on the product's one shared CMK.
 
     Signatures are boto3's, PascalCase keywords included, and each keyword is one boto3 and
-    the `mypy_boto3_kms` stubs accept, so a plain or a stub-typed boto3 KMS client satisfies
-    the protocol with no adapter and a test can pass a three-method fake. Key creation,
+    the `mypy_boto3_kms` stubs accept, so a stub-typed boto3 KMS client satisfies the
+    protocol with no adapter and a test can pass a three-method fake. Without the stubs a
+    bare `boto3.client("kms")` is untyped and pyright refuses it here; build the client with
+    `webbpulse.tenancy.boto3_kms_client` instead, which is typed at the source. Key creation,
     aliases and key deletion are deliberately absent: no tenancy code path may call them.
     """
 

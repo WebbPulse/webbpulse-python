@@ -5,12 +5,198 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.152.0
+## 0.175.0
 
 ### Added
 
 - `subject_dependency(bearer_fallback=True)` verifies the request's `Authorization: Bearer` token in process when the authorizer supplied no subject, for an optional auth route the gateway publishes no claims on and for a local or test run with no gateway. The token is checked against the issuer, audience and keys the `IDENTITY_` environment names: the token service where `IDENTITY_SIGNING_KEY_ARNS` is set (the identity function), otherwise the issuer's published key set at `IDENTITY_JWKS_URL` or its default, so the fallback never accepts a token the authorizer would refuse. `verifier=` supplies a product's own verifier source instead, and `detail=` its own 401 body. The default `bearer_fallback=False` reads the authorizer alone, so every existing dependency answers exactly as before (PLAT-201).
 - `webbpulse.identity.claims` exports the pieces: `verify_bearer_subject(request, *, verifier=)` and `caller_subject(request, *, verifier=)`, which answer `""` rather than raise; `subject_verifier()`, the process-wide verifier built on first use with its failure remembered; `reset_subject_verifier()` for tests; the `VerifyToken` and `VerifierSource` types; the `ISSUER_ENV`, `AUDIENCE_ENV`, `JWKS_URL_ENV` and `SIGNING_KEY_ARNS_ENV` names; and `UNAUTHENTICATED_DETAIL` (PLAT-201).
+
+## 0.168.0
+
+### Added
+
+- `is_suspension_refusal(exc) -> bool`, exported from `webbpulse.tenancy.fastapi`, is true for both refusals of a write to a suspended org: 403 `org_suspended` and 402 `billing_lapsed`, including the 402 from `webbpulse.billing.fastapi.require_writable`. It is false for every other exception, including other codes, a code raised with the other status, and a detail that is not a mapping (PLAT-588).
+- Consumers: server code that catches `org_suspended` to lift a refusal must also handle `billing_lapsed`, which 0.155.0 began raising for a billing suspension. Better, mark the route `require_org_permission(..., allow_when_suspended=True)`, which lifts both refusals, or test the caught exception with `is_suspension_refusal`. Flagvane's `deletion_context_dependency` (FLAG-83) is the known case (PLAT-588).
+
+## 0.167.0
+
+### Fixed
+
+- `build_device_grant_router`, mounted by `build_identity_router` when `device_grant_enabled` is on, no longer resolves the device grant master key while the router is built. With `IDENTITY_TOTP_MASTER_KEY` unset, as on every deployed product, that meant a Secrets Manager client and a `GetSecretValue` call in every Lambda cold start (about 70 ms of init on Flagvane). The key is now resolved on the first device code, token, verify or approve request and cached on the service (PLAT-585).
+- Behaviour change: a missing or malformed master key no longer raises `DeviceGrantKeyMissing` from `build_identity_router`. The router builds, and each device request that needs the key answers 500 `{"error": "server_error"}` and logs the reason at ERROR on `webbpulse.identity.device_grant`. `/device/revoke` and `/device/grants` need no key and keep working. A product that relied on the build-time failure as a fail-fast check should exercise device login in its deploy smoke instead (PLAT-585).
+
+## 0.166.0
+
+### Fixed
+
+- `import webbpulse.e2e.isolation` works with only the `testing` extra installed. The `webbpulse.e2e` package and its `client`, `gateway` and `frontend` modules now import `httpx` only when they build a client or send a request, so a product's unit tests can load the isolation kit without `httpx`, which the `testing` extra does not ship (it ships `httpx2` for Starlette's `TestClient`). The `e2e` extra still installs `httpx` for the post-deploy suite (PLAT-583).
+
+## 0.165.0
+
+### Added
+
+- `webbpulse.e2e.page_budget` gates a staging e2e case on a page load's API request count and critical-path waterfall depth, hoisted from Standupless's STUP-1009 harness. `PageBudget(max_requests, max_depth)` is the gate; duplicates and per-entity fan-outs are reported alongside; timings go to `GITHUB_STEP_SUMMARY` as trend data and never fail a run. List `webbpulse.e2e.page_budget` after `webbpulse.e2e` in `pytest_plugins` for the `page_budget` fixture, whose `measure(context, path, ready, name=...)` opens a page cold and whose `check(report, budget)` records and gates it. URL classification is the product's: override `page_budget_templater` with `PathTemplater().with_patterns(...)` for its id shapes and `page_budget_request_filter` for which requests count. Ceilings load from the nearest `page-budget.json` (`{"pages": {"<page>": {"max_requests", "max_depth"}}}`) through the `page_budget_ceilings` fixture, and `check` falls back on them; a gated page with no ceiling fails. When `PERF_RESULTS_PATH` is set, `check` appends one JSON line per page with at least `page`, `request_count` and `waterfall_depth`, the contract the shared e2e workflow gate reads. `E2E_PERF_NETWORK=fast4g` throttles measurements. Gating is off on a local stack (PLAT-595).
+
+## 0.164.0
+
+### Security
+
+- `github_install_router`'s setup callback no longer binds an `installation_id` taken on trust from the redirect. Anyone could mint a state for their own org and name a victim's fresh installation, and the victim's webhooks and installation token would then route to the attacker's org. The callback now exchanges the user authorization `code` GitHub sends beside the `installation_id` for a user access token, pages `GET /user/installations` with it, and binds only when that installation is listed. A missing, malformed or refused `code`, or an installation not listed, redirects with `forbidden`; no answer from GitHub, or no OAuth client pair, redirects with `unavailable`. Nothing is bound in any of those cases. The token is revoked best effort after the read and is never stored, logged or returned. The state, App-JWT read and freshness checks stay as defence in depth (PLAT-610).
+
+### Added
+
+- `webbpulse.integrations.github.GitHubUserAccess(oauth_client, *, api_url, oauth_token_url, timeout, client, max_pages)`, with `user_can_access(code, installation_id) -> bool`, and `GitHubUserAccess.from_settings(settings)`, which reads the pair from `GitHubAppSettings` on each check. The pair is read per check, never at construction, and each check builds and closes its own `httpx.Client` unless one is handed in. A refused code raises `GitHubUnauthorized`; no answer raises `GitHubUnavailable` (PLAT-610).
+- `webbpulse.integrations.github.GitHubOAuthClient(client_id, client_secret)`, the App's OAuth client pair, with `from_settings(settings)` raising `GitHubNotConfigured` when `GITHUB_CLIENT_ID` or `GITHUB_CLIENT_SECRET` is unset (PLAT-610).
+- `webbpulse.integrations.github_install.UserInstallationAccess`, the protocol the setup callback's proof satisfies (PLAT-610).
+
+### Changed
+
+- **Breaking:** `github_install_router` takes a required `user_access: UserInstallationAccess`. No product mounts the router yet. A product that adopts it must (PLAT-610):
+  - turn on "Request user authorization (OAuth) during installation" on its GitHub App and set the App's Callback URL to the setup route, `/integrations/github/setup`;
+  - store the App's OAuth client id and secret in its `app` secret as `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`;
+  - pass `user_access=GitHubUserAccess.from_settings(<cached load_github_app_settings>)`.
+
+## 0.163.0
+
+### Changed
+
+- Adopts OpenTelemetry 1.46.1 (API, SDK and OTLP HTTP exporter) and the 0.67b1 FastAPI and botocore instrumentations. The botocore instrumentation still imports `opentelemetry._logs`, which OpenTelemetry 1.46 deprecates with a `DeprecationWarning` on import, so `configure_tracing` now imports it with that one warning silenced. A service whose tests turn warnings into errors can configure tracing again; nothing else is filtered (PLAT-603).
+- The dev group requires `pytest-xdist>=3.9`. pytest 9.2 derives `Item.nodeid` from a structured id and ignores writes to `_nodeid`, so xdist 3.8 under pytest 9.2 silently drops every `xdist_group` and `--dist loadgroup` scatters the shared-state e2e cases. xdist 3.9 passes the group to its scheduler beside the node id instead, so reports no longer carry the `@group` suffix. Consumers that run the e2e plugin under `--dist loadgroup` and move to pytest 9.2 must take xdist 3.9 in the same bump (PLAT-603).
+
+## 0.162.0
+
+### Added
+
+- The `webbpulse.e2e` browser fixture reads `E2E_BROWSER_CHANNEL` and passes it to Playwright's `launch(channel=...)`, so a run can launch `chromium` (Chrome for Testing) or an installed `chrome` instead of the headless shell. Unset, the launch is unchanged. `E2EEnvironment.browser_channel` carries the value, lowercased, and the parse refuses a channel alongside an `E2E_BROWSER` other than `chromium` (PLAT-575).
+- `browser_is_available(..., channel=)` checks the full Chromium build for the `chromium` channel, headless or not, and skips the cache check for a channel installed outside Playwright, such as `chrome`. The default `""` changes nothing (PLAT-575).
+
+## 0.161.0
+
+### Added
+
+- `webbpulse.testing.count_dynamodb_reads()` is a context manager that records every DynamoDB read request made inside it, and `dynamodb_reads` is its fixture. It records `GetItem`, `BatchGetItem`, `Query`, `Scan` and `TransactGetItems`, one entry per request, so a paginated `Query` or `Scan` counts once per page and a retried `BatchGetItem` once per attempt. Each entry is a `DynamoDBRead` carrying its operation, tables, index and key count. It hooks botocore's `before-parameter-build` event the way `enforce_primary_keys` does, so it sees calls from a `Repository`, a boto3 `Table` or a bare client, on any thread, with or without moto (PLAT-594).
+- `DynamoDBReads.assert_at_most(budget, *, operation=None, table=None)` fails when a block made more reads than its budget, overall, of one operation or naming one table, and `assert_operations({"BatchGetItem": 1, "GetItem": 0})` pins exact per-operation counts. Each failure lists every read in call order and then each read repeated with the same operation, tables and index, the shape of an N+1. `count`, `keys`, `by_operation()`, `of(operation)` and `describe()` expose the same record, and `total`, `operations` (a `Counter`) and `snapshot()` keep the names of Standupless's own STUP-1009 counter, so it swaps to this one with `from webbpulse.testing import DynamoDBReads as DynamoCalls, count_dynamodb_reads as count_dynamo_calls` (PLAT-594).
+- `assert_reads_constant(run, *, sizes=(2, 8))` catches an N+1 without a hand-tuned budget. `run(size)` seeds that many items and makes the request, and each larger run must make no more of any operation than the run before it; `DynamoDBReads.assert_no_growth_over(baseline)` is the same comparison for two runs a test counted itself. It returns each run's reads, and fewer than two sizes or sizes that do not increase raise `ValueError` (PLAT-594).
+- Consumers: bump the pin and wrap one `TestClient` request in `count_dynamodb_reads()` to hold a page-load endpoint to a read budget in CI. Nothing changes for a suite that does not use it (PLAT-594).
+
+## 0.160.0
+
+### Changed
+
+- `webbpulse.e2e.isolation` discovers routes itself. `check_app_isolation(app, tenants, seed, overrides=())` walks every route and method the app registers, included routers, mounts and routes left out of the OpenAPI document too, so a route added later is covered with no change. The product supplies one seeding hook per org that answers `{path_param_name: id}`; each route is filled with org A's ids and sent as org B, and, where the path names an org and a resource, again under org B's own org with org A's ids. A probe passes only on 403 or 404 with none of org A's identifiers in the body: its org id, slug and name, and every seeded id the request did not itself send. A route with no path parameter cannot name another org, so only its body is judged. A path parameter with no seeded value fails and names the parameter. Two orgs seeded with the same id, or an override for a route that is not served, raise `IsolationTableError`. Reads run first and deletes last (PLAT-357).
+- Exemptions are declared on the route: `openapi_extra=isolation_public()` or `openapi_extra=isolation_exempt("<reason>")`, which refuses a blank reason. The pytest terminal summary lists every exemption with its reason, under xdist too (PLAT-357).
+- The plugin adds the `isolation_app`, `isolation_seed`, `isolation_overrides` and `isolation_report` fixtures. A product overrides `isolation_app`, `isolation_seed`, `isolation_directory` and `isolation_requester`, then asserts `assert_isolated(isolation_report)` (PLAT-357).
+- A POST, PUT or PATCH probe carries a body generated from the route's Pydantic request model, so it reaches the handler instead of stopping at request validation: a field named like a path parameter or seeded id gets the owner's value, and every other required field the smallest value its schema accepts (an enum's first member, string length, pattern and format, numeric bounds, nested models and lists). `generate_body(schema, ids)` exposes the generator (PLAT-357).
+- The seeding hook may answer an `IsolationSeeding(params, bodies)` instead of a plain mapping; `bodies` supplies the request body by `(METHOD, path template)` for a route whose generated body cannot validate. A body keyed to a route the app does not serve raises `IsolationTableError` (PLAT-357).
+- A probe answered with 422 fails like any other unexpected status and says to supply a body or exempt the route; only `isolation_exempt(reason)` passes it (PLAT-357).
+- `IsolationCase` is now an optional per-route override: its `seed` adds to the hook's ids, its `body` replaces the hook's and the generated body, and `denied` and `owner_statuses` work as before (PLAT-357).
+
+### Removed
+
+- `isolation_coverage`, `assert_routes_covered` and `IsolationCoverage`, the meta-test for a hand-written case table. Auto-discovery leaves nothing uncovered to check. No product consumed them (PLAT-357).
+
+## 0.159.0
+
+### Added
+
+- `ApiKeyStore.delete_all_for_tenant(tenant_id) -> int` deletes every key of one tenant, revoked ones included, and returns how many went: the org deletion purge, beside the account deletion purge `delete_all_for_user`, which cannot stand in for it because a key's creator is not a tenant boundary. `DynamoApiKeyStore` pages through `API_KEY_TENANT_INDEX` projecting only `key_hash` and deletes through `Repository.delete_many`; `InMemoryApiKeyStore` (`FakeApiKeyStore`) deletes under its lock. An empty `tenant_id` deletes nothing (PLAT-570).
+- `webbpulse.testing.assert_api_key_store_contract` now asserts the tenant purge: it deletes revoked and live keys of the tenant, leaves `<tenant_id>-other` untouched, and a second purge reports zero. The store must start empty of both tenants (PLAT-570).
+- `webbpulse.tenancy.boto3_kms_client(*, region_name=None)` builds a boto3 KMS client typed as the new `TenantKmsClient` protocol, which is both the core `KmsClient` that `PooledKeyProvider` takes and `DataKeyKmsClient` that `SharedKmsKeyProvider` takes. A product without the `mypy_boto3_kms` stubs passes it with no adapter and it type-checks under mypy and pyright `standard`; a bare `boto3.client("kms")` does not. boto3 is imported only when it is called (PLAT-570).
+- Consumers: bump the pin. A custom `ApiKeyStore` subclass keeps working: the base method is concrete, answers zero for a tenant `list_for_tenant` shows no keys for, and raises `NotImplementedError` when it would otherwise keep rows. A delegating store, such as Standupless's `RequestKeyStore`, should forward the new method, and a product running the contract against its own store must implement it. Flagvane can replace its direct index query in `OrgEraser.erase_sdk_keys` with `delete_all_for_tenant`, and its `Boto3Kms` adapter with `boto3_kms_client()` (PLAT-570).
+
+### Fixed
+
+- The `PooledKeyProvider`, `KmsClient` and `DataKeyKmsClient` docstrings no longer claim an unstubbed boto3 client satisfies the protocol; they point at `boto3_kms_client` (PLAT-570).
+
+## 0.158.0
+
+### Added
+
+- `Repository.get_many_by_keys(keys, *, key_attributes, ...)` is `get_many` for composite-key tables. `keys` are tuples of key values in `key_attributes` order, and the result maps each found item to the tuple that asked for it, in first-seen order. Tuples are de-duplicated, a tuple with an empty string or bytes value is dropped, a missing key is absent, and chunking and unprocessed-key retries are `batch_get`'s. A tuple whose length differs from `key_attributes`, or an empty `key_attributes`, raises `ValueError`. A `projection` must name the key attributes, or the item cannot be matched and is left out (PLAT-574).
+
+### Changed
+
+- `Repository.batch_get` sends each distinct key once, before chunking, so a key named more than once no longer makes `BatchGetItem` fail with a ValidationException, and its item comes back once. Keys are compared by attribute name and value, whatever order a mapping lists them in. Callers that de-duplicate by hand can stop (PLAT-574).
+
+## 0.157.0
+
+### Added
+
+- `webbpulse.dynamodb.gather_reads(calls, *, max_concurrency=8)` runs independent read callables on a bounded thread pool and returns their results in input order. `max_concurrency` is capped at `MAX_READ_CONCURRENCY` (32), and a value below one raises `ValueError`. Each read runs in a copy of the caller's context, so log context and the active span follow it. Every read runs to completion, and the first failure in input order is raised. A single call runs inline and no calls returns `[]` (PLAT-573).
+- `Repository.query_many(partition_values, *, partition_key, ...)` reads every page of each partition, one query per value through `gather_reads`, and returns `{value: items}` in the order the values were first given. Values are de-duplicated, blank strings and bytes are dropped, and an empty partition maps to `[]`. It takes `iter_query`'s options (`index_name`, `filter_expression`, `max_items` per partition, `page_size`, `ascending`, `consistent`, `projection`) plus `max_concurrency` (PLAT-573).
+- `DEFAULT_READ_CONCURRENCY` (8) and `MAX_READ_CONCURRENCY` (32) are exported (PLAT-573).
+
+### Fixed
+
+- `Repository.query`, `count` and `scan` render `Key` and `Attr` conditions to expression strings with a builder of each request's own before calling boto3. boto3's resource layer shares one condition builder per client and resets it at the start of each request, so concurrent queries on one process could be handed the same placeholder twice in one request. The request DynamoDB receives is otherwise unchanged (PLAT-573).
+
+## 0.156.0
+
+### Security
+
+- `MfaService` stores and looks up an MFA ticket's single-use row under HMAC-SHA256 of its `jti`, keyed by an HKDF derivation of the MFA master key (label `webbpulse.identity.mfa-ticket-jti.v1`), not under unkeyed SHA-256. The `jti` is 192 random bits, so this closes CodeQL alert #15 by changing the flagged flow rather than dismissing it. `hash_token` itself is unchanged and still hashes the other 256-bit tokens. There is no fallback: with no master key (`totp_master_key`, `IDENTITY_TOTP_MASTER_KEY` or `mfa_master_key` in the app secret), `issue_challenge` raises `ValueError` and writes no row, so a product that challenges for MFA must have the key, as Standupless, CarModPicker and WebbPulse Terraform already do (PLAT-567).
+- `TokenService.verify_second_factor_ticket` verifies an MFA ticket exactly as `verify_mfa_ticket` does, which stays and now delegates to it. `MfaService` calls the new name because CodeQL classifies the result of any call named with `mfa` as a password, and flags any fast hash of it, HMAC-SHA256 included, as `py/weak-sensitive-data-hashing` (PLAT-567).
+- Consumers: bump the pin; no code or configuration change is needed. An MFA ticket issued before the deploy and not yet redeemed stops redeeming once the new version serves the second leg of the login, and that person signs in again. Tickets live `mfa_ticket_ttl` (5 minutes by default), so nothing needs migrating (PLAT-567).
+
+## 0.155.0
+
+### Added
+
+- `webbpulse.billing.fastapi.require_writable(source, *, context_dependency)` makes a lapsed org read-only. It refuses a write (any method outside `SAFE_METHODS`) with 402 `billing_lapsed` when the org's entitlement state is `lapsed`, and lets `entitled`, `grace` and `none` (never subscribed, on the free plan) write. Reads never read billing state, and neither do writes that `allows_suspended_write` admits (read-only `POST` routes, `billing:manage` routes and routes marked `allow_when_suspended`), so a lapsed org can still query, pay and revoke credentials. It covers a `past_due` subscription running past grace, which fires no webhook and leaves the org `active` (PLAT-568).
+- `BILLING_LAPSED_ERROR_CODE` (`billing_lapsed`) and `BILLING_LAPSED_RESPONSES`, the OpenAPI `responses` entry for guarded routes, from `webbpulse.billing.fastapi`; the code and its message are also exported from `webbpulse.tenancy.fastapi` (PLAT-568).
+
+### Changed
+
+- `org_context_dependency` refuses a write to an org suspended with cause `billing` with 402 `billing_lapsed`, not 403 `org_suspended`, so a product answers one code for a lapsed subscription whether or not the webhook has suspended the org yet. `abuse` and `operator` suspensions, and suspensions recorded without a cause, keep 403 `org_suspended`. Reads and the suspended-org exemptions are unchanged (PLAT-568).
+- Consumers: bump the pin. A client that keyed on 403 `org_suspended` for a billing suspension should handle 402 `billing_lapsed`. A product with its own lapsed-write guard can replace it with `require_writable`; Flagvane's `backend/app/write_guard.py` (FLAG-62) is the first (PLAT-568).
+- Server code that catches `org_suspended` to lift a refusal misses billing suspensions, which now raise `billing_lapsed`; see the consumer note under 0.168.0 (PLAT-588).
+
+## 0.154.0
+
+### Changed
+
+- `webbpulse.tenancy.fastapi.org_context_dependency` lets a write reach a suspended org when every permission the route declares through `require_org_permission` is one the caller's role keeps while suspended (`SUSPENDED_ORG_PERMISSIONS`). Read-only `POST` routes, whose declared permissions are all reads such as `data:read`, now answer in a suspended org instead of 403 `org_suspended`, so a query or evaluate route keeps working; `billing:manage` routes pass as before. A route declaring nothing, or any permission a suspended org drops, is still refused (PLAT-569).
+
+### Added
+
+- `require_org_permission(..., allow_when_suspended=True)` marks a write that a suspension must never block, such as revoking a leaked credential. The route passes the suspended-org check whatever it declares, from the route or its `APIRouter`; the caller's role must still grant every declared permission, or the route answers 403 `FORBIDDEN`. The default `False` changes nothing (PLAT-569).
+- `allows_suspended_write(route, role)`, exported from `webbpulse.tenancy.fastapi`, is the predicate `org_context_dependency` applies, for guards that need the same exemption (PLAT-569).
+- Consumers: bump the pin. A product whose `POST` route declares only read permissions but writes must declare the write permission it needs. Mark credential revoke routes with `allow_when_suspended=True`; Flagvane's SDK key revoke route is the first (FLAG-62) (PLAT-569).
+
+## 0.153.0
+
+### Added
+
+- `build_domain_app(readiness=, include_root=)` and `create_app(readiness=, include_root=)` serve `GET /ready` and `GET /` beside `/health`, through `health_router(readiness=, include_root=)`. `/ready` runs the probe, such as a `TableResolver.check_ready` bound to the product's tables, and answers 200 `{"status": "ready", "database": "up"}`, or 503 with the `SERVICE_UNAVAILABLE` envelope and `Retry-After: 2` when the probe returns `False` or raises. `/` names the service and version. Neither is in the OpenAPI document, and the `/health` body is unchanged. The new `Readiness` type names the probe (PLAT-197).
+- `build_domain_app(startup_check=, startup=)` installs a lifespan: `startup_check=True` runs `check_secrets` over the served domains against `settings`, a callable runs in its place, and each `startup` hook then runs in order, each given the served domains. Passing either with `lifespan` raises `ValueError` (PLAT-197).
+- `build_domain_app(telemetry_flush=True)` adds `install_telemetry_flush` after `instrument=True` instruments the finished application (PLAT-197).
+- `create_app(cors_extra_allow_headers=, cors_extra_expose_headers=)` append to the allowed and the exposed CORS headers instead of replacing them, and the default exposed set is published as `DEFAULT_CORS_EXPOSE_HEADERS` (PLAT-197).
+- `composition.bundle_for(domains, registry)` builds the bundle `scope_for(domains)` describes from a `RepositoryRegistry` or any `BundleRegistry` (PLAT-197).
+- `webbpulse.ratelimit.DEFAULT_EXEMPT_PATHS` and `DEFAULT_EXEMPT_PREFIXES` name the root, the probes, the OpenAPI document and the docs, for `rate_limit_middleware(exempt_paths=, exempt_prefixes=)`. The parameters' own defaults are unchanged (PLAT-197).
+
+Every new parameter defaults to the old behaviour, so an existing caller builds the same application.
+
+## 0.152.0
+
+### Security
+
+- The device grant stores a user code as HMAC-SHA256 under a key HKDF-derived from the device grant master key (label `webbpulse.device-grant.device-user-code.v1`), not as unsalted SHA-256. A user code carries about 35 bits, so anyone who could read the `device-codes` table could brute-force the old hash offline; without the master key they now cannot. The lookup is still deterministic, so `user_code_hash-index` and the stores are unchanged. Device codes and refresh secrets are 256-bit random values and keep plain SHA-256. With no master key, `DeviceGrantService.start` and `pending` raise `DeviceGrantKeyMissing` rather than fall back to SHA-256, as `build_identity_router` already did at startup (PLAT-560).
+- Consumers: bump the pin; no code or configuration change is needed, because the key comes from the master key the device grant already requires (`totp_master_key`, `IDENTITY_TOTP_MASTER_KEY` or `mfa_master_key` in the app secret). A user code issued before the deploy and not yet approved stops resolving once the new version serves the approval page; that person runs the CLI login again. Codes expire within `device_code_ttl` (10 minutes by default, 30 at most), so nothing needs migrating. WebbPulse Terraform is the only consumer (PLAT-560).
+
+## 0.151.0
+
+### Changed
+
+- Both Dependabot ecosystems wait seven days (`cooldown.default-days: 7`, was 5) before proposing a newly published release. This changes only how the repository takes updates, not the published package (PLAT-550).
+- `sign_gate_policy`'s docstring no longer claims RSA-SHA1 is the only scheme CloudFront signed cookies accept. SHA1 stays because the `staging-access-gate` login Lambda and API authorizer issue and verify only RSA-SHA1; the signature is unchanged (PLAT-550).
+
+## 0.150.0
+
+### Changed
+
+- The `aws-otel` extra no longer installs `aws-opentelemetry-distro`, which hard-required the OTLP/gRPC exporter and put about 40 MB of `grpcio` into every Lambda zip built with the extra. It now installs `opentelemetry-exporter-otlp-proto-http` and `botocore`, and `webbpulse[aws-otel]` resolves no `grpcio`. The X-Ray span exporter is the plain OTLP/HTTP `OTLPSpanExporter`, sending through a new SigV4-signing `requests` session (`webbpulse._otel_sigv4.SigV4Session`) in place of the distro's `OTLPAwsSpanExporter` and `AwsAuthSession`. Credentials still re-resolve per signature, one frozen snapshot signs each request, and a `Signature expired` rejection is still re-signed once. Without botocore an X-Ray endpoint still warns and falls back to the unsigned exporter (PLAT-535).
+- Consumers: bump the pin and rebuild; no code change is needed when the endpoint is the X-Ray one (`https://xray.<region>.amazonaws.com/v1/traces`, the default) or an OTLP/HTTP collector. A collector endpoint must be its OTLP/HTTP receiver on port 4318 with the `/v1/traces` path, not the gRPC receiver on port 4317, since `webbpulse.otel` only ever exported over HTTP. A consumer that imported `amazon.opentelemetry.*`, or relied on the distro's transitive instrumentation packages (`opentelemetry-instrumentation-*` beyond FastAPI and botocore, the B3 and Jaeger propagators, `opentelemetry-sdk-extension-aws`), must now depend on them directly (PLAT-535).
 
 ## 0.149.0
 
