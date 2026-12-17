@@ -11,7 +11,9 @@ pull requests with their commits and files, pull requests by base branch, GitHub
 stacks of pull requests, check runs and check suites, deployments and their statuses, issue
 comments, tags and releases, and downloads repository archives and release assets. A pull
 request carries its place in a native stack, and `parse_pull_request_event` reads a
-`pull_request` webhook payload, the `stacked` action included, into the same model. It
+`pull_request` webhook payload, the `stacked` action included, into the same model;
+`parse_pull_request` and `parse_stack` read REST answers a caller fetched itself. It links
+pull requests into a native stack and appends to one. It
 creates, updates, reads and lists issues, creates and updates releases, manages a repository's
 labels, and adds and removes the labels on an issue. A repository is named
 `owner/name`, or by its numeric id when the call names its installation, which survives a
@@ -102,6 +104,7 @@ __all__ = [
     "GitHubUser",
     "GitHubUserAccess",
     "InstallationToken",
+    "InstallationTokenSource",
     "Issue",
     "IssueComment",
     "IssueState",
@@ -121,7 +124,9 @@ __all__ = [
     "Tag",
     "convert_manifest_code",
     "load_github_app_settings",
+    "parse_pull_request",
     "parse_pull_request_event",
+    "parse_stack",
 ]
 
 _log = logging.getLogger(__name__)
@@ -183,6 +188,9 @@ _ORGANIZATION_PATTERN: Final = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$"
 _SHA_PATTERN: Final = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _REPOSITORY_ID_PATTERN: Final = re.compile(r"^[1-9][0-9]*$")
+
+_SOURCED_INSTALLATION: Final = ""
+"""The installation key of a `token_source` client with none pinned: the token's own, unnamed."""
 
 _COLOR_PATTERN: Final = re.compile(r"^[0-9a-fA-F]{6}$")
 
@@ -544,7 +552,10 @@ class PullRequest:
 
     `mergeable` is None while GitHub is still computing the merge, and `merge_commit_sha`
     names the test merge commit of an open pull request or the merge of a merged one.
-    `stack` is None when the pull request is in no native stack.
+    `stack` is None when the pull request is in no native stack. `mergeable_state` is GitHub's,
+    such as `clean` or `blocked`, and None when the answer has none, as a listing's does.
+    `head_repo_full_name` is the `owner/name` the head branch lives in, None when that
+    repository is gone or the answer does not say.
     """
 
     number: int
@@ -558,6 +569,8 @@ class PullRequest:
     merged_at: datetime | None
     draft: bool
     stack: PullRequestStack | None = None
+    mergeable_state: str | None = None
+    head_repo_full_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -834,6 +847,10 @@ class InstallationToken:
     expires_at: float | None
 
 
+InstallationTokenSource = Callable[[], InstallationToken]
+"""Hands a client an installation token minted elsewhere, called before every call that needs one."""
+
+
 def _identifier(value: int | str, what: str) -> str:
     """A positive integer id rendered for a URL path, refusing anything else."""
     number = int(value)
@@ -937,6 +954,23 @@ def _ref(value: str) -> str:
         msg = "ref must be a branch, tag or commit sha"
         raise ValueError(msg)
     return value
+
+
+def _head(value: str) -> str:
+    """A head filter as `owner:branch`, refusing anything else."""
+    owner, separator, branch = value.partition(":")
+    if not separator or not _ORGANIZATION_PATTERN.fullmatch(owner):
+        msg = "head must be owner:branch"
+        raise ValueError(msg)
+    return f"{owner}:{_ref(branch)}"
+
+
+def _numbers(values: Sequence[int]) -> list[int]:
+    """Pull request numbers for a stack request, refusing an empty list or a number that is not positive."""
+    if not values:
+        msg = "pull_requests needs at least one pull request"
+        raise ValueError(msg)
+    return [int(_identifier(value, "pull_request")) for value in values]
 
 
 def _expiry(value: Any) -> float | None:
@@ -1091,13 +1125,20 @@ class GitHubAppClient:
     consumer can meter the installation's budget and refuse a call by raising from
     `before_call`. An `httpx.Client` handed in with its own `event_hooks` works too, but sees
     the token exchanges and asset downloads alongside the API calls, with no installation.
+
+    A caller that already holds an installation token, and not the App's credentials, builds
+    the client with `token_source` in place of `app_id` and `private_key`. Every installation
+    call then runs with the token `token_source` hands back, called before each call so the
+    caller keeps the token fresh; the client caches none of it. Such a client has no App JWT,
+    so the App-level calls raise `GitHubNotConfigured`, and its calls reach the call hook with
+    the pinned `installation_id`, or None when none was pinned.
     """
 
     def __init__(
         self,
         *,
-        app_id: int | str,
-        private_key: str,
+        app_id: int | str = "",
+        private_key: str = "",
         installation_id: int | str | None = None,
         api_url: str = API_ROOT,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -1108,12 +1149,22 @@ class GitHubAppClient:
         read_backoff_seconds: float = READ_BACKOFF_SECONDS,
         sleep: Callable[[float], None] = time.sleep,
         call_hook: GitHubCallHook | None = None,
+        token_source: InstallationTokenSource | None = None,
     ) -> None:
-        """Hold the App id, the private key PEM and an optional pinned installation."""
-        if not str(app_id).strip():
+        """Hold the App id and private key PEM, or a token source, and an optional pinned installation.
+
+        Raises:
+            ValueError: When neither the App credentials nor `token_source` are given, when
+                both are, or when `read_attempts` is below 1.
+        """
+        if token_source is not None:
+            if str(app_id).strip() or private_key.strip():
+                msg = "token_source replaces app_id and private_key; give one or the other"
+                raise ValueError(msg)
+        elif not str(app_id).strip():
             msg = "app_id is required"
             raise ValueError(msg)
-        if not private_key.strip():
+        elif not private_key.strip():
             msg = "private_key is required"
             raise ValueError(msg)
         if read_attempts < 1:
@@ -1131,6 +1182,7 @@ class GitHubAppClient:
         self._read_backoff = read_backoff_seconds
         self._sleep = sleep
         self._call_hook = call_hook
+        self._token_source = token_source
         self._tokens: dict[str, _CachedToken] = {}
         self._installations: dict[str, str] = {}
         self._lock = threading.Lock()
@@ -1171,7 +1223,15 @@ class GitHubAppClient:
             self._client.close()
 
     def app_jwt(self) -> str:
-        """A fresh RS256 App JWT, `iat` backdated a minute and `exp` nine minutes out."""
+        """A fresh RS256 App JWT, `iat` backdated a minute and `exp` nine minutes out.
+
+        Raises:
+            GitHubNotConfigured: When the client was built on a `token_source`.
+            GitHubError: When the private key cannot sign.
+        """
+        if self._token_source is not None:
+            msg = "a client built on a token_source has no App credentials"
+            raise GitHubNotConfigured(msg)
         now = int(self._clock())
         claims = {
             "iat": now - APP_JWT_BACKDATE_SECONDS,
@@ -1726,7 +1786,8 @@ class GitHubAppClient:
         self,
         repository: str,
         *,
-        base: str,
+        base: str | None = None,
+        head: str | None = None,
         state: PullRequestStateFilter = "open",
         max_pages: int = DEFAULT_MAX_PAGES,
         installation_id: int | str | None = None,
@@ -1735,10 +1796,13 @@ class GitHubAppClient:
 
         A native stack's upper pull requests each name the branch below as their base, so
         listing by a pull request's head branch finds the pull requests stacked directly on it.
+        `head` instead, or as well, keeps only the pull requests from one head branch, named
+        `owner:branch` as GitHub filters it.
 
         Args:
             repository: The repository, as `owner/name` or its numeric id.
-            base: The base branch name.
+            base: The base branch name, or None for any base.
+            head: The head branch as `owner:branch`, or None for any head.
             state: `open`, `closed` or `all`.
             max_pages: The most pages of 100 to read.
             installation_id: The installation to call as, or None to resolve it.
@@ -1747,10 +1811,14 @@ class GitHubAppClient:
             The pull requests, in GitHub's order.
 
         Raises:
-            ValueError: When `base` is not a valid branch name, `max_pages` is below 1 or the
-                repository is malformed.
+            ValueError: When `base` is not a valid branch name, `head` is not `owner:branch`,
+                `max_pages` is below 1 or the repository is malformed.
         """
-        params = {"base": _ref(base), "state": state}
+        params: dict[str, str] = {"state": state}
+        if base is not None:
+            params["base"] = _ref(base)
+        if head is not None:
+            params["head"] = _head(head)
         listed = self._read_pages(repository, installation_id, "/pulls", params=params, max_pages=max_pages)
         return [_pull_request(item) for item in listed]
 
@@ -1799,6 +1867,53 @@ class GitHubAppClient:
         """
         body = self._read(repository, installation_id, f"/stacks/{_identifier(number, 'number')}")
         return _stack(body)
+
+    def create_stack(
+        self, repository: str, pull_requests: Sequence[int], *, installation_id: int | str | None = None
+    ) -> Stack:
+        """Link open pull requests, bottom first, into a new native stack.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            pull_requests: The pull request numbers, bottom first.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The new stack.
+
+        Raises:
+            ValueError: When `pull_requests` is empty or holds a number that is not positive,
+                or the repository is malformed.
+        """
+        body = {"pull_requests": _numbers(pull_requests)}
+        return _stack(self._repository_call(repository, installation_id, "POST", "/stacks", json=body))
+
+    def add_to_stack(
+        self,
+        repository: str,
+        number: int | str,
+        pull_requests: Sequence[int],
+        *,
+        installation_id: int | str | None = None,
+    ) -> Stack:
+        """Append open pull requests, bottom first, to the top of native stack `number`.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            number: The stack number.
+            pull_requests: The pull request numbers, bottom first.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The stack after the append.
+
+        Raises:
+            ValueError: When `number` or any pull request is not a positive number,
+                `pull_requests` is empty, or the repository is malformed.
+        """
+        suffix = f"/stacks/{_identifier(number, 'number')}/add"
+        body = {"pull_requests": _numbers(pull_requests)}
+        return _stack(self._repository_call(repository, installation_id, "POST", suffix, json=body))
 
     def list_pull_request_commits(
         self,
@@ -2352,7 +2467,7 @@ class GitHubAppClient:
             GitHubError: The subclass for whatever GitHub refused, or a redirect elsewhere.
         """
         headers = {"Accept": accept, "X-GitHub-Api-Version": API_VERSION, "Authorization": f"Bearer {token}"}
-        call = GitHubCall(method="GET", path=path, installation_id=int(installation))
+        call = GitHubCall(method="GET", path=path, installation_id=int(installation) if installation else None)
         if self._call_hook is not None:
             self._call_hook.before_call(call)
         try:
@@ -2402,6 +2517,8 @@ class GitHubAppClient:
             return _identifier(installation_id, "installation_id"), None
         if self._installation_id is not None:
             return self._installation_id, None
+        if self._token_source is not None:
+            return _SOURCED_INSTALLATION, None
         if _REPOSITORY_ID_PATTERN.fullmatch(name):
             msg = "a repository named by id needs an installation_id"
             raise ValueError(msg)
@@ -2424,6 +2541,8 @@ class GitHubAppClient:
             return _identifier(installation_id, "installation_id")
         if self._installation_id is not None:
             return self._installation_id
+        if self._token_source is not None:
+            return _SOURCED_INSTALLATION
         msg = f"{caller} needs an installation_id"
         raise ValueError(msg)
 
@@ -2464,7 +2583,10 @@ class GitHubAppClient:
 
         A 401 drops the cached token. A 404 on the token exchange for an installation that was
         looked up for `looked_up` drops that lookup, since the App was reinstalled or removed.
+        A client built on a `token_source` asks it for the token instead, every time.
         """
+        if self._token_source is not None:
+            return send(self._token_source().token)
         try:
             token = self.installation_token(key)
         except GitHubNotFound:
@@ -2507,7 +2629,7 @@ class GitHubAppClient:
         Raises:
             GitHubError: The subclass for whatever GitHub refused.
         """
-        call = GitHubCall(method=method, path=path, installation_id=None if installation is None else int(installation))
+        call = GitHubCall(method=method, path=path, installation_id=int(installation) if installation else None)
         return _send(
             self._client,
             self._api_url,
@@ -3219,7 +3341,39 @@ def _pull_request(body: Any) -> PullRequest:
         merged_at=_timestamp(mapping.get("merged_at")),
         draft=mapping.get("draft") is True,
         stack=_pull_request_stack(mapping.get("stack")),
+        mergeable_state=_optional_str(mapping.get("mergeable_state")),
+        head_repo_full_name=_optional_str(_object(head.get("repo")).get("full_name")),
     )
+
+
+def parse_pull_request(payload: Mapping[str, object]) -> PullRequest:
+    """Read a pull request REST answer, such as `GET /repos/{owner}/{repo}/pulls/{n}`, into `PullRequest`.
+
+    It reads exactly as the client's own pull request calls do: an absent field is empty or
+    None, never an error.
+
+    Args:
+        payload: The parsed pull request object.
+
+    Returns:
+        The pull request.
+    """
+    return _pull_request(dict(payload))
+
+
+def parse_stack(payload: Mapping[str, object]) -> Stack:
+    """Read a stacks-endpoint REST answer, such as `GET /repos/{owner}/{repo}/stacks/{n}`, into `Stack`.
+
+    It reads exactly as the client's own stack calls do: an absent field is empty, and a
+    member that is not an object is skipped.
+
+    Args:
+        payload: The parsed stack object.
+
+    Returns:
+        The stack.
+    """
+    return _stack(dict(payload))
 
 
 def _pull_request_stack(value: Any) -> PullRequestStack | None:
