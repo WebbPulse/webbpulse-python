@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.197.0
+
+### Documentation
+
+- The README's GitHub token CLI section documents one command that installs and upgrades the agent tool to the newest CodeArtifact release: `uv tool install --force --refresh` with the `aws@` index URL, the subprocess keyring provider and a `>=` version floor (PLAT-695). A bare `uv tool upgrade webbpulse` stayed on the old version because uv drops the `aws@` username from the tool receipt, and an exact `==` pin in the receipt froze upgrades.
+
 ## 0.191.0
 
 ### Added
