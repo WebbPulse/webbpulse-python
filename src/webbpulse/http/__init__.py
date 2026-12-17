@@ -49,6 +49,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.middleware.errors import ServerErrorMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
 from starlette.routing import Match
 
@@ -69,6 +70,8 @@ if TYPE_CHECKING:  # pragma: no cover
 
 __all__ = [
     "CONDITIONAL_CACHE_CONTROL",
+    "DEFAULT_COMPRESS_LEVEL",
+    "DEFAULT_COMPRESS_MINIMUM_SIZE",
     "DEFAULT_CORS_ALLOW_HEADERS",
     "DEFAULT_CORS_EXPOSE_HEADERS",
     "DEFAULT_ERROR_STATUSES",
@@ -1751,6 +1754,13 @@ def install_dynamodb_error_handlers(
         return JSONResponse(status_code=500, content=_body(500, internal, request, exc))
 
 
+DEFAULT_COMPRESS_MINIMUM_SIZE: Final = 1000
+"""The smallest response body, in bytes, `create_app` compresses by default."""
+
+DEFAULT_COMPRESS_LEVEL: Final = 6
+"""The gzip level `create_app` compresses at: most of level 9's saving for a fraction of its CPU."""
+
+
 def create_app(
     domain_routers: Iterable[APIRouter] = (),
     *,
@@ -1775,6 +1785,8 @@ def create_app(
     dynamodb_handlers: bool = False,
     dynamodb_error_handlers: DynamoDBErrors = False,
     exception_map: ExceptionMap | None = None,
+    compress: bool = True,
+    compress_minimum_size: int = DEFAULT_COMPRESS_MINIMUM_SIZE,
     **fastapi_kwargs: Any,
 ) -> FastAPI:
     """Build one domain's FastAPI application.
@@ -1801,6 +1813,12 @@ def create_app(
     taking an `ErrorContext`. `dynamodb_error_handlers` maps this package's own
     `webbpulse.dynamodb` exception types, and `dynamodb_handlers` the raw botocore ones. Pass a
     `DynamoDBErrorHandlerOptions` in place of `True` to pin the wording those handlers render.
+
+    `compress` gzips a response body of at least `compress_minimum_size` bytes when the
+    request's `Accept-Encoding` allows gzip, and adds `Vary: Accept-Encoding`. API Gateway
+    HTTP APIs and Lambda Function URLs never compress, so the application does. Server-sent
+    events (`text/event-stream`) and already compressed media types pass through unbuffered
+    and uncompressed. Pass `compress=False` where a proxy in front already compresses.
     """
     origins = (
         list(cors_allow_origins)
@@ -1827,6 +1845,12 @@ def create_app(
 
     app = FastAPI(title=title, version=version, **fastapi_kwargs)
 
+    if compress:
+        app.add_middleware(
+            GZipMiddleware,
+            minimum_size=compress_minimum_size,
+            compresslevel=DEFAULT_COMPRESS_LEVEL,
+        )
     if request_log:
         app.add_middleware(RequestLoggingMiddleware)
     app.add_middleware(RequestIdMiddleware)

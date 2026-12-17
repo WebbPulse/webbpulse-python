@@ -25,7 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dynamodb = ["boto3>=1.35", "botocore>=1.35"]
-fastapi = ["fastapi>=0.115", "starlette>=0.40", "uvicorn>=0.32"]
+fastapi = ["fastapi>=0.115", "starlette>=1.6", "uvicorn>=0.32"]
 otel = [
   "opentelemetry-api>=1.30",
   "opentelemetry-sdk>=1.30",

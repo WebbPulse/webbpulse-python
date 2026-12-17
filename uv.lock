@@ -2685,7 +2685,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'testing'", specifier = ">=8" },
     { name = "pytest-xdist", marker = "extra == 'e2e'", specifier = ">=3.9" },
     { name = "signxml", marker = "extra == 'saml'", specifier = ">=5.1,<6" },
-    { name = "starlette", marker = "extra == 'fastapi'", specifier = ">=0.40" },
+    { name = "starlette", marker = "extra == 'fastapi'", specifier = ">=1.6" },
     { name = "starlette", marker = "extra == 'safe-http'", specifier = ">=0.40" },
     { name = "starlette", marker = "extra == 'tenancy'", specifier = ">=0.40" },
     { name = "stripe", marker = "extra == 'stripe'", specifier = ">=15.6,<18.0" },
