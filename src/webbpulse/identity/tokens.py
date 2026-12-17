@@ -24,6 +24,7 @@ from webbpulse.jose import (
     build_jwks,
     jwk,
     kid_for_der,
+    require_kid,
     rsa_public_numbers,
 )
 
@@ -105,7 +106,10 @@ class KmsSigner:
     The private half never leaves KMS. By default `kid` is derived from the public key, so
     the token header and a JWKS built by `public_jwk_from_kms` cannot disagree. A caller whose
     relying parties already trust another value, such as the KMS key id, passes it as `kid`
-    and must publish the same value in its JWKS.
+    and must publish the same value in its JWKS. An explicit kid must be unique per key
+    material: use the KMS key id, never an alias name or alias ARN. If a key rotates behind a
+    reused kid, verifiers' cached JWKS keep the old key and reject every new token until the
+    cache expires.
     """
 
     def __init__(self, client: KmsClient, key_id: str, *, kid: str | None = None) -> None:
@@ -116,7 +120,11 @@ class KmsSigner:
             key_id: The KMS key id or ARN to sign with.
             kid: The `kid` to put in every token header. Defaults to `kid_for_der` of the
                 key's public half, fetched on first use.
+
+        Raises:
+            ValueError: `kid` is the empty string.
         """
+        require_kid(kid)
         self._client = client
         self._key_id = key_id
         self._kid: str | None = kid
@@ -180,7 +188,10 @@ def public_jwk_from_kms(client: KmsClient, key_id: str, *, kid: str | None = Non
     """Build the public JWK for a KMS RSA signing key, as it appears in the JWKS.
 
     The key spec is checked rather than trusted, so a key of the wrong spec fails loudly
-    instead of producing a JWK claiming `RS256` that verifies nothing.
+    instead of producing a JWK claiming `RS256` that verifies nothing. An explicit kid must
+    be unique per key material: use the KMS key id, never an alias name or alias ARN. If a
+    key rotates behind a reused kid, verifiers' cached JWKS keep the old key and reject every
+    new token until the cache expires.
 
     Args:
         client: The KMS client to fetch the public key with.
@@ -192,8 +203,10 @@ def public_jwk_from_kms(client: KmsClient, key_id: str, *, kid: str | None = Non
         The JWK.
 
     Raises:
-        ValueError: The key is not `RSA_2048`, or its public key is not RSA.
+        ValueError: `kid` is empty, the key is not `RSA_2048`, or its public key is not
+            RSA.
     """
+    require_kid(kid)
     response = client.get_public_key(KeyId=key_id)
     spec = response.get("KeySpec")
     if spec is not None and spec != KMS_KEY_SPEC:

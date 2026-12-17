@@ -23,6 +23,7 @@ __all__ = [
     "build_jwks",
     "jwk",
     "kid_for_der",
+    "require_kid",
     "rsa_public_numbers",
 ]
 
@@ -40,6 +41,24 @@ _NULL: Final = 0x05
 _RSA_ENCRYPTION_OID: Final = bytes.fromhex("2a864886f70d010101")
 _MAX_LENGTH_OCTETS: Final = 4
 _LONG_FORM: Final = 0x80
+_DERIVED_DISCOVERY_MEMBERS: Final = frozenset({"issuer", "jwks_uri"})
+
+
+def require_kid(kid: str | None) -> None:
+    """Refuse an explicit `kid` that is empty.
+
+    An empty `kid` would put `""` in every token header and JWKS entry, which a verifier
+    cannot use to select a key.
+
+    Args:
+        kid: The explicit key id, or None for the default.
+
+    Raises:
+        ValueError: `kid` is the empty string.
+    """
+    if kid == "":
+        msg = "An explicit kid must not be empty; leave it out to use kid_for_der."
+        raise ValueError(msg)
 
 
 def b64url(raw: bytes) -> str:
@@ -197,14 +216,17 @@ def jwk(der: bytes, *, kid: str | None = None) -> dict[str, str]:
     Args:
         der: The DER-encoded SubjectPublicKeyInfo of an RSA public key.
         kid: The key id to publish. Defaults to `kid_for_der(der)`; pass one explicitly
-            when relying parties already trust another value, such as a KMS key id.
+            when relying parties already trust another value, such as a KMS key id. An
+            explicit `kid` must be unique per key material.
 
     Returns:
         The JWK, with `kty`, `use`, `alg`, `kid`, `n` and `e`.
 
     Raises:
-        ValueError: `der` is not a well-formed RSA SubjectPublicKeyInfo.
+        ValueError: `kid` is empty, or `der` is not a well-formed RSA
+            SubjectPublicKeyInfo.
     """
+    require_kid(kid)
     modulus, exponent = rsa_public_numbers(der)
     return {
         "kty": "RSA",
@@ -231,7 +253,7 @@ def build_jwks(keys: Sequence[Mapping[str, str]]) -> dict[str, Any]:
     return {"keys": list(keys)}
 
 
-def build_discovery_document(issuer: str, **extra: object) -> dict[str, Any]:
+def build_discovery_document(issuer: str, /, **extra: object) -> dict[str, Any]:
     """Build the OIDC discovery document body.
 
     `issuer` is normalised because it must be byte-identical to the `iss` claim and to the
@@ -240,11 +262,19 @@ def build_discovery_document(issuer: str, **extra: object) -> dict[str, Any]:
     Args:
         issuer: The issuer URL. A trailing slash is removed.
         **extra: Further metadata members, such as `claims_supported`. A member named here
-            replaces the default of the same name.
+            replaces the default of the same name, except `issuer` and `jwks_uri`, which
+            are derived from `issuer` and refused.
 
     Returns:
         The discovery document.
+
+    Raises:
+        ValueError: `extra` names `issuer` or `jwks_uri`.
     """
+    refused = _DERIVED_DISCOVERY_MEMBERS.intersection(extra)
+    if refused:
+        msg = f"build_discovery_document derives {', '.join(sorted(refused))} from issuer; do not pass them as extras."
+        raise ValueError(msg)
     normalised = issuer.rstrip("/")
     document: dict[str, Any] = {
         "issuer": normalised,

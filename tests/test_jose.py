@@ -281,3 +281,36 @@ def test_public_jwk_from_kms_defaults_to_the_der_hash_kid(rsa_key: rsa.RSAPrivat
     fake_kms = FakeKms(rsa_key)
 
     assert public_jwk_from_kms(fake_kms, KEY_ARN) == jwk(_der_of(rsa_key))
+
+
+def test_jwk_refuses_an_empty_kid(rsa_key: rsa.RSAPrivateKey) -> None:
+    """An empty explicit `kid` raises rather than publishing a key nothing can select."""
+    with pytest.raises(ValueError, match="must not be empty"):
+        jwk(_der_of(rsa_key), kid="")
+
+
+def test_signer_refuses_an_empty_kid(rsa_key: rsa.RSAPrivateKey) -> None:
+    """`KmsSigner` refuses an empty `kid` at construction, before any token is signed."""
+    fake_kms = FakeKms(rsa_key)
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        KmsSigner(fake_kms, KEY_ARN, kid="")
+    assert fake_kms.get_public_key_calls == []
+
+
+def test_public_jwk_from_kms_refuses_an_empty_kid(rsa_key: rsa.RSAPrivateKey) -> None:
+    """`public_jwk_from_kms` refuses an empty `kid` without calling KMS."""
+    fake_kms = FakeKms(rsa_key)
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        public_jwk_from_kms(fake_kms, KEY_ARN, kid="")
+    assert fake_kms.get_public_key_calls == []
+
+
+@pytest.mark.parametrize("member", ["issuer", "jwks_uri"])
+def test_discovery_document_refuses_derived_members_as_extras(member: str) -> None:
+    """`issuer` and `jwks_uri` come from the issuer argument and cannot be overridden."""
+    extra: dict[str, object] = {member: "https://elsewhere.example"}
+
+    with pytest.raises(ValueError, match=member):
+        build_discovery_document("https://issuer.example", **extra)
