@@ -31,6 +31,7 @@ __all__ = [
     "Environment",
     "MissingSecretsError",
     "SecretNotJsonObjectError",
+    "fetch_json_secret",
     "load_json_secret",
     "rate_limits_apply",
     "read_json_secret",
@@ -519,6 +520,26 @@ def read_json_secret(arn: str, client: Any) -> dict[str, Any]:
         msg = f"Secret {arn} parsed as {type(parsed).__name__}, expected a JSON object."
         raise SecretNotJsonObjectError(msg)
     return parsed
+
+
+def fetch_json_secret(arn: str, region_name: str | None = None) -> dict[str, Any]:
+    """Fetch one secret through the shared Secrets Manager client, bypassing the secret cache.
+
+    The client is still built once per process and region; only the value is read afresh.
+    For a caller that keeps its own cache with its own expiry, such as
+    `webbpulse.security.app_secrets`.
+
+    Args:
+        arn: The secret to read.
+        region_name: Region for the shared client.
+
+    Returns:
+        The secret value parsed as a JSON object.
+
+    Raises:
+        SecretNotJsonObjectError: When the value is not a JSON object.
+    """
+    return read_json_secret(arn, _secrets_client(region_name))
 
 
 @lru_cache(maxsize=8)

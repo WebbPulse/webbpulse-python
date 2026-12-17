@@ -29,6 +29,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from webbpulse.pagination import PageResult, PageSource, iter_all
+
 if TYPE_CHECKING:
     from botocore.config import Config
 
@@ -294,21 +296,36 @@ class AccessLogLookup:
         if not force and self._last_scan_at is not None and now - self._last_scan_at < self._poll_seconds:
             return len(self._cache)
         self._last_scan_at = now
-        token: str | None = None
-        while True:
-            kwargs: dict[str, Any] = {
-                "logGroupName": self._log_group,
-                "startTime": self._window_start(),
-                "limit": SCAN_PAGE_LIMIT,
-            }
-            if token:
-                kwargs["nextToken"] = token
-            response = self._filter_log_events(kwargs)
-            self._absorb(response.get("events", []))
-            token = response.get("nextToken")
-            if not token:
-                break
+        request = {"logGroupName": self._log_group, "startTime": self._window_start(), "limit": SCAN_PAGE_LIMIT}
+        self._absorb(iter_all(self._log_pages(request), reason="completeness-check"))
         return len(self._cache)
+
+    def _log_pages(self, request: Mapping[str, Any]) -> PageSource[Mapping[str, Any], str]:
+        """`FilterLogEvents` as a page source, its cursor the response's `nextToken`.
+
+        Args:
+            request: The request parameters, sent with every page.
+
+        Returns:
+            A source that reads the events after a `nextToken`, or the first page from `None`.
+        """
+
+        def read_page(token: str | None) -> PageResult[Mapping[str, Any], str]:
+            """One page of events after `token`.
+
+            Args:
+                token: The `nextToken` to resume from, or `None` for the first page.
+
+            Returns:
+                The page's events and its `nextToken`, `None` at the end.
+            """
+            response = self._filter_log_events({**request, "nextToken": token} if token else request)
+            next_token = response.get("nextToken")
+            return PageResult(
+                items=list(response.get("events", [])), next_cursor=str(next_token) if next_token else None
+            )
+
+        return read_page
 
     def _filter_log_events(self, kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
         """One `filter_log_events` page, retried with a bounded backoff while CloudWatch throttles it.
@@ -334,7 +351,7 @@ class AccessLogLookup:
             attempt += 1
 
     def _absorb(self, events: Any) -> None:
-        """Cache every event in one page that parses as an access log entry."""
+        """Cache every event that parses as an access log entry."""
         for event in events:
             entry = parse_entry(str(event.get("message", "")))
             if entry is not None:
@@ -348,21 +365,13 @@ class AccessLogLookup:
         window would read a busy stage's log group whole for one id.
         """
         start = start_time_ms if start_time_ms is not None else self._window_start()
-        token: str | None = None
-        while True:
-            kwargs: dict[str, Any] = {
-                "logGroupName": self._log_group,
-                "startTime": start,
-                "filterPattern": f'"{request_id}"',
-                "limit": 100,
-            }
-            if token:
-                kwargs["nextToken"] = token
-            response = self._filter_log_events(kwargs)
-            self._absorb(response.get("events", []))
-            token = response.get("nextToken")
-            if not token:
-                break
+        request = {
+            "logGroupName": self._log_group,
+            "startTime": start,
+            "filterPattern": f'"{request_id}"',
+            "limit": 100,
+        }
+        self._absorb(iter_all(self._log_pages(request), reason="completeness-check"))
         return self._cache.get(request_id)
 
     def find(self, request_id: str, *, start_time_ms: int | None = None) -> AccessLogEntry | None:
