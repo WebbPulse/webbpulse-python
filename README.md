@@ -627,11 +627,16 @@ new `auth_time`. Tokens minted by the OAuth authorization server for MCP clients
 
 ## Page-load budget
 
-`webbpulse.e2e.page_budget` gates a staging e2e case on how many API requests a page load
-makes and how deep they chain. Request count and critical-path depth are structural, so they
-are the gate. Timings go to the GitHub job summary as trend data and never fail a run. Each
-report also names duplicate requests and per-entity fan-outs, so a regression points at its
-cause.
+`webbpulse.e2e.page_budget` measures how fast a page becomes usable in a staging e2e case and
+records it for the shared e2e workflow gate. Each page is opened cold several times under one
+fixed throttling profile, `slow4g`, and every run reports its outcome timings, `ready_ms` (until
+the page's usable-content marker shows) and `lcp_ms` (Largest Contentful Paint), alongside its
+request count, critical-path waterfall depth, duplicate requests and per-entity fan-outs, so a
+regression points at its cause.
+
+Nothing in the module fails on a budget. The workflow gate takes each page's median over the
+runs and fails only on the timing ceilings. Request count and depth are proxies, so their
+ceilings are report-only everywhere: an overage shows in the job summary and never fails.
 
 Adopt it in one PR. List the plugin after `webbpulse.e2e` in `e2e/conftest.py`, and override
 the templater when your URLs carry ids of your own shape:
@@ -647,49 +652,54 @@ def page_budget_templater() -> PathTemplater:
     return PathTemplater().with_patterns(r"[A-Z][A-Z0-9]{1,9}-\d+")
 ```
 
-Put the per-page ceilings in `page-budget.json` at the repository root. The fixture reads the
-nearest one at or above the pytest root, and the shared e2e workflow gate reads the same file:
+Put the ceilings in `page-budget.json` at the repository root. The fixture reads the nearest
+one at or above the pytest root, and the workflow gate reads the same file. Every key but
+`pages` is optional. The run count comes from `PERF_RUNS`, which the shared workflow
+exports from its `runs` input, then from `runs` here, then defaults to 5:
 
 ```json
-{"pages": {"home": {"max_requests": 32, "max_depth": 7}, "issue_list": {"max_requests": 31, "max_depth": 6}}}
+{"runs": 5, "pages": {"home": {"max_ready_ms": 4000, "max_lcp_ms": 3000, "max_requests": 32, "max_depth": 7}}}
 ```
 
-Then measure each page with a signed-in browser context and check it:
+Then record each page with a signed-in browser context:
 
 ```python
 from webbpulse.e2e.page_budget import PageBudgetHarness
 
 
 def test_home_page_load(page_budget: PageBudgetHarness, signed_in_context) -> None:
-    report = page_budget.measure(signed_in_context, "/w/acme", "Shipped this week", name="home")
-    page_budget.check(report)
+    page_budget.record(signed_in_context, "/w/acme", "Shipped this week", name="home")
 ```
 
-`check(report, budget)` also takes an explicit `PageBudget`. A gated page with no ceiling fails.
-When `PERF_RESULTS_PATH` is set, `check` appends one JSON line per page carrying at least
-`page`, `request_count` and `waterfall_depth`; the shared workflow gate reads those names, so
-they do not change.
+`record` measures the page `runs` times and checks each run as it lands: the row goes to the
+job summary with any overage named, and, when `PERF_RESULTS_PATH` is set, one JSON line per run
+goes to that file carrying `page`, `run`, `ready_ms`, `lcp_ms`, `inp_ms`, `request_count`,
+`waterfall_depth` and `network`. A timing that was not measured is null; `inp_ms` stays null
+until the harness drives interactions. The gate reads those names, so they do not change.
+`measure` and `check` do one run each when you need them apart.
 
 `ready` is the exact text whose appearance means the page is usable, or a callable that takes
-the Playwright page and returns once it is. Set each ceiling from your own staging baseline:
-the observed request count plus about 15 percent, and the deepest observed waterfall plus
-one, since depth is inferred from request timing. Lower a ceiling when a fix lands, so the
-gain cannot quietly regress.
+the Playwright page and returns once it is. Set each timing ceiling from your own staging
+medians under `slow4g` with some headroom, and lower it when a fix lands, so the gain cannot
+quietly regress.
 
 | Fixture | Default | Override to |
 |---|---|---|
-| `page_budget` | A `PageBudgetHarness` that gates deployed stages and only reports on a local stack | Use as is |
+| `page_budget` | A `PageBudgetHarness` throttled to `E2E_PERF_NETWORK` that records every run | Use as is |
 | `page_budget_templater` | ULIDs, UUIDs, numbers and long hex ids become `{id}`; query values are dropped | Add your id shapes with `PathTemplater().with_patterns(...)`, or return any `Callable[[str], str]` |
 | `page_budget_request_filter` | Requests to the host of `E2E_API_BASE_URL`, CORS preflights aside | Narrow to a path prefix with any `Callable[[method, url], bool]` |
-| `page_budget_ceilings` | The nearest `page-budget.json` at or above the pytest root, or none | Return a mapping of page name to `PageBudget` |
+| `page_budget_file` | The nearest `page-budget.json` at or above the pytest root, or none | Return a `PageBudgetFile` |
+| `page_budget_ceilings` | The file's `pages`, or none | Return a mapping of page name to `PageBudget` |
+| `page_budget_runs` | `PERF_RUNS`, else the file's `runs`, else 5 | Return an int |
 | `page_budget_summary_title` | `Page-load budget` | Name the product in the job summary |
 
-`E2E_PERF_NETWORK=fast4g` throttles every measurement through the DevTools protocol, which
-needs a Chromium browser; the default is `none`. A check fails when the page made no API call
-at all, because that means the filter matched nothing. Without the fixture, `summarize`,
-`budget_breaches`, `critical_path`, `duplicates`, `fan_outs`, `trend_row`,
-`write_step_summary` and `append_result` work on any list of `ApiCall`s. Importing the module
-does not import Playwright.
+`slow4g` is Lighthouse's Slow 4G: 150 ms RTT, 1.6 Mbps down, 750 kbps up and a 4x CPU
+slowdown, applied through the DevTools protocol, which needs a Chromium browser. It is the
+default; set `E2E_PERF_NETWORK=none` only on a local stack. A run fails when the page made no
+API call at all, raising `PageMeasurementError`, because that means the filter matched
+nothing. Without the fixture, `summarize`, `budget_breaches`, `critical_path`, `duplicates`,
+`fan_outs`, `trend_row`, `write_step_summary` and `append_result` work on any list of
+`ApiCall`s. Importing the module does not import Playwright.
 
 ## Hooks a consuming project implements
 
