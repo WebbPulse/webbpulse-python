@@ -12,6 +12,7 @@ the output:
     webbpulse-gh stack merge 21
     webbpulse-gh stack merge --through 23
     webbpulse-gh stack sync
+    webbpulse-gh stack verify 21 22
 
 `create` links open pull requests, bottom first, into a new stack, or appends them to an existing
 one with `--stack`. `list` prints every stack in the repository.
@@ -25,6 +26,17 @@ that run is a draft, is not CLEAN (BLOCKED included), or has a check run or comm
 pending or not green. It never sets `bypass_rules`. The async merge leaves head branches in
 place, so once GitHub reports `merged` it deletes each merged head branch; the pull requests
 above retarget rather than close.
+
+An async merge leaves no rule-suite entry, so `rulesets/rule-suites` cannot prove it respected the
+rulesets (PLAT-643). After every merge, `merge` verifies each merged pull request instead: the
+request it sent had no `bypass_rules`, the pull request was not a draft and was CLEAN before the
+request, GitHub says it merged, and every required status check context of the base branch's
+effective rules (`GET /rules/branches/{base}`) concluded green on the head commit no later than
+`merged_at`. When a rule-suite entry for the merge commit does exist, it must say `pass`. It
+prints `verified: checks <n>/<n> green at merge, bypass_rules=false` per pull request and fails,
+naming the context, otherwise. `verify PR...` runs the same checks on pull requests already
+merged, by any route; it cannot see the request body of a merge it did not send, so it reports
+`bypass_rules=not recorded` and leans on the checks and any rule-suite entry.
 
 `sync` brings local branches up to date after GitHub rebases a stack's remaining pull requests.
 It refuses, before it changes anything, when the current worktree or any worktree holding a stack
@@ -46,6 +58,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import IO, Final, NoReturn, Protocol
 
 import httpx
@@ -57,6 +70,7 @@ __all__ = [
     "EXIT_USAGE",
     "GREEN_CONCLUSIONS",
     "MERGEABLE_STATES",
+    "MERGE_BODY",
     "MERGE_POLL_SECONDS",
     "MERGE_TIMEOUT_SECONDS",
     "PROG",
@@ -74,6 +88,7 @@ PROG: Final = "webbpulse-gh stack"
 EXIT_USAGE: Final = 2
 MERGE_METHOD: Final = "squash"
 MERGE_ACTION: Final = "direct_merge"
+MERGE_BODY: Final[Mapping[str, object]] = {"merge_method": MERGE_METHOD, "merge_action": MERGE_ACTION}
 MERGE_POLL_SECONDS: Final = 5.0
 MERGE_TIMEOUT_SECONDS: Final = 600.0
 TOKEN_REFRESH_MARGIN_SECONDS: Final = 300
@@ -89,6 +104,10 @@ STATUS_SUCCESS: Final = "success"
 MERGED: Final = "merged"
 PENDING: Final = "pending"
 REMOTE: Final = "origin"
+REQUIRED_STATUS_CHECKS: Final = "required_status_checks"
+RULE_SUITE_PASS: Final = "pass"
+MERGED_AT_ATTEMPTS: Final = 3
+RULE_SUITE_PERIODS: Final = (("hour", 3600.0), ("day", 86400.0), ("week", 604800.0), ("month", 2678400.0))
 MISSING_REF_STATUSES: Final = frozenset({404, 422})
 REPOSITORY_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 REMOTE_PATTERN: Final = re.compile(
@@ -212,6 +231,75 @@ class PullRequest:
     head_ref: str
     head_sha: str
     head_repository: str | None
+    base_ref: str = ""
+    merged_at: str = ""
+    merge_commit_sha: str = ""
+
+
+@dataclass(frozen=True)
+class RequiredCheck:
+    """One status check context a branch's effective rules require."""
+
+    context: str
+    integration_id: int | None
+
+
+@dataclass(frozen=True)
+class CheckRun:
+    """The parts of a check run the merge verification reads."""
+
+    id: int
+    name: str
+    status: str
+    conclusion: str
+    started_at: str
+    completed_at: str
+    app_id: int | None
+
+
+@dataclass(frozen=True)
+class CommitStatus:
+    """The latest commit status for one context, from the combined status."""
+
+    context: str
+    state: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class Verification:
+    """The outcome of verifying one merged pull request against its branch's rules."""
+
+    number: int
+    merge_sha: str
+    required: int
+    green: int
+    bypass_recorded: bool
+    rule_suite: str | None
+    failures: tuple[str, ...]
+
+    @property
+    def verified(self) -> bool:
+        """Whether every check passed.
+
+        Returns:
+            True when there were no failures.
+        """
+        return not self.failures
+
+    def line(self) -> str:
+        """The one-line verdict for a verified merge.
+
+        Returns:
+            The verdict line.
+        """
+        bypass = "false" if self.bypass_recorded else "not recorded"
+        suite = f"rule suite {self.rule_suite}" if self.rule_suite is not None else "no rule suite"
+        sha = self.merge_sha[:SHA_DISPLAY_LENGTH] or "unknown"
+        return (
+            f"verified: checks {self.green}/{self.required} green at merge, bypass_rules={bypass}"
+            f" (#{self.number} as {sha}, {suite})"
+        )
 
 
 @dataclass(frozen=True)
@@ -349,7 +437,63 @@ def _parse_pull(value: object) -> PullRequest:
         head_ref=_text(head, "ref"),
         head_sha=_text(head, "sha"),
         head_repository=head_repository,
+        base_ref=_text(_mapping(data.get("base", {}), "a pull request's base"), "ref"),
+        merged_at=_text(data, "merged_at"),
+        merge_commit_sha=_text(data, "merge_commit_sha"),
     )
+
+
+def _optional_number(data: Mapping[str, object], key: str) -> int | None:
+    """An integer field, or None when it is missing or not an integer.
+
+    Args:
+        data: The JSON object.
+        key: The field name.
+
+    Returns:
+        The integer, or None.
+    """
+    value = data.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _parse_check_run(value: object) -> CheckRun:
+    """A `CheckRun` from the check-runs endpoint.
+
+    Args:
+        value: The decoded JSON for one check run.
+
+    Returns:
+        The check run.
+    """
+    data = _mapping(value, "a check run")
+    app = data.get("app")
+    return CheckRun(
+        id=_optional_number(data, "id") or 0,
+        name=_text(data, "name") or "unnamed",
+        status=_text(data, "status"),
+        conclusion=_text(data, "conclusion"),
+        started_at=_text(data, "started_at"),
+        completed_at=_text(data, "completed_at"),
+        app_id=_optional_number(_mapping(app, "a check run's app"), "id") if app else None,
+    )
+
+
+def _timestamp(value: str) -> datetime | None:
+    """An ISO 8601 timestamp from GitHub.
+
+    Args:
+        value: The timestamp text.
+
+    Returns:
+        The aware datetime, or None when it is empty or does not parse.
+    """
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 def _parse_merge(value: object) -> MergeResult:
@@ -398,6 +542,7 @@ class StackApi:
     token_source: TokenSource
     clock: Callable[[], float]
     _token: InstallationToken | None = field(default=None, init=False, repr=False)
+    sent_merge_body: Mapping[str, object] | None = field(default=None, init=False)
 
     def _authorization(self) -> str:
         """The `Authorization` header value, minting a token first when there is none or it is stale.
@@ -533,6 +678,46 @@ class StackApi:
             raise StackError(msg)
         return _number(_mapping(pulls[0], "a pull request"), "number", "a pull request")
 
+    def check_runs(self, sha: str) -> list[CheckRun]:
+        """Every check run on `sha`.
+
+        Args:
+            sha: The commit.
+
+        Returns:
+            The check runs, in GitHub's order.
+        """
+        runs: list[CheckRun] = []
+        for page in range(1, MAX_PAGES + 1):
+            response = self._request("GET", f"/commits/{sha}/check-runs", params={"per_page": PAGE_SIZE, "page": page})
+            batch = _items(_mapping(response.json(), "check runs").get("check_runs", []), "check runs")
+            runs.extend(_parse_check_run(item) for item in batch)
+            if len(batch) < PAGE_SIZE:
+                break
+        return runs
+
+    def commit_statuses(self, sha: str) -> list[CommitStatus]:
+        """The latest commit status for each context on `sha`.
+
+        Args:
+            sha: The commit.
+
+        Returns:
+            One status per context.
+        """
+        combined = _mapping(self._request("GET", f"/commits/{sha}/status").json(), "commit statuses")
+        statuses: list[CommitStatus] = []
+        for item in _items(combined.get("statuses", []), "commit statuses"):
+            status = _mapping(item, "a commit status")
+            statuses.append(
+                CommitStatus(
+                    context=_text(status, "context") or "unnamed",
+                    state=_text(status, "state"),
+                    updated_at=_text(status, "updated_at") or _text(status, "created_at"),
+                )
+            )
+        return statuses
+
     def check_problems(self, sha: str) -> list[str]:
         """Every check run and commit status on `sha` that is pending or not green.
 
@@ -543,25 +728,67 @@ class StackApi:
             One description per problem; empty when every check and status is green.
         """
         problems: list[str] = []
-        for page in range(1, MAX_PAGES + 1):
-            response = self._request("GET", f"/commits/{sha}/check-runs", params={"per_page": PAGE_SIZE, "page": page})
-            runs = _items(_mapping(response.json(), "check runs").get("check_runs", []), "check runs")
-            for item in runs:
-                run = _mapping(item, "a check run")
-                name = _text(run, "name") or "unnamed"
-                if _text(run, "status") != COMPLETED:
-                    problems.append(f"check {name} is pending")
-                elif _text(run, "conclusion") not in GREEN_CONCLUSIONS:
-                    problems.append(f"check {name} concluded {_text(run, 'conclusion') or 'nothing'}")
-            if len(runs) < PAGE_SIZE:
-                break
-        combined = _mapping(self._request("GET", f"/commits/{sha}/status").json(), "commit statuses")
-        for item in _items(combined.get("statuses", []), "commit statuses"):
-            status = _mapping(item, "a commit status")
-            state = _text(status, "state")
-            if state != STATUS_SUCCESS:
-                problems.append(f"status {_text(status, 'context') or 'unnamed'} is {state or 'unknown'}")
+        for run in self.check_runs(sha):
+            if run.status != COMPLETED:
+                problems.append(f"check {run.name} is pending")
+            elif run.conclusion not in GREEN_CONCLUSIONS:
+                problems.append(f"check {run.name} concluded {run.conclusion or 'nothing'}")
+        problems.extend(
+            f"status {status.context} is {status.state or 'unknown'}"
+            for status in self.commit_statuses(sha)
+            if status.state != STATUS_SUCCESS
+        )
         return problems
+
+    def required_checks(self, branch: str) -> list[RequiredCheck]:
+        """The status check contexts the effective rules for `branch` require.
+
+        Args:
+            branch: The branch name.
+
+        Returns:
+            Each required context once, in the order the rules list them.
+        """
+        path = f"/rules/branches/{urllib.parse.quote(branch, safe='/')}"
+        required: dict[tuple[str, int | None], RequiredCheck] = {}
+        for page in range(1, MAX_PAGES + 1):
+            batch = _items(self._request("GET", path, params={"per_page": PAGE_SIZE, "page": page}).json(), "rules")
+            for item in batch:
+                rule = _mapping(item, "a rule")
+                if _text(rule, "type") != REQUIRED_STATUS_CHECKS:
+                    continue
+                parameters = _mapping(rule.get("parameters", {}), "a rule's parameters")
+                for entry in _items(parameters.get(REQUIRED_STATUS_CHECKS, []), "required status checks"):
+                    check = _mapping(entry, "a required status check")
+                    context = _text(check, "context")
+                    if context:
+                        integration = _optional_number(check, "integration_id")
+                        required.setdefault((context, integration), RequiredCheck(context, integration))
+            if len(batch) < PAGE_SIZE:
+                break
+        return list(required.values())
+
+    def rule_suite_result(self, ref: str, sha: str, period: str) -> str | None:
+        """The result of the rule-suite entry whose after_sha is `sha`, if there is one.
+
+        Args:
+            ref: The branch the push or merge landed on.
+            sha: The commit it moved the branch to.
+            period: GitHub's `time_period` to search: hour, day, week or month.
+
+        Returns:
+            The entry's result, such as `pass`, or None when no entry names `sha`.
+        """
+        for page in range(1, MAX_PAGES + 1):
+            params: dict[str, str | int] = {"ref": ref, "time_period": period, "per_page": PAGE_SIZE, "page": page}
+            batch = _items(self._request("GET", "/rulesets/rule-suites", params=params).json(), "rule suites")
+            for item in batch:
+                suite = _mapping(item, "a rule suite")
+                if _text(suite, "after_sha") == sha:
+                    return _text(suite, "result") or "unknown"
+            if len(batch) < PAGE_SIZE:
+                break
+        return None
 
     def merge_async(self, number: int) -> MergeResult:
         """Ask GitHub to squash-merge `number`, and every open pull request below it, in the background.
@@ -575,12 +802,9 @@ class StackApi:
         Raises:
             StackError: A merge request for it already exists, or GitHub refused.
         """
-        response = self._request(
-            "PUT",
-            f"/pulls/{number}/merge-async",
-            body={"merge_method": MERGE_METHOD, "merge_action": MERGE_ACTION},
-            tolerated=frozenset({409}),
-        )
+        body = dict(MERGE_BODY)
+        self.sent_merge_body = body
+        response = self._request("PUT", f"/pulls/{number}/merge-async", body=body, tolerated=frozenset({409}))
         if response.status_code == httpx.codes.CONFLICT:
             msg = f"a merge request for #{number} already exists; wait for it before asking again"
             raise StackError(msg)
@@ -657,6 +881,11 @@ def _parser() -> _Parser:
     merge.add_argument("--through", type=int, metavar="PR", help="merge every open pull request up to this one")
     sync = commands.add_parser("sync", parents=[common], help="reset local stack branches to GitHub's rebased heads")
     sync.add_argument("pull", nargs="?", type=int, metavar="PR", help="any pull request in the stack")
+    verify = commands.add_parser(
+        "verify", parents=[common], help="verify merged pull requests met their branch's required checks"
+    )
+    verify.add_argument("pulls", nargs="+", type=int, metavar="PR", help="merged pull request numbers")
+    verify.add_argument("--base", help="the branch whose rules apply; defaults to each pull request's base")
     return parser
 
 
@@ -885,7 +1114,203 @@ def _merge(ctx: _Context, pull: int | None, through: int | None) -> int:
             print(f"deleted branch {merged.head_ref}", file=ctx.out)
         else:
             print(f"branch {merged.head_ref} was already gone", file=ctx.out)
+    verifications: list[Verification] = []
+    for candidate in pulls:
+        after = _merged_pull(ctx, candidate.number)
+        verifications.append(
+            _verify(
+                ctx,
+                after,
+                base=stack.base or after.base_ref,
+                before=candidate,
+                sent_body=ctx.api.sent_merge_body,
+            )
+        )
+    return _report(ctx, verifications)
+
+
+def _merged_pull(ctx: _Context, number: int) -> PullRequest:
+    """Read a pull request just merged, waiting briefly for GitHub to record `merged_at`.
+
+    Args:
+        ctx: The command context.
+        number: The pull request number.
+
+    Returns:
+        The pull request as GitHub last described it.
+    """
+    pull = ctx.api.pull(number)
+    for _ in range(MERGED_AT_ATTEMPTS - 1):
+        if pull.merged_at:
+            break
+        ctx.sleep(MERGE_POLL_SECONDS)
+        pull = ctx.api.pull(number)
+    return pull
+
+
+def _rule_suite_period(ctx: _Context, merged_at: datetime) -> str | None:
+    """The narrowest rule-suite `time_period` that still reaches back to `merged_at`.
+
+    Args:
+        ctx: The command context.
+        merged_at: When the pull request merged.
+
+    Returns:
+        The period, or None when the merge is older than the longest period GitHub searches.
+    """
+    age = ctx.clock() - merged_at.timestamp()
+    return next((name for name, seconds in RULE_SUITE_PERIODS if age <= seconds), None)
+
+
+def _required_failure(
+    check: RequiredCheck, runs: Sequence[CheckRun], statuses: Sequence[CommitStatus], merged_at: datetime, sha: str
+) -> str | None:
+    """Why a required context was not green on the head commit at merge, if it was not.
+
+    A check run counts when its name is the context, it comes from the rule's `integration_id`
+    when the rule names one, and it started no later than the merge; the latest such run decides.
+    A commit status counts only when the rule names no integration.
+
+    Args:
+        check: The required context.
+        runs: The head commit's check runs.
+        statuses: The head commit's latest commit statuses.
+        merged_at: When the pull request merged.
+        sha: The head commit, for the message.
+
+    Returns:
+        A description naming the context, or None when it was green at merge.
+    """
+    matching = [
+        run
+        for run in runs
+        if run.name == check.context and (check.integration_id is None or run.app_id == check.integration_id)
+    ]
+    before = [run for run in matching if (started := _timestamp(run.started_at)) is None or started <= merged_at]
+    if before:
+        run = max(before, key=lambda candidate: candidate.id)
+        completed = _timestamp(run.completed_at)
+        if run.status != COMPLETED:
+            return f"required check {check.context} is still pending"
+        if run.conclusion not in GREEN_CONCLUSIONS:
+            return f"required check {check.context} concluded {run.conclusion or 'nothing'}"
+        if completed is None or completed > merged_at:
+            return f"required check {check.context} completed after the merge, at {run.completed_at or 'no time'}"
+        return None
+    status = next((item for item in statuses if item.context == check.context), None)
+    if check.integration_id is None and status is not None:
+        updated = _timestamp(status.updated_at)
+        if status.state != STATUS_SUCCESS:
+            return f"required check {check.context} is {status.state or 'unknown'}"
+        if updated is None or updated > merged_at:
+            return f"required check {check.context} reported after the merge, at {status.updated_at or 'no time'}"
+        return None
+    if matching:
+        return f"required check {check.context} only started after the merge"
+    return f"required check {check.context} has no result on {sha[:SHA_DISPLAY_LENGTH]}"
+
+
+def _verify(
+    ctx: _Context,
+    after: PullRequest,
+    *,
+    base: str,
+    before: PullRequest | None,
+    sent_body: Mapping[str, object] | None,
+) -> Verification:
+    """Verify one merged pull request against its base branch's effective rules.
+
+    Args:
+        ctx: The command context.
+        after: The pull request as GitHub describes it after the merge.
+        base: The branch whose rules apply.
+        before: The pull request as read just before the merge request, or None when this command
+            did not send it.
+        sent_body: The merge request body this command sent, or None when it did not send one.
+
+    Returns:
+        The verification, with every failure found.
+    """
+    failures: list[str] = []
+    if sent_body is not None and sent_body.get("bypass_rules", False) is not False:
+        failures.append("the merge request set bypass_rules")
+    if before is not None and before.draft:
+        failures.append("it was a draft before the merge")
+    if before is not None and before.mergeable_state not in MERGEABLE_STATES:
+        failures.append(f"it was {before.mergeable_state.upper()} before the merge, not CLEAN")
+    if after.draft:
+        failures.append("it is a draft")
+    merged_at = _timestamp(after.merged_at)
+    if merged_at is None:
+        failures.append("GitHub does not say it merged")
+        return Verification(after.number, after.merge_commit_sha, 0, 0, sent_body is not None, None, tuple(failures))
+    head_sha = before.head_sha if before is not None else after.head_sha
+    required = ctx.api.required_checks(base)
+    runs = ctx.api.check_runs(head_sha) if required else []
+    statuses = ctx.api.commit_statuses(head_sha) if any(check.integration_id is None for check in required) else []
+    check_failures = [
+        problem
+        for check in required
+        if (problem := _required_failure(check, runs, statuses, merged_at, head_sha)) is not None
+    ]
+    failures.extend(check_failures)
+    suite: str | None = None
+    period = _rule_suite_period(ctx, merged_at)
+    if after.merge_commit_sha and period is not None:
+        suite = ctx.api.rule_suite_result(base, after.merge_commit_sha, period)
+        if suite is not None and suite != RULE_SUITE_PASS:
+            failures.append(f"the rule suite for {after.merge_commit_sha[:SHA_DISPLAY_LENGTH]} says {suite}")
+    return Verification(
+        number=after.number,
+        merge_sha=after.merge_commit_sha,
+        required=len(required),
+        green=len(required) - len(check_failures),
+        bypass_recorded=sent_body is not None,
+        rule_suite=suite,
+        failures=tuple(failures),
+    )
+
+
+def _report(ctx: _Context, verifications: Sequence[Verification]) -> int:
+    """Print each verified merge and fail on any that did not verify.
+
+    Args:
+        ctx: The command context.
+        verifications: One per merged pull request.
+
+    Returns:
+        `EXIT_OK` when every merge verified.
+
+    Raises:
+        StackError: A merge did not verify; the message names each failure.
+    """
+    for verification in verifications:
+        if verification.verified:
+            print(verification.line(), file=ctx.out)
+    failed = [verification for verification in verifications if not verification.verified]
+    if failed:
+        details = "; ".join(f"#{item.number}: {', '.join(item.failures)}" for item in failed)
+        msg = f"merge verification failed: {details}"
+        raise StackError(msg)
     return EXIT_OK
+
+
+def _verify_command(ctx: _Context, pulls: Sequence[int], base: str | None) -> int:
+    """Verify pull requests that are already merged.
+
+    Args:
+        ctx: The command context.
+        pulls: The pull request numbers.
+        base: The branch whose rules apply, or None for each pull request's own base.
+
+    Returns:
+        `EXIT_OK` when every pull request verified.
+    """
+    verifications: list[Verification] = []
+    for number in pulls:
+        after = ctx.api.pull(number)
+        verifications.append(_verify(ctx, after, base=base or after.base_ref, before=None, sent_body=None))
+    return _report(ctx, verifications)
 
 
 def _worktrees(ctx: _Context) -> dict[str, str]:
@@ -1032,6 +1457,8 @@ def run(
             return _list(ctx)
         if command == "merge":
             return _merge(ctx, options.pull, options.through)
+        if command == "verify":
+            return _verify_command(ctx, options.pulls, options.base)
         return _sync(ctx, options.pull)
     except _UsageError as exc:
         print(f"{parser.format_usage().rstrip()}\n{PROG}: {exc}", file=err)

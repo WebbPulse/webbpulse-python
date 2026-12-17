@@ -368,11 +368,22 @@ bypasses rules. `sync` fetches `origin` and moves each local stack branch to the
 rebased it to, refusing a dirty worktree or a branch with unpushed commits; it never stashes.
 Every command takes `--repo OWNER/NAME`, defaulting to the `origin` remote.
 
+An async merge leaves no rule-suite entry, so `merge` proves each merge itself (PLAT-643): the
+request had no `bypass_rules`, the pull request was CLEAN and not a draft beforehand, GitHub says
+it merged, and every required status check of the base branch's effective rules concluded green
+on the head commit before `merged_at`. A rule-suite entry for the merge commit, if GitHub has one,
+must say `pass`. Each merged pull request prints
+`verified: checks <n>/<n> green at merge, bypass_rules=false`; any failure exits non-zero and names
+the context. `verify PR...` runs the same checks on pull requests already merged, by any route,
+with `--base BRANCH` to read another branch's rules. Treat that line, not `rulesets/rule-suites`,
+as the post-merge check for an async merge.
+
 ```bash
 webbpulse-gh stack create 21 22 23
 webbpulse-gh stack merge 21
 webbpulse-gh stack merge --through 23
 webbpulse-gh stack sync
+webbpulse-gh stack verify 21 22
 ```
 
 ## Terraform CLI (`wp-tf`)
