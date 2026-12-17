@@ -33,9 +33,11 @@ import webbpulse.ops.gh_token as gh_token
 from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh import (
     EXIT_INTERRUPTED,
+    EXIT_TOKEN_EXPIRED,
     PINNED_PROGRAMS,
     PROFILE_VARIABLE,
     REFRESH_MARGIN_SECONDS,
+    REFRESH_RETRY_SECONDS,
     main,
     refusal,
     supervise,
@@ -162,7 +164,11 @@ class BrokenKeyring(FakeKeyring):
 
 @dataclass
 class GitHub:
-    """A scripted GitHub that knows one org installation and mints numbered tokens, up to `mint_limit`."""
+    """A scripted GitHub that knows one org installation and mints numbered tokens.
+
+    It refuses every exchange after `mint_limit` tokens, and each exchange attempt whose 1-based
+    number is in `refused`.
+    """
 
     clock: Clock
     installed: bool = True
@@ -170,6 +176,8 @@ class GitHub:
     lifetime: float = 3600
     minted: int = 0
     mint_limit: int | None = None
+    refused: frozenset[int] = frozenset()
+    attempts: int = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         """Answer the installation lookup and the token exchange.
@@ -183,7 +191,8 @@ class GitHub:
         if request.method == "GET" and request.url.path == "/orgs/WebbPulse/installation" and self.installed:
             return httpx.Response(200, json={"id": INSTALLATION})
         if request.method == "POST" and request.url.path == f"/app/installations/{INSTALLATION}/access_tokens":
-            if self.mint_limit is not None and self.minted >= self.mint_limit:
+            self.attempts += 1
+            if self.attempts in self.refused or (self.mint_limit is not None and self.minted >= self.mint_limit):
                 return httpx.Response(401, json={"message": "Bad credentials"})
             self.minted += 1
             expires = datetime.fromtimestamp(self.clock.now + self.lifetime, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -233,8 +242,14 @@ class Which:
         return self.found
 
 
-Step = int | Literal["running", "interrupt"]
-"""One scripted `wait`: an exit code, still running when the timeout ends, or a Ctrl-C."""
+Step = int | Literal["running", "interrupt", "slept"]
+"""One scripted `wait`: an exit code, still running when the timeout ends, a Ctrl-C, or a 401 exit after sleeping."""
+
+SLEPT_SECONDS: float = 2 * 3600
+"""How long a "slept" step moves the clock on: a laptop lid closed through the refresh point."""
+
+GH_FAILURE: int = 1
+"""What `gh` exits with after an HTTP 401, the same code as for failed checks."""
 
 TERMINATED: int = -15
 
@@ -271,6 +286,9 @@ class FakeChild:
             raise subprocess.TimeoutExpired(GH_PATH, timeout)
         if step == "interrupt":
             raise KeyboardInterrupt
+        if step == "slept":
+            self.clock.now += SLEPT_SECONDS
+            return GH_FAILURE
         return step
 
     def terminate(self) -> None:
@@ -1111,21 +1129,100 @@ def test_a_watch_started_on_a_cached_token_refreshes_at_its_remaining_life(
     assert spawn.calls[1][1]["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
 
 
-def test_a_failed_refresh_leaves_the_watch_on_its_token(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
-    """When no new token can be had the child is left alone, with no fallback credential and no restart."""
+def test_a_failed_refresh_leaves_the_watch_on_its_token_and_retries(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
+    """When no new token can be had the child is left alone, with no fallback credential, and the refresh is retried."""
     _store_secret()
-    spawn.scripts = [["running", 1]]
+    spawn.scripts = [["running", "running", 0]]
     github.mint_limit = 1
 
     result = run("pr", "checks", "12", "--watch")
 
-    assert result.code == 1
-    assert "could not refresh the App token" in result.stderr
+    assert result.code == EXIT_OK
+    assert result.stderr.count("could not refresh the App token") == 1
     assert "keeps its current one" in result.stderr
     assert "PRIVATE KEY" not in result.stderr
     [child] = spawn.children
     assert not child.terminated
-    assert child.timeouts == [3600 - REFRESH_MARGIN_SECONDS, None]
+    assert child.timeouts == [3600 - REFRESH_MARGIN_SECONDS, REFRESH_RETRY_SECONDS, REFRESH_RETRY_SECONDS]
+    assert github.attempts == 3
+
+
+def test_a_retried_refresh_that_succeeds_restarts_the_watch(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
+    """One failed refresh does not doom the watch: the next attempt's token takes over before expiry."""
+    _store_secret()
+    spawn.scripts = [["running", "running"], [0]]
+    github.refused = frozenset({2})
+
+    result = run("pr", "checks", "12", "--watch", "--interval", "120")
+
+    assert result.code == EXIT_OK
+    assert "could not refresh the App token" in result.stderr
+    assert "refreshed the App token" in result.stderr
+    assert spawn.children[0].terminated
+    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
+
+
+def test_a_watch_that_died_on_its_expired_token_restarts_on_a_fresh_one(
+    run: Wrapper, github: GitHub, spawn: Spawn, clock: Clock
+) -> None:
+    """The machine slept past the refresh point and gh exited on a 401: the watch runs again and finishes."""
+    _store_secret()
+    spawn.scripts = [["slept"], [0]]
+
+    result = run("pr", "checks", "12", "--watch", "--interval", "120")
+
+    assert result.code == EXIT_OK
+    assert "stopped after its App token expired; restarting it on a fresh token" in result.stderr
+    assert github.minted == 2
+    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
+    assert clock.now == NOW + SLEPT_SECONDS
+
+
+def test_a_watch_whose_refreshes_all_failed_restarts_once_a_token_can_be_had(
+    run: Wrapper, github: GitHub, spawn: Spawn
+) -> None:
+    """Refreshes failed until gh died on the expired token; the next mint works, so the watch runs again."""
+    _store_secret()
+    spawn.scripts = [["running", GH_FAILURE], [0]]
+    github.refused = frozenset({2})
+
+    result = run("run", "watch", "123")
+
+    assert result.code == EXIT_OK
+    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
+
+
+def test_an_expired_token_that_cannot_be_replaced_exits_with_its_own_code(
+    run: Wrapper, github: GitHub, spawn: Spawn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A 401 after expiry with no fresh token is reported as expiry, never as failed checks or a login problem."""
+    _store_secret()
+    spawn.scripts = [["slept"]]
+    github.mint_limit = 1
+
+    result = run("pr", "checks", "12", "--watch")
+
+    assert result.code == EXIT_TOKEN_EXPIRED
+    assert EXIT_TOKEN_EXPIRED not in {EXIT_OK, GH_FAILURE, 2, 4, 8}
+    assert "App token expired" in result.stderr
+    assert "not a check failure" in result.stderr
+    assert "auth login" not in result.stderr
+    captured = capsys.readouterr()
+    for text in (result.stderr, captured.out, captured.err):
+        assert TOKEN_PREFIX not in text
+    assert len(spawn.calls) == 1
+
+
+def test_a_failure_before_the_refresh_point_is_not_retried(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
+    """Failed checks on a fresh token are the caller's answer: no new token and no second run."""
+    _store_secret()
+    spawn.scripts = [[GH_FAILURE]]
+
+    result = run("pr", "checks", "12", "--watch")
+
+    assert result == Result(code=GH_FAILURE, stderr="")
+    assert github.minted == 1
+    assert len(spawn.calls) == 1
 
 
 def test_a_refresh_that_expires_too_soon_is_not_used(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
