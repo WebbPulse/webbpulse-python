@@ -5,6 +5,25 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.169.0
+
+### Security
+
+- `github_install_router`'s setup callback no longer binds an `installation_id` taken on trust from the redirect. Anyone could mint a state for their own org and name a victim's fresh installation, and the victim's webhooks and installation token would then route to the attacker's org. The callback now exchanges the user authorization `code` GitHub sends beside the `installation_id` for a user access token, pages `GET /user/installations` with it, and binds only when that installation is listed. A missing, malformed or refused `code`, or an installation not listed, redirects with `forbidden`; no answer from GitHub, or no OAuth client pair, redirects with `unavailable`. Nothing is bound in any of those cases. The token is revoked best effort after the read and is never stored, logged or returned. The state, App-JWT read and freshness checks stay as defence in depth (PLAT-610).
+
+### Added
+
+- `webbpulse.integrations.github.GitHubUserAccess(oauth_client, *, api_url, oauth_token_url, timeout, client, max_pages)`, with `user_can_access(code, installation_id) -> bool`, and `GitHubUserAccess.from_settings(settings)`, which reads the pair from `GitHubAppSettings` on each check. The pair is read per check, never at construction, and each check builds and closes its own `httpx.Client` unless one is handed in. A refused code raises `GitHubUnauthorized`; no answer raises `GitHubUnavailable` (PLAT-610).
+- `webbpulse.integrations.github.GitHubOAuthClient(client_id, client_secret)`, the App's OAuth client pair, with `from_settings(settings)` raising `GitHubNotConfigured` when `GITHUB_CLIENT_ID` or `GITHUB_CLIENT_SECRET` is unset (PLAT-610).
+- `webbpulse.integrations.github_install.UserInstallationAccess`, the protocol the setup callback's proof satisfies (PLAT-610).
+
+### Changed
+
+- **Breaking:** `github_install_router` takes a required `user_access: UserInstallationAccess`. No product mounts the router yet. A product that adopts it must (PLAT-610):
+  - turn on "Request user authorization (OAuth) during installation" on its GitHub App and set the App's Callback URL to the setup route, `/integrations/github/setup`;
+  - store the App's OAuth client id and secret in its `app` secret as `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`;
+  - pass `user_access=GitHubUserAccess.from_settings(<cached load_github_app_settings>)`.
+
 ## 0.163.0
 
 ### Changed

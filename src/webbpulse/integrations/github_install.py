@@ -2,9 +2,11 @@
 
 One App serves every org. An org admin starts an install, which mints a signed, audience
 pinned `state` naming the org and the admin; GitHub sends the browser back to the setup
-callback with that `state` and an `installation_id`. The callback redeems the `state` once,
-reads the installation with the App JWT, so an id that is not this App's is refused, and
-binds it to the org in an `InstallationStore`. A webhook delivery is verified with
+callback with that `state`, an `installation_id` and a user authorization `code`. The
+callback redeems the `state` once, then proves with the `code` that the person who installed
+can reach that installation on GitHub, since the `installation_id` is only a query parameter
+anyone can forge. It reads the installation with the App JWT, so an id that is not this
+App's is refused, and binds it to the org in an `InstallationStore`. A webhook delivery is verified with
 `webbpulse.http.verify_hmac_signature`, resolved from its installation to the one org that
 owns it, and handed to the product as `(org_id, event)`. A delivery for an installation no
 org owns, one that was uninstalled, or one whose org is being deleted is dropped with a
@@ -16,6 +18,13 @@ logged reason and never reaches a product callback.
 
 `github_install_router` serves the three routes. Uninstall, suspend and unsuspend events
 update the record and call the product's hooks, so each product decides what to stop.
+
+The App must have "Request user authorization (OAuth) during installation" turned on, its
+Callback URL set to the setup route, and its OAuth client id and secret configured as
+`GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`; `webbpulse.integrations.github.GitHubUserAccess`
+reads them per callback and checks the `code`. A callback without a `code`, or whose `code`
+GitHub refuses, or whose person cannot reach the installation, or that GitHub does not answer,
+binds nothing.
 
 This module needs the `github`, `fastapi` and `tenancy` extras.
 """
@@ -39,7 +48,13 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationEr
 from webbpulse.http import SignatureMismatch, verify_hmac_signature
 from webbpulse.http.webhook_signature import GITHUB_MAX_PAYLOAD_BYTES
 from webbpulse.identity.claims import AuthorizerClaims
-from webbpulse.integrations.github import AppInstallation, GitHubError, GitHubNotFound
+from webbpulse.integrations.github import (
+    AppInstallation,
+    GitHubError,
+    GitHubForbidden,
+    GitHubNotFound,
+    GitHubUnauthorized,
+)
 from webbpulse.messages import DEFAULT_MESSAGE, STATUS_MESSAGES
 from webbpulse.security import ExpiredToken, InvalidToken, create_token, decode_token
 from webbpulse.tenancy.core import (
@@ -84,6 +99,7 @@ __all__ = [
     "InstallationStatus",
     "InstallationStore",
     "SetupOutcome",
+    "UserInstallationAccess",
     "WebhookDisposition",
     "github_install_router",
     "service_context",
@@ -605,6 +621,26 @@ class InstallationReader(Protocol):
         ...
 
 
+class UserInstallationAccess(Protocol):
+    """The proof the setup callback demands; `webbpulse.integrations.github.GitHubUserAccess` satisfies it."""
+
+    def user_can_access(self, code: str, installation_id: int) -> bool:
+        """Whether the person behind a user authorization `code` can reach the installation.
+
+        Args:
+            code: The `code` GitHub put in the setup redirect.
+            installation_id: The installation the redirect names.
+
+        Returns:
+            Whether GitHub lists the installation among that person's.
+
+        Raises:
+            GitHubUnauthorized: When the code or the token it buys is refused.
+            GitHubError: When GitHub gives no answer either way.
+        """
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class GitHubEvent:
     """One verified webhook delivery for a bound installation.
@@ -834,6 +870,7 @@ class _Setup:
         signer: The `state` signer.
         store: The installation store.
         github: The installation reader.
+        user_access: Proves the installing user can reach the installation.
         hooks: The product's hooks.
         urls: Where the browser is sent back to.
     """
@@ -841,6 +878,7 @@ class _Setup:
     signer: InstallStateSigner
     store: InstallationStore
     github: InstallationReader
+    user_access: UserInstallationAccess
     hooks: GitHubInstallHooks
     urls: GitHubInstallUrls
 
@@ -893,12 +931,36 @@ class _Setup:
             return None
         return org
 
-    async def complete(self, installation_id: str | None, state: str | None) -> RedirectResponse:
-        """Redeem the `state` and bind the installation to its org.
+    async def unproven(self, code: str | None, installation_id: int) -> SetupOutcome | None:
+        """Why the installing user's access to the installation is not proven, if it is not.
+
+        Fails closed: no `code`, a refused `code`, an installation GitHub does not list for
+        the user, and no answer from GitHub all refuse.
+
+        Args:
+            code: The user authorization `code` GitHub put in the redirect.
+            installation_id: The installation the redirect names.
+
+        Returns:
+            `None` when GitHub lists the installation among the user's, otherwise the refusal.
+        """
+        if not code:
+            return "forbidden"
+        try:
+            reachable = await asyncio.to_thread(self.user_access.user_can_access, code, installation_id)
+        except (GitHubUnauthorized, GitHubForbidden):
+            return "forbidden"
+        except GitHubError:
+            return "unavailable"
+        return None if reachable else "forbidden"
+
+    async def complete(self, installation_id: str | None, state: str | None, code: str | None) -> RedirectResponse:
+        """Redeem the `state`, prove the user can reach the installation, and bind it to its org.
 
         Args:
             installation_id: The id GitHub put in the redirect, which anyone can forge.
             state: The `state` GitHub sent back.
+            code: The user authorization `code` GitHub sent back.
 
         Returns:
             The redirect carrying the outcome.
@@ -912,6 +974,9 @@ class _Setup:
         org = await self.allowed(claims)
         if org is None:
             return self.redirect(claims.org_id, "forbidden")
+        refusal = await self.unproven(code, int(installation_id))
+        if refusal is not None:
+            return self.redirect(org.org_id, refusal)
         try:
             installation = await asyncio.to_thread(self.github.get_app_installation, installation_id)
         except GitHubNotFound:
@@ -1020,6 +1085,7 @@ def github_install_router(
     signer: InstallStateSigner,
     store: InstallationStore,
     github: InstallationReader,
+    user_access: UserInstallationAccess,
     webhook_secret: Callable[[], str | None],
     hooks: GitHubInstallHooks,
     urls: GitHubInstallUrls,
@@ -1031,10 +1097,14 @@ def github_install_router(
     - `POST /orgs/{org_id}/integrations/github/install` (`org:manage`) answers `{url}`, the
       App's install page carrying a fresh `state`.
     - `GET /integrations/github/setup` is the App's Setup URL. It redeems the `state`, checks
-      the admin still holds `org:manage`, reads the installation with the App JWT, refuses
-      one another org holds or one created before the `state` was minted (the redirect's
-      `installation_id` is attacker controlled), binds it, and redirects 303 to `urls` with
-      the `SetupOutcome` in `OUTCOME_PARAM`.
+      the admin still holds `org:manage`, and proves through `user_access` with the
+      redirect's `code` that the installing user can reach the installation on GitHub,
+      refusing with `forbidden` when there is no `code`, GitHub refuses it or does not list
+      the installation for the user, and with `unavailable` when GitHub does not answer. It
+      then reads the installation with the App JWT, refuses one another org holds or one
+      created before the `state` was minted (the redirect's `installation_id` is attacker
+      controlled), binds it, and redirects 303 to `urls` with the `SetupOutcome` in
+      `OUTCOME_PARAM`.
     - `POST /integrations/github/webhook` is the App's webhook URL. It answers 503 while no
       secret is configured, 413 over `max_body_bytes`, 401 on a bad signature and 400 on a
       signed body that is not a JSON object or has no `X-GitHub-Event`; every other delivery
@@ -1046,6 +1116,8 @@ def github_install_router(
         signer: Mints and redeems the `state`.
         store: The installation store.
         github: Reads an installation with the App JWT, normally a `GitHubAppClient`.
+        user_access: Proves the installing user can reach the installation, normally a
+            `GitHubUserAccess` reading the App's OAuth client id and secret per callback.
         webhook_secret: Returns the webhook secret, or `None` while none is configured.
         hooks: What the product does with routed deliveries and lifecycle changes.
         urls: Where the setup callback sends the browser back to.
@@ -1069,7 +1141,7 @@ def github_install_router(
     router = APIRouter()
     org_context = org_context_dependency(store.directory, claims_dependency=claims_dependency)
     can_install = require_org_permission(INSTALL_PERMISSION, context_dependency=org_context)
-    setup = _Setup(signer=signer, store=store, github=github, hooks=hooks, urls=urls)
+    setup = _Setup(signer=signer, store=store, github=github, user_access=user_access, hooks=hooks, urls=urls)
     ingress = _Ingress(store=store, hooks=hooks)
 
     @router.post("/orgs/{org_id}/integrations/github/install", response_model=InstallUrl)
@@ -1090,6 +1162,7 @@ def github_install_router(
         installation_id: str | None = None,
         setup_action: str | None = None,
         state: str | None = None,
+        code: str | None = None,
     ) -> RedirectResponse:
         """Bind the installation GitHub redirected back with to the `state`'s org.
 
@@ -1097,13 +1170,14 @@ def github_install_router(
             installation_id: The installation GitHub names.
             setup_action: `install`, `update` or `request`.
             state: The signed `state`.
+            code: The user authorization `code`, the proof the user can reach the installation.
 
         Returns:
             A redirect carrying the outcome.
         """
         if setup_action == "request" and installation_id is None:
             return await setup.requested(state)
-        return await setup.complete(installation_id, state)
+        return await setup.complete(installation_id, state, code)
 
     @router.post("/integrations/github/webhook", response_model=WebhookDisposition)
     async def webhook(
