@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.180.0
+
+### Changed
+
+- `webbpulse.e2e.gate` signs staging gate cookies with RSA-SHA256 by default. `sign_gate_policy` and `mint_gate_cookies` take a keyword `hash_algorithm` (`GateHashAlgorithm`, `"SHA256"` or `"SHA1"`, default `DEFAULT_HASH_ALGORITHM = "SHA256"`), and `GateCookies` records it in a new `hash_algorithm` field. A SHA256 session adds a fourth cookie, `CloudFront-Hash-Algorithm=SHA256` (`HASH_ALGORITHM_COOKIE`), to `values`, `as_httpx_cookies()` and `as_playwright_cookies()`; a SHA1 session keeps the original three cookies exactly. CloudFront accepts either per cookie set with no distribution or key group change. The policy bytes are unchanged (PLAT-556).
+- The `gate_cookies` fixture signs with `FIXTURE_HASH_ALGORITHM`, which stays `"SHA1"` for now, because its cookies also reach the `staging-access-gate` API authorizer, which verifies only RSA-SHA1 until that module ships dual-algorithm verification. A caller that builds `GateCookies` by hand around a SHA1 signature must now pass `hash_algorithm="SHA1"`.
+
 ## 0.178.0
 
 ### Added
