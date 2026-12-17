@@ -14,7 +14,9 @@ manages a repository's labels, and adds and removes the labels on an issue. A re
 `owner/name`, or by its numeric id when the call names its installation, which survives a
 rename. Reads retry a transport failure, a 5xx or a refused token with
 backoff, and listings page to a bounded number of pages. `convert_manifest_code` finishes
-the App manifest flow, before any App configuration exists. Binding installations to orgs
+the App manifest flow, before any App configuration exists. `GitHubUserAccess` is the one
+user-side call: it proves, with the user authorization `code` GitHub sends after an install,
+which of the App's installations that person can reach. Binding installations to orgs
 and routing webhooks by installation live in `webbpulse.integrations.github_install`; nothing
 here knows any product's naming.
 
@@ -57,12 +59,14 @@ __all__ = [
     "ASSET_HOSTS",
     "DEFAULT_MAX_PAGES",
     "DEFAULT_TIMEOUT_SECONDS",
+    "OAUTH_TOKEN_URL",
     "READ_ATTEMPTS",
     "READ_BACKOFF_SECONDS",
     "SECONDARY_RATE_LIMIT_SECONDS",
     "SETTINGS_KEYS",
     "TARBALL_HOSTS",
     "TOKEN_REFRESH_MARGIN_SECONDS",
+    "USER_INSTALLATION_MAX_PAGES",
     "AppInstallation",
     "AppManifestConversion",
     "CheckRun",
@@ -86,12 +90,14 @@ __all__ = [
     "GitHubForbidden",
     "GitHubNotConfigured",
     "GitHubNotFound",
+    "GitHubOAuthClient",
     "GitHubRateLimited",
     "GitHubRedirected",
     "GitHubUnauthorized",
     "GitHubUnavailable",
     "GitHubUnprocessable",
     "GitHubUser",
+    "GitHubUserAccess",
     "InstallationToken",
     "Issue",
     "IssueComment",
@@ -172,6 +178,18 @@ _REPOSITORY_ID_PATTERN: Final = re.compile(r"^[1-9][0-9]*$")
 _COLOR_PATTERN: Final = re.compile(r"^[0-9a-fA-F]{6}$")
 
 _MANIFEST_CODE_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]+$")
+
+OAUTH_TOKEN_URL: Final = "https://github.com/login/oauth/access_token"
+"""Where a user authorization `code` is exchanged for a user access token."""
+
+USER_INSTALLATION_MAX_PAGES: Final = 20
+"""How many pages of 100 of a user's installations are read before an id counts as unreachable."""
+
+_OAUTH_CODE_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
+_OAUTH_TOKEN_PATH: Final = "/login/oauth/access_token"
+
+_USER_INSTALLATIONS_PATH: Final = "/user/installations"
 
 
 _PAGE_SIZE: Final = 100
@@ -2476,6 +2494,295 @@ def convert_manifest_code(
         webhook_secret=SecretStr(webhook_secret) if isinstance(webhook_secret, str) and webhook_secret else None,
         pem=SecretStr(pem),
     )
+
+
+class GitHubOAuthClient(BaseModel):
+    """The App's own OAuth client pair, which exchanges a user authorization `code`.
+
+    GitHub shows both on the App's settings page and the manifest flow hands them back as
+    `client_id` and `client_secret`; the `app` secret stores them as `GITHUB_CLIENT_ID` and
+    `GITHUB_CLIENT_SECRET`. The secret is a `SecretStr`, so it prints masked.
+
+    Attributes:
+        client_id: The App's OAuth client id.
+        client_secret: The App's OAuth client secret.
+    """
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    client_id: str = Field(min_length=1)
+    client_secret: SecretStr
+
+    @field_validator("client_secret")
+    @classmethod
+    def _require_secret(cls, value: SecretStr) -> SecretStr:
+        """Refuse an empty client secret.
+
+        Args:
+            value: The secret.
+
+        Returns:
+            The secret.
+
+        Raises:
+            ValueError: When it is empty.
+        """
+        if not value.get_secret_value():
+            msg = "client_secret is required"
+            raise ValueError(msg)
+        return value
+
+    @classmethod
+    def from_settings(cls, settings: GitHubAppSettings) -> Self:
+        """The OAuth client pair the standard settings carry.
+
+        Args:
+            settings: The App's settings.
+
+        Returns:
+            The pair.
+
+        Raises:
+            GitHubNotConfigured: When `GITHUB_CLIENT_ID` or `GITHUB_CLIENT_SECRET` is unset.
+        """
+        if not settings.client_id or settings.client_secret is None or not settings.client_secret.get_secret_value():
+            msg = "the GitHub App configuration is missing GITHUB_CLIENT_ID or GITHUB_CLIENT_SECRET"
+            raise GitHubNotConfigured(msg)
+        return cls(client_id=settings.client_id, client_secret=settings.client_secret)
+
+
+class GitHubUserAccess:
+    """Proves which of the App's installations the person behind a user authorization `code` can reach.
+
+    With "Request user authorization (OAuth) during installation" on, GitHub sends the person
+    who just installed the App back with a `code` beside the `installation_id`, which anyone
+    can forge. `user_can_access` exchanges that code for a user access token with the App's
+    OAuth client pair, pages `GET /user/installations` with it, and revokes the token, best
+    effort, before it answers. The token is never stored, logged, returned or put in an
+    exception.
+
+    `oauth_client` is called on every check, never at construction, so building one reads no
+    secret and opens no connection; a product passes a cached loader. Each check builds and
+    closes its own `httpx.Client` unless one was handed in.
+    """
+
+    def __init__(
+        self,
+        oauth_client: Callable[[], GitHubOAuthClient],
+        *,
+        api_url: str = API_ROOT,
+        oauth_token_url: str = OAUTH_TOKEN_URL,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        client: httpx.Client | None = None,
+        max_pages: int = USER_INSTALLATION_MAX_PAGES,
+    ) -> None:
+        """Hold where the OAuth client pair comes from and where GitHub is.
+
+        Args:
+            oauth_client: Returns the App's OAuth client pair; called once per check.
+            api_url: The REST API root.
+            oauth_token_url: Where a `code` is exchanged.
+            timeout: The per-request timeout of a client this instance builds.
+            client: An `httpx.Client` to use instead of one built per check.
+            max_pages: How many pages of 100 installations are read at most.
+
+        Raises:
+            ValueError: When `max_pages` is less than 1.
+        """
+        if max_pages < 1:
+            msg = "max_pages must be at least 1"
+            raise ValueError(msg)
+        self._oauth_client = oauth_client
+        self._api_url = api_url.rstrip("/")
+        self._oauth_token_url = oauth_token_url
+        self._timeout = timeout
+        self._client = client
+        self._max_pages = max_pages
+
+    @classmethod
+    def from_settings(cls, settings: Callable[[], GitHubAppSettings], **kwargs: Any) -> Self:
+        """Build one that reads the OAuth client pair from the standard settings on each check.
+
+        Args:
+            settings: Returns the App's settings, normally a cached `load_github_app_settings`.
+            **kwargs: Any other option of the constructor.
+
+        Returns:
+            The instance.
+        """
+        return cls(lambda: GitHubOAuthClient.from_settings(settings()), **kwargs)
+
+    def __repr__(self) -> str:
+        """Name the API root, and nothing secret.
+
+        Returns:
+            The repr.
+        """
+        return f"GitHubUserAccess(api_url={self._api_url!r})"
+
+    def user_can_access(self, code: str, installation_id: int) -> bool:
+        """Whether the person behind `code` can reach this App's installation `installation_id`.
+
+        Args:
+            code: The user authorization `code` GitHub put in the redirect. It works once.
+            installation_id: The installation to look for.
+
+        Returns:
+            `True` when GitHub lists the installation among the person's, `False` when it
+            does not within `max_pages` pages.
+
+        Raises:
+            GitHubUnauthorized: When the code is malformed, spent or forged, or the token is
+                refused.
+            GitHubNotConfigured: When the OAuth client pair is not configured.
+            GitHubError: When GitHub gives no answer either way, so the caller must refuse.
+        """
+        if not _OAUTH_CODE_PATTERN.fullmatch(code):
+            msg = "the user authorization code is malformed"
+            raise GitHubUnauthorized(msg, method="POST", path=_OAUTH_TOKEN_PATH)
+        oauth = self._oauth_client()
+        http = self._client if self._client is not None else httpx.Client(timeout=self._timeout, follow_redirects=False)
+        try:
+            token = self._exchange(http, oauth, code)
+            try:
+                return self._lists(http, token, installation_id)
+            finally:
+                self._revoke(http, oauth, token)
+        finally:
+            if self._client is None:
+                http.close()
+
+    def _exchange(self, http: httpx.Client, oauth: GitHubOAuthClient, code: str) -> str:
+        """Exchange `code` for a user access token.
+
+        GitHub refuses a spent or forged code with a 200 carrying an `error` field, so an
+        answer without a token is the refusal whatever its status.
+
+        Args:
+            http: The client.
+            oauth: The App's OAuth client pair.
+            code: The user authorization code.
+
+        Returns:
+            The user access token.
+
+        Raises:
+            GitHubUnavailable: When GitHub does not answer or answers a 5xx.
+            GitHubUnauthorized: When GitHub answers without a token.
+        """
+        try:
+            response = http.post(
+                self._oauth_token_url,
+                headers={"Accept": "application/json"},
+                data={
+                    "client_id": oauth.client_id,
+                    "client_secret": oauth.client_secret.get_secret_value(),
+                    "code": code,
+                },
+            )
+        except httpx.HTTPError:
+            _log.warning(
+                "GitHub did not answer a user authorization code exchange.",
+                extra={"event": "integrations.github.oauth_unavailable", "path": _OAUTH_TOKEN_PATH},
+            )
+            msg = f"POST {_OAUTH_TOKEN_PATH} did not answer"
+            raise GitHubUnavailable(msg, method="POST", path=_OAUTH_TOKEN_PATH) from None
+        if response.status_code >= 500:
+            msg = f"POST {_OAUTH_TOKEN_PATH} answered {response.status_code}"
+            raise GitHubUnavailable(msg, method="POST", path=_OAUTH_TOKEN_PATH, status_code=response.status_code)
+        body = _json_object(response)
+        token = body.get("access_token")
+        if response.status_code != 200 or not isinstance(token, str) or not token:
+            error = body.get("error")
+            error_code = error[:64] if isinstance(error, str) else ""
+            _log.warning(
+                "GitHub refused a user authorization code.",
+                extra={
+                    "event": "integrations.github.oauth_refused",
+                    "status_code": response.status_code,
+                    "error": error_code,
+                },
+            )
+            msg = f"POST {_OAUTH_TOKEN_PATH} answered no token"
+            raise GitHubUnauthorized(
+                msg,
+                method="POST",
+                path=_OAUTH_TOKEN_PATH,
+                status_code=response.status_code,
+                github_message=error_code,
+            )
+        return token
+
+    def _lists(self, http: httpx.Client, token: str, installation_id: int) -> bool:
+        """Whether the user's installations of this App include `installation_id`.
+
+        Args:
+            http: The client.
+            token: The user access token.
+            installation_id: The installation to look for.
+
+        Returns:
+            Whether it is listed within `max_pages` pages.
+        """
+        for page in range(1, self._max_pages + 1):
+            body = _send(
+                http,
+                self._api_url,
+                "GET",
+                _USER_INSTALLATIONS_PATH,
+                token=token,
+                params={"per_page": _PAGE_SIZE, "page": page},
+            )
+            batch = body.get("installations") if isinstance(body, dict) else None
+            items = batch if isinstance(batch, list) else []
+            for item in items:
+                found = item.get("id") if isinstance(item, dict) else None
+                if isinstance(found, int) and not isinstance(found, bool) and found == installation_id:
+                    return True
+            if len(items) < _PAGE_SIZE:
+                return False
+        return False
+
+    def _revoke(self, http: httpx.Client, oauth: GitHubOAuthClient, token: str) -> None:
+        """Revoke the user access token, ignoring any failure.
+
+        The token expires by itself within hours, so a revocation GitHub does not answer is
+        not worth failing the check over.
+
+        Args:
+            http: The client.
+            oauth: The App's OAuth client pair.
+            token: The token to revoke.
+        """
+        try:
+            http.request(
+                "DELETE",
+                f"{self._api_url}/applications/{quote(oauth.client_id, safe='')}/token",
+                auth=(oauth.client_id, oauth.client_secret.get_secret_value()),
+                headers={"Accept": ACCEPT, "X-GitHub-Api-Version": API_VERSION},
+                json={"access_token": token},
+            )
+        except httpx.HTTPError:
+            _log.info(
+                "Revoking a user access token did not answer.",
+                extra={"event": "integrations.github.oauth_revoke_failed"},
+            )
+
+
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    """The response body when it is a JSON object, otherwise an empty one.
+
+    Args:
+        response: The response.
+
+    Returns:
+        The object.
+    """
+    try:
+        body = response.json() if response.content else {}
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def _check_run_fields(

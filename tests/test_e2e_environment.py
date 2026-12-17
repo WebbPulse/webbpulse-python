@@ -214,6 +214,20 @@ class TestBrowserSettings:
         """Watching a failing journey in a real window is how it gets diagnosed."""
         assert not E2EEnvironment.from_environ({**COMPLETE, "E2E_HEADLESS": flag}).headless
 
+    def test_the_browser_channel_defaults_to_none(self) -> None:
+        """Unset launches Playwright's default build, the headless shell for headless Chromium."""
+        assert E2EEnvironment.from_environ(COMPLETE).browser_channel == ""
+
+    def test_the_browser_channel_is_read(self) -> None:
+        """A workflow input spelled `Chromium` names the same channel."""
+        env = E2EEnvironment.from_environ({**COMPLETE, "E2E_BROWSER_CHANNEL": " Chromium "})
+        assert env.browser_channel == "chromium"
+
+    def test_a_channel_for_another_engine_is_refused(self) -> None:
+        """Playwright channels are Chromium builds, so firefox with a channel cannot launch."""
+        with pytest.raises(MissingEnvironment, match="E2E_BROWSER_CHANNEL"):
+            E2EEnvironment.from_environ({**COMPLETE, "E2E_BROWSER": "firefox", "E2E_BROWSER_CHANNEL": "chrome"})
+
     def test_the_artifacts_directory_is_read(self) -> None:
         """`e2e.yml` uploads this path, so a product may point it somewhere else."""
         env = E2EEnvironment.from_environ({**COMPLETE, "E2E_BROWSER_ARTIFACTS_DIR": "artifacts/browser"})

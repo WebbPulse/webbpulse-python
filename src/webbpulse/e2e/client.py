@@ -19,9 +19,10 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 __all__ = [
     "DEFAULT_PER_MINUTE",
@@ -262,6 +263,8 @@ class E2EClient:
 
     def __post_init__(self) -> None:
         """Build the underlying httpx client and the pacer."""
+        import httpx  # noqa: PLC0415
+
         self._pacer = Pacer(per_minute=self.per_minute, sleeper=self.sleeper, clock=self.clock)
         self._client = httpx.Client(
             base_url=self.base_url.rstrip("/"),
