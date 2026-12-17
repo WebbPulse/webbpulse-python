@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.183.0
+
+### Added
+
+- `webbpulse-tables` (also `python -m webbpulse.ops.tables`), one CLI for the local DynamoDB chores each product kept its own script for, in the new `webbpulse.ops.tables` module (PLAT-192). Every command reads the product's `webbpulse.dynamodb.TableSpec` list from `--specs module:ATTR` (repeatable; `ATTR` may be a spec, an iterable of specs, or a zero-argument callable returning them).
+  - `create-local` creates missing tables and converges every declared TTL against DynamoDB Local, then does the same for the identity package's tables (`storage.TABLES`, `users`, the authorization server's and the device grant's), unless `--no-identity`. A product table with an identity table's logical name, such as a product's own `users`, replaces it; `--identity-prefix` names the identity tables apart from `--prefix`. It refuses to run without `--endpoint-url` or `DYNAMODB_ENDPOINT_URL`, and refuses an endpoint that names an AWS host.
+  - `export-json --out PATH` writes the table definitions Terraform reads, keyed by logical name, sorted and two-space indented, in the shape the Standupless and CarModPicker exporters write. `--check` writes nothing and exits 4 when the file is out of date; `--no-stream-view-type` leaves `stream_view_type` out for a module that predates streams. `export_table_definitions` and `render_table_definitions` are importable for a product's up-to-date test.
+  - `seed-user` creates or updates a verified user with a bcrypt password credential through `DynamoUsersRepository` and `DynamoCredentialStore`. The password is read from the variable `--password-env` names (`E2E_USER_PASSWORD` by default), never from argv; the address defaults to `E2E_USER_EMAIL` and is printed masked. `--admin` makes the user an admin and `--set KEY=VALUE` adds a string attribute a product's own model requires. It carries the same endpoint guard as `create-local`.
+
 ## 0.178.0
 
 ### Added
