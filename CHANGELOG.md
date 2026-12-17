@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.211.0
+
+### Added
+
+- `webbpulse.e2e.build_openapi_document(app_factory, **overrides)` builds a product's OpenAPI document offline, with the `webbpulse.identity` routes mounted and no AWS call, inside `webbpulse.e2e.identity_document_environment(**overrides)`, a context manager that sets the `IDENTITY_*` variables for the block and restores every one of them after (PLAT-198). The defaults come from `webbpulse.e2e.document.identity_document_settings`: the issuer and MCP resource URL derive from `E2E_API_BASE_URL` (`E2E_ISSUER` and `E2E_AUDIENCE` win where set), the signer is `local`, a deployed environment's `IDENTITY_ENVIRONMENT` carries the `-openapi-build` suffix so the local signer is accepted, and production turns the ephemeral user routes off. Product flags such as passkeys or an OAuth client id come in as overrides. It replaces the copies in the Standupless, CarModPicker and WebbPulse Terraform e2e conftests.
+- A web-only mode for `webbpulse.e2e`, so a frontend-only product can use the shared `e2e_env`, `gate_cookies` and `http` fixtures (PLAT-198). When `E2E_API_BASE_URL` is empty outside a local stack, `E2EEnvironment.is_web_only` is true and `E2E_API_ID`, `E2E_ACCESS_LOG_GROUP`, `E2E_RUN_ID`, the durable user and the mint variables are no longer required. The run signs in as nobody, every fixture that needs the API (`gate_headers`, `anon` and everything built on it, `gateway_routes`, `gateway_authorizers`, `gate_identity_route_keys`, `access_log`, the default `openapi_document`) and the `live_route` and `operation` cases skip with `WEB_ONLY_REASON`, and `gate_cookies` still mints. An empty base URL alongside `E2E_API_ID` or `E2E_ACCESS_LOG_GROUP` is refused as a wiring mistake, and the `E2E_GATE_*` all-or-none rule is unchanged.
+
 ## 0.193.0
 
 ### Fixed
