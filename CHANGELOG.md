@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.161.0
+
+### Added
+
+- `webbpulse.testing.count_dynamodb_reads()` is a context manager that records every DynamoDB read request made inside it, and `dynamodb_reads` is its fixture. It records `GetItem`, `BatchGetItem`, `Query`, `Scan` and `TransactGetItems`, one entry per request, so a paginated `Query` or `Scan` counts once per page and a retried `BatchGetItem` once per attempt. Each entry is a `DynamoDBRead` carrying its operation, tables, index and key count. It hooks botocore's `before-parameter-build` event the way `enforce_primary_keys` does, so it sees calls from a `Repository`, a boto3 `Table` or a bare client, on any thread, with or without moto (PLAT-594).
+- `DynamoDBReads.assert_at_most(budget, *, operation=None, table=None)` fails when a block made more reads than its budget, overall, of one operation or naming one table, and `assert_operations({"BatchGetItem": 1, "GetItem": 0})` pins exact per-operation counts. Each failure lists every read in call order and then each read repeated with the same operation, tables and index, the shape of an N+1. `count`, `keys`, `by_operation()`, `of(operation)` and `describe()` expose the same record, and `total`, `operations` (a `Counter`) and `snapshot()` keep the names of Standupless's own STUP-1009 counter, so it swaps to this one with `from webbpulse.testing import DynamoDBReads as DynamoCalls, count_dynamodb_reads as count_dynamo_calls` (PLAT-594).
+- `assert_reads_constant(run, *, sizes=(2, 8))` catches an N+1 without a hand-tuned budget. `run(size)` seeds that many items and makes the request, and each larger run must make no more of any operation than the run before it; `DynamoDBReads.assert_no_growth_over(baseline)` is the same comparison for two runs a test counted itself. It returns each run's reads, and fewer than two sizes or sizes that do not increase raise `ValueError` (PLAT-594).
+- Consumers: bump the pin and wrap one `TestClient` request in `count_dynamodb_reads()` to hold a page-load endpoint to a read budget in CI. Nothing changes for a suite that does not use it (PLAT-594).
+
 ## 0.160.0
 
 ### Changed
