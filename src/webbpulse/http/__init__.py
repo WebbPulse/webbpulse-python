@@ -32,6 +32,8 @@ import hmac
 import inspect
 import json
 import logging
+import os
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -904,6 +906,22 @@ def guard_exception_groups(app: FastAPI, *, logger: logging.Logger | None = None
         app.middleware_stack = _guard_beneath_server_errors(app.middleware_stack, logger)
 
 
+_DEPLOY_COMMIT_SHA_ENV: Final = "DEPLOY_COMMIT_SHA"
+_COMMIT_SHA: Final = re.compile(r"[0-9a-f]{40}")
+
+
+def _deployed_commit() -> str | None:
+    """Read the deployed commit sha from `DEPLOY_COMMIT_SHA`.
+
+    Returns:
+        The value when it is exactly 40 lowercase hex characters, otherwise `None`.
+    """
+    value = os.environ.get(_DEPLOY_COMMIT_SHA_ENV)
+    if value is None or _COMMIT_SHA.fullmatch(value) is None:
+        return None
+    return value
+
+
 def health_router(
     *,
     service: str,
@@ -923,6 +941,11 @@ def health_router(
     raises. The route is a plain function, so a blocking probe such as a DynamoDB
     `DescribeTable` runs in the threadpool rather than on the event loop.
 
+    `/health` also reports `commit`, the deployed git commit, when the `DEPLOY_COMMIT_SHA`
+    environment variable holds exactly 40 lowercase hex characters. The variable is read once,
+    when the router is built. When it is unset or malformed the field is left out entirely, so
+    the body is the same as without the variable. `version` stays the app version.
+
     `include_root` adds `/`, naming the service and version and pointing at the docs and the
     liveness probe. None of the three is published in the OpenAPI document.
 
@@ -938,6 +961,8 @@ def health_router(
     """
     router = APIRouter(tags=["health"])
     static: dict[str, Any] = dict(checks or {})
+    commit = _deployed_commit()
+    deployed: dict[str, str] = {} if commit is None else {"commit": commit}
 
     if include_root:
 
@@ -948,8 +973,8 @@ def health_router(
 
     @router.get("/health", include_in_schema=False)
     async def health() -> dict[str, Any]:
-        """Report the service as live, with its name, version and any static checks."""
-        return {"status": "healthy", "service": service, "version": version, **static}
+        """Report the service as live, with its name, version, deployed commit and static checks."""
+        return {"status": "healthy", "service": service, "version": version, **deployed, **static}
 
     if readiness is not None:
         probe = readiness

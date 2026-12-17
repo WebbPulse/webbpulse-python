@@ -5,6 +5,11 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.199.0
+
+### Added
+
+- `webbpulse.http.health_router`, and so `create_app`'s `/health`, reports `commit`, the deployed git commit, when the `DEPLOY_COMMIT_SHA` environment variable holds exactly 40 lowercase hex characters (PLAT-737). The deploy and e2e workflows compare it with the commit they target, so a frontend never goes live ahead of its backend unnoticed. The variable is read once when the router is built; when it is unset or malformed (wrong length, non-hex, uppercase, surrounding whitespace) the field is omitted and the body is byte-identical to before. `version` is unchanged and remains the app version.
 ## 0.193.0
 
 ### Fixed
