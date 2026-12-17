@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.176.0
+
+### Added
+
+- `webbpulse-gh stack`, the wrapper's own command for GitHub native stacked pull requests, in the new `webbpulse.ops.gh_stack` module (PLAT-630). It calls GitHub's stack and async-merge REST endpoints in-process with the App token in a request header only, never in argv or output, and never hands `stack` to `gh`: the `gh stack` extension and every other extension stay refused.
+  - `stack create PR...` links open pull requests into a stack, bottom first; `--stack N` appends to an existing one. `stack list` prints the repository's stacks.
+  - `stack merge PR` squash-merges through `PUT /pulls/{n}/merge-async` (`merge_action` `direct_merge`, never `bypass_rules`), polls the request until GitHub says `merged`, then deletes each merged head branch. It merges only the bottom open pull request unless `--through PR` names the top of a run to merge together on purpose, and it refuses a draft, a merge state other than CLEAN (BLOCKED included), and any pending or non-green check run or commit status on any pull request in the run.
+  - `stack sync [PR]` fetches `origin` and moves each local stack branch to the head GitHub rebased it to, resetting in the worktree that holds it. It refuses, before changing anything, a dirty worktree (`git status --porcelain`) or a branch with commits that are not on `origin`, and never stashes.
+
 ## 0.171.0
 
 ### Added
