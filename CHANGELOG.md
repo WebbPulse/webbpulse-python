@@ -5,12 +5,27 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.180.0
+## 0.181.0
 
 ### Changed
 
 - `webbpulse.e2e.gate` signs staging gate cookies with RSA-SHA256 by default. `sign_gate_policy` and `mint_gate_cookies` take a keyword `hash_algorithm` (`GateHashAlgorithm`, `"SHA256"` or `"SHA1"`, default `DEFAULT_HASH_ALGORITHM = "SHA256"`), and `GateCookies` records it in a new `hash_algorithm` field. A SHA256 session adds a fourth cookie, `CloudFront-Hash-Algorithm=SHA256` (`HASH_ALGORITHM_COOKIE`), to `values`, `as_httpx_cookies()` and `as_playwright_cookies()`; a SHA1 session keeps the original three cookies exactly. CloudFront accepts either per cookie set with no distribution or key group change. The policy bytes are unchanged (PLAT-556).
 - The `gate_cookies` fixture signs with `FIXTURE_HASH_ALGORITHM`, which stays `"SHA1"` for now, because its cookies also reach the `staging-access-gate` API authorizer, which verifies only RSA-SHA1 until that module ships dual-algorithm verification. A caller that builds `GateCookies` by hand around a SHA1 signature must now pass `hash_algorithm="SHA1"`.
+
+## 0.180.0
+
+### Added
+
+- `GitHubAppClient.list_pull_requests(repo, *, base, state="open")` lists the pull requests whose base branch is `base`, following every page up to `max_pages`. Listing by a pull request's head branch finds the pull requests stacked directly on it (PLAT-633).
+- Read-only calls for GitHub native stacks: `GitHubAppClient.list_stacks(repo, *, pull_request=None)` (`GET /repos/{o}/{r}/stacks`, optionally only the stack holding one pull request) and `get_stack(repo, number)` (`GET /repos/{o}/{r}/stacks/{n}`). Both answer the new `Stack` model (`number`, `base_ref`, `open`, `members`, and `pending` for the open unmerged members) of `StackMember`s, bottom first (PLAT-633).
+- `PullRequest.stack: PullRequestStack | None`, read from the `stack` field of a REST answer or webhook payload. `PullRequestStack` carries `base_ref` (the stack's trunk, not the pull request's own base), `position` (1 at the bottom) and `size`. It is None for a pull request in no stack. The field defaults to None, so code that builds a `PullRequest` itself is unaffected (PLAT-633).
+- `parse_pull_request_event(payload)` reads a `pull_request` webhook payload, such as `GitHubEvent.payload`, into a `PullRequestEvent` (`action`, `pull_request`), so the `stacked` action and the stack on every stacked delivery come through typed. `PullRequestStateFilter` names the `state` values (PLAT-633).
+
+## 0.179.0
+
+### Changed
+
+- `claims_or_api_key(device_grants=...)` no longer loads `webbpulse.identity.device_grant`, and with it `webbpulse.identity.oauth_server`, when a product builds its router. The device grant liveness check (`DeviceGrantLiveness`, `device_grant_is_live`, `DEVICE_GRANT_CLAIM` and `DEVICE_LIVENESS_MAX_CACHE_SECONDS`) moved to the new light module `webbpulse.identity.device_liveness`, which `webbpulse.identity.scopes` imports directly. The OAuth server cost about 26 ms of Lambda init on this path. `webbpulse.identity` and `webbpulse.identity.device_grant` still export every name as the same object, so no import changes. Importing `webbpulse.identity.scopes` or `webbpulse.identity.claims` loads no part of the OAuth server (PLAT-609).
 
 ## 0.178.0
 
