@@ -16,7 +16,8 @@ declared through `require_org_permission` is one the caller's role keeps while s
 read-only `POST` declaring only read permissions, such as a query or evaluate route, and a
 `billing:manage` route, so its owner or billing member can still pay to lift the suspension. A
 route declared with `allow_when_suspended=True`, such as revoking a leaked credential, is let
-through too.
+through too. A suspension whose cause is `billing` refuses with 402 `billing_lapsed` instead, the
+code `webbpulse.billing.fastapi.require_writable` answers for a lapsed org that is not suspended.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from webbpulse.tenancy.core import (
     OrgDirectory,
     OrgPermission,
     OrgRole,
+    SuspensionCause,
     can_in_org,
     parse_org_id,
 )
@@ -48,6 +50,8 @@ if TYPE_CHECKING:  # pragma: no cover
     import boto3
 
 __all__ = [
+    "BILLING_LAPSED_ERROR_CODE",
+    "BILLING_LAPSED_MESSAGE",
     "FORBIDDEN_ERROR_CODE",
     "NOT_FOUND_ERROR_CODE",
     "ORG_CONTEXT_STATE",
@@ -66,7 +70,13 @@ SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
 """Methods a suspended org still answers. Every other method is a write."""
 
 ORG_SUSPENDED_ERROR_CODE: Final = "org_suspended"
-"""The `error_code` of a write refused because the org is suspended."""
+"""The `error_code` of a write refused because the org is suspended, for any cause but `billing`."""
+
+BILLING_LAPSED_ERROR_CODE: Final = "billing_lapsed"
+"""The `error_code` of a 402 write refused because the org's subscription lapsed."""
+
+BILLING_LAPSED_MESSAGE: Final = "The org's subscription has lapsed, so it is read-only. Update billing to make changes."
+"""The message a write refused with `billing_lapsed` carries."""
 
 FORBIDDEN_ERROR_CODE: Final = "FORBIDDEN"
 """The `error_code` of a request refused because the caller's role lacks a permission."""
@@ -102,6 +112,19 @@ def _not_found() -> HTTPException:
     return HTTPException(
         status_code=404,
         detail={"message": not_found("org"), "error_code": NOT_FOUND_ERROR_CODE},
+    )
+
+
+def _suspended(cause: SuspensionCause | None) -> HTTPException:
+    """The refusal for a write to a suspended org: 402 `billing_lapsed` for a billing cause, else 403."""
+    if cause == "billing":
+        return HTTPException(
+            status_code=402,
+            detail={"message": BILLING_LAPSED_MESSAGE, "error_code": BILLING_LAPSED_ERROR_CODE},
+        )
+    return HTTPException(
+        status_code=403,
+        detail={"message": forbidden("change", "a suspended org"), "error_code": ORG_SUSPENDED_ERROR_CODE},
     )
 
 
@@ -188,7 +211,9 @@ def org_context_dependency(
       unless `allows_suspended_write` lets the route through for the caller's role: a route
       whose declared permissions are all ones the role keeps while suspended (read-only routes,
       and `billing:manage` routes for owner and billing), or one declared with
-      `allow_when_suspended=True`.
+      `allow_when_suspended=True`. When the suspension's cause is `billing` the refusal is
+      402 `billing_lapsed` instead, so a product answers one code for a lapsed subscription
+      whether or not the webhook has suspended the org yet.
 
     The resolved context is also stored on `request.state` under `ORG_CONTEXT_STATE`.
 
@@ -227,10 +252,7 @@ def org_context_dependency(
             and request.method.upper() not in SAFE_METHODS
             and not allows_suspended_write(request.scope.get("route"), membership.role)
         ):
-            raise HTTPException(
-                status_code=403,
-                detail={"message": forbidden("change", "a suspended org"), "error_code": ORG_SUSPENDED_ERROR_CODE},
-            )
+            raise _suspended(org.suspension_cause)
         ctx = OrgContext(org=org, user_id=user_id, role=membership.role)
         setattr(request.state, ORG_CONTEXT_STATE, ctx)
         return ctx

@@ -5,12 +5,92 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.161.0
+## 0.162.0
 
 ### Added
 
 - The `webbpulse.e2e` browser fixture reads `E2E_BROWSER_CHANNEL` and passes it to Playwright's `launch(channel=...)`, so a run can launch `chromium` (Chrome for Testing) or an installed `chrome` instead of the headless shell. Unset, the launch is unchanged. `E2EEnvironment.browser_channel` carries the value, lowercased, and the parse refuses a channel alongside an `E2E_BROWSER` other than `chromium` (PLAT-575).
 - `browser_is_available(..., channel=)` checks the full Chromium build for the `chromium` channel, headless or not, and skips the cache check for a channel installed outside Playwright, such as `chrome`. The default `""` changes nothing (PLAT-575).
+
+## 0.161.0
+
+### Added
+
+- `webbpulse.testing.count_dynamodb_reads()` is a context manager that records every DynamoDB read request made inside it, and `dynamodb_reads` is its fixture. It records `GetItem`, `BatchGetItem`, `Query`, `Scan` and `TransactGetItems`, one entry per request, so a paginated `Query` or `Scan` counts once per page and a retried `BatchGetItem` once per attempt. Each entry is a `DynamoDBRead` carrying its operation, tables, index and key count. It hooks botocore's `before-parameter-build` event the way `enforce_primary_keys` does, so it sees calls from a `Repository`, a boto3 `Table` or a bare client, on any thread, with or without moto (PLAT-594).
+- `DynamoDBReads.assert_at_most(budget, *, operation=None, table=None)` fails when a block made more reads than its budget, overall, of one operation or naming one table, and `assert_operations({"BatchGetItem": 1, "GetItem": 0})` pins exact per-operation counts. Each failure lists every read in call order and then each read repeated with the same operation, tables and index, the shape of an N+1. `count`, `keys`, `by_operation()`, `of(operation)` and `describe()` expose the same record, and `total`, `operations` (a `Counter`) and `snapshot()` keep the names of Standupless's own STUP-1009 counter, so it swaps to this one with `from webbpulse.testing import DynamoDBReads as DynamoCalls, count_dynamodb_reads as count_dynamo_calls` (PLAT-594).
+- `assert_reads_constant(run, *, sizes=(2, 8))` catches an N+1 without a hand-tuned budget. `run(size)` seeds that many items and makes the request, and each larger run must make no more of any operation than the run before it; `DynamoDBReads.assert_no_growth_over(baseline)` is the same comparison for two runs a test counted itself. It returns each run's reads, and fewer than two sizes or sizes that do not increase raise `ValueError` (PLAT-594).
+- Consumers: bump the pin and wrap one `TestClient` request in `count_dynamodb_reads()` to hold a page-load endpoint to a read budget in CI. Nothing changes for a suite that does not use it (PLAT-594).
+
+## 0.160.0
+
+### Changed
+
+- `webbpulse.e2e.isolation` discovers routes itself. `check_app_isolation(app, tenants, seed, overrides=())` walks every route and method the app registers, included routers, mounts and routes left out of the OpenAPI document too, so a route added later is covered with no change. The product supplies one seeding hook per org that answers `{path_param_name: id}`; each route is filled with org A's ids and sent as org B, and, where the path names an org and a resource, again under org B's own org with org A's ids. A probe passes only on 403 or 404 with none of org A's identifiers in the body: its org id, slug and name, and every seeded id the request did not itself send. A route with no path parameter cannot name another org, so only its body is judged. A path parameter with no seeded value fails and names the parameter. Two orgs seeded with the same id, or an override for a route that is not served, raise `IsolationTableError`. Reads run first and deletes last (PLAT-357).
+- Exemptions are declared on the route: `openapi_extra=isolation_public()` or `openapi_extra=isolation_exempt("<reason>")`, which refuses a blank reason. The pytest terminal summary lists every exemption with its reason, under xdist too (PLAT-357).
+- The plugin adds the `isolation_app`, `isolation_seed`, `isolation_overrides` and `isolation_report` fixtures. A product overrides `isolation_app`, `isolation_seed`, `isolation_directory` and `isolation_requester`, then asserts `assert_isolated(isolation_report)` (PLAT-357).
+- A POST, PUT or PATCH probe carries a body generated from the route's Pydantic request model, so it reaches the handler instead of stopping at request validation: a field named like a path parameter or seeded id gets the owner's value, and every other required field the smallest value its schema accepts (an enum's first member, string length, pattern and format, numeric bounds, nested models and lists). `generate_body(schema, ids)` exposes the generator (PLAT-357).
+- The seeding hook may answer an `IsolationSeeding(params, bodies)` instead of a plain mapping; `bodies` supplies the request body by `(METHOD, path template)` for a route whose generated body cannot validate. A body keyed to a route the app does not serve raises `IsolationTableError` (PLAT-357).
+- A probe answered with 422 fails like any other unexpected status and says to supply a body or exempt the route; only `isolation_exempt(reason)` passes it (PLAT-357).
+- `IsolationCase` is now an optional per-route override: its `seed` adds to the hook's ids, its `body` replaces the hook's and the generated body, and `denied` and `owner_statuses` work as before (PLAT-357).
+
+### Removed
+
+- `isolation_coverage`, `assert_routes_covered` and `IsolationCoverage`, the meta-test for a hand-written case table. Auto-discovery leaves nothing uncovered to check. No product consumed them (PLAT-357).
+
+## 0.159.0
+
+### Added
+
+- `ApiKeyStore.delete_all_for_tenant(tenant_id) -> int` deletes every key of one tenant, revoked ones included, and returns how many went: the org deletion purge, beside the account deletion purge `delete_all_for_user`, which cannot stand in for it because a key's creator is not a tenant boundary. `DynamoApiKeyStore` pages through `API_KEY_TENANT_INDEX` projecting only `key_hash` and deletes through `Repository.delete_many`; `InMemoryApiKeyStore` (`FakeApiKeyStore`) deletes under its lock. An empty `tenant_id` deletes nothing (PLAT-570).
+- `webbpulse.testing.assert_api_key_store_contract` now asserts the tenant purge: it deletes revoked and live keys of the tenant, leaves `<tenant_id>-other` untouched, and a second purge reports zero. The store must start empty of both tenants (PLAT-570).
+- `webbpulse.tenancy.boto3_kms_client(*, region_name=None)` builds a boto3 KMS client typed as the new `TenantKmsClient` protocol, which is both the core `KmsClient` that `PooledKeyProvider` takes and `DataKeyKmsClient` that `SharedKmsKeyProvider` takes. A product without the `mypy_boto3_kms` stubs passes it with no adapter and it type-checks under mypy and pyright `standard`; a bare `boto3.client("kms")` does not. boto3 is imported only when it is called (PLAT-570).
+- Consumers: bump the pin. A custom `ApiKeyStore` subclass keeps working: the base method is concrete, answers zero for a tenant `list_for_tenant` shows no keys for, and raises `NotImplementedError` when it would otherwise keep rows. A delegating store, such as Standupless's `RequestKeyStore`, should forward the new method, and a product running the contract against its own store must implement it. Flagvane can replace its direct index query in `OrgEraser.erase_sdk_keys` with `delete_all_for_tenant`, and its `Boto3Kms` adapter with `boto3_kms_client()` (PLAT-570).
+
+### Fixed
+
+- The `PooledKeyProvider`, `KmsClient` and `DataKeyKmsClient` docstrings no longer claim an unstubbed boto3 client satisfies the protocol; they point at `boto3_kms_client` (PLAT-570).
+
+## 0.158.0
+
+### Added
+
+- `Repository.get_many_by_keys(keys, *, key_attributes, ...)` is `get_many` for composite-key tables. `keys` are tuples of key values in `key_attributes` order, and the result maps each found item to the tuple that asked for it, in first-seen order. Tuples are de-duplicated, a tuple with an empty string or bytes value is dropped, a missing key is absent, and chunking and unprocessed-key retries are `batch_get`'s. A tuple whose length differs from `key_attributes`, or an empty `key_attributes`, raises `ValueError`. A `projection` must name the key attributes, or the item cannot be matched and is left out (PLAT-574).
+
+### Changed
+
+- `Repository.batch_get` sends each distinct key once, before chunking, so a key named more than once no longer makes `BatchGetItem` fail with a ValidationException, and its item comes back once. Keys are compared by attribute name and value, whatever order a mapping lists them in. Callers that de-duplicate by hand can stop (PLAT-574).
+
+## 0.157.0
+
+### Added
+
+- `webbpulse.dynamodb.gather_reads(calls, *, max_concurrency=8)` runs independent read callables on a bounded thread pool and returns their results in input order. `max_concurrency` is capped at `MAX_READ_CONCURRENCY` (32), and a value below one raises `ValueError`. Each read runs in a copy of the caller's context, so log context and the active span follow it. Every read runs to completion, and the first failure in input order is raised. A single call runs inline and no calls returns `[]` (PLAT-573).
+- `Repository.query_many(partition_values, *, partition_key, ...)` reads every page of each partition, one query per value through `gather_reads`, and returns `{value: items}` in the order the values were first given. Values are de-duplicated, blank strings and bytes are dropped, and an empty partition maps to `[]`. It takes `iter_query`'s options (`index_name`, `filter_expression`, `max_items` per partition, `page_size`, `ascending`, `consistent`, `projection`) plus `max_concurrency` (PLAT-573).
+- `DEFAULT_READ_CONCURRENCY` (8) and `MAX_READ_CONCURRENCY` (32) are exported (PLAT-573).
+
+### Fixed
+
+- `Repository.query`, `count` and `scan` render `Key` and `Attr` conditions to expression strings with a builder of each request's own before calling boto3. boto3's resource layer shares one condition builder per client and resets it at the start of each request, so concurrent queries on one process could be handed the same placeholder twice in one request. The request DynamoDB receives is otherwise unchanged (PLAT-573).
+
+## 0.156.0
+
+### Security
+
+- `MfaService` stores and looks up an MFA ticket's single-use row under HMAC-SHA256 of its `jti`, keyed by an HKDF derivation of the MFA master key (label `webbpulse.identity.mfa-ticket-jti.v1`), not under unkeyed SHA-256. The `jti` is 192 random bits, so this closes CodeQL alert #15 by changing the flagged flow rather than dismissing it. `hash_token` itself is unchanged and still hashes the other 256-bit tokens. There is no fallback: with no master key (`totp_master_key`, `IDENTITY_TOTP_MASTER_KEY` or `mfa_master_key` in the app secret), `issue_challenge` raises `ValueError` and writes no row, so a product that challenges for MFA must have the key, as Standupless, CarModPicker and WebbPulse Terraform already do (PLAT-567).
+- `TokenService.verify_second_factor_ticket` verifies an MFA ticket exactly as `verify_mfa_ticket` does, which stays and now delegates to it. `MfaService` calls the new name because CodeQL classifies the result of any call named with `mfa` as a password, and flags any fast hash of it, HMAC-SHA256 included, as `py/weak-sensitive-data-hashing` (PLAT-567).
+- Consumers: bump the pin; no code or configuration change is needed. An MFA ticket issued before the deploy and not yet redeemed stops redeeming once the new version serves the second leg of the login, and that person signs in again. Tickets live `mfa_ticket_ttl` (5 minutes by default), so nothing needs migrating (PLAT-567).
+
+## 0.155.0
+
+### Added
+
+- `webbpulse.billing.fastapi.require_writable(source, *, context_dependency)` makes a lapsed org read-only. It refuses a write (any method outside `SAFE_METHODS`) with 402 `billing_lapsed` when the org's entitlement state is `lapsed`, and lets `entitled`, `grace` and `none` (never subscribed, on the free plan) write. Reads never read billing state, and neither do writes that `allows_suspended_write` admits (read-only `POST` routes, `billing:manage` routes and routes marked `allow_when_suspended`), so a lapsed org can still query, pay and revoke credentials. It covers a `past_due` subscription running past grace, which fires no webhook and leaves the org `active` (PLAT-568).
+- `BILLING_LAPSED_ERROR_CODE` (`billing_lapsed`) and `BILLING_LAPSED_RESPONSES`, the OpenAPI `responses` entry for guarded routes, from `webbpulse.billing.fastapi`; the code and its message are also exported from `webbpulse.tenancy.fastapi` (PLAT-568).
+
+### Changed
+
+- `org_context_dependency` refuses a write to an org suspended with cause `billing` with 402 `billing_lapsed`, not 403 `org_suspended`, so a product answers one code for a lapsed subscription whether or not the webhook has suspended the org yet. `abuse` and `operator` suspensions, and suspensions recorded without a cause, keep 403 `org_suspended`. Reads and the suspended-org exemptions are unchanged (PLAT-568).
+- Consumers: bump the pin. A client that keyed on 403 `org_suspended` for a billing suspension should handle 402 `billing_lapsed`. A product with its own lapsed-write guard can replace it with `require_writable`; Flagvane's `backend/app/write_guard.py` (FLAG-62) is the first (PLAT-568).
 
 ## 0.154.0
 

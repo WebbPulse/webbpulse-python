@@ -11,12 +11,17 @@ pooled per-org KEK design is `webbpulse.tenancy.crypto.PooledKeyProvider`, which
 each value's data key under the org's KEK instead. boto3's KMS client satisfies
 `DataKeyKmsClient`. boto3 is imported only when no client is passed and the first call
 needs one.
+
+`boto3_kms_client` builds a boto3 KMS client typed as `TenantKmsClient`, which is both the
+core `KmsClient` the pooled provider takes and `DataKeyKmsClient`, so a product without the
+`mypy_boto3_kms` stubs passes a client that type-checks with no adapter.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, Protocol
 
+from webbpulse.tenancy.core import KmsClient
 from webbpulse.tenancy.sealed import (
     DATA_KEY_BYTES,
     ORG_ID_FIELD,
@@ -34,6 +39,8 @@ __all__ = [
     "OPEN_FAILURE_CODES",
     "DataKeyKmsClient",
     "SharedKmsKeyProvider",
+    "TenantKmsClient",
+    "boto3_kms_client",
     "tenant_key_alias",
 ]
 
@@ -45,7 +52,8 @@ class DataKeyKmsClient(Protocol):
     """The two KMS calls the shared-key provider makes, typed structurally.
 
     Signatures are boto3's, PascalCase keywords included, so a boto3 KMS client satisfies
-    the protocol with no adapter and a test can pass a two-method fake.
+    the protocol with no adapter and a test can pass a two-method fake. Without the
+    `mypy_boto3_kms` stubs, build it with `boto3_kms_client` so it is typed.
     """
 
     def generate_data_key(
@@ -227,3 +235,32 @@ class SharedKmsKeyProvider:
 
             self._client = boto3.client("kms", region_name=self._region_name)
         return self._client
+
+
+class TenantKmsClient(KmsClient, DataKeyKmsClient, Protocol):
+    """Every KMS call the tenancy providers make: the core `KmsClient` and `DataKeyKmsClient`.
+
+    The type `boto3_kms_client` returns, so one client serves both `PooledKeyProvider` and
+    `SharedKmsKeyProvider`.
+    """
+
+
+def boto3_kms_client(*, region_name: str | None = None) -> TenantKmsClient:
+    """Build a boto3 KMS client typed as `TenantKmsClient`.
+
+    Without the `mypy_boto3_kms` stubs, `boto3.client("kms")` is untyped and pyright reports
+    it as partly unknown where a `KmsClient` is expected. This factory gives the client its
+    precise type at the package boundary, where the stubs check it, so a product passes it to
+    `PooledKeyProvider` or `SharedKmsKeyProvider` with no adapter and no stubs. boto3 is
+    imported only when this is called.
+
+    Args:
+        region_name: The client's region. Defaults to boto3's own resolution, such as
+            `AWS_REGION` in a Lambda.
+
+    Returns:
+        A boto3 KMS client.
+    """
+    import boto3  # noqa: PLC0415
+
+    return boto3.client("kms", region_name=region_name)

@@ -15,8 +15,9 @@ from webbpulse.dynamodb import Repository, create_tables
 from webbpulse.http import register_error_handlers
 from webbpulse.identity.api_keys import TENANT_CLAIM
 from webbpulse.identity.claims import AuthorizerClaims
-from webbpulse.tenancy.core import Org, OrgContext, OrgRole, OrgStatus, new_org_id
+from webbpulse.tenancy.core import Org, OrgContext, OrgRole, OrgStatus, SuspensionCause, new_org_id
 from webbpulse.tenancy.fastapi import (
+    BILLING_LAPSED_ERROR_CODE,
     FORBIDDEN_ERROR_CODE,
     NOT_FOUND_ERROR_CODE,
     ORG_SUSPENDED_ERROR_CODE,
@@ -263,6 +264,27 @@ def test_a_suspended_org_refuses_billing_writes_without_billing_manage(
     response = client_for(directory).post(f"/orgs/{org.org_id}/{route}", headers={"x-sub": user_id})
     assert response.status_code == 403
     assert response.json()["error_code"] == ORG_SUSPENDED_ERROR_CODE
+
+
+@pytest.mark.parametrize(
+    ("cause", "status_code", "error_code"),
+    [
+        ("billing", 402, BILLING_LAPSED_ERROR_CODE),
+        ("abuse", 403, ORG_SUSPENDED_ERROR_CODE),
+        ("operator", 403, ORG_SUSPENDED_ERROR_CODE),
+    ],
+)
+def test_a_suspended_write_is_refused_by_its_cause(
+    directory: DynamoOrgDirectory, cause: SuspensionCause, status_code: int, error_code: str
+) -> None:
+    """A billing suspension answers 402 `billing_lapsed`; abuse and operator keep 403 `org_suspended`."""
+    org = make_org(directory)
+    asyncio.run(directory.set_status(org.org_id, "suspended", cause=cause))
+    client = client_for(directory)
+    response = client.post(f"/orgs/{org.org_id}/data", headers={"x-sub": "owner"})
+    assert response.status_code == status_code
+    assert response.json()["error_code"] == error_code
+    assert client.get(f"/orgs/{org.org_id}", headers={"x-sub": "owner"}).status_code == 200
 
 
 READ_ROLES = ["owner", "admin", "member", "viewer"]
