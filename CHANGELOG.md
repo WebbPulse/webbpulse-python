@@ -10,7 +10,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `webbpulse-gh stack merge` verifies every merge it makes, because an async merge leaves no `rulesets/rule-suites` entry for the post-merge check to read (PLAT-643). For each merged pull request it confirms the request body it sent had no `bypass_rules`, the pull request was not a draft and was CLEAN before the request, GitHub reports it merged, and every required status check context of the stack base's effective rules (`GET /rules/branches/{base}`) concluded green on the head commit no later than `merged_at`: the latest run started before the merge decides, from the rule's `integration_id` when it names one, and a commit status counts only for a context with no integration. A rule-suite entry for the merge commit, when GitHub has one, must say `pass`. It prints `verified: checks <n>/<n> green at merge, bypass_rules=false` per pull request and exits 1 naming the failing context otherwise; the merge and the branch deletions have already happened by then.
-- `webbpulse-gh stack verify PR... [--base BRANCH]` runs the same verification on pull requests already merged by any route, reporting `bypass_rules=not recorded` since it did not send the request (PLAT-643).
+- `webbpulse-gh stack verify PR... [--base BRANCH]` runs the same verification on pull requests already merged by any route, reporting `bypass_rules=not recorded` since it did not send the request (PLAT-643). Without `--base` it reads the rules of the stack's base when the pull request is in a native stack, as `merge` does, and otherwise of the branch the pull request merged into.
+- A base with no required status checks proves nothing, so `stack merge` and `stack verify` fail verification for it, naming the base, unless `--allow-unprotected` is given; the verdict line then says the base has no required checks and was allowed by that flag (PLAT-643).
 
 ## 0.177.0
 

@@ -374,9 +374,11 @@ it merged, and every required status check of the base branch's effective rules 
 on the head commit before `merged_at`. A rule-suite entry for the merge commit, if GitHub has one,
 must say `pass`. Each merged pull request prints
 `verified: checks <n>/<n> green at merge, bypass_rules=false`; any failure exits non-zero and names
-the context. `verify PR...` runs the same checks on pull requests already merged, by any route,
-with `--base BRANCH` to read another branch's rules. Treat that line, not `rulesets/rule-suites`,
-as the post-merge check for an async merge.
+the context. A base with no required status checks fails verification, naming the base, unless
+`--allow-unprotected` accepts it and the verdict says so. `verify PR...` runs the same checks on
+pull requests already merged, by any route, against the stack's base for a stacked pull request
+and the branch it merged into otherwise; `--base BRANCH` reads another branch's rules. Treat
+that line, not `rulesets/rule-suites`, as the post-merge check for an async merge.
 
 ```bash
 webbpulse-gh stack create 21 22 23

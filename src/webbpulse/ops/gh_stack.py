@@ -34,9 +34,12 @@ request, GitHub says it merged, and every required status check context of the b
 effective rules (`GET /rules/branches/{base}`) concluded green on the head commit no later than
 `merged_at`. When a rule-suite entry for the merge commit does exist, it must say `pass`. It
 prints `verified: checks <n>/<n> green at merge, bypass_rules=false` per pull request and fails,
-naming the context, otherwise. `verify PR...` runs the same checks on pull requests already
-merged, by any route; it cannot see the request body of a merge it did not send, so it reports
-`bypass_rules=not recorded` and leans on the checks and any rule-suite entry.
+naming the context, otherwise. A base with no required status checks proves nothing, so it fails
+verification unless `--allow-unprotected` accepts it, and the verdict then says so. `verify PR...`
+runs the same checks on pull requests already merged, by any route, against the stack's base when
+the pull request is in a native stack and its own base otherwise, unless `--base` names one; it
+cannot see the request body of a merge it did not send, so it reports `bypass_rules=not recorded`
+and leans on the checks and any rule-suite entry.
 
 `sync` brings local branches up to date after GitHub rebases a stack's remaining pull requests.
 It refuses, before it changes anything, when the current worktree or any worktree holding a stack
@@ -106,6 +109,7 @@ PENDING: Final = "pending"
 REMOTE: Final = "origin"
 REQUIRED_STATUS_CHECKS: Final = "required_status_checks"
 RULE_SUITE_PASS: Final = "pass"
+UNPROTECTED_HELP: Final = "accept a base branch with no required status checks instead of failing verification"
 MERGED_AT_ATTEMPTS: Final = 3
 RULE_SUITE_PERIODS: Final = (("hour", 3600.0), ("day", 86400.0), ("week", 604800.0), ("month", 2678400.0))
 MISSING_REF_STATUSES: Final = frozenset({404, 422})
@@ -272,6 +276,8 @@ class Verification:
 
     number: int
     merge_sha: str
+    base: str
+    unprotected: bool
     required: int
     green: int
     bypass_recorded: bool
@@ -296,9 +302,10 @@ class Verification:
         bypass = "false" if self.bypass_recorded else "not recorded"
         suite = f"rule suite {self.rule_suite}" if self.rule_suite is not None else "no rule suite"
         sha = self.merge_sha[:SHA_DISPLAY_LENGTH] or "unknown"
+        allowed = f", {self.base} has no required checks: allowed by --allow-unprotected" if self.unprotected else ""
         return (
             f"verified: checks {self.green}/{self.required} green at merge, bypass_rules={bypass}"
-            f" (#{self.number} as {sha}, {suite})"
+            f" (#{self.number} as {sha} onto {self.base}, {suite}{allowed})"
         )
 
 
@@ -879,13 +886,17 @@ def _parser() -> _Parser:
     merge = commands.add_parser("merge", parents=[common], help="squash-merge the bottom of a stack")
     merge.add_argument("pull", nargs="?", type=int, metavar="PR", help="the bottom open pull request")
     merge.add_argument("--through", type=int, metavar="PR", help="merge every open pull request up to this one")
+    merge.add_argument("--allow-unprotected", action="store_true", help=UNPROTECTED_HELP)
     sync = commands.add_parser("sync", parents=[common], help="reset local stack branches to GitHub's rebased heads")
     sync.add_argument("pull", nargs="?", type=int, metavar="PR", help="any pull request in the stack")
     verify = commands.add_parser(
         "verify", parents=[common], help="verify merged pull requests met their branch's required checks"
     )
     verify.add_argument("pulls", nargs="+", type=int, metavar="PR", help="merged pull request numbers")
-    verify.add_argument("--base", help="the branch whose rules apply; defaults to each pull request's base")
+    verify.add_argument(
+        "--base", help="the branch whose rules apply; defaults to the stack's base, else the pull request's base"
+    )
+    verify.add_argument("--allow-unprotected", action="store_true", help=UNPROTECTED_HELP)
     return parser
 
 
@@ -1057,13 +1068,14 @@ def _await_merge(ctx: _Context, number: int, result: MergeResult) -> MergeResult
     return result
 
 
-def _merge(ctx: _Context, pull: int | None, through: int | None) -> int:
+def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprotected: bool = False) -> int:
     """Merge the bottom of a stack, or every open pull request up to `through`.
 
     Args:
         ctx: The command context.
         pull: The pull request to merge, which must be the bottom.
         through: The top of the run to merge deliberately.
+        allow_unprotected: Accept a base with no required status checks in the verification.
 
     Returns:
         `EXIT_OK` once merged and its branches deleted.
@@ -1124,6 +1136,7 @@ def _merge(ctx: _Context, pull: int | None, through: int | None) -> int:
                 base=stack.base or after.base_ref,
                 before=candidate,
                 sent_body=ctx.api.sent_merge_body,
+                allow_unprotected=allow_unprotected,
             )
         )
     return _report(ctx, verifications)
@@ -1217,6 +1230,7 @@ def _verify(
     base: str,
     before: PullRequest | None,
     sent_body: Mapping[str, object] | None,
+    allow_unprotected: bool,
 ) -> Verification:
     """Verify one merged pull request against its base branch's effective rules.
 
@@ -1227,6 +1241,7 @@ def _verify(
         before: The pull request as read just before the merge request, or None when this command
             did not send it.
         sent_body: The merge request body this command sent, or None when it did not send one.
+        allow_unprotected: Accept a base with no required status checks instead of failing.
 
     Returns:
         The verification, with every failure found.
@@ -1243,9 +1258,24 @@ def _verify(
     merged_at = _timestamp(after.merged_at)
     if merged_at is None:
         failures.append("GitHub does not say it merged")
-        return Verification(after.number, after.merge_commit_sha, 0, 0, sent_body is not None, None, tuple(failures))
+        return Verification(
+            number=after.number,
+            merge_sha=after.merge_commit_sha,
+            base=base,
+            unprotected=False,
+            required=0,
+            green=0,
+            bypass_recorded=sent_body is not None,
+            rule_suite=None,
+            failures=tuple(failures),
+        )
     head_sha = before.head_sha if before is not None else after.head_sha
     required = ctx.api.required_checks(base)
+    if not required and not allow_unprotected:
+        failures.append(
+            f"base {base} has no required status checks, so nothing proves the merge was green;"
+            " pass --allow-unprotected to accept that"
+        )
     runs = ctx.api.check_runs(head_sha) if required else []
     statuses = ctx.api.commit_statuses(head_sha) if any(check.integration_id is None for check in required) else []
     check_failures = [
@@ -1263,6 +1293,8 @@ def _verify(
     return Verification(
         number=after.number,
         merge_sha=after.merge_commit_sha,
+        base=base,
+        unprotected=not required,
         required=len(required),
         green=len(required) - len(check_failures),
         bypass_recorded=sent_body is not None,
@@ -1295,13 +1327,28 @@ def _report(ctx: _Context, verifications: Sequence[Verification]) -> int:
     return EXIT_OK
 
 
-def _verify_command(ctx: _Context, pulls: Sequence[int], base: str | None) -> int:
+def _resolve_base(ctx: _Context, pull: PullRequest) -> str:
+    """The branch whose rules a merged pull request answered to, as `merge` resolves it.
+
+    Args:
+        ctx: The command context.
+        pull: The merged pull request.
+
+    Returns:
+        The stack's base when the pull request is in a native stack, otherwise its own base.
+    """
+    stack = ctx.api.stack_for(pull.number)
+    return stack.base if stack is not None and stack.base else pull.base_ref
+
+
+def _verify_command(ctx: _Context, pulls: Sequence[int], base: str | None, *, allow_unprotected: bool) -> int:
     """Verify pull requests that are already merged.
 
     Args:
         ctx: The command context.
         pulls: The pull request numbers.
-        base: The branch whose rules apply, or None for each pull request's own base.
+        base: The branch whose rules apply, or None to resolve each pull request's base.
+        allow_unprotected: Accept a base with no required status checks instead of failing.
 
     Returns:
         `EXIT_OK` when every pull request verified.
@@ -1309,7 +1356,16 @@ def _verify_command(ctx: _Context, pulls: Sequence[int], base: str | None) -> in
     verifications: list[Verification] = []
     for number in pulls:
         after = ctx.api.pull(number)
-        verifications.append(_verify(ctx, after, base=base or after.base_ref, before=None, sent_body=None))
+        verifications.append(
+            _verify(
+                ctx,
+                after,
+                base=base or _resolve_base(ctx, after),
+                before=None,
+                sent_body=None,
+                allow_unprotected=allow_unprotected,
+            )
+        )
     return _report(ctx, verifications)
 
 
@@ -1456,9 +1512,9 @@ def run(
         if command == "list":
             return _list(ctx)
         if command == "merge":
-            return _merge(ctx, options.pull, options.through)
+            return _merge(ctx, options.pull, options.through, allow_unprotected=options.allow_unprotected)
         if command == "verify":
-            return _verify_command(ctx, options.pulls, options.base)
+            return _verify_command(ctx, options.pulls, options.base, allow_unprotected=options.allow_unprotected)
         return _sync(ctx, options.pull)
     except _UsageError as exc:
         print(f"{parser.format_usage().rstrip()}\n{PROG}: {exc}", file=err)

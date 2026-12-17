@@ -56,8 +56,10 @@ class FakeGitHub:
     in_stack: bool = True
     states: dict[int, str] = field(default_factory=dict)
     drafts: set[int] = field(default_factory=set)
-    runs: dict[int, list[dict[str, object]]] = field(default_factory=dict)
-    required: list[dict[str, object]] = field(default_factory=list)
+    runs: dict[int, list[dict[str, object]]] = field(default_factory=lambda: {number: [_run()] for number in SHA})
+    required: list[dict[str, object]] = field(default_factory=lambda: [_rule(("all-checks-passed", CI_APP))])
+    protected: set[str] = field(default_factory=lambda: {"main"})
+    bases: dict[int, str] = field(default_factory=dict)
     rule_suites: list[dict[str, object]] = field(default_factory=list)
     merged_at: dict[int, str] = field(default_factory=dict)
     statuses: dict[int, list[dict[str, str]]] = field(default_factory=dict)
@@ -107,7 +109,7 @@ class FakeGitHub:
             "draft": number in self.drafts,
             "mergeable_state": self.states.get(number, "clean"),
             "head": {"ref": BRANCH[number], "sha": SHA[number], "repo": {"full_name": REPO}},
-            "base": {"ref": "main"},
+            "base": {"ref": self.bases.get(number, "main")},
             "merged_at": self.merged_at.get(number),
             "merge_commit_sha": MERGE_SHA[number] if number in self.merged_at else None,
         }
@@ -181,8 +183,9 @@ class FakeGitHub:
             return self.answer_merge(int(segments[1]))
         if request.method == "GET" and segments[-2:-1] == ["merge-async"]:
             return self.answer_merge(int(segments[1]))
-        if request.method == "GET" and path == "/rules/branches/main":
-            return httpx.Response(200, json=self.required)
+        if request.method == "GET" and path.startswith("/rules/branches/"):
+            protected = path.removeprefix("/rules/branches/") in self.protected
+            return httpx.Response(200, json=self.required if protected else [])
         if request.method == "GET" and path == "/rulesets/rule-suites":
             return httpx.Response(200, json=self.rule_suites)
         if request.method == "GET" and segments[-1] == "check-runs":
@@ -409,7 +412,7 @@ def test_list_prints_each_stack_and_says_when_there_are_none(stack: Harness) -> 
 
 def test_merge_bottom_uses_the_async_endpoint_then_deletes_the_branch(stack: Harness) -> None:
     """The bottom PR merges by squash through merge-async, is polled to `merged`, then its branch goes."""
-    stack.github.runs = {21: [{"name": "ci", "status": "completed", "conclusion": "success"}]}
+    stack.github.runs = {21: [_run(), {"name": "ci", "status": "completed", "conclusion": "success"}]}
     stack.github.statuses = {21: [{"context": "lint", "state": "success"}]}
 
     outcome = stack("merge", "21")
@@ -508,6 +511,7 @@ def test_merge_accepts_neutral_and_skipped_checks(stack: Harness) -> None:
     """Neutral and skipped conclusions count as green, as the required-check rules do."""
     stack.github.runs = {
         21: [
+            _run(),
             {"name": "plan", "status": "completed", "conclusion": "neutral"},
             {"name": "e2e", "status": "completed", "conclusion": "skipped"},
         ]
@@ -771,7 +775,7 @@ def test_merge_verifies_required_checks_green_at_merge_and_prints_the_verdict(st
     assert isinstance(put.body, dict)
     assert "bypass_rules" not in put.body
     assert stack.github.calls("GET", "/rules/branches/main")
-    assert "verified: checks 1/1 green at merge, bypass_rules=false (#21 as eeeeeeeeeeee, no rule suite)" in (
+    assert "verified: checks 1/1 green at merge, bypass_rules=false (#21 as eeeeeeeeeeee onto main, no rule suite)" in (
         outcome.stdout
     )
 
@@ -790,7 +794,7 @@ def test_merge_through_verifies_every_merged_pull_request(stack: Harness) -> Non
 
 def test_merge_fails_when_a_required_context_has_no_result(stack: Harness) -> None:
     """A required context with no check run lets GitHub merge nothing green; the verdict fails and names it."""
-    stack.github.required = [_rule(("all-checks-passed", CI_APP))]
+    stack.github.runs = {}
 
     outcome = stack("merge", "21")
 
@@ -907,7 +911,7 @@ def test_verify_requires_a_present_rule_suite_entry_to_pass(stack: Harness, resu
     assert lookup.params["ref"] == "main"
     assert lookup.params["time_period"] == "hour"
     if code == EXIT_OK:
-        assert "(#21 as eeeeeeeeeeee, rule suite pass)" in outcome.stdout
+        assert "(#21 as eeeeeeeeeeee onto main, rule suite pass)" in outcome.stdout
     else:
         assert f"the rule suite for eeeeeeeeeeee says {result}" in outcome.stderr
 
@@ -915,12 +919,13 @@ def test_verify_requires_a_present_rule_suite_entry_to_pass(stack: Harness, resu
 def test_verify_skips_the_rule_suite_lookup_for_a_merge_older_than_a_month(stack: Harness) -> None:
     """GitHub keeps rule suites for a month at most, so an older merge rests on its checks alone."""
     stack.github.merged_at = {21: "2026-11-01T00:00:00Z"}
+    stack.github.runs = {21: [_run(started_at="2026-10-31T23:50:00Z", completed_at="2026-10-31T23:58:00Z")]}
 
     outcome = stack("verify", "21")
 
     assert outcome.code == EXIT_OK, outcome.stderr
     assert not stack.github.calls("GET", "/rulesets/rule-suites")
-    assert "checks 0/0" in outcome.stdout
+    assert "checks 1/1" in outcome.stdout
 
 
 def test_verify_refuses_a_pull_request_that_is_not_merged(stack: Harness) -> None:
@@ -939,6 +944,62 @@ def test_verify_reads_the_rules_of_the_named_base(stack: Harness) -> None:
 
     assert stack.github.calls("GET", "/rules/branches/staging")
     assert not stack.github.calls("GET", "/rules/branches/main")
+
+
+def test_verify_defaults_to_the_stack_base_over_the_pull_requests_own_base(stack: Harness) -> None:
+    """A stacked PR whose own base was the branch below it is verified against the stack's bottom target."""
+    stack.github.merged_at = {22: MERGED_AT}
+    stack.github.bases = {22: BRANCH[21]}
+
+    outcome = stack("verify", "22")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    assert stack.github.calls("GET", "/rules/branches/main")
+    assert not stack.github.calls("GET", f"/rules/branches/{BRANCH[21]}")
+    assert "(#22 as ffffffffffff onto main," in outcome.stdout
+
+
+def test_verify_outside_a_stack_uses_the_pull_requests_own_base(stack: Harness) -> None:
+    """A PR in no stack is verified against the branch it merged into, which must have required checks."""
+    stack.github.in_stack = False
+    stack.github.merged_at = {21: MERGED_AT}
+    stack.github.bases = {21: "release"}
+
+    outcome = stack("verify", "21")
+
+    assert outcome.code == EXIT_FAILURE
+    assert "#21: base release has no required status checks" in outcome.stderr
+
+
+@pytest.mark.parametrize("command", [("verify", "21"), ("merge", "21")])
+def test_a_base_with_no_required_checks_fails_verification(stack: Harness, command: tuple[str, ...]) -> None:
+    """Zero required contexts prove nothing, so verify and merge both exit non-zero naming the base."""
+    if command[0] == "verify":
+        stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = []
+
+    outcome = stack(*command)
+
+    assert outcome.code == EXIT_FAILURE
+    assert "#21: base main has no required status checks" in outcome.stderr
+    assert "--allow-unprotected" in outcome.stderr
+    assert "verified:" not in outcome.stdout
+
+
+@pytest.mark.parametrize("command", [("verify", "21"), ("merge", "21")])
+def test_allow_unprotected_accepts_a_base_with_no_required_checks_and_says_so(
+    stack: Harness, command: tuple[str, ...]
+) -> None:
+    """`--allow-unprotected` lets a 0/0 verdict pass, and the verdict line says it was allowed."""
+    if command[0] == "verify":
+        stack.github.merged_at = {21: MERGED_AT}
+    stack.github.required = []
+
+    outcome = stack(*command, "--allow-unprotected")
+
+    assert outcome.code == EXIT_OK, outcome.stderr
+    assert "verified: checks 0/0 green at merge" in outcome.stdout
+    assert "main has no required checks: allowed by --allow-unprotected" in outcome.stdout
 
 
 def test_verify_needs_a_pull_request(stack: Harness) -> None:
