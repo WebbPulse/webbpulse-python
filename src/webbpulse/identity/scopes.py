@@ -34,7 +34,9 @@ from webbpulse.identity.device_liveness import DeviceGrantLiveness
 from webbpulse.identity.recent_auth import amr_of, auth_time_of, is_recently_authenticated
 
 if TYPE_CHECKING:  # pragma: no cover
-    from fastapi import Request
+    from fastapi import HTTPException, Request
+
+    from webbpulse.identity.device_grant_storage import DeviceGrantStore
 
 __all__ = [
     "FORBIDDEN_ERROR_CODE",
@@ -42,6 +44,8 @@ __all__ = [
     "STEP_UP_REQUIRED_ERROR_CODE",
     "STEP_UP_REQUIRED_MESSAGE",
     "UNAUTHENTICATED_ERROR_CODE",
+    "ClaimsDependency",
+    "ClaimsSource",
     "bearer_credential",
     "claims_or_api_key",
     "claims_scopes",
@@ -100,6 +104,17 @@ STEP_UP_REQUIRED_MESSAGE: Final = "A more recent authentication is required."
 """The message `require_recent_auth` refuses with."""
 
 _BEARER: Final = "bearer "
+
+type ClaimsDependency = Callable[..., Awaitable[AuthorizerClaims]]
+"""What every factory here returns: an `async def` dependency answering verified claims.
+
+A consumer wrapping `require_scopes` or `require_recent_auth` annotates its own return with
+this rather than `Any`.
+"""
+
+type ClaimsSource = Callable[..., AuthorizerClaims | Awaitable[AuthorizerClaims]]
+"""What a `claims_dependency` parameter accepts: any `def` or `async def` dependency, such as
+one built here, that answers verified claims."""
 
 
 def bearer_credential(request: Request) -> str:
@@ -162,7 +177,7 @@ def has_scopes(claims: Mapping[str, Any], required: Iterable[str]) -> bool:
     return not missing_scopes(claims, required)
 
 
-def _unauthenticated(message: str = "Authentication is required.") -> Any:
+def _unauthenticated(message: str = "Authentication is required.") -> HTTPException:
     """The 401 every failed path here raises, with the package's envelope fields."""
     from fastapi import HTTPException  # noqa: PLC0415
 
@@ -182,8 +197,8 @@ def claims_or_api_key(
     | Callable[[ApiKeyRecord], Awaitable[Iterable[str]]]
     | None = None,
     tenant: Callable[[Request], str] | None = None,
-    device_grants: Any = None,
-) -> Any:
+    device_grants: DeviceGrantStore | DeviceGrantLiveness | None = None,
+) -> ClaimsDependency:
     """Build the dependency returning verified claims from either credential.
 
     Tries the authorizer first: a route behind a JWT authorizer already has verified claims on
@@ -291,7 +306,7 @@ def claims_or_api_key(
     return dependency
 
 
-def require_scopes(*required: str, claims_dependency: Any | None = None) -> Any:
+def require_scopes(*required: str, claims_dependency: ClaimsSource | None = None) -> ClaimsDependency:
     """Build a dependency refusing any caller missing one of `required`.
 
     Every named scope must be present, not any of them: a route that wants either spelling
@@ -340,7 +355,7 @@ def require_scopes(*required: str, claims_dependency: Any | None = None) -> Any:
     return dependency
 
 
-def require_tenant(path_param: str = "tenant_id", *, claims_dependency: Any | None = None) -> Any:
+def require_tenant(path_param: str = "tenant_id", *, claims_dependency: ClaimsSource | None = None) -> ClaimsDependency:
     """Build a dependency refusing a credential bound to a tenant other than the one in the path.
 
     The standalone form of what `claims_or_api_key(tenant=...)` does inline, for a route that
@@ -397,10 +412,10 @@ def step_up_challenge(max_age: int) -> str:
 def require_recent_auth(
     max_age_seconds: int,
     *,
-    claims_dependency: Any | None = None,
+    claims_dependency: ClaimsSource | None = None,
     clock: Callable[[], float] = time.time,
     methods: frozenset[str] | None = None,
-) -> Any:
+) -> ClaimsDependency:
     """Build a dependency refusing a person whose login is older than `max_age_seconds`.
 
     Applies `is_recently_authenticated` to the verified claims' `amr` and `auth_time`. A token

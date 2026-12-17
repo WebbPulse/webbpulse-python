@@ -8,6 +8,8 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from webbpulse.pagination import PageResult, iter_all
+
 GATE_HEADER = "x-origin-verify"
 """The staging access gate's origin header; production has no gate."""
 
@@ -185,16 +187,17 @@ class ControlPlane:
 
     def list_workspaces(self) -> list[dict[str, Any]]:
         """Every workspace the key can read, following `next_cursor` when the API pages."""
-        workspaces: list[dict[str, Any]] = []
-        params: dict[str, str] = {}
-        while True:
-            body = self._request("GET", "/workspaces", params=params)
-            items = body.get("items", []) if isinstance(body, dict) else body
-            workspaces.extend(dict(item) for item in items or [])
-            cursor = body.get("next_cursor") if isinstance(body, dict) else None
-            if not cursor or cursor == params.get("cursor"):
-                return workspaces
-            params = {"cursor": str(cursor)}
+        return list(iter_all(self._workspace_page, reason="operator-listing"))
+
+    def _workspace_page(self, cursor: str | None) -> PageResult[dict[str, Any], str]:
+        """One page of `GET /workspaces` after `cursor`, or the first page from `None`."""
+        body = self._request("GET", "/workspaces", params={"cursor": cursor} if cursor else {})
+        items = body.get("items", []) if isinstance(body, dict) else body
+        next_cursor = body.get("next_cursor") if isinstance(body, dict) else None
+        return PageResult(
+            items=[dict(item) for item in items or []],
+            next_cursor=str(next_cursor) if next_cursor else None,
+        )
 
     def get_workspace(self, workspace_id: str) -> dict[str, Any]:
         """One workspace by id."""
