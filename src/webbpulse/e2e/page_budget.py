@@ -1,10 +1,10 @@
-"""A per-page budget on how many API requests a page load makes and how deep they chain.
+"""Page-load measurements for a staging e2e case: outcome timings plus request structure.
 
-A page that feels slow while every endpoint answers quickly is usually loading its data in
-a chain: one request has to finish before the next can start. This module turns the API
-calls the browser recorded during one navigation into the numbers that describe that
-shape, so a staging e2e case can gate on them without depending on timing jitter.
+Each navigation is measured under one fixed throttling profile, `slow4g`, and reported as:
 
+- `ready_ms`: from navigation start until the page's usable-content marker shows.
+- `lcp_ms`: the page's Largest Contentful Paint, from a buffered PerformanceObserver.
+- `inp_ms`: Interaction to Next Paint, null until the harness drives interactions.
 - `request_count`: how many API calls the navigation made.
 - `waterfall_depth`: the length of the critical path, the longest chain of calls in which
   each one started within `DEPENDENCY_GAP_MS` of an earlier one finishing, which is how a
@@ -13,9 +13,12 @@ shape, so a staging e2e case can gate on them without depending on timing jitter
 - `fan_outs`: templated paths called for `FAN_OUT_MIN_CALLS` or more distinct URLs, the
   N+1 shape.
 
-Only structure is gated, through `PageBudget(max_requests, max_depth)`. Timings vary with
-the runner and the network, so they are written to `GITHUB_STEP_SUMMARY` as trend data and
-never fail a run.
+This module fails nothing on a budget. It measures each page `runs` times and appends one
+JSON line per run to `PERF_RESULTS_PATH`; the shared e2e workflow gate takes the medians and
+fails a run only on the outcome timings, `max_ready_ms`, `max_lcp_ms` and `max_inp_ms`.
+Request count and depth are proxies, so their ceilings are report-only, here and in the
+gate. `GITHUB_STEP_SUMMARY` shows every run with any overage named. The one failure left is
+a page that recorded no API call, which means the measurement is broken.
 
 Paths are templated before they are compared or reported. `PathTemplater` replaces ULIDs,
 UUIDs, numbers and long hex ids with `{id}` and keeps only query parameter names, so a
@@ -23,7 +26,7 @@ report carries no identifier and no query value. A product whose URLs carry ids 
 shape, such as issue keys, passes a templater with extra patterns.
 
 The module is also a pytest plugin. Listing it after `webbpulse.e2e` in a product's
-`pytest_plugins` adds the `page_budget` fixture, which measures a page and gates it in one
+`pytest_plugins` adds the `page_budget` fixture, which measures and records a page in one
 call. Importing the module does not import Playwright.
 """
 
@@ -47,6 +50,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BUDGET_FILE_NAME",
+    "CPU_SLOWDOWN",
+    "DEFAULT_NETWORK",
+    "DEFAULT_RUNS",
     "DEFAULT_SUMMARY_TITLE",
     "DEPENDENCY_GAP_MS",
     "FAN_OUT_MIN_CALLS",
@@ -60,10 +66,11 @@ __all__ = [
     "ApiCall",
     "NetworkProfile",
     "PageBudget",
-    "PageBudgetExceededError",
+    "PageBudgetFile",
     "PageBudgetFileError",
     "PageBudgetHarness",
     "PageLoadReport",
+    "PageMeasurementError",
     "PathTemplater",
     "RequestFilter",
     "RequestRecorder",
@@ -76,6 +83,7 @@ __all__ = [
     "duplicates",
     "fan_outs",
     "find_budget_file",
+    "load_budget_file",
     "load_page_budgets",
     "measure_navigation",
     "network_profile",
@@ -100,25 +108,33 @@ SETTLE_CAP_MS: Final = 20000.0
 READY_TIMEOUT_MS: Final = 60000.0
 """How long a page may take to show its usable-content marker."""
 
+LCP_SETTLE_MS: Final = 100
+"""How long the LCP probe waits for buffered entries to be delivered."""
+
+DEFAULT_RUNS: Final = 5
+"""How many times a page is measured when neither the caller nor `page-budget.json` says."""
+
 NETWORK_ENV_VAR: Final = "E2E_PERF_NETWORK"
-"""The environment variable that picks the throttling profile, `none` when unset."""
+"""The environment variable that picks the throttling profile, `slow4g` when unset."""
 
 RESULTS_ENV_VAR: Final = "PERF_RESULTS_PATH"
-"""The environment variable naming the JSON lines file every report is appended to.
+"""The environment variable naming the JSON lines file every run's report is appended to.
 
-The shared e2e workflow sets it when the repository has a `page-budget.json`, and gates on
-each line's `page`, `request_count` and `waterfall_depth`. Those names are a contract.
+The shared e2e workflow sets it when the repository has a `page-budget.json`. Each line
+carries `page`, `run`, `ready_ms`, `lcp_ms`, `inp_ms`, `request_count`, `waterfall_depth`
+and `network`, and the gate takes per-page medians over the runs. Those names are a contract.
 """
 
 BUDGET_FILE_NAME: Final = "page-budget.json"
-"""The file the per-page ceilings live in: `{"pages": {"<page>": {"max_requests", "max_depth"}}}`."""
+"""The file the per-page ceilings and the run count live in."""
 
 DEFAULT_SUMMARY_TITLE: Final = "Page-load budget"
 """The heading the trend table is written under in the job summary."""
 
 TREND_HEADER: Final = (
-    "| Page | Requests | Depth | Duplicates | Usable ms | Last API ms | Critical wait ms | Network | Browser |\n"
-    "|---|---|---|---|---|---|---|---|---|\n"
+    "| Page | Run | Ready ms | LCP ms | Requests | Depth | Duplicates | Last API ms | Critical wait ms "
+    "| Network | Browser | Over budget |\n"
+    "|---|---|---|---|---|---|---|---|---|---|---|---|\n"
 )
 """The Markdown table header that `trend_row` rows sit under."""
 
@@ -130,17 +146,35 @@ GENERIC_ID_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
 )
 """Path segments that read as an id in any product: ULIDs, UUIDs, numbers and long hex."""
 
-NetworkProfile = Literal["none", "fast4g"]
+NetworkProfile = Literal["none", "slow4g"]
+
+DEFAULT_NETWORK: Final[NetworkProfile] = "slow4g"
+"""The fixed profile every gated measurement runs under; `none` is for a local stack only."""
 
 NETWORK_CONDITIONS: Final[Mapping[str, Mapping[str, float | bool]]] = {
-    "fast4g": {
+    "slow4g": {
         "offline": False,
-        "latency": 60.0,
-        "downloadThroughput": 9_000_000 / 8,
-        "uploadThroughput": 1_500_000 / 8,
+        "latency": 150.0,
+        "downloadThroughput": 1638.4 * 1024 / 8,
+        "uploadThroughput": 750 * 1024 / 8,
     },
 }
-"""Chrome DevTools network conditions per profile; `none` applies no throttling."""
+"""Chrome DevTools network conditions per profile, Lighthouse's Slow 4G; `none` applies none."""
+
+CPU_SLOWDOWN: Final[Mapping[str, float]] = {"slow4g": 4.0}
+"""The DevTools CPU throttling rate per profile, Lighthouse's mobile 4x for `slow4g`."""
+
+_LCP_SCRIPT: Final = (
+    "() => new Promise((resolve) => {"
+    " if (!PerformanceObserver.supportedEntryTypes.includes('largest-contentful-paint')) {"
+    " resolve(null); return; }"
+    " let latest = null;"
+    " const take = (entries) => { for (const entry of entries) latest = entry.startTime; };"
+    " const observer = new PerformanceObserver((list) => take(list.getEntries()));"
+    " observer.observe({ type: 'largest-contentful-paint', buffered: true });"
+    f" setTimeout(() => {{ take(observer.takeRecords()); observer.disconnect(); resolve(latest); }}, {LCP_SETTLE_MS});"
+    " })"
+)
 
 Templater = Callable[[str], str]
 """Turns a URL into the templated path every aggregate groups by."""
@@ -307,21 +341,24 @@ def fan_outs(
 
 @dataclass(frozen=True)
 class PageLoadReport:
-    """The structural and timing numbers for one navigation.
+    """The outcome timings and request structure of one navigation.
 
     Attributes:
         page: The page's name in the report.
         browser: The browser name and exact version the numbers were measured on.
-        network: The network profile the browser was throttled to.
+        network: The throttling profile the browser ran under.
         request_count: How many API calls the navigation made.
         waterfall_depth: The number of calls on the critical path.
         duplicates: Extra identical calls by template.
         fan_outs: Per-entity fan-outs by template.
-        time_to_usable_ms: From navigation start to the page's usable-content marker.
+        ready_ms: From navigation start to the page's usable-content marker.
         last_api_response_ms: From navigation start to the last API response.
         critical_path: The templates on the critical path, in order.
         server_wait_ms: The summed time to first byte of every call.
         critical_wait_ms: The summed time to first byte of the critical-path calls.
+        lcp_ms: The Largest Contentful Paint, or None when the browser reported none.
+        inp_ms: Interaction to Next Paint, or None when no interaction was measured.
+        run: Which of the page's measurements this is, counted from 1.
     """
 
     page: str
@@ -331,11 +368,14 @@ class PageLoadReport:
     waterfall_depth: int
     duplicates: dict[str, int]
     fan_outs: dict[str, int]
-    time_to_usable_ms: float
+    ready_ms: float
     last_api_response_ms: float
     critical_path: list[str] = field(default_factory=list)
     server_wait_ms: float = 0.0
     critical_wait_ms: float = 0.0
+    lcp_ms: float | None = None
+    inp_ms: float | None = None
+    run: int = 1
 
 
 def summarize(
@@ -346,6 +386,8 @@ def summarize(
     usable_ms: float,
     browser: str,
     network: str,
+    lcp_ms: float | None = None,
+    run: int = 1,
     templater: Templater = _DEFAULT_TEMPLATER,
     gap_ms: float = DEPENDENCY_GAP_MS,
     fan_out_min_calls: int = FAN_OUT_MIN_CALLS,
@@ -358,7 +400,9 @@ def summarize(
         navigation_start_ms: When the navigation started, on the calls' clock.
         usable_ms: When the usable-content marker appeared, on the same clock.
         browser: The browser name and exact version.
-        network: The network profile in force.
+        network: The throttling profile in force.
+        lcp_ms: The Largest Contentful Paint the browser reported, or None.
+        run: Which of the page's measurements this is, counted from 1.
         templater: Turns a URL into its templated path.
         gap_ms: The largest idle gap that still reads as one call waiting on another.
         fan_out_min_calls: The fewest distinct URLs on one template that counts as a fan-out.
@@ -376,52 +420,87 @@ def summarize(
         waterfall_depth=len(chain),
         duplicates=duplicates(calls, templater),
         fan_outs=fan_outs(calls, fan_out_min_calls, templater),
-        time_to_usable_ms=round(usable_ms - navigation_start_ms, 1),
-        last_api_response_ms=round(last - navigation_start_ms, 1),
+        ready_ms=round(float(usable_ms - navigation_start_ms), 1),
+        last_api_response_ms=round(float(last - navigation_start_ms), 1),
         critical_path=[call.template(templater) for call in chain],
         server_wait_ms=round(sum(max(call.wait_ms, 0.0) for call in calls), 1),
         critical_wait_ms=round(sum(max(call.wait_ms, 0.0) for call in chain), 1),
+        lcp_ms=None if lcp_ms is None else round(float(lcp_ms), 1),
+        run=run,
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class PageBudget:
-    """The structural ceilings one page's load may not exceed.
+    """One page's ceilings, shown against each run in the job summary and never raised here.
 
-    Only structure is budgeted. Timings vary with the runner and the network, so they are
-    reported as trend data and never fail a run. Set each ceiling from the product's own
-    staging baseline: the observed request count plus about 15 percent, and the deepest
-    observed waterfall plus one, since depth is inferred from request timing.
+    The shared e2e workflow gate fails a run on the median of the timing ceilings only.
+    `max_requests` and `max_depth` are proxies and report-only everywhere. Every ceiling is
+    optional; an unset one is not compared.
 
     Attributes:
-        max_requests: The most API requests the page may make before it settles.
-        max_depth: The deepest critical-path waterfall the page may build.
+        max_ready_ms: The slowest median time to the usable-content marker the gate allows.
+        max_lcp_ms: The slowest median Largest Contentful Paint the gate allows.
+        max_inp_ms: The slowest median Interaction to Next Paint the gate allows.
+        max_requests: The request count past which the summary flags the page.
+        max_depth: The waterfall depth past which the summary flags the page.
     """
 
-    max_requests: int
-    max_depth: int
+    max_ready_ms: float | None = None
+    max_lcp_ms: float | None = None
+    max_inp_ms: float | None = None
+    max_requests: int | None = None
+    max_depth: int | None = None
 
 
-class PageBudgetExceededError(AssertionError):
-    """A page made more API requests, or built a deeper waterfall, than its budget allows."""
+class PageMeasurementError(AssertionError):
+    """A page load could not be measured, such as when the recorder saw no API call."""
+
+
+def _timing_breach(page: str, label: str, value: float | None, ceiling: float | None) -> str | None:
+    """A sentence when one measured timing is missing or over its ceiling.
+
+    Args:
+        page: The page's name.
+        label: The timing's name in the sentence.
+        value: The measured timing, or None when it was not measured.
+        ceiling: The ceiling, or None when the page has none.
+
+    Returns:
+        The sentence, or None when there is no ceiling or the timing is within it.
+    """
+    if ceiling is None:
+        return None
+    if value is None:
+        return f"{page} recorded no {label}, so its ceiling of {ceiling:.0f} ms cannot be compared"
+    if value > ceiling:
+        return f"{page} {label} took {value:.0f} ms, over its ceiling of {ceiling:.0f} ms"
+    return None
 
 
 def budget_breaches(report: PageLoadReport, budget: PageBudget) -> list[str]:
-    """Each way the report exceeds its budget, as a sentence naming the page and the numbers.
+    """Each way one run exceeds its page's ceilings, for the summary and the test log.
+
+    Nothing here fails a run: the workflow gate judges medians of the timings.
 
     Args:
-        report: One page's measured load.
+        report: One run's measured load.
         budget: That page's ceilings.
 
     Returns:
-        One message per exceeded ceiling; empty when the page is within budget.
+        One sentence per exceeded ceiling, timings first; empty when the run is within them.
     """
-    breaches: list[str] = []
-    if report.request_count > budget.max_requests:
+    timings = (
+        _timing_breach(report.page, "ready time", report.ready_ms, budget.max_ready_ms),
+        _timing_breach(report.page, "LCP", report.lcp_ms, budget.max_lcp_ms),
+        _timing_breach(report.page, "INP", report.inp_ms, budget.max_inp_ms),
+    )
+    breaches = [breach for breach in timings if breach is not None]
+    if budget.max_requests is not None and report.request_count > budget.max_requests:
         breaches.append(
             f"{report.page} made {report.request_count} API requests, over its budget of {budget.max_requests}"
         )
-    if report.waterfall_depth > budget.max_depth:
+    if budget.max_depth is not None and report.waterfall_depth > budget.max_depth:
         chain = " > ".join(report.critical_path)
         breaches.append(
             f"{report.page} built a waterfall {report.waterfall_depth} deep, over its budget of "
@@ -430,25 +509,70 @@ def budget_breaches(report: PageLoadReport, budget: PageBudget) -> list[str]:
     return breaches
 
 
-def trend_row(report: PageLoadReport) -> str:
-    """One Markdown table row of the report's structure and timings, under `TREND_HEADER`.
+def _overages(report: PageLoadReport, budget: PageBudget | None) -> str:
+    """The short form of each exceeded ceiling, for the summary's last column.
 
     Args:
-        report: One page's measured load.
+        report: One run's measured load.
+        budget: That page's ceilings, or None when it has none.
+
+    Returns:
+        The overages separated by commas, or an empty string.
+    """
+    if budget is None:
+        return ""
+    checks: tuple[tuple[str, float | None, float | None], ...] = (
+        ("ready", report.ready_ms, budget.max_ready_ms),
+        ("LCP", report.lcp_ms, budget.max_lcp_ms),
+        ("INP", report.inp_ms, budget.max_inp_ms),
+        ("requests", report.request_count, budget.max_requests),
+        ("depth", report.waterfall_depth, budget.max_depth),
+    )
+    labels: list[str] = []
+    for label, value, ceiling in checks:
+        if ceiling is None:
+            continue
+        if value is None:
+            labels.append(f"{label} not measured")
+        elif value > ceiling:
+            labels.append(f"{label} {value:.0f} > {ceiling:.0f}")
+    return ", ".join(labels)
+
+
+def _ms(value: float | None) -> str:
+    """A timing for the summary table.
+
+    Args:
+        value: The timing, or None.
+
+    Returns:
+        The rounded milliseconds, or `n/a`.
+    """
+    return "n/a" if value is None else f"{value:.0f}"
+
+
+def trend_row(report: PageLoadReport, budget: PageBudget | None = None) -> str:
+    """One Markdown table row of the run's timings and structure, under `TREND_HEADER`.
+
+    Args:
+        report: One run's measured load.
+        budget: That page's ceilings; any overage is named in the last column.
 
     Returns:
         The row, without a trailing newline.
     """
     return (
-        f"| {report.page} | {report.request_count} | {report.waterfall_depth} | "
-        f"{sum(report.duplicates.values())} | {report.time_to_usable_ms:.0f} | "
-        f"{report.last_api_response_ms:.0f} | {report.critical_wait_ms:.0f} | {report.network} | {report.browser} |"
+        f"| {report.page} | {report.run} | {_ms(report.ready_ms)} | {_ms(report.lcp_ms)} | "
+        f"{report.request_count} | {report.waterfall_depth} | {sum(report.duplicates.values())} | "
+        f"{_ms(report.last_api_response_ms)} | {_ms(report.critical_wait_ms)} | {report.network} | "
+        f"{report.browser} | {_overages(report, budget)} |"
     )
 
 
 def write_step_summary(
     report: PageLoadReport,
     *,
+    budget: PageBudget | None = None,
     title: str = DEFAULT_SUMMARY_TITLE,
     environ: Mapping[str, str] | None = None,
 ) -> Path | None:
@@ -458,7 +582,8 @@ def write_step_summary(
     summary file, so the pages of one step share one table however they are ordered.
 
     Args:
-        report: One page's measured load.
+        report: One run's measured load.
+        budget: That page's ceilings, whose overages the row names.
         title: The heading the table sits under.
         environ: The environment to read `GITHUB_STEP_SUMMARY` from; the process's when None.
 
@@ -475,7 +600,7 @@ def write_step_summary(
     with path.open("a", encoding="utf-8") as handle:
         if heading not in existing:
             handle.write(f"\n{heading}\n{TREND_HEADER}")
-        handle.write(trend_row(report) + "\n")
+        handle.write(trend_row(report, budget) + "\n")
     return path
 
 
@@ -483,7 +608,7 @@ def append_result(report: PageLoadReport, path: str | Path, extra: Mapping[str, 
     """Append the report to `path` as one JSON line, with `extra` fields merged in.
 
     Args:
-        report: One page's measured load.
+        report: One run's measured load.
         path: The JSON lines file.
         extra: Further fields for the line, such as the seeded workspace's size.
     """
@@ -500,11 +625,12 @@ def write_result(
 ) -> Path | None:
     """Append the report to the file `PERF_RESULTS_PATH` names, when it is set.
 
-    Each line carries at least `page`, `request_count` and `waterfall_depth`, which the
-    shared e2e workflow's budget gate reads.
+    Each line carries at least `page`, `run`, `ready_ms`, `lcp_ms`, `inp_ms`,
+    `request_count`, `waterfall_depth` and `network`, which the shared e2e workflow's budget
+    gate reads. A timing that was not measured is null.
 
     Args:
-        report: One page's measured load.
+        report: One run's measured load.
         extra: Further fields for the line.
         environ: The environment to read `PERF_RESULTS_PATH` from; the process's when None.
 
@@ -524,8 +650,21 @@ class PageBudgetFileError(ValueError):
     """A `page-budget.json` file is not shaped as the ceilings contract says."""
 
 
-def _ceiling(page: str, entry: Mapping[str, object], key: str) -> int:
-    """One non-negative integer ceiling from a page's entry in the budget file.
+@dataclass(frozen=True)
+class PageBudgetFile:
+    """The contents of a `page-budget.json` file.
+
+    Attributes:
+        pages: Each page's ceilings, by page name.
+        runs: How many times each page is measured.
+    """
+
+    pages: dict[str, PageBudget]
+    runs: int = DEFAULT_RUNS
+
+
+def _count_ceiling(page: str, entry: Mapping[str, object], key: str) -> int | None:
+    """One optional non-negative integer ceiling from a page's entry in the budget file.
 
     Args:
         page: The page's name, for the error message.
@@ -533,45 +672,92 @@ def _ceiling(page: str, entry: Mapping[str, object], key: str) -> int:
         key: The ceiling's name.
 
     Returns:
-        The ceiling.
+        The ceiling, or None when the entry does not set it.
 
     Raises:
-        PageBudgetFileError: When the ceiling is missing, not an integer or negative.
+        PageBudgetFileError: When the ceiling is set but is not a non-negative integer.
     """
-    value = entry.get(key)
+    if key not in entry:
+        return None
+    value = entry[key]
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         msg = f"{BUDGET_FILE_NAME}: pages.{page}.{key} must be a non-negative integer, not {value!r}"
         raise PageBudgetFileError(msg)
     return value
 
 
-def load_page_budgets(path: str | Path) -> dict[str, PageBudget]:
-    """Read per-page ceilings from a `page-budget.json` file.
+def _ms_ceiling(page: str, entry: Mapping[str, object], key: str) -> float | None:
+    """One optional non-negative millisecond ceiling from a page's entry in the budget file.
 
     Args:
-        path: The file, shaped `{"pages": {"<page>": {"max_requests": int, "max_depth": int}}}`.
+        page: The page's name, for the error message.
+        entry: The page's entry.
+        key: The ceiling's name.
 
     Returns:
-        Each page's budget, by page name.
+        The ceiling, or None when the entry does not set it.
+
+    Raises:
+        PageBudgetFileError: When the ceiling is set but is not a non-negative number.
+    """
+    if key not in entry:
+        return None
+    value = entry[key]
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        msg = f"{BUDGET_FILE_NAME}: pages.{page}.{key} must be a non-negative number of milliseconds, not {value!r}"
+        raise PageBudgetFileError(msg)
+    return float(value)
+
+
+def load_budget_file(path: str | Path) -> PageBudgetFile:
+    """Read the per-page ceilings and the run count from a `page-budget.json` file.
+
+    Args:
+        path: The file, shaped `{"runs": int, "pages": {"<page>": {"max_ready_ms",
+            "max_lcp_ms", "max_inp_ms", "max_requests", "max_depth"}}}`, every key but
+            `pages` optional. Unknown keys are ignored.
+
+    Returns:
+        The file's contents.
 
     Raises:
         PageBudgetFileError: When the file is not that shape.
     """
     document: object = json.loads(Path(path).read_text(encoding="utf-8"))
     pages = document.get("pages") if isinstance(document, dict) else None
-    if not isinstance(pages, dict):
+    if not isinstance(document, dict) or not isinstance(pages, dict):
         msg = f"{BUDGET_FILE_NAME} must be an object with a `pages` object"
+        raise PageBudgetFileError(msg)
+    runs = document.get("runs", DEFAULT_RUNS)
+    if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
+        msg = f"{BUDGET_FILE_NAME}: runs must be a positive integer, not {runs!r}"
         raise PageBudgetFileError(msg)
     budgets: dict[str, PageBudget] = {}
     for page, entry in pages.items():
         if not isinstance(entry, dict):
             msg = f"{BUDGET_FILE_NAME}: pages.{page} must be an object"
             raise PageBudgetFileError(msg)
-        budgets[str(page)] = PageBudget(
-            max_requests=_ceiling(str(page), entry, "max_requests"),
-            max_depth=_ceiling(str(page), entry, "max_depth"),
+        name = str(page)
+        budgets[name] = PageBudget(
+            max_ready_ms=_ms_ceiling(name, entry, "max_ready_ms"),
+            max_lcp_ms=_ms_ceiling(name, entry, "max_lcp_ms"),
+            max_inp_ms=_ms_ceiling(name, entry, "max_inp_ms"),
+            max_requests=_count_ceiling(name, entry, "max_requests"),
+            max_depth=_count_ceiling(name, entry, "max_depth"),
         )
-    return budgets
+    return PageBudgetFile(pages=budgets, runs=runs)
+
+
+def load_page_budgets(path: str | Path) -> dict[str, PageBudget]:
+    """Read only the per-page ceilings from a `page-budget.json` file.
+
+    Args:
+        path: The file, shaped as `load_budget_file` reads it.
+
+    Returns:
+        Each page's ceilings, by page name.
+    """
+    return load_budget_file(path).pages
 
 
 def find_budget_file(start: str | Path) -> Path | None:
@@ -592,7 +778,7 @@ def find_budget_file(start: str | Path) -> Path | None:
 
 
 def network_profile(environ: Mapping[str, str] | None = None, *, name: str = NETWORK_ENV_VAR) -> NetworkProfile:
-    """The throttling profile the environment names, `none` by default.
+    """The throttling profile the environment names, `slow4g` by default.
 
     Args:
         environ: The environment to read; the process's when None.
@@ -605,12 +791,12 @@ def network_profile(environ: Mapping[str, str] | None = None, *, name: str = NET
         ValueError: When the variable names a profile that does not exist.
     """
     source = os.environ if environ is None else environ
-    raw = source.get(name, "none").strip().lower() or "none"
+    raw = source.get(name, "").strip().lower() or DEFAULT_NETWORK
     if raw == "none":
         return "none"
-    if raw == "fast4g":
-        return "fast4g"
-    msg = f"{name} is {raw!r}; use none or fast4g"
+    if raw == "slow4g":
+        return "slow4g"
+    msg = f"{name} is {raw!r}; use slow4g or none"
     raise ValueError(msg)
 
 
@@ -759,6 +945,22 @@ def browser_label(browser: Browser) -> str:
     return f"{browser.browser_type.name} {browser.version}"
 
 
+def _largest_contentful_paint(page: Page) -> float | None:
+    """The page's Largest Contentful Paint, read through a buffered PerformanceObserver.
+
+    Args:
+        page: The Playwright page, after it has settled.
+
+    Returns:
+        The latest LCP entry's start time in milliseconds from the navigation's time
+        origin, or None when the browser reported none.
+    """
+    value: object = page.evaluate(_LCP_SCRIPT)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
 def measure_navigation(
     context: BrowserContext,
     path: str,
@@ -766,17 +968,18 @@ def measure_navigation(
     *,
     name: str,
     include: RequestFilter,
-    network: NetworkProfile = "none",
+    network: NetworkProfile = DEFAULT_NETWORK,
+    run: int = 1,
     templater: Templater = _DEFAULT_TEMPLATER,
     settle_quiet_ms: float = SETTLE_QUIET_MS,
     settle_cap_ms: float = SETTLE_CAP_MS,
 ) -> PageLoadReport:
-    """Open one page cold in `context` and report the API calls it made until it settled.
+    """Open one page cold in `context` and report its timings and the API calls it made.
 
     A fresh page is opened for the navigation, so the app boots with an empty in-memory
-    cache. The page counts as usable once `ready` is satisfied, and as settled once it has
-    made no new API call for `settle_quiet_ms`, or `settle_cap_ms` after it became usable,
-    so a page that polls still ends.
+    cache. The page counts as ready once `ready` is satisfied, and as settled once it has
+    made no new API call for `settle_quiet_ms`, or `settle_cap_ms` after it became ready,
+    so a page that polls still ends. LCP is read after it settles.
 
     Args:
         context: A browser context, usually signed in, whose `base_url` is the web origin.
@@ -786,9 +989,10 @@ def measure_navigation(
         name: The page's name in the report.
         include: Decides which requests are API calls.
         network: The throttling profile to apply through the DevTools protocol.
+        run: Which of the page's measurements this is, counted from 1.
         templater: Turns a URL into its templated path.
         settle_quiet_ms: How long without a new API call counts as settled.
-        settle_cap_ms: The longest the page is watched after it became usable.
+        settle_cap_ms: The longest the page is watched after it became ready.
 
     Returns:
         The page's report.
@@ -800,6 +1004,8 @@ def measure_navigation(
             session = context.new_cdp_session(page)
             session.send("Network.enable")
             session.send("Network.emulateNetworkConditions", dict(NETWORK_CONDITIONS[network]))
+            if network in CPU_SLOWDOWN:
+                session.send("Emulation.setCPUThrottlingRate", {"rate": CPU_SLOWDOWN[network]})
         page.on("requestfinished", recorder.on_finished)
         page.on("requestfailed", recorder.on_failed)
         started = time.time() * 1000
@@ -815,6 +1021,7 @@ def measure_navigation(
             if now - quiet_since >= settle_quiet_ms or now - usable >= settle_cap_ms:
                 break
             page.wait_for_timeout(250)
+        lcp = _largest_contentful_paint(page)
         calls = [call for call in recorder.calls if call.start_ms >= started]
         browser = context.browser
         return summarize(
@@ -824,6 +1031,8 @@ def measure_navigation(
             usable_ms=usable,
             browser=browser_label(browser) if browser is not None else "unknown",
             network=network,
+            lcp_ms=lcp,
+            run=run,
             templater=templater,
         )
     finally:
@@ -838,46 +1047,50 @@ class EnvironmentLike(Protocol):
         """The API's base URL."""
         ...
 
-    @property
-    def is_local(self) -> bool:
-        """Whether the run drives a stack built from source on the runner."""
-        ...
-
 
 @dataclass(frozen=True)
 class PageBudgetHarness:
-    """Measures a page and checks it against its budget, as the `page_budget` fixture.
+    """Measures pages and records every run, as the `page_budget` fixture.
+
+    It fails nothing on a budget. The shared e2e workflow gate reads the result lines and
+    fails a run on median timings; this harness only measures, records and reports.
 
     Attributes:
         include: Decides which requests are API calls.
         templater: Turns a URL into its templated path.
         network: The throttling profile every measurement applies.
-        gate: Whether a breach fails the test. Off on a local stack, whose latency differs
-            enough from a deployed stage to shift the timing-inferred depth.
+        runs: How many times `record` measures a page by default.
         summary_title: The heading of the trend table in the job summary.
         environ: The environment `GITHUB_STEP_SUMMARY` and `PERF_RESULTS_PATH` are read
             from; the process's when None.
-        budgets: Per-page ceilings `check` falls back on, usually from `page-budget.json`.
+        budgets: Per-page ceilings the summary compares each run with.
     """
 
     include: RequestFilter
     templater: Templater = _DEFAULT_TEMPLATER
-    network: NetworkProfile = "none"
-    gate: bool = True
+    network: NetworkProfile = DEFAULT_NETWORK
+    runs: int = DEFAULT_RUNS
     summary_title: str = DEFAULT_SUMMARY_TITLE
     environ: Mapping[str, str] | None = None
     budgets: Mapping[str, PageBudget] = field(default_factory=dict)
 
     def measure(
-        self, context: BrowserContext, path: str, ready: str | Callable[[Page], None], *, name: str
+        self,
+        context: BrowserContext,
+        path: str,
+        ready: str | Callable[[Page], None],
+        *,
+        name: str,
+        run: int = 1,
     ) -> PageLoadReport:
-        """Open one page cold and report its API calls and timings.
+        """Open one page cold once and report its timings and API calls.
 
         Args:
             context: A browser context whose `base_url` is the web origin.
             path: The route to open.
             ready: The exact text that marks the page usable, or a callable that waits for it.
             name: The page's name in the report.
+            run: Which of the page's measurements this is, counted from 1.
 
         Returns:
             The page's report.
@@ -889,8 +1102,48 @@ class PageBudgetHarness:
             name=name,
             include=self.include,
             network=self.network,
+            run=run,
             templater=self.templater,
         )
+
+    def record(
+        self,
+        context: BrowserContext,
+        path: str,
+        ready: str | Callable[[Page], None],
+        *,
+        name: str,
+        runs: int | None = None,
+        budget: PageBudget | None = None,
+        extra: Mapping[str, object] | None = None,
+    ) -> list[PageLoadReport]:
+        """Measure one page `runs` times and check each run as soon as it is measured.
+
+        Args:
+            context: A browser context whose `base_url` is the web origin.
+            path: The route to open.
+            ready: The exact text that marks the page usable, or a callable that waits for it.
+            name: The page's name in the report.
+            runs: How many times to measure; the harness's `runs` when None.
+            budget: The page's ceilings for the summary; its entry in `budgets` when None.
+            extra: Further fields for every result line.
+
+        Returns:
+            Every run's report, in order.
+
+        Raises:
+            ValueError: When `runs` is less than 1.
+        """
+        count = self.runs if runs is None else runs
+        if count < 1:
+            msg = f"runs must be at least 1, not {count}"
+            raise ValueError(msg)
+        reports: list[PageLoadReport] = []
+        for run in range(1, count + 1):
+            report = self.measure(context, path, ready, name=name, run=run)
+            self.check(report, budget, extra=extra)
+            reports.append(report)
+        return reports
 
     def check(
         self,
@@ -898,38 +1151,32 @@ class PageBudgetHarness:
         budget: PageBudget | None = None,
         *,
         extra: Mapping[str, object] | None = None,
-    ) -> None:
-        """Record the report as trend data, then fail when it exceeds its budget.
+    ) -> list[str]:
+        """Record one run as a summary row and a result line, and print its row.
 
-        The trend row is written to the job summary, the result line to `PERF_RESULTS_PATH`
-        and the row printed before any check, so a breaching page still leaves its numbers
-        behind. Timings never fail.
+        Budgets never fail here: the shared workflow gate judges median timings from the
+        result lines. The only failure is a run that recorded no API call at all.
 
         Args:
-            report: One page's measured load.
+            report: One run's measured load.
             budget: That page's ceilings; when None, the page's entry in `budgets`.
             extra: Further fields for the result line.
 
+        Returns:
+            The run's overages, as `budget_breaches` words them; empty without a ceiling.
+
         Raises:
-            PageBudgetExceededError: When the page made no API call at all, which means the
-                filter saw nothing, or, with gating on, when the page has no ceiling or
-                exceeds one.
+            PageMeasurementError: When the page made no API call at all, which means the
+                filter saw nothing.
         """
-        write_step_summary(report, title=self.summary_title, environ=self.environ)
+        ceiling = budget if budget is not None else self.budgets.get(report.page)
+        write_step_summary(report, budget=ceiling, title=self.summary_title, environ=self.environ)
         write_result(report, extra=extra, environ=self.environ)
-        print(trend_row(report))
+        print(trend_row(report, ceiling))
         if report.request_count == 0:
             msg = f"{report.page} made no API call, so the recorder saw nothing"
-            raise PageBudgetExceededError(msg)
-        if not self.gate:
-            return
-        ceiling = budget if budget is not None else self.budgets.get(report.page)
-        if ceiling is None:
-            msg = f"{report.page} has no ceiling: pass a PageBudget or add it to {BUDGET_FILE_NAME}"
-            raise PageBudgetExceededError(msg)
-        breaches = budget_breaches(report, ceiling)
-        if breaches:
-            raise PageBudgetExceededError("; ".join(breaches))
+            raise PageMeasurementError(msg)
+        return budget_breaches(report, ceiling) if ceiling is not None else []
 
 
 @pytest.fixture(scope="session")
@@ -966,38 +1213,63 @@ def page_budget_summary_title() -> str:
 
 
 @pytest.fixture(scope="session")
-def page_budget_ceilings(request: pytest.FixtureRequest) -> Mapping[str, PageBudget]:
-    """Per-page ceilings from the nearest `page-budget.json` at or above the pytest root.
+def page_budget_file(request: pytest.FixtureRequest) -> PageBudgetFile | None:
+    """The nearest `page-budget.json` at or above the pytest root.
 
     Args:
         request: The pytest request, for the root directory.
 
     Returns:
-        The ceilings by page name, empty when there is no file.
+        The file's contents, or None when there is no file.
     """
     found = find_budget_file(request.config.rootpath)
-    return load_page_budgets(found) if found is not None else {}
+    return load_budget_file(found) if found is not None else None
+
+
+@pytest.fixture(scope="session")
+def page_budget_ceilings(page_budget_file: PageBudgetFile | None) -> Mapping[str, PageBudget]:
+    """Per-page ceilings for the summary, from `page-budget.json`.
+
+    Args:
+        page_budget_file: The budget file, or None.
+
+    Returns:
+        The ceilings by page name, empty when there is no file.
+    """
+    return page_budget_file.pages if page_budget_file is not None else {}
+
+
+@pytest.fixture(scope="session")
+def page_budget_runs(page_budget_file: PageBudgetFile | None) -> int:
+    """How many times `record` measures each page: the file's `runs`, else `DEFAULT_RUNS`.
+
+    Args:
+        page_budget_file: The budget file, or None.
+
+    Returns:
+        The run count.
+    """
+    return page_budget_file.runs if page_budget_file is not None else DEFAULT_RUNS
 
 
 @pytest.fixture(scope="session")
 def page_budget(
-    e2e_env: EnvironmentLike,
     page_budget_templater: Templater,
     page_budget_request_filter: RequestFilter,
     page_budget_summary_title: str,
     page_budget_ceilings: Mapping[str, PageBudget],
+    page_budget_runs: int,
 ) -> PageBudgetHarness:
-    """Measures a page and gates it on its request and waterfall budget.
+    """Measures pages and records every run for the shared workflow gate.
 
-    Gating is off on a local stack, which still records and reports the numbers. The
-    throttling profile comes from `E2E_PERF_NETWORK`.
+    The throttling profile comes from `E2E_PERF_NETWORK`, `slow4g` unless set to `none`.
 
     Args:
-        e2e_env: The run's environment.
         page_budget_templater: Turns a URL into its templated path.
         page_budget_request_filter: Decides which requests are API calls.
         page_budget_summary_title: The heading of the trend table.
-        page_budget_ceilings: Per-page ceilings `check` falls back on.
+        page_budget_ceilings: Per-page ceilings the summary compares runs with.
+        page_budget_runs: How many times `record` measures each page.
 
     Returns:
         The harness.
@@ -1006,7 +1278,7 @@ def page_budget(
         include=page_budget_request_filter,
         templater=page_budget_templater,
         network=network_profile(),
-        gate=not e2e_env.is_local,
+        runs=page_budget_runs,
         summary_title=page_budget_summary_title,
         budgets=page_budget_ceilings,
     )
