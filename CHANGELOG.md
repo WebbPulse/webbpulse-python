@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.186.0
+
+### Added
+
+- `webbpulse.seed` and `python -m webbpulse.seed --profile module:obj [--dry-run] [--report PATH]`, an idempotent DynamoDB seeder for staging-scale load profiles, hoisted from Standupless's prod-scale e2e seeding (PLAT-713). A `Profile` declares entity types, counts and size distributions (`Fixed`, `Uniform`, `LongTail`, `Weighted`); `generate` expands it into entities with deterministic ULIDs, so growing a profile only appends; a `SeedJob` maps each entity to `SeedItem`s through per-type writers. `run` reads one manifest item and stops there when the profile's version and content hash are current, so a rerun costs one GetItem; otherwise it batch-reads the planned keys and writes only the missing items, so a version bump or an interrupted run writes the delta. Every item carries `seed_profile`, `seed_version` and `seed_id` tags, and `purge` deletes everything a profile tagged. A guard fails closed: it refuses unless `ENVIRONMENT` is exactly `local`, `test` or `staging`, and refuses any account listed in `SeedJob.production_account_ids`. The CLI exits 0 on success, no-op or dry run, 2 when the guard refuses and 1 on any other error, prints a one-line summary to stderr, and writes a Markdown report only when `--report` is given. Needs the `dynamodb` extra.
+
 ## 0.185.0
 
 ### Added
