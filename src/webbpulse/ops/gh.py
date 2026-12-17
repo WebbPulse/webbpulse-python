@@ -34,8 +34,15 @@ has no hook to ask for a new one (PLAT-512). So the watch commands, `pr checks -
 `REFRESH_MARGIN_SECONDS` before the token expires it obtains a fresh token, stops the child and
 starts the same command again with the new token in its environment. A watch only reads, so
 running it again is safe; every other command, mutations included, is exec'd once and never
-re-run. When the refresh fails the child keeps running on its current token, and the wrapper
-never falls back to another credential. The child's exit code is the exit code.
+re-run. When the refresh fails the child keeps running on its current token and the wrapper
+tries again every `REFRESH_RETRY_SECONDS`; it never falls back to another credential.
+
+A watch child that exits unsuccessfully once its token is inside the refresh margin most likely
+died on a 401 for that token (the machine slept past the refresh point, or every refresh
+failed), so the wrapper starts it once more on a fresh token (PLAT-625). When no fresh token can
+be had it says the App token expired and exits `EXIT_TOKEN_EXPIRED`, which no `gh` command
+answers, so the caller can tell it from failed checks. Otherwise the child's exit code is the
+exit code.
 """
 
 from __future__ import annotations
@@ -70,12 +77,14 @@ if TYPE_CHECKING:
 __all__ = [
     "BUILTIN_COMMANDS",
     "EXIT_INTERRUPTED",
+    "EXIT_TOKEN_EXPIRED",
     "GH_EXECUTABLE",
     "ORGANIZATION_VARIABLE",
     "PINNED_PROGRAMS",
     "PROFILE_VARIABLE",
     "PROG",
     "REFRESH_MARGIN_SECONDS",
+    "REFRESH_RETRY_SECONDS",
     "REGION_VARIABLE",
     "SECRET_ID_VARIABLE",
     "STRIPPED_VARIABLES",
@@ -155,7 +164,9 @@ SHOW_TOKEN_FLAG: Final = "--show-token"
 SHORT_SHOW_TOKEN: Final = "t"
 SHORT_FLAGS_TAKING_VALUES: Final = frozenset("h")
 REFRESH_MARGIN_SECONDS: Final = 300
+REFRESH_RETRY_SECONDS: Final = 60
 EXIT_INTERRUPTED: Final = 130
+EXIT_TOKEN_EXPIRED: Final = 75
 SIGNAL_EXIT_BASE: Final = 128
 WATCH_FLAG: Final = "--watch"
 
@@ -402,6 +413,21 @@ def _renewed(refresh: Callable[[], InstallationToken], clock: Callable[[], float
     return fresh
 
 
+def _stale(token: InstallationToken, clock: Callable[[], float]) -> bool:
+    """Whether `token` has reached its refresh point, so a request made with it may have got a 401.
+
+    Args:
+        token: The installation token a child held.
+        clock: The epoch-seconds clock.
+
+    Returns:
+        True once the clock passes `REFRESH_MARGIN_SECONDS` before its expiry; False when it has
+        no known expiry.
+    """
+    deadline = _refresh_deadline(token)
+    return deadline is not None and deadline <= clock()
+
+
 def _exit_code(returncode: int) -> int:
     """The shell exit code for a child's return code.
 
@@ -437,35 +463,59 @@ def supervise(
         stderr: Where diagnostics go.
 
     Returns:
-        The child's exit code, or `EXIT_INTERRUPTED` when the wrapper is interrupted.
+        The child's exit code; `EXIT_TOKEN_EXPIRED` when the child failed after its token
+        expired and no fresh one could be had; or `EXIT_INTERRUPTED` when the wrapper is
+        interrupted.
     """
-    child = spawn(command, child_environment(environ, token.token))
-    deadline = _refresh_deadline(token)
+    current = token
+    child = spawn(command, child_environment(environ, current.token))
+    next_attempt = _refresh_deadline(current)
+    reported = False
     while True:
-        timeout = None if deadline is None else max(deadline - clock(), 0.0)
+        timeout = None if next_attempt is None else max(next_attempt - clock(), 0.0)
         try:
             returncode = child.wait(timeout)
         except subprocess.TimeoutExpired:
             try:
                 fresh = _renewed(refresh, clock)
             except TokenMintError as exc:
-                print(
-                    f"{PROG}: could not refresh the App token: {exc}; {GH_EXECUTABLE} keeps its current one",
-                    file=stderr,
-                )
-                deadline = None
+                if not reported:
+                    print(
+                        f"{PROG}: could not refresh the App token: {exc}; {GH_EXECUTABLE} keeps its current one"
+                        f" and {PROG} retries every {REFRESH_RETRY_SECONDS}s",
+                        file=stderr,
+                    )
+                    reported = True
+                next_attempt = clock() + REFRESH_RETRY_SECONDS
                 continue
             child.terminate()
             child.wait()
             print(f"{PROG}: refreshed the App token before it expired; restarting {GH_EXECUTABLE}", file=stderr)
-            child = spawn(command, child_environment(environ, fresh.token))
-            deadline = _refresh_deadline(fresh)
         except KeyboardInterrupt:
             child.terminate()
             child.wait()
             return EXIT_INTERRUPTED
         else:
-            return _exit_code(returncode)
+            if returncode == 0 or not _stale(current, clock):
+                return _exit_code(returncode)
+            try:
+                fresh = _renewed(refresh, clock)
+            except TokenMintError as exc:
+                print(
+                    f"{PROG}: {GH_EXECUTABLE} stopped after its App token expired, and no fresh token could be had:"
+                    f" {exc}. This is not a check failure, and the GitHub CLI's advice to log in does not apply:"
+                    f" rerun {PROG} once a token can be minted",
+                    file=stderr,
+                )
+                return EXIT_TOKEN_EXPIRED
+            print(
+                f"{PROG}: {GH_EXECUTABLE} stopped after its App token expired; restarting it on a fresh token",
+                file=stderr,
+            )
+        current = fresh
+        child = spawn(command, child_environment(environ, current.token))
+        next_attempt = _refresh_deadline(current)
+        reported = False
 
 
 def _setting(environ: Mapping[str, str], name: str, default: str) -> str:

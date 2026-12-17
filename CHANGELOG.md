@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.170.0
+
+### Fixed
+
+- `webbpulse-gh` watches (`pr checks --watch`, `run watch`) no longer die on a 401 when a token refresh fails or the machine sleeps through the refresh point. A failed refresh is now retried every `REFRESH_RETRY_SECONDS` (60) instead of being abandoned for the rest of the watch, and a watch child that exits unsuccessfully once its token has reached the refresh point is started once more on a fresh token (PLAT-625).
+- When no fresh token can be had, the wrapper says the App token expired, says it is not a check failure, and exits `EXIT_TOKEN_EXPIRED` (75), a code no `gh` command answers, instead of passing on `gh`'s exit code 1 (PLAT-625).
+- Consumers: the 401s reported against PLAT-625 came from operator installs still on 0.138.2, which predates the PLAT-512 refresh (0.145.1) and execs every watch on one token. Reinstall the tool: `uv tool install --reinstall 'webbpulse[gh-token,tf]>=0.171.0'` (PLAT-625).
+
 ## 0.169.0
 
 ### Changed
