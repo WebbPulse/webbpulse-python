@@ -1,0 +1,133 @@
+"""First page first: one page by default, and a named, explicit walk to fetch every page.
+
+A list read answers one page and the cursor for the next, so a caller draws what it has as
+soon as it arrives. Fetching every page before doing anything is the exception, and
+`iter_all` is the one way to do it. Its `reason` is a `FullFetchReason`, so a full fetch
+without one fails the type check, an unknown one raises, and every full fetch in a codebase
+is found by searching for `iter_all(`.
+
+`PageResult` is the typed page: its items and the cursor for the next page. A page source
+is any callable that takes the cursor to resume from, `None` for the first page, and
+answers a `PageResult`. `webbpulse.dynamodb` builds one from a table or a repository; an
+HTTP or AWS client wraps its own call in a few lines.
+
+The module imports only the standard library, so it is safe on any import path.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import Final, Literal, get_args
+
+__all__ = [
+    "FULL_FETCH_REASONS",
+    "FullFetchReason",
+    "PageResult",
+    "PageSource",
+    "iter_all",
+]
+
+type FullFetchReason = Literal[
+    "export",
+    "bulk-edit",
+    "client-side-aggregate",
+    "lookup-without-index",
+    "completeness-check",
+    "operator-listing",
+    "cleanup-sweep",
+]
+"""Why a caller needs every page before it can act, rather than the first one.
+
+- `export`: the whole result set leaves the system, as a download or a backup.
+- `bulk-edit`: every matching item is about to be changed.
+- `client-side-aggregate`: a count, sum or grouping is computed over every item.
+- `lookup-without-index`: an item is found by a field no key or index serves.
+- `completeness-check`: a partial list would make a check or assertion wrong, such as an
+  e2e suite comparing every route or a reconciliation that must see everything.
+- `operator-listing`: a CLI or admin tool shows an operator the complete list.
+- `cleanup-sweep`: every matching item is removed or expired.
+
+A new reason is a change to this union, reviewed like any other API change.
+"""
+
+FULL_FETCH_REASONS: Final[frozenset[str]] = frozenset(get_args(FullFetchReason.__value__))
+"""Every `FullFetchReason`, for a caller that checks one at runtime."""
+
+
+@dataclass(frozen=True, slots=True)
+class PageResult[ItemT, CursorT]:
+    """One page of items and the cursor that continues after it.
+
+    `next_cursor` is `None` exactly when there is no next page. A page can hold no items
+    and still carry a cursor, which is normal after a filter, so only the cursor says
+    whether the list is exhausted.
+
+    Attributes:
+        items: The page's items, in the order the source returned them.
+        next_cursor: The cursor for the next page, or `None` at the end.
+    """
+
+    items: Sequence[ItemT]
+    next_cursor: CursorT | None
+
+    @property
+    def has_more(self) -> bool:
+        """Whether another page exists, which is exactly whether a cursor was returned."""
+        return self.next_cursor is not None
+
+
+type PageSource[ItemT, CursorT] = Callable[[CursorT | None], PageResult[ItemT, CursorT]]
+"""Reads one page: given the cursor to resume from, or `None` for the first page."""
+
+
+def iter_all[ItemT, CursorT](
+    source: PageSource[ItemT, CursorT],
+    *,
+    reason: FullFetchReason,
+    max_items: int | None = None,
+    start: CursorT | None = None,
+) -> Iterator[ItemT]:
+    """Yield every item `source` returns, following each page's cursor to the end.
+
+    The only full-fetch walk in the package. Reach for it only when the caller cannot act
+    until it has every page, and name why in `reason`. Pages are read one after another,
+    lazily, so a caller that stops iterating reads no further page.
+
+    The walk ends at a page without a cursor, or at a page whose cursor is the one it was
+    asked for, since following that cursor would read the same page forever.
+
+    Args:
+        source: Reads one page from a cursor, or the first page from `None`.
+        reason: Why every page is needed, one of `FullFetchReason`.
+        max_items: Stop once this many items have been yielded, without reading another
+            page, or `None` for no bound.
+        start: The cursor to resume from, or `None` to start at the first page.
+
+    Yields:
+        Each item, page by page, in the order the source returned them.
+
+    Raises:
+        ValueError: When `reason` is not a `FullFetchReason`, or `max_items` is negative.
+            Both are raised on the first iteration, before any page is read.
+    """
+    if reason not in FULL_FETCH_REASONS:
+        msg = f"iter_all needs a reason from FullFetchReason, got {reason!r}."
+        raise ValueError(msg)
+    if max_items is not None and max_items < 0:
+        msg = f"max_items cannot be negative, got {max_items}."
+        raise ValueError(msg)
+    if max_items == 0:
+        return
+    yielded = 0
+    cursor = start
+    while True:
+        page = source(cursor)
+        for item in page.items:
+            yield item
+            yielded += 1
+            if max_items is not None and yielded >= max_items:
+                return
+        if page.next_cursor is None or page.next_cursor == cursor:
+            return
+        cursor = page.next_cursor

@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.185.0
+
+### Changed (breaking for callers)
+
+- List reads fetch the first page first, and fetching every page is an explicit opt-in that names why (PLAT-698). The new `webbpulse.pagination` module holds `PageResult` (a page's `items` and its `next_cursor`, `None` at the end), `PageSource` (reads the page after a cursor, the first page from `None`) and `iter_all(source, *, reason, max_items=None, start=None)`, the one walk across every page. `reason` has no default and must be a `FullFetchReason`: `"export"`, `"bulk-edit"`, `"client-side-aggregate"`, `"lookup-without-index"`, `"completeness-check"`, `"operator-listing"` or `"cleanup-sweep"`. Leaving it out fails the type check and raises `TypeError`; an unknown string fails the type check and raises `ValueError` before any page is read. Every full fetch is found by searching for `iter_all(`.
+- Breaking: `webbpulse.dynamodb.iter_all_pages` and `read_all_pages` are removed, so an import of either fails. Build the source with `page_source(call, **kwargs)` and walk it: `list(iter_all(page_source(table.scan, Limit=100), reason="export"))`. Called once, `page_source(...)(None)` reads only the first page.
+- Breaking: `Repository.query_many` now requires `reason`, since it reads every page of each partition. Existing calls fail the type check and raise `TypeError` until they name one.
+- `Repository.query` and `scan` stay the default list reads and answer one `Page`. The new `Repository.query_pages` and `scan_pages` return a `PageSource` over the same reads, and `Repository.iter_all` is `webbpulse.pagination.iter_all` reachable from a repository.
+- `Repository.iter_query` and `iter_scan` are marked `@deprecated` for type checkers and editors. They keep working with no runtime warning until their remaining callers in `webbpulse.identity`, `webbpulse.tenancy`, `webbpulse.status_page`, `webbpulse.billing` and `webbpulse.ops` move to `query_pages` or `scan_pages` with `iter_all`.
+- The e2e helpers that must see every page (`fetch_routes`, `fetch_authorizers`, and the access log window scan and per-id read) and `wp-tf`'s workspace listing now walk through `iter_all` with a named reason. Their results are unchanged; a list API that answers the token it was sent now ends the walk instead of looping.
+- `webbpulse.http`'s `CursorPage`, `cursor_page`, `encode_cursor` and `decode_cursor` already answer one page and a `next_cursor`, and are unchanged.
+
 ## 0.181.0
 
 ### Changed
