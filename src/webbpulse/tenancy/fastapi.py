@@ -18,6 +18,8 @@ read-only `POST` declaring only read permissions, such as a query or evaluate ro
 route declared with `allow_when_suspended=True`, such as revoking a leaked credential, is let
 through too. A suspension whose cause is `billing` refuses with 402 `billing_lapsed` instead, the
 code `webbpulse.billing.fastapi.require_writable` answers for a lapsed org that is not suspended.
+`is_suspension_refusal` recognises both refusals, so a guard wrapping the dependency need not
+match either code itself.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ __all__ = [
     "AssumeRoleClient",
     "allows_suspended_write",
     "declared_org_permissions",
+    "is_suspension_refusal",
     "org_context_dependency",
     "require_org_permission",
     "scoped_session_dependency",
@@ -98,6 +101,8 @@ _DECLARED_PERMISSIONS: Final[WeakKeyDictionary[Callable[..., Any], frozenset[Org
 
 _ALLOWED_WHEN_SUSPENDED: Final[WeakSet[Callable[..., Any]]] = WeakSet()
 
+_SUSPENSION_REFUSALS: Final = frozenset({(403, ORG_SUSPENDED_ERROR_CODE), (402, BILLING_LAPSED_ERROR_CODE)})
+
 
 class AssumeRoleClient(Protocol):
     """The STS call `scoped_session_dependency` makes. boto3's STS client satisfies it."""
@@ -126,6 +131,28 @@ def _suspended(cause: SuspensionCause | None) -> HTTPException:
         status_code=403,
         detail={"message": forbidden("change", "a suspended org"), "error_code": ORG_SUSPENDED_ERROR_CODE},
     )
+
+
+def is_suspension_refusal(exc: BaseException) -> bool:
+    """Whether `exc` is a write refused because the org is suspended or its subscription lapsed.
+
+    True for the 403 `org_suspended` and the 402 `billing_lapsed` that `org_context_dependency`
+    raises for a write to a suspended org, and for the 402 `billing_lapsed` of
+    `webbpulse.billing.fastapi.require_writable`. Use it instead of matching `org_suspended`
+    alone: since 0.155.0 a billing suspension refuses with `billing_lapsed`. To let a route write
+    to a suspended org, prefer `require_org_permission(..., allow_when_suspended=True)` over
+    catching the refusal.
+
+    Args:
+        exc: Any exception, such as one caught around the dependency.
+
+    Returns:
+        True only for an `HTTPException` whose status and `error_code` are one of those pairs.
+    """
+    if not isinstance(exc, HTTPException) or not isinstance(exc.detail, Mapping):
+        return False
+    error_code: object = exc.detail.get("error_code")
+    return (exc.status_code, error_code) in _SUSPENSION_REFUSALS
 
 
 def _unauthenticated() -> HTTPException:
