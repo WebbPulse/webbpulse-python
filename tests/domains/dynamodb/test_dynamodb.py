@@ -714,6 +714,7 @@ _READ_METHODS: frozenset[str] = frozenset(
         "count",
         "get",
         "get_many",
+        "get_many_by_keys",
         "iter_query",
         "iter_scan",
         "query",
