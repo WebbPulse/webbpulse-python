@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.170.0
+## 0.169.0
 
 ### Changed
 
@@ -20,6 +20,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Consumer notes
 
 - Each `$PERF_RESULTS_PATH` line now carries `page`, `run`, `ready_ms`, `lcp_ms`, `inp_ms`, `request_count`, `waterfall_depth` and `network`, with null for a timing that was not measured. `page-budget.json` takes `max_ready_ms`, `max_lcp_ms` and optional `max_inp_ms` per page and an optional top-level `runs`; a 0.165.0 file with only `max_requests` and `max_depth` still loads. PLAT-606 / PLAT-623: the gate reads these names and judges medians. STUP-1009: call `page_budget.record(...)` instead of `measure` plus `check`, set timing ceilings from the staging medians under `slow4g`, and catch `PageMeasurementError` instead of `PageBudgetExceededError` if you caught it at all.
+
+## 0.168.0
+
+### Added
+
+- `is_suspension_refusal(exc) -> bool`, exported from `webbpulse.tenancy.fastapi`, is true for both refusals of a write to a suspended org: 403 `org_suspended` and 402 `billing_lapsed`, including the 402 from `webbpulse.billing.fastapi.require_writable`. It is false for every other exception, including other codes, a code raised with the other status, and a detail that is not a mapping (PLAT-588).
+- Consumers: server code that catches `org_suspended` to lift a refusal must also handle `billing_lapsed`, which 0.155.0 began raising for a billing suspension. Better, mark the route `require_org_permission(..., allow_when_suspended=True)`, which lifts both refusals, or test the caught exception with `is_suspension_refusal`. Flagvane's `deletion_context_dependency` (FLAG-83) is the known case (PLAT-588).
 
 ## 0.167.0
 
@@ -152,6 +159,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `org_context_dependency` refuses a write to an org suspended with cause `billing` with 402 `billing_lapsed`, not 403 `org_suspended`, so a product answers one code for a lapsed subscription whether or not the webhook has suspended the org yet. `abuse` and `operator` suspensions, and suspensions recorded without a cause, keep 403 `org_suspended`. Reads and the suspended-org exemptions are unchanged (PLAT-568).
 - Consumers: bump the pin. A client that keyed on 403 `org_suspended` for a billing suspension should handle 402 `billing_lapsed`. A product with its own lapsed-write guard can replace it with `require_writable`; Flagvane's `backend/app/write_guard.py` (FLAG-62) is the first (PLAT-568).
+- Server code that catches `org_suspended` to lift a refusal misses billing suspensions, which now raise `billing_lapsed`; see the consumer note under 0.168.0 (PLAT-588).
 
 ## 0.154.0
 
