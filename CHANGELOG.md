@@ -15,7 +15,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `measure_navigation` reads Largest Contentful Paint through a buffered `largest-contentful-paint` PerformanceObserver once the page settles, and `PageLoadReport` carries `ready_ms`, `lcp_ms`, `inp_ms` (null until interactions are driven) and `run`. `PageBudgetHarness.record(context, path, ready, name=..., runs=N)` measures a page N times and writes one result line per run; N defaults to `runs` in `page-budget.json`, else 5 (`DEFAULT_RUNS`). `load_budget_file` returns the file's ceilings and run count as a `PageBudgetFile`, and the new `page_budget_file` and `page_budget_runs` fixtures expose them. The job summary row now leads with run, ready and LCP and names each overage (PLAT-624).
+- `measure_navigation` reads Largest Contentful Paint through a buffered `largest-contentful-paint` PerformanceObserver once the page settles, and `PageLoadReport` carries `ready_ms`, `lcp_ms`, `inp_ms` (null until interactions are driven) and `run`. `PageBudgetHarness.record(context, path, ready, name=..., runs=N)` measures a page N times and writes one result line per run; N defaults to `PERF_RUNS`, which the shared `e2e.yml` exports from its `runs` input from 3.103.0, then `runs` in `page-budget.json`, then 5 (`DEFAULT_RUNS`); `perf_runs()` reads it. `load_budget_file` returns the file's ceilings and run count as a `PageBudgetFile`, and the new `page_budget_file` and `page_budget_runs` fixtures expose them. The job summary row now leads with run, ready and LCP and names each overage (PLAT-624).
 
 ### Consumer notes
 

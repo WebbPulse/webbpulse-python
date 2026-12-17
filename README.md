@@ -654,7 +654,8 @@ def page_budget_templater() -> PathTemplater:
 
 Put the ceilings in `page-budget.json` at the repository root. The fixture reads the nearest
 one at or above the pytest root, and the workflow gate reads the same file. Every key but
-`pages` is optional, and `runs` defaults to 5:
+`pages` is optional. The run count comes from `PERF_RUNS`, which the shared workflow
+exports from its `runs` input, then from `runs` here, then defaults to 5:
 
 ```json
 {"runs": 5, "pages": {"home": {"max_ready_ms": 4000, "max_lcp_ms": 3000, "max_requests": 32, "max_depth": 7}}}
@@ -689,7 +690,7 @@ quietly regress.
 | `page_budget_request_filter` | Requests to the host of `E2E_API_BASE_URL`, CORS preflights aside | Narrow to a path prefix with any `Callable[[method, url], bool]` |
 | `page_budget_file` | The nearest `page-budget.json` at or above the pytest root, or none | Return a `PageBudgetFile` |
 | `page_budget_ceilings` | The file's `pages`, or none | Return a mapping of page name to `PageBudget` |
-| `page_budget_runs` | The file's `runs`, else 5 | Return an int |
+| `page_budget_runs` | `PERF_RUNS`, else the file's `runs`, else 5 | Return an int |
 | `page_budget_summary_title` | `Page-load budget` | Name the product in the job summary |
 
 `slow4g` is Lighthouse's Slow 4G: 150 ms RTT, 1.6 Mbps down, 750 kbps up and a 4x CPU

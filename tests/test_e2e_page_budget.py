@@ -39,6 +39,7 @@ from webbpulse.e2e.page_budget import (
     load_budget_file,
     load_page_budgets,
     network_profile,
+    perf_runs,
     summarize,
     trend_row,
     write_result,
@@ -379,6 +380,23 @@ def test_network_profile_refuses_any_other_profile(profile: str) -> None:
     """A typo or a retired profile fails loudly instead of measuring under another network."""
     with pytest.raises(ValueError, match="use slow4g or none"):
         network_profile({"E2E_PERF_NETWORK": profile})
+
+
+def test_perf_runs_reads_the_workflow_run_count_and_falls_back_to_five() -> None:
+    """`PERF_RUNS` sets the run count when present; unset or empty means the default of 5."""
+    assert DEFAULT_RUNS == 5
+    assert perf_runs({"PERF_RUNS": "9"}) == 9
+    assert perf_runs({"PERF_RUNS": "9"}, default=3) == 9
+    assert perf_runs({}) == 5
+    assert perf_runs({"PERF_RUNS": " "}) == 5
+    assert perf_runs({}, default=3) == 3
+
+
+@pytest.mark.parametrize("value", ["0", "-2", "five", "2.5"])
+def test_perf_runs_refuses_a_run_count_that_is_not_positive(value: str) -> None:
+    """A bad `PERF_RUNS` fails loudly instead of measuring a surprising number of times."""
+    with pytest.raises(ValueError, match="positive integer"):
+        perf_runs({"PERF_RUNS": value})
 
 
 def test_slow4g_matches_lighthouse_slow_4g() -> None:
@@ -743,8 +761,14 @@ def test_page_budget_fixture_takes_the_file_and_product_overrides(
         **{"page-budget": '{"runs": 3, "pages": {"home": {"max_lcp_ms": 2500, "max_requests": 32, "max_depth": 7}}}'},
     )
     monkeypatch.delenv("E2E_PERF_NETWORK", raising=False)
+    monkeypatch.delenv("PERF_RUNS", raising=False)
     result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:xdist")
     result.assert_outcomes(passed=1)
+    monkeypatch.setenv("PERF_RUNS", "3")
+    pytester.makefile(
+        ".json", **{"page-budget": '{"runs": 8, "pages": {"home": {"max_lcp_ms": 2500, "max_depth": 7}}}'}
+    )
+    pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:xdist").assert_outcomes(passed=1)
 
 
 def test_importing_the_module_does_not_import_playwright() -> None:

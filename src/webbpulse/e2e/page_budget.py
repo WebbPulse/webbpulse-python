@@ -60,6 +60,7 @@ __all__ = [
     "NETWORK_CONDITIONS",
     "NETWORK_ENV_VAR",
     "RESULTS_ENV_VAR",
+    "RUNS_ENV_VAR",
     "SETTLE_CAP_MS",
     "SETTLE_QUIET_MS",
     "TREND_HEADER",
@@ -87,6 +88,7 @@ __all__ = [
     "load_page_budgets",
     "measure_navigation",
     "network_profile",
+    "perf_runs",
     "summarize",
     "trend_row",
     "write_result",
@@ -116,6 +118,9 @@ DEFAULT_RUNS: Final = 5
 
 NETWORK_ENV_VAR: Final = "E2E_PERF_NETWORK"
 """The environment variable that picks the throttling profile, `slow4g` when unset."""
+
+RUNS_ENV_VAR: Final = "PERF_RUNS"
+"""The environment variable the shared e2e workflow exports its `runs` input as."""
 
 RESULTS_ENV_VAR: Final = "PERF_RESULTS_PATH"
 """The environment variable naming the JSON lines file every run's report is appended to.
@@ -777,6 +782,29 @@ def find_budget_file(start: str | Path) -> Path | None:
     return None
 
 
+def perf_runs(environ: Mapping[str, str] | None = None, *, default: int = DEFAULT_RUNS) -> int:
+    """How many times each page is measured: `PERF_RUNS` when set, else `default`.
+
+    Args:
+        environ: The environment to read; the process's when None.
+        default: The run count when `PERF_RUNS` is unset or empty.
+
+    Returns:
+        The run count.
+
+    Raises:
+        ValueError: When `PERF_RUNS` is set but is not a positive integer.
+    """
+    source = os.environ if environ is None else environ
+    raw = source.get(RUNS_ENV_VAR, "").strip()
+    if not raw:
+        return default
+    if not raw.isdigit() or int(raw) < 1:
+        msg = f"{RUNS_ENV_VAR} is {raw!r}; use a positive integer"
+        raise ValueError(msg)
+    return int(raw)
+
+
 def network_profile(environ: Mapping[str, str] | None = None, *, name: str = NETWORK_ENV_VAR) -> NetworkProfile:
     """The throttling profile the environment names, `slow4g` by default.
 
@@ -1241,7 +1269,10 @@ def page_budget_ceilings(page_budget_file: PageBudgetFile | None) -> Mapping[str
 
 @pytest.fixture(scope="session")
 def page_budget_runs(page_budget_file: PageBudgetFile | None) -> int:
-    """How many times `record` measures each page: the file's `runs`, else `DEFAULT_RUNS`.
+    """How many times `record` measures each page.
+
+    `PERF_RUNS`, which the shared e2e workflow exports from its `runs` input, wins; then the
+    file's `runs`; then `DEFAULT_RUNS`.
 
     Args:
         page_budget_file: The budget file, or None.
@@ -1249,7 +1280,7 @@ def page_budget_runs(page_budget_file: PageBudgetFile | None) -> int:
     Returns:
         The run count.
     """
-    return page_budget_file.runs if page_budget_file is not None else DEFAULT_RUNS
+    return perf_runs(default=page_budget_file.runs if page_budget_file is not None else DEFAULT_RUNS)
 
 
 @pytest.fixture(scope="session")
