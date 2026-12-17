@@ -5,6 +5,11 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.187.0
+
+### Changed
+
+- `uv lock` in this repository resolves third-party dependencies under a 7-day release-age window: `[tool.uv]` gains `exclude-newer = "7 days"` and `exclude-newer-package`, merged from the `.github` `templates/pyproject.toml` baseline (v3.111.0). `webbpulse` itself is exempt. `pytest-xdist` carries a dated cutoff of `2026-12-12T00:00:00Z` so the lock keeps 3.9.0, the floor the `e2e` extra requires since 0.174.0, until that release ages past the window on 2026-12-18. The relock stepped no version back. Installed packages and the published metadata are unchanged (PLAT-697).
 ## 0.182.0
 
 ### Added
