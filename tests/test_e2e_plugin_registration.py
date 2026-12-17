@@ -13,8 +13,9 @@ import.
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import pytest
@@ -94,6 +95,25 @@ PLANNED_LOCALLY: Final[tuple[str, ...]] = (
     "slashed_routes",
     "uncovered_routes",
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_the_environment() -> Iterator[None]:
+    """Clear every `E2E_*` variable for each test and restore the whole environment after it.
+
+    The inner sessions run in this process and their conftests write `os.environ`
+    directly, so without the restore a value one test set would still be there for the
+    next test, in this file or in any other file the session runs later.
+
+    Yields:
+        Nothing; the test runs with no `E2E_*` variable set.
+    """
+    saved = dict(os.environ)
+    for name in [name for name in os.environ if name.startswith("E2E_")]:
+        del os.environ[name]
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
 
 
 def _conftest() -> str:

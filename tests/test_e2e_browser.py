@@ -10,8 +10,10 @@ chromium is not installed, which is the ordinary state of this package's own CI.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import ClassVar
 
@@ -52,25 +54,6 @@ pytest_plugins = ["pytester"]
 
 API = "https://api.staging.example.invalid"
 
-E2E_NAMES = (
-    "E2E_ENVIRONMENT",
-    "E2E_API_BASE_URL",
-    "E2E_WEB_BASE_URL",
-    "E2E_AWS_REGION",
-    "E2E_API_ID",
-    "E2E_ACCESS_LOG_GROUP",
-    "E2E_USER_EMAIL",
-    "E2E_USER_PASSWORD",
-    "E2E_RUN_ID",
-    "E2E_BROWSER",
-    "E2E_HEADLESS",
-    "E2E_BROWSER_CHANNEL",
-    "E2E_BROWSER_ARTIFACTS_DIR",
-    "E2E_GATE_SIGNING_KEY_SSM_PARAMETER",
-    "E2E_GATE_KEY_PAIR_ID",
-    "E2E_GATE_COOKIE_DOMAIN",
-)
-
 ENVIRONMENT = """
 import os
 
@@ -90,10 +73,22 @@ for _name, _value in {
 
 
 @pytest.fixture(autouse=True)
-def _isolate_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear every `E2E_*` variable around each test, since inner sessions set them."""
-    for name in E2E_NAMES:
-        monkeypatch.delenv(name, raising=False)
+def _isolate_the_environment() -> Iterator[None]:
+    """Clear every `E2E_*` variable for each test and restore the whole environment after it.
+
+    The inner sessions run in this process and their conftests write `os.environ`
+    directly, so without the restore a value one test set would still be there for the
+    next test, in this file or in any other file the session runs later.
+
+    Yields:
+        Nothing; the test runs with no `E2E_*` variable set.
+    """
+    saved = dict(os.environ)
+    for name in [name for name in os.environ if name.startswith("E2E_")]:
+        del os.environ[name]
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
 
 
 class TestConsoleErrors:
