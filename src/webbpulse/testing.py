@@ -554,13 +554,14 @@ def assert_api_key_store_contract(store: Any, *, tenant_id: str = "contract-tena
     The behaviour the identity package's verification and a settings page owe every store: a
     minted key that round trips with its id, kind, creator and metadata intact, a tenant
     listing, a count cheap enough to gate a create on, a revoke by id that needs no secret,
-    and a row written before `key_id` existed staying revocable through its hash.
+    a row written before `key_id` existed staying revocable through its hash, and a tenant
+    purge that deletes every row of one tenant and none of another's.
 
     `store` is anything with `webbpulse.identity.ApiKeyStore`'s methods, so a product's own
     class qualifies without subclassing this package's base.
 
-    The store must be empty of `tenant_id` when this is called, because the contract asserts
-    exact counts.
+    The store must be empty of `tenant_id` and of `<tenant_id>-other` when this is called,
+    because the contract asserts exact counts. It leaves both empty.
     """
     from webbpulse.identity.api_keys import ApiKeyRecord, hash_key, mint, verify  # noqa: PLC0415
 
@@ -633,6 +634,17 @@ def assert_api_key_store_contract(store: Any, *, tenant_id: str = "contract-tena
 
     adopted = dataclasses.replace(legacy, key_hash=hash_key("wpk_contract-adopted"), key_id="adopted-id")
     assert adopted.revoke_handle == "adopted-id"
+
+    other_tenant = f"{tenant_id}-other"
+    survivor = mint(user_id="contract-user", tenant_id=other_tenant, scopes=[], store=store).record
+    assert store.delete_all_for_tenant("") == 0, "An empty tenant must never delete another tenant's keys."
+    assert store.delete_all_for_tenant(tenant_id) == 2, "delete_all_for_tenant must delete revoked keys too."
+    assert store.list_for_tenant(tenant_id) == [], "A purged tenant must list empty."
+    assert store.count_for_tenant(tenant_id) == 0, "A purged tenant must count zero."
+    assert store.get(record.key_hash) is None, "A purged key must be gone, not revoked."
+    assert store.delete_all_for_tenant(tenant_id) == 0, "A second purge must report nothing to do."
+    assert store.get(survivor.key_hash) is not None, "A purge must not reach another tenant's keys."
+    assert store.delete_all_for_tenant(other_tenant) == 1
 
 
 def assert_share_token_store_contract(store: Any, *, tenant_id: str = "contract-tenant") -> None:

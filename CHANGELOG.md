@@ -12,6 +12,57 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Adopts OpenTelemetry 1.46.1 (API, SDK and OTLP HTTP exporter) and the 0.67b1 FastAPI and botocore instrumentations. The botocore instrumentation still imports `opentelemetry._logs`, which OpenTelemetry 1.46 deprecates with a `DeprecationWarning` on import, so `configure_tracing` now imports it with that one warning silenced. A service whose tests turn warnings into errors can configure tracing again; nothing else is filtered (PLAT-603).
 - The dev group requires `pytest-xdist>=3.9`. pytest 9.2 derives `Item.nodeid` from a structured id and ignores writes to `_nodeid`, so xdist 3.8 under pytest 9.2 silently drops every `xdist_group` and `--dist loadgroup` scatters the shared-state e2e cases. xdist 3.9 passes the group to its scheduler beside the node id instead, so reports no longer carry the `@group` suffix. Consumers that run the e2e plugin under `--dist loadgroup` and move to pytest 9.2 must take xdist 3.9 in the same bump (PLAT-603).
 
+## 0.160.0
+
+### Changed
+
+- `webbpulse.e2e.isolation` discovers routes itself. `check_app_isolation(app, tenants, seed, overrides=())` walks every route and method the app registers, included routers, mounts and routes left out of the OpenAPI document too, so a route added later is covered with no change. The product supplies one seeding hook per org that answers `{path_param_name: id}`; each route is filled with org A's ids and sent as org B, and, where the path names an org and a resource, again under org B's own org with org A's ids. A probe passes only on 403 or 404 with none of org A's identifiers in the body: its org id, slug and name, and every seeded id the request did not itself send. A route with no path parameter cannot name another org, so only its body is judged. A path parameter with no seeded value fails and names the parameter. Two orgs seeded with the same id, or an override for a route that is not served, raise `IsolationTableError`. Reads run first and deletes last (PLAT-357).
+- Exemptions are declared on the route: `openapi_extra=isolation_public()` or `openapi_extra=isolation_exempt("<reason>")`, which refuses a blank reason. The pytest terminal summary lists every exemption with its reason, under xdist too (PLAT-357).
+- The plugin adds the `isolation_app`, `isolation_seed`, `isolation_overrides` and `isolation_report` fixtures. A product overrides `isolation_app`, `isolation_seed`, `isolation_directory` and `isolation_requester`, then asserts `assert_isolated(isolation_report)` (PLAT-357).
+- A POST, PUT or PATCH probe carries a body generated from the route's Pydantic request model, so it reaches the handler instead of stopping at request validation: a field named like a path parameter or seeded id gets the owner's value, and every other required field the smallest value its schema accepts (an enum's first member, string length, pattern and format, numeric bounds, nested models and lists). `generate_body(schema, ids)` exposes the generator (PLAT-357).
+- The seeding hook may answer an `IsolationSeeding(params, bodies)` instead of a plain mapping; `bodies` supplies the request body by `(METHOD, path template)` for a route whose generated body cannot validate. A body keyed to a route the app does not serve raises `IsolationTableError` (PLAT-357).
+- A probe answered with 422 fails like any other unexpected status and says to supply a body or exempt the route; only `isolation_exempt(reason)` passes it (PLAT-357).
+- `IsolationCase` is now an optional per-route override: its `seed` adds to the hook's ids, its `body` replaces the hook's and the generated body, and `denied` and `owner_statuses` work as before (PLAT-357).
+
+### Removed
+
+- `isolation_coverage`, `assert_routes_covered` and `IsolationCoverage`, the meta-test for a hand-written case table. Auto-discovery leaves nothing uncovered to check. No product consumed them (PLAT-357).
+
+## 0.159.0
+
+### Added
+
+- `ApiKeyStore.delete_all_for_tenant(tenant_id) -> int` deletes every key of one tenant, revoked ones included, and returns how many went: the org deletion purge, beside the account deletion purge `delete_all_for_user`, which cannot stand in for it because a key's creator is not a tenant boundary. `DynamoApiKeyStore` pages through `API_KEY_TENANT_INDEX` projecting only `key_hash` and deletes through `Repository.delete_many`; `InMemoryApiKeyStore` (`FakeApiKeyStore`) deletes under its lock. An empty `tenant_id` deletes nothing (PLAT-570).
+- `webbpulse.testing.assert_api_key_store_contract` now asserts the tenant purge: it deletes revoked and live keys of the tenant, leaves `<tenant_id>-other` untouched, and a second purge reports zero. The store must start empty of both tenants (PLAT-570).
+- `webbpulse.tenancy.boto3_kms_client(*, region_name=None)` builds a boto3 KMS client typed as the new `TenantKmsClient` protocol, which is both the core `KmsClient` that `PooledKeyProvider` takes and `DataKeyKmsClient` that `SharedKmsKeyProvider` takes. A product without the `mypy_boto3_kms` stubs passes it with no adapter and it type-checks under mypy and pyright `standard`; a bare `boto3.client("kms")` does not. boto3 is imported only when it is called (PLAT-570).
+- Consumers: bump the pin. A custom `ApiKeyStore` subclass keeps working: the base method is concrete, answers zero for a tenant `list_for_tenant` shows no keys for, and raises `NotImplementedError` when it would otherwise keep rows. A delegating store, such as Standupless's `RequestKeyStore`, should forward the new method, and a product running the contract against its own store must implement it. Flagvane can replace its direct index query in `OrgEraser.erase_sdk_keys` with `delete_all_for_tenant`, and its `Boto3Kms` adapter with `boto3_kms_client()` (PLAT-570).
+
+### Fixed
+
+- The `PooledKeyProvider`, `KmsClient` and `DataKeyKmsClient` docstrings no longer claim an unstubbed boto3 client satisfies the protocol; they point at `boto3_kms_client` (PLAT-570).
+
+## 0.158.0
+
+### Added
+
+- `Repository.get_many_by_keys(keys, *, key_attributes, ...)` is `get_many` for composite-key tables. `keys` are tuples of key values in `key_attributes` order, and the result maps each found item to the tuple that asked for it, in first-seen order. Tuples are de-duplicated, a tuple with an empty string or bytes value is dropped, a missing key is absent, and chunking and unprocessed-key retries are `batch_get`'s. A tuple whose length differs from `key_attributes`, or an empty `key_attributes`, raises `ValueError`. A `projection` must name the key attributes, or the item cannot be matched and is left out (PLAT-574).
+
+### Changed
+
+- `Repository.batch_get` sends each distinct key once, before chunking, so a key named more than once no longer makes `BatchGetItem` fail with a ValidationException, and its item comes back once. Keys are compared by attribute name and value, whatever order a mapping lists them in. Callers that de-duplicate by hand can stop (PLAT-574).
+
+## 0.157.0
+
+### Added
+
+- `webbpulse.dynamodb.gather_reads(calls, *, max_concurrency=8)` runs independent read callables on a bounded thread pool and returns their results in input order. `max_concurrency` is capped at `MAX_READ_CONCURRENCY` (32), and a value below one raises `ValueError`. Each read runs in a copy of the caller's context, so log context and the active span follow it. Every read runs to completion, and the first failure in input order is raised. A single call runs inline and no calls returns `[]` (PLAT-573).
+- `Repository.query_many(partition_values, *, partition_key, ...)` reads every page of each partition, one query per value through `gather_reads`, and returns `{value: items}` in the order the values were first given. Values are de-duplicated, blank strings and bytes are dropped, and an empty partition maps to `[]`. It takes `iter_query`'s options (`index_name`, `filter_expression`, `max_items` per partition, `page_size`, `ascending`, `consistent`, `projection`) plus `max_concurrency` (PLAT-573).
+- `DEFAULT_READ_CONCURRENCY` (8) and `MAX_READ_CONCURRENCY` (32) are exported (PLAT-573).
+
+### Fixed
+
+- `Repository.query`, `count` and `scan` render `Key` and `Attr` conditions to expression strings with a builder of each request's own before calling boto3. boto3's resource layer shares one condition builder per client and resets it at the start of each request, so concurrent queries on one process could be handed the same placeholder twice in one request. The request DynamoDB receives is otherwise unchanged (PLAT-573).
+
 ## 0.156.0
 
 ### Security
