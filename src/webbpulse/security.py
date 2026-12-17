@@ -13,7 +13,9 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
@@ -36,6 +38,7 @@ __all__ = [
     "extract_key",
     "flatten_secret",
     "hash_password",
+    "invalidate_secret",
     "load_app_secrets",
     "needs_rehash",
     "reset_secret_cache",
@@ -53,7 +56,21 @@ DEFAULT_ALGORITHM: Final = "HS256"
 
 _secrets_log = logging.getLogger(__name__)
 
-_SECRET_CACHE: dict[str, dict[str, str]] = {}
+_MISSING_SECRET_CODES: Final = frozenset({"ResourceNotFoundException"})
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedSecret:
+    """One cached read of an app secret: its values, when it was read, and whether it was a miss."""
+
+    values: dict[str, str]
+    loaded_at: float
+    missing: bool
+
+
+_SECRET_CACHE: dict[str, _CachedSecret] = {}
+_SECRET_CACHE_LOCK = threading.Lock()
+_secret_generation = 0
 
 type Claims = dict[str, Any]
 
@@ -371,11 +388,67 @@ def flatten_secret(payload: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _is_missing_secret(exc: Exception) -> bool:
+    """Whether a Secrets Manager error says the secret, or its current value, does not exist.
+
+    Read from the error's `response` rather than its class, so this needs no botocore import
+    and recognises a stub client's error the same way.
+
+    Args:
+        exc: The error the read raised.
+
+    Returns:
+        True for `ResourceNotFoundException`, False for anything else.
+    """
+    response: object = getattr(exc, "response", None)
+    if not isinstance(response, Mapping):
+        return False
+    error: object = response.get("Error")
+    return isinstance(error, Mapping) and error.get("Code") in _MISSING_SECRET_CODES
+
+
+def _cached_secret(arn: str, *, now: float, ttl_seconds: float | None, cache_misses: bool) -> dict[str, str] | None:
+    """The cached values for `arn` when they are fresh enough for this caller.
+
+    Args:
+        arn: The secret ARN.
+        now: The caller's current monotonic time.
+        ttl_seconds: The oldest entry the caller accepts, or None for any age.
+        cache_misses: Whether the caller accepts a cached miss.
+
+    Returns:
+        A copy of the cached values, or None when the caller must read the secret.
+    """
+    with _SECRET_CACHE_LOCK:
+        entry = _SECRET_CACHE.get(arn)
+    if entry is None or (entry.missing and not cache_misses):
+        return None
+    if ttl_seconds is not None and now - entry.loaded_at >= ttl_seconds:
+        return None
+    return dict(entry.values)
+
+
+def _store_secret(arn: str, entry: _CachedSecret, generation: int) -> None:
+    """Cache `entry` for `arn` unless the cache was invalidated since the read began.
+
+    Args:
+        arn: The secret ARN.
+        entry: The read to cache.
+        generation: The invalidation generation seen before the read started.
+    """
+    with _SECRET_CACHE_LOCK:
+        if generation == _secret_generation:
+            _SECRET_CACHE[arn] = entry
+
+
 def app_secrets(
     secret_arn: str | None = None,
     *,
     client: Any = None,
     region_name: str | None = None,
+    ttl_seconds: float | None = None,
+    cache_misses: bool = False,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, str]:
     """The service's one JSON secret as a flat map of strings, cached per ARN.
 
@@ -384,41 +457,88 @@ def app_secrets(
     logged; the key names are, since knowing which keys arrived is what makes a missing one
     diagnosable.
 
+    By default a read is kept for the life of the process. A secret the application writes
+    at runtime passes `ttl_seconds`, so a warm function sees the new value within that time,
+    and the writer calls `invalidate_secret` to see it at once. The TTL is the caller's:
+    each call compares its own `ttl_seconds` with the age of the cached read. Concurrent
+    callers on a cold or expired entry may each read the secret once; the cache itself is
+    guarded by a lock, and a read that started before an `invalidate_secret` is not cached.
+
     Args:
         secret_arn: The secret to read, defaulting to the `APP_SECRETS_ARN` environment
             variable. An empty ARN returns `{}`, which is the normal local and test path
             rather than an error.
         client: A Secrets Manager client to read through, for tests. A supplied client
-            bypasses the shared cache in `webbpulse.config` entirely, so an injected stub
-            cannot leak into a later real call.
+            bypasses the cache entirely, so an injected stub cannot leak into a later real
+            call.
         region_name: Region for the shared client. Ignored when `client` is given.
+        ttl_seconds: The oldest cached read to accept, in seconds. None, the default, accepts
+            a read of any age.
+        cache_misses: Treat a secret that does not exist, or has no current value, as `{}`
+            and cache that like any other read, instead of raising. A caller polling a secret
+            that is written later pairs this with `ttl_seconds`, so the miss costs one read
+            per TTL.
+        clock: The monotonic clock the TTL is measured on, for tests.
+
+    Returns:
+        A copy of the secret's values, flattened to strings.
 
     Raises:
+        ValueError: When `ttl_seconds` is negative.
         SecretNotJsonObjectError: When the secret holds binary data, is not valid JSON, or
             parses as something other than an object.
     """
-    from webbpulse.config import APP_SECRETS_ARN_ENV, load_json_secret, read_json_secret  # noqa: PLC0415
+    from webbpulse.config import APP_SECRETS_ARN_ENV, fetch_json_secret, read_json_secret  # noqa: PLC0415
+
+    if ttl_seconds is not None and ttl_seconds < 0:
+        msg = f"ttl_seconds must not be negative, got {ttl_seconds}"
+        raise ValueError(msg)
 
     arn = secret_arn if secret_arn is not None else os.environ.get(APP_SECRETS_ARN_ENV, "")
     if not arn:
         return {}
 
     if client is None:
-        cached = _SECRET_CACHE.get(arn)
+        cached = _cached_secret(arn, now=clock(), ttl_seconds=ttl_seconds, cache_misses=cache_misses)
         if cached is not None:
-            return dict(cached)
+            return cached
 
+    generation = _secret_generation
+    missing = False
     try:
-        payload = read_json_secret(arn, client) if client is not None else load_json_secret(arn, region_name)
-    except Exception:
-        _secrets_log.exception("Failed to read application secrets from %s", arn)
-        raise
+        payload = read_json_secret(arn, client) if client is not None else fetch_json_secret(arn, region_name)
+    except Exception as exc:
+        if not (cache_misses and _is_missing_secret(exc)):
+            _secrets_log.exception("Failed to read application secrets from %s", arn)
+            raise
+        _secrets_log.info("Application secret %s does not exist yet; reading it as empty", arn)
+        payload = {}
+        missing = True
 
     values = flatten_secret(payload)
-    _secrets_log.info("Loaded %d application secrets from %s: %s", len(values), arn, ", ".join(sorted(values)))
+    if not missing:
+        _secrets_log.info("Loaded %d application secrets from %s: %s", len(values), arn, ", ".join(sorted(values)))
     if client is None:
-        _SECRET_CACHE[arn] = values
+        _store_secret(arn, _CachedSecret(values=values, loaded_at=clock(), missing=missing), generation)
     return dict(values)
+
+
+def invalidate_secret(secret_arn: str | None = None) -> None:
+    """Forget the cached read of `secret_arn`, or of every secret, so the next call reads afresh.
+
+    For the function that just wrote a secret it also reads. A read already in flight when
+    this runs is not cached, so it cannot put the old value back.
+
+    Args:
+        secret_arn: The secret to forget, or None to forget them all.
+    """
+    global _secret_generation
+    with _SECRET_CACHE_LOCK:
+        _secret_generation += 1
+        if secret_arn is None:
+            _SECRET_CACHE.clear()
+        else:
+            _SECRET_CACHE.pop(secret_arn, None)
 
 
 class LazySecrets(Mapping[str, str]):
@@ -554,12 +674,12 @@ def apply_app_secrets(
 
 
 def reset_secret_cache() -> None:
-    """Drop the flattened secrets here and the parsed ones in `webbpulse.config`.
+    """Drop the flattened secrets here and the parsed ones and the client in `webbpulse.config`.
 
-    Both halves: this map is derived from the shared parse, so clearing only one would
-    refill it from the other's stale copy.
+    Both halves, so a test or a credential rotation starts from nothing: the next read
+    builds a new client as well as fetching the value.
     """
     from webbpulse.config import reset_secret_cache as reset_shared  # noqa: PLC0415
 
-    _SECRET_CACHE.clear()
+    invalidate_secret()
     reset_shared()
