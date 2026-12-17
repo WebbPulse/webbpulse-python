@@ -110,7 +110,7 @@ def artifact_name(node_id: str) -> str:
     return _UNSAFE.sub("-", node_id).strip("-")[:120] or "unnamed"
 
 
-def browser_is_available(browser_name: str, headless: bool = True) -> str:
+def browser_is_available(browser_name: str, headless: bool = True, channel: str = "") -> str:
     """Empty when the named browser can be launched, or the reason it cannot.
 
     Answered from the files Playwright itself would open rather than by starting a driver,
@@ -119,6 +119,19 @@ def browser_is_available(browser_name: str, headless: bool = True) -> str:
     session fixture. The build checked is the exact revision the installed Playwright
     pins in its `browsers.json`, under the same cache root it resolves, and a headless
     Chromium is the `chromium-headless-shell` build Playwright launches for that mode.
+
+    A `channel` of `chromium` launches the full Chromium build in either mode, so that build
+    is the one checked. Any other channel, such as `chrome`, is a browser installed outside
+    Playwright's cache, so only Playwright itself is checked and the launch reports a
+    missing install.
+
+    Args:
+        browser_name: The Playwright engine, `chromium`, `firefox` or `webkit`.
+        headless: Whether the browser launches headless.
+        channel: The Playwright channel the launch names, or empty for none.
+
+    Returns:
+        An empty string when the browser can be launched, otherwise the reason it cannot.
     """
     if browser_name not in ("chromium", "firefox", "webkit"):
         return f"playwright has no browser named {browser_name!r}"
@@ -127,6 +140,10 @@ def browser_is_available(browser_name: str, headless: bool = True) -> str:
         from playwright._repo_version import version  # noqa: PLC0415, F401
     except ImportError:
         return "playwright is not installed, so no browser case can run"
+    if channel and channel != "chromium":
+        return ""
+    if channel:
+        headless = False
     package_dir = _playwright_package_dir()
     root = playwright_browsers_root(package_dir)
     install = f"Run `python -m playwright install {browser_name}`"
@@ -389,7 +406,7 @@ def browser_artifacts_dir(e2e_env: Any) -> Any:
 @pytest.fixture(scope="session")
 def playwright(e2e_env: Any) -> Iterator[Any]:
     """The Playwright driver for the run, skipping when it or its browser is absent."""
-    reason = browser_is_available(e2e_env.browser_name, headless=e2e_env.headless)
+    reason = browser_is_available(e2e_env.browser_name, headless=e2e_env.headless, channel=e2e_env.browser_channel)
     if reason:
         pytest.skip(reason)
     from playwright.sync_api import sync_playwright  # noqa: PLC0415
@@ -400,9 +417,17 @@ def playwright(e2e_env: Any) -> Iterator[Any]:
 
 @pytest.fixture(scope="session")
 def browser(playwright: Any, e2e_env: Any) -> Iterator[Any]:
-    """One browser for the run, headless unless `E2E_HEADLESS` says otherwise."""
+    """One browser for the run, headless unless `E2E_HEADLESS` says otherwise.
+
+    `E2E_BROWSER_CHANNEL` names the Playwright channel to launch, such as `chromium` for
+    Chrome for Testing; unset, no channel is passed and a headless Chromium is the headless
+    shell.
+    """
     engine = getattr(playwright, e2e_env.browser_name)
-    instance = engine.launch(headless=e2e_env.headless)
+    if e2e_env.browser_channel:
+        instance = engine.launch(headless=e2e_env.headless, channel=e2e_env.browser_channel)
+    else:
+        instance = engine.launch(headless=e2e_env.headless)
     try:
         yield instance
     finally:
