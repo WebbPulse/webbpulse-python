@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.191.0
+
+### Added
+
+- `webbpulse.http.create_app` gzips response bodies of at least 1000 bytes when the request's `Accept-Encoding` allows gzip, and sets `Vary: Accept-Encoding` (STUP-1119). API Gateway HTTP APIs and Lambda Function URLs never compress, so a JSON list page left the Lambda at full size. Server-sent events (`text/event-stream`), HTML pages (`text/html`, which a cookie-authenticated page reflecting request input would expose to BREACH) and already compressed media types pass through unbuffered and uncompressed; `COMPRESS_EXCLUDED_CONTENT_TYPES` lists them. `compress=False` opts out and `compress_minimum_size` moves the threshold. `DEFAULT_COMPRESS_MINIMUM_SIZE` and `DEFAULT_COMPRESS_LEVEL` (6) are exported.
+
+### Changed
+
+- The `fastapi` extra requires `starlette>=1.6`, the first release whose `GZipMiddleware` leaves `text/event-stream` alone.
+
 ## 0.190.0
 
 ### Changed
