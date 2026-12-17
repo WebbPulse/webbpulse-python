@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.183.0
+
+### Added
+
+- `webbpulse.integrations.stripe_sync`, the Stripe subscription sync layer that Standupless and CarModPicker each built on top of the gateway (PLAT-200). It works for any kind of billing owner, such as a user or a workspace. The product supplies two things through protocols: a `BillingOwnerStore` that reads and writes its owners, and a `PriceCatalogue` that maps a Stripe price to a plan. `LookupKeyCatalogue` is a ready-made catalogue that maps price lookup keys.
+  - `SubscriptionSync.ensure_customer` creates the owner's one customer at most once and stores the id only when it changed. `SubscriptionSync.start_checkout` looks up a price by lookup key, raising `PriceNotFound` when none carries it, and opens a Checkout Session. The session names the owner in its reference and its metadata.
+  - `SubscriptionSync.apply_event` handles the events in `HANDLED_EVENTS`. It re-fetches the subscription from Stripe, validates it into a `StripeSubscription` (`StripeSubscriptionInvalid` when it cannot be read), and finds the owner by subscription metadata, then the Checkout reference, then the stored customer id. It skips an unpaid subscription other than the one the owner holds, so a late event for an old subscription never downgrades an owner that has since resubscribed.
+  - `SubscriptionSync.process_webhook_event` claims the event id, applies the event, and releases the claim if applying fails, so Stripe's retry does the work. It answers a `WebhookResult(handled, duplicate)` named tuple.
+  - `subscription_state` maps a subscription to a `SubscriptionState`. A state is paid only when its status is in `PAID_STATUSES` (`active`, `trialing`) and the catalogue knows its price, so an unknown price never grants a plan. The plan, price, quantity and item come from the first item whose price the catalogue knows. The period end is the latest item period end, falling back to the subscription-level field.
+
 ## 0.182.0
 
 ### Added
