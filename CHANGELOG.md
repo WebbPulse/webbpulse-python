@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.179.0
+
+### Added
+
+- `GitHubAppClient.list_pull_requests(repo, *, base, state="open")` lists the pull requests whose base branch is `base`, following every page up to `max_pages`. Listing by a pull request's head branch finds the pull requests stacked directly on it (PLAT-633).
+- Read-only calls for GitHub native stacks: `GitHubAppClient.list_stacks(repo, *, pull_request=None)` (`GET /repos/{o}/{r}/stacks`, optionally only the stack holding one pull request) and `get_stack(repo, number)` (`GET /repos/{o}/{r}/stacks/{n}`). Both answer the new `Stack` model (`number`, `base_ref`, `open`, `members`, and `pending` for the open unmerged members) of `StackMember`s, bottom first (PLAT-633).
+- `PullRequest.stack: PullRequestStack | None`, read from the `stack` field of a REST answer or webhook payload. `PullRequestStack` carries `base_ref` (the stack's trunk, not the pull request's own base), `position` (1 at the bottom) and `size`. It is None for a pull request in no stack. The field defaults to None, so code that builds a `PullRequest` itself is unaffected (PLAT-633).
+- `parse_pull_request_event(payload)` reads a `pull_request` webhook payload, such as `GitHubEvent.payload`, into a `PullRequestEvent` (`action`, `pull_request`), so the `stacked` action and the stack on every stacked delivery come through typed. `PullRequestStateFilter` names the `state` values (PLAT-633).
+
+### Changed
+
+- `webbpulse.ops.gh_stack` uses the shared `Stack` and `StackMember` models from `webbpulse.integrations.github` instead of its own copies. `Stack.base` is now `Stack.base_ref`; `webbpulse-gh stack` output is unchanged (PLAT-633).
+
 ## 0.175.0
 
 ### Added
