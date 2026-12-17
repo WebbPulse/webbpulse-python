@@ -10,10 +10,8 @@ chromium is not installed, which is the ordinary state of this package's own CI.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import zipfile
-from collections.abc import Iterator
 from pathlib import Path
 from typing import ClassVar
 
@@ -52,6 +50,8 @@ class _Env:
 
 pytest_plugins = ["pytester"]
 
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
+
 API = "https://api.staging.example.invalid"
 
 ENVIRONMENT = """
@@ -70,25 +70,6 @@ for _name, _value in {
 }.items():
     os.environ[_name] = _value
 """
-
-
-@pytest.fixture(autouse=True)
-def _isolate_the_environment() -> Iterator[None]:
-    """Clear every `E2E_*` variable for each test and restore the whole environment after it.
-
-    The inner sessions run in this process and their conftests write `os.environ`
-    directly, so without the restore a value one test set would still be there for the
-    next test, in this file or in any other file the session runs later.
-
-    Yields:
-        Nothing; the test runs with no `E2E_*` variable set.
-    """
-    saved = dict(os.environ)
-    for name in [name for name in os.environ if name.startswith("E2E_")]:
-        del os.environ[name]
-    yield
-    os.environ.clear()
-    os.environ.update(saved)
 
 
 class TestConsoleErrors:
