@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.187.0
+
+### Added
+
+- `webbpulse.security.app_secrets` takes `ttl_seconds`, `cache_misses` and `clock` (PLAT-203). `ttl_seconds` is the oldest cached read a call accepts, measured on the monotonic clock, so a warm function sees a secret the application wrote at runtime within that time; each call applies its own TTL to the age of the cached read. `cache_misses=True` reads a secret that does not exist, or has no current value (`ResourceNotFoundException`), as `{}` and caches that like any other read instead of raising; other errors and malformed secrets still raise. With none of them given the behaviour is unchanged: one read per ARN for the life of the process.
+- `webbpulse.security.invalidate_secret(arn | None)` drops the cached read of one secret, or of all of them, for the function that just wrote it. A read already in flight when it runs is not cached, so it cannot put the old value back.
+- `webbpulse.config.fetch_json_secret(arn, region_name)` reads one JSON secret through the shared client without the per-ARN cache.
+
+### Changed
+
+- `app_secrets` now reads through `fetch_json_secret` and keeps its own per-ARN cache as the only one, instead of layering it over `load_json_secret`'s, so an expiry or an `invalidate_secret` reaches Secrets Manager rather than an older parsed copy. `load_json_secret` itself is unchanged.
+
 ## 0.186.0
 
 ### Added
