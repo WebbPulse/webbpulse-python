@@ -15,34 +15,7 @@ from webbpulse.e2e import suite
 
 pytest_plugins = ["pytester"]
 
-E2E_NAMES = (
-    "E2E_ENVIRONMENT",
-    "E2E_API_BASE_URL",
-    "E2E_WEB_BASE_URL",
-    "E2E_AWS_REGION",
-    "E2E_API_ID",
-    "E2E_ACCESS_LOG_GROUP",
-    "E2E_USER_EMAIL",
-    "E2E_USER_PASSWORD",
-    "E2E_RUN_ID",
-    "E2E_MINT_ENABLED",
-    "E2E_KMS_KEY_ID",
-    "E2E_ISSUER",
-    "E2E_AUDIENCE",
-    "E2E_READ_ONLY",
-)
-
-
-@pytest.fixture(autouse=True)
-def _isolate_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear every `E2E_*` variable around each test.
-
-    The inner sessions run in this process and set the variables in their own conftest, so
-    without this a value one test set would still be there for the next, and the refusal
-    test would find a fully configured environment.
-    """
-    for name in E2E_NAMES:
-        monkeypatch.delenv(name, raising=False)
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
 
 
 ENVIRONMENT = """
