@@ -38,7 +38,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
 import pytest
 
 from webbpulse.config import rate_limits_apply
@@ -1080,6 +1079,8 @@ def http(e2e_env: E2EEnvironment, gate_cookies: GateCookies | None) -> Iterator[
     UI and the shell assertions read as a broken deploy. The cookie values are handed to
     httpx and never printed.
     """
+    import httpx  # noqa: PLC0415
+
     cookies = dict(gate_cookies.as_httpx_cookies()) if gate_cookies is not None else {}
     client = httpx.Client(timeout=30.0, follow_redirects=True, cookies=cookies)
     try:

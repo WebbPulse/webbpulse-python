@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.166.0
+
+### Fixed
+
+- `import webbpulse.e2e.isolation` works with only the `testing` extra installed. The `webbpulse.e2e` package and its `client`, `gateway` and `frontend` modules now import `httpx` only when they build a client or send a request, so a product's unit tests can load the isolation kit without `httpx`, which the `testing` extra does not ship (it ships `httpx2` for Starlette's `TestClient`). The `e2e` extra still installs `httpx` for the post-deploy suite (PLAT-583).
+
 ## 0.165.0
 
 ### Added
