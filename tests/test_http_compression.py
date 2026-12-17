@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 from fastapi import APIRouter, FastAPI
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.testclient import TestClient
 
 from webbpulse.http import DEFAULT_COMPRESS_MINIMUM_SIZE, create_app
@@ -46,6 +46,12 @@ def _router() -> APIRouter:
                 yield f"data: event {index}\n\n".encode()
 
         return StreamingResponse(stream(), media_type="text/event-stream")
+
+    @router.get("/page", response_class=HTMLResponse)
+    def page() -> str:
+        """An HTML page past the threshold."""
+        rows = "".join(f"<li>Issue number {index}</li>" for index in range(LARGE_ITEM_COUNT))
+        return f"<html><body><ul>{rows}</ul></body></html>"
 
     @router.get("/boom")
     def boom() -> None:
@@ -123,6 +129,19 @@ def test_server_sent_events_are_neither_compressed_nor_buffered() -> None:
     assert len(chunks) == LARGE_ITEM_COUNT
     assert chunks[0] == b"data: event 0\n\n"
     assert chunks[-1] == f"data: event {LARGE_ITEM_COUNT - 1}\n\n".encode()
+
+
+def test_an_html_page_is_not_compressed_while_json_is() -> None:
+    """HTML past the threshold goes out as is, so a reflected page cannot leak a secret by size."""
+    client = _client(create_app([_router()], instrument=False))
+
+    page = client.get("/page", headers={"Accept-Encoding": "gzip"})
+    items = client.get("/items", headers={"Accept-Encoding": "gzip"})
+
+    assert len(page.content) > DEFAULT_COMPRESS_MINIMUM_SIZE
+    assert page.headers["content-type"].startswith("text/html")
+    assert "content-encoding" not in page.headers
+    assert items.headers["content-encoding"] == "gzip"
 
 
 def test_compress_false_opts_out() -> None:

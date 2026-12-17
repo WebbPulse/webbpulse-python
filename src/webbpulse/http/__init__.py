@@ -49,7 +49,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.middleware.errors import ServerErrorMiddleware
-from starlette.middleware.gzip import GZipMiddleware
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from starlette.responses import Response
 from starlette.routing import Match
 
@@ -69,6 +69,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.config import BaseServiceSettings
 
 __all__ = [
+    "COMPRESS_EXCLUDED_CONTENT_TYPES",
     "CONDITIONAL_CACHE_CONTROL",
     "DEFAULT_COMPRESS_LEVEL",
     "DEFAULT_COMPRESS_MINIMUM_SIZE",
@@ -1757,6 +1758,11 @@ def install_dynamodb_error_handlers(
 DEFAULT_COMPRESS_MINIMUM_SIZE: Final = 1000
 """The smallest response body, in bytes, `create_app` compresses by default."""
 
+COMPRESS_EXCLUDED_CONTENT_TYPES: Final = (*DEFAULT_EXCLUDED_CONTENT_TYPES, "text/html")
+"""Media types `create_app` never compresses: Starlette's defaults, which hold
+`text/event-stream`, plus `text/html`, since a cookie-authenticated page that reflects
+request input beside a secret is what a BREACH attack reads."""
+
 DEFAULT_COMPRESS_LEVEL: Final = 6
 """The gzip level `create_app` compresses at: most of level 9's saving for a fraction of its CPU."""
 
@@ -1817,8 +1823,9 @@ def create_app(
     `compress` gzips a response body of at least `compress_minimum_size` bytes when the
     request's `Accept-Encoding` allows gzip, and adds `Vary: Accept-Encoding`. API Gateway
     HTTP APIs and Lambda Function URLs never compress, so the application does. Server-sent
-    events (`text/event-stream`) and already compressed media types pass through unbuffered
-    and uncompressed. Pass `compress=False` where a proxy in front already compresses.
+    events (`text/event-stream`), HTML pages and already compressed media types pass through
+    unbuffered and uncompressed; see `COMPRESS_EXCLUDED_CONTENT_TYPES`. Pass
+    `compress=False` where a proxy in front already compresses.
     """
     origins = (
         list(cors_allow_origins)
@@ -1850,6 +1857,7 @@ def create_app(
             GZipMiddleware,
             minimum_size=compress_minimum_size,
             compresslevel=DEFAULT_COMPRESS_LEVEL,
+            exclude_content_types=COMPRESS_EXCLUDED_CONTENT_TYPES,
         )
     if request_log:
         app.add_middleware(RequestLoggingMiddleware)
