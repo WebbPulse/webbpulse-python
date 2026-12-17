@@ -2,8 +2,12 @@
 
 A product admin is a `users` row in the product's identity users table with `is_admin`
 set. This tool flips that flag for one user found by email or by id, with the operator's
-own named AWS profile and never the default credential chain:
+own named AWS profile and never the default credential chain. Use the product account's
+read-only `<Account>/AgentToolkit` profile for `list` and `--dry-run`, and its
+`<Account>/AdministratorAccess` profile only for a grant or revoke that writes:
 
+    uv run webbpulse-admin --profile CarModPicker-Staging/AgentToolkit \\
+        --prefix carmodpicker-staging grant --email someone@example.com --dry-run
     uv run webbpulse-admin --profile CarModPicker-Staging/AdministratorAccess \\
         --prefix carmodpicker-staging grant --email someone@example.com
 
@@ -263,7 +267,11 @@ def _add_target_options(parser: argparse.ArgumentParser, *, suppress: bool) -> N
     group = parser.add_argument_group("target")
     group.add_argument("--prefix", default=default, help="resource prefix, e.g. carmodpicker-staging")
     group.add_argument("--table-name", default=default, help="users table name, overriding <prefix>-users")
-    group.add_argument("--profile", default=default, help="AWS profile; required, the default chain is never used")
+    group.add_argument(
+        "--profile",
+        default=default,
+        help="AWS profile, e.g. <Account>/AgentToolkit; required, the default chain is never used",
+    )
     group.add_argument("--region", default=default, help="AWS region; defaults to the profile's region")
 
 
@@ -281,6 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog=PROG,
         description="Grant, revoke and list admins in a product's identity users table.",
         epilog=(
+            "profiles: <Account>/AgentToolkit for list and --dry-run, "
+            "<Account>/AdministratorAccess for a grant or revoke that writes. "
             f"exit codes: {EXIT_OK} ok, {EXIT_AWS_ERROR} AWS error, {EXIT_USAGE} usage, "
             f"{EXIT_USER_MISSING} user not found, {EXIT_TABLE_MISSING} users table missing"
         ),
