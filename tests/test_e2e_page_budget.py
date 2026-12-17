@@ -48,6 +48,8 @@ from webbpulse.e2e.page_budget import (
 
 pytest_plugins = ["pytester"]
 
+pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
+
 API: Final = "https://api.example.test/api/workspaces/01HZX3Y4ABCDEFGHJKMNPQRSTV"
 ISSUE_KEY: Final = r"[A-Z][A-Z0-9]{1,9}-\d+"
 
