@@ -46,12 +46,14 @@ if TYPE_CHECKING:
     from playwright.sync_api import Browser, BrowserContext, Page
 
 __all__ = [
+    "BUDGET_FILE_NAME",
     "DEFAULT_SUMMARY_TITLE",
     "DEPENDENCY_GAP_MS",
     "FAN_OUT_MIN_CALLS",
     "GENERIC_ID_PATTERNS",
     "NETWORK_CONDITIONS",
     "NETWORK_ENV_VAR",
+    "RESULTS_ENV_VAR",
     "SETTLE_CAP_MS",
     "SETTLE_QUIET_MS",
     "TREND_HEADER",
@@ -59,6 +61,7 @@ __all__ = [
     "NetworkProfile",
     "PageBudget",
     "PageBudgetExceededError",
+    "PageBudgetFileError",
     "PageBudgetHarness",
     "PageLoadReport",
     "PathTemplater",
@@ -72,10 +75,13 @@ __all__ = [
     "critical_path",
     "duplicates",
     "fan_outs",
+    "find_budget_file",
+    "load_page_budgets",
     "measure_navigation",
     "network_profile",
     "summarize",
     "trend_row",
+    "write_result",
     "write_step_summary",
 ]
 
@@ -96,6 +102,16 @@ READY_TIMEOUT_MS: Final = 60000.0
 
 NETWORK_ENV_VAR: Final = "E2E_PERF_NETWORK"
 """The environment variable that picks the throttling profile, `none` when unset."""
+
+RESULTS_ENV_VAR: Final = "PERF_RESULTS_PATH"
+"""The environment variable naming the JSON lines file every report is appended to.
+
+The shared e2e workflow sets it when the repository has a `page-budget.json`, and gates on
+each line's `page`, `request_count` and `waterfall_depth`. Those names are a contract.
+"""
+
+BUDGET_FILE_NAME: Final = "page-budget.json"
+"""The file the per-page ceilings live in: `{"pages": {"<page>": {"max_requests", "max_depth"}}}`."""
 
 DEFAULT_SUMMARY_TITLE: Final = "Page-load budget"
 """The heading the trend table is written under in the job summary."""
@@ -476,6 +492,105 @@ def append_result(report: PageLoadReport, path: str | Path, extra: Mapping[str, 
         handle.write(json.dumps(line) + "\n")
 
 
+def write_result(
+    report: PageLoadReport,
+    *,
+    extra: Mapping[str, object] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Append the report to the file `PERF_RESULTS_PATH` names, when it is set.
+
+    Each line carries at least `page`, `request_count` and `waterfall_depth`, which the
+    shared e2e workflow's budget gate reads.
+
+    Args:
+        report: One page's measured load.
+        extra: Further fields for the line.
+        environ: The environment to read `PERF_RESULTS_PATH` from; the process's when None.
+
+    Returns:
+        The results file written to, or None when the variable is unset.
+    """
+    source = os.environ if environ is None else environ
+    target = source.get(RESULTS_ENV_VAR, "").strip()
+    if not target:
+        return None
+    path = Path(target)
+    append_result(report, path, extra)
+    return path
+
+
+class PageBudgetFileError(ValueError):
+    """A `page-budget.json` file is not shaped as the ceilings contract says."""
+
+
+def _ceiling(page: str, entry: Mapping[str, object], key: str) -> int:
+    """One non-negative integer ceiling from a page's entry in the budget file.
+
+    Args:
+        page: The page's name, for the error message.
+        entry: The page's entry.
+        key: The ceiling's name.
+
+    Returns:
+        The ceiling.
+
+    Raises:
+        PageBudgetFileError: When the ceiling is missing, not an integer or negative.
+    """
+    value = entry.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        msg = f"{BUDGET_FILE_NAME}: pages.{page}.{key} must be a non-negative integer, not {value!r}"
+        raise PageBudgetFileError(msg)
+    return value
+
+
+def load_page_budgets(path: str | Path) -> dict[str, PageBudget]:
+    """Read per-page ceilings from a `page-budget.json` file.
+
+    Args:
+        path: The file, shaped `{"pages": {"<page>": {"max_requests": int, "max_depth": int}}}`.
+
+    Returns:
+        Each page's budget, by page name.
+
+    Raises:
+        PageBudgetFileError: When the file is not that shape.
+    """
+    document: object = json.loads(Path(path).read_text(encoding="utf-8"))
+    pages = document.get("pages") if isinstance(document, dict) else None
+    if not isinstance(pages, dict):
+        msg = f"{BUDGET_FILE_NAME} must be an object with a `pages` object"
+        raise PageBudgetFileError(msg)
+    budgets: dict[str, PageBudget] = {}
+    for page, entry in pages.items():
+        if not isinstance(entry, dict):
+            msg = f"{BUDGET_FILE_NAME}: pages.{page} must be an object"
+            raise PageBudgetFileError(msg)
+        budgets[str(page)] = PageBudget(
+            max_requests=_ceiling(str(page), entry, "max_requests"),
+            max_depth=_ceiling(str(page), entry, "max_depth"),
+        )
+    return budgets
+
+
+def find_budget_file(start: str | Path) -> Path | None:
+    """The nearest `page-budget.json` in `start` or a directory above it.
+
+    Args:
+        start: Where to start looking, usually the pytest root directory.
+
+    Returns:
+        The file, or None when there is none.
+    """
+    directory = Path(start).resolve()
+    for candidate in (directory, *directory.parents):
+        found = candidate / BUDGET_FILE_NAME
+        if found.is_file():
+            return found
+    return None
+
+
 def network_profile(environ: Mapping[str, str] | None = None, *, name: str = NETWORK_ENV_VAR) -> NetworkProfile:
     """The throttling profile the environment names, `none` by default.
 
@@ -740,7 +855,9 @@ class PageBudgetHarness:
         gate: Whether a breach fails the test. Off on a local stack, whose latency differs
             enough from a deployed stage to shift the timing-inferred depth.
         summary_title: The heading of the trend table in the job summary.
-        environ: The environment `GITHUB_STEP_SUMMARY` is read from; the process's when None.
+        environ: The environment `GITHUB_STEP_SUMMARY` and `PERF_RESULTS_PATH` are read
+            from; the process's when None.
+        budgets: Per-page ceilings `check` falls back on, usually from `page-budget.json`.
     """
 
     include: RequestFilter
@@ -749,6 +866,7 @@ class PageBudgetHarness:
     gate: bool = True
     summary_title: str = DEFAULT_SUMMARY_TITLE
     environ: Mapping[str, str] | None = None
+    budgets: Mapping[str, PageBudget] = field(default_factory=dict)
 
     def measure(
         self, context: BrowserContext, path: str, ready: str | Callable[[Page], None], *, name: str
@@ -774,28 +892,42 @@ class PageBudgetHarness:
             templater=self.templater,
         )
 
-    def check(self, report: PageLoadReport, budget: PageBudget) -> None:
+    def check(
+        self,
+        report: PageLoadReport,
+        budget: PageBudget | None = None,
+        *,
+        extra: Mapping[str, object] | None = None,
+    ) -> None:
         """Record the report as trend data, then fail when it exceeds its budget.
 
-        The trend row is written to the job summary and printed before any check, so a
-        breaching page still leaves its numbers behind. Timings never fail.
+        The trend row is written to the job summary, the result line to `PERF_RESULTS_PATH`
+        and the row printed before any check, so a breaching page still leaves its numbers
+        behind. Timings never fail.
 
         Args:
             report: One page's measured load.
-            budget: That page's ceilings.
+            budget: That page's ceilings; when None, the page's entry in `budgets`.
+            extra: Further fields for the result line.
 
         Raises:
             PageBudgetExceededError: When the page made no API call at all, which means the
-                filter saw nothing, or when gating is on and a ceiling is exceeded.
+                filter saw nothing, or, with gating on, when the page has no ceiling or
+                exceeds one.
         """
         write_step_summary(report, title=self.summary_title, environ=self.environ)
+        write_result(report, extra=extra, environ=self.environ)
         print(trend_row(report))
         if report.request_count == 0:
             msg = f"{report.page} made no API call, so the recorder saw nothing"
             raise PageBudgetExceededError(msg)
         if not self.gate:
             return
-        breaches = budget_breaches(report, budget)
+        ceiling = budget if budget is not None else self.budgets.get(report.page)
+        if ceiling is None:
+            msg = f"{report.page} has no ceiling: pass a PageBudget or add it to {BUDGET_FILE_NAME}"
+            raise PageBudgetExceededError(msg)
+        breaches = budget_breaches(report, ceiling)
         if breaches:
             raise PageBudgetExceededError("; ".join(breaches))
 
@@ -834,11 +966,26 @@ def page_budget_summary_title() -> str:
 
 
 @pytest.fixture(scope="session")
+def page_budget_ceilings(request: pytest.FixtureRequest) -> Mapping[str, PageBudget]:
+    """Per-page ceilings from the nearest `page-budget.json` at or above the pytest root.
+
+    Args:
+        request: The pytest request, for the root directory.
+
+    Returns:
+        The ceilings by page name, empty when there is no file.
+    """
+    found = find_budget_file(request.config.rootpath)
+    return load_page_budgets(found) if found is not None else {}
+
+
+@pytest.fixture(scope="session")
 def page_budget(
     e2e_env: EnvironmentLike,
     page_budget_templater: Templater,
     page_budget_request_filter: RequestFilter,
     page_budget_summary_title: str,
+    page_budget_ceilings: Mapping[str, PageBudget],
 ) -> PageBudgetHarness:
     """Measures a page and gates it on its request and waterfall budget.
 
@@ -850,6 +997,7 @@ def page_budget(
         page_budget_templater: Turns a URL into its templated path.
         page_budget_request_filter: Decides which requests are API calls.
         page_budget_summary_title: The heading of the trend table.
+        page_budget_ceilings: Per-page ceilings `check` falls back on.
 
     Returns:
         The harness.
@@ -860,4 +1008,5 @@ def page_budget(
         network=network_profile(),
         gate=not e2e_env.is_local,
         summary_title=page_budget_summary_title,
+        budgets=page_budget_ceilings,
     )

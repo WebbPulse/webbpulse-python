@@ -18,6 +18,7 @@ from webbpulse.e2e.page_budget import (
     ApiCall,
     PageBudget,
     PageBudgetExceededError,
+    PageBudgetFileError,
     PageBudgetHarness,
     PageLoadReport,
     PathTemplater,
@@ -28,9 +29,12 @@ from webbpulse.e2e.page_budget import (
     critical_path,
     duplicates,
     fan_outs,
+    find_budget_file,
+    load_page_budgets,
     network_profile,
     summarize,
     trend_row,
+    write_result,
     write_step_summary,
 )
 
@@ -226,6 +230,62 @@ def test_append_result_writes_one_json_line_with_extra_fields(tmp_path: Path) ->
     assert "teams" not in lines[1]
 
 
+def test_write_result_pins_the_line_format_the_workflow_gate_reads(tmp_path: Path) -> None:
+    """Every line carries `page`, `request_count` and `waterfall_depth` under those exact names and types."""
+    target = tmp_path / "results.jsonl"
+    written = write_result(_home_report(), extra={"teams": 5}, environ={"PERF_RESULTS_PATH": str(target)})
+    assert written == target
+    (line,) = [json.loads(text) for text in target.read_text(encoding="utf-8").splitlines()]
+    assert line["page"] == "home"
+    assert line["request_count"] == 2
+    assert line["waterfall_depth"] == 2
+    assert type(line["request_count"]) is int
+    assert type(line["waterfall_depth"]) is int
+    assert line["teams"] == 5
+
+
+def test_write_result_is_a_no_op_without_a_results_path(tmp_path: Path) -> None:
+    """Without `PERF_RESULTS_PATH` nothing is written."""
+    assert write_result(_home_report(), environ={}) is None
+    assert write_result(_home_report(), environ={"PERF_RESULTS_PATH": " "}) is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_load_page_budgets_reads_the_shared_ceilings_file(tmp_path: Path) -> None:
+    """The `page-budget.json` shape the workflow gate reads loads into per-page budgets."""
+    path = tmp_path / "page-budget.json"
+    path.write_text(json.dumps({"pages": {"home": {"max_requests": 32, "max_depth": 7}}}), encoding="utf-8")
+    assert load_page_budgets(path) == {"home": PageBudget(max_requests=32, max_depth=7)}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        [],
+        {"pages": []},
+        {"pages": {"home": 3}},
+        {"pages": {"home": {"max_requests": 3}}},
+        {"pages": {"home": {"max_requests": "3", "max_depth": 2}}},
+        {"pages": {"home": {"max_requests": -1, "max_depth": 2}}},
+        {"pages": {"home": {"max_requests": True, "max_depth": 2}}},
+    ],
+)
+def test_load_page_budgets_refuses_a_malformed_file(tmp_path: Path, document: object) -> None:
+    """A file that breaks the shape fails loudly rather than gating on nothing."""
+    path = tmp_path / "page-budget.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(PageBudgetFileError):
+        load_page_budgets(path)
+
+
+def test_find_budget_file_walks_up_from_the_start(tmp_path: Path) -> None:
+    """The nearest file at or above the start directory is found."""
+    (tmp_path / "page-budget.json").write_text("{}", encoding="utf-8")
+    nested = tmp_path / "backend" / "e2e"
+    nested.mkdir(parents=True)
+    assert find_budget_file(nested) == (tmp_path / "page-budget.json").resolve()
+
+
 def test_network_profile_defaults_to_none_and_accepts_fast4g() -> None:
     """An unset or empty variable means no throttling; `fast4g` is read in any case."""
     assert network_profile({}) == "none"
@@ -328,6 +388,31 @@ def test_check_records_the_trend_row_before_failing_a_breach(tmp_path: Path) -> 
     assert f"### {DEFAULT_SUMMARY_TITLE}" in summary.read_text(encoding="utf-8")
 
 
+def test_check_writes_the_result_line_before_failing_a_breach(tmp_path: Path) -> None:
+    """A breaching page still leaves its line for the workflow gate."""
+    target = tmp_path / "results.jsonl"
+    harness = PageBudgetHarness(include=api_host_filter(API), environ={"PERF_RESULTS_PATH": str(target)})
+    with pytest.raises(PageBudgetExceededError):
+        harness.check(_home_report(), PageBudget(max_requests=1, max_depth=1))
+    assert json.loads(target.read_text(encoding="utf-8"))["page"] == "home"
+
+
+def test_check_falls_back_on_the_loaded_ceilings() -> None:
+    """Without an explicit budget, the page's entry in `budgets` gates it."""
+    harness = PageBudgetHarness(
+        include=api_host_filter(API), environ={}, budgets={"home": PageBudget(max_requests=1, max_depth=5)}
+    )
+    with pytest.raises(PageBudgetExceededError, match="over its budget of 1"):
+        harness.check(_home_report())
+
+
+def test_check_fails_a_gated_page_with_no_ceiling() -> None:
+    """A gated page missing from the ceilings fails instead of passing unchecked."""
+    harness = PageBudgetHarness(include=api_host_filter(API), environ={})
+    with pytest.raises(PageBudgetExceededError, match="has no ceiling"):
+        harness.check(_home_report())
+
+
 def test_check_passes_within_budget() -> None:
     """A page within its ceilings passes."""
     harness = PageBudgetHarness(include=api_host_filter(API), environ={})
@@ -385,8 +470,10 @@ def test_page_budget_fixture_gates_deployed_stages_and_takes_product_overrides(p
             assert page_budget.templater("/issues/AB-1") == "/issues/{id}"
             assert page_budget.include("GET", "https://api.example.test/x")
             assert not page_budget.include("GET", "https://web.example.test/x")
+            assert page_budget.budgets["home"].max_depth == 7
         """
     )
+    pytester.makefile(".json", **{"page-budget": '{"pages": {"home": {"max_requests": 32, "max_depth": 7}}}'})
     result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:xdist")
     result.assert_outcomes(passed=2)
 

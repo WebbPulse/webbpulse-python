@@ -647,21 +647,28 @@ def page_budget_templater() -> PathTemplater:
     return PathTemplater().with_patterns(r"[A-Z][A-Z0-9]{1,9}-\d+")
 ```
 
-Then measure each page with a signed-in browser context and check it against its ceilings:
+Put the per-page ceilings in `page-budget.json` at the repository root. The fixture reads the
+nearest one at or above the pytest root, and the shared e2e workflow gate reads the same file:
+
+```json
+{"pages": {"home": {"max_requests": 32, "max_depth": 7}, "issue_list": {"max_requests": 31, "max_depth": 6}}}
+```
+
+Then measure each page with a signed-in browser context and check it:
 
 ```python
-from webbpulse.e2e.page_budget import PageBudget, PageBudgetHarness
-
-BUDGETS = {
-    "home": PageBudget(max_requests=32, max_depth=7),
-    "issue_list": PageBudget(max_requests=31, max_depth=6),
-}
+from webbpulse.e2e.page_budget import PageBudgetHarness
 
 
 def test_home_page_load(page_budget: PageBudgetHarness, signed_in_context) -> None:
     report = page_budget.measure(signed_in_context, "/w/acme", "Shipped this week", name="home")
-    page_budget.check(report, BUDGETS["home"])
+    page_budget.check(report)
 ```
+
+`check(report, budget)` also takes an explicit `PageBudget`. A gated page with no ceiling fails.
+When `PERF_RESULTS_PATH` is set, `check` appends one JSON line per page carrying at least
+`page`, `request_count` and `waterfall_depth`; the shared workflow gate reads those names, so
+they do not change.
 
 `ready` is the exact text whose appearance means the page is usable, or a callable that takes
 the Playwright page and returns once it is. Set each ceiling from your own staging baseline:
@@ -674,6 +681,7 @@ gain cannot quietly regress.
 | `page_budget` | A `PageBudgetHarness` that gates deployed stages and only reports on a local stack | Use as is |
 | `page_budget_templater` | ULIDs, UUIDs, numbers and long hex ids become `{id}`; query values are dropped | Add your id shapes with `PathTemplater().with_patterns(...)`, or return any `Callable[[str], str]` |
 | `page_budget_request_filter` | Requests to the host of `E2E_API_BASE_URL`, CORS preflights aside | Narrow to a path prefix with any `Callable[[method, url], bool]` |
+| `page_budget_ceilings` | The nearest `page-budget.json` at or above the pytest root, or none | Return a mapping of page name to `PageBudget` |
 | `page_budget_summary_title` | `Page-load budget` | Name the product in the job summary |
 
 `E2E_PERF_NETWORK=fast4g` throttles every measurement through the DevTools protocol, which
