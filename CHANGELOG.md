@@ -11,6 +11,48 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `webbpulse.billing` now re-exports `webbpulse.billing.metering` lazily: the metering module is imported on first access to one of its names, instead of whenever the package is imported. A process that only imports `webbpulse.billing` and builds `billing_router` no longer loads it, which takes it off the cold start of every billing API Lambda (about 72 ms on a Flagvane staging clone, arm64, 1024 MB; about 17 ms locally). Every name `webbpulse.billing` exports is unchanged and resolves to the same object (PLAT-609).
 
+## 0.176.0
+
+### Added
+
+- `wp-tf logs RUN --tail [N]` prints only the last N lines of the phase's log so far (default 100, from 1 to 10000); with `-f` it starts from that tail and then follows the run as before. `ControlPlane.logs(..., tail=N)` sends `tail=N` on `GET /runs/{id}/logs` for the first page only, and continues with `after` (TF-343).
+
+### Fixed
+
+- `wp-tf logs RUN` without `-f` no longer stops at the first empty page, which cut long logs off at about 500 lines because CloudWatch can return empty pages mid-stream. It now pages until the continuation token stops changing, reading through at most 20 empty pages in a row (TF-343).
+
+## 0.175.0
+
+### Added
+
+- `webbpulse-gh stack`, the wrapper's own command for GitHub native stacked pull requests, in the new `webbpulse.ops.gh_stack` module (PLAT-630). It calls GitHub's stack and async-merge REST endpoints in-process with the App token in a request header only, never in argv or output, and never hands `stack` to `gh`: the `gh stack` extension and every other extension stay refused.
+  - `stack create PR...` links open pull requests into a stack, bottom first; `--stack N` appends to an existing one. `stack list` prints the repository's stacks.
+  - `stack merge PR` squash-merges through `PUT /pulls/{n}/merge-async` (`merge_action` `direct_merge`, never `bypass_rules`), polls the request until GitHub says `merged`, then deletes each merged head branch. It merges only the bottom open pull request unless `--through PR` names the top of a run to merge together on purpose, and it refuses a draft, a merge state other than CLEAN (BLOCKED included), and any pending or non-green check run or commit status on any pull request in the run.
+  - `stack sync [PR]` fetches `origin` and moves each local stack branch to the head GitHub rebased it to, resetting in the worktree that holds it. It refuses, before changing anything, a dirty worktree (`git status --porcelain`) or a branch with commits that are not on `origin`, and never stashes.
+
+## 0.174.0
+
+### Changed
+
+- The `e2e` extra requires `pytest-xdist>=3.9`. Under pytest 9.2, xdist 3.8 silently drops every `xdist_group`, so `--dist loadgroup` scatters the shared-state e2e cases across workers with no error. 0.163.0 raised the floor only in this package's dev group; the extra did not require xdist at all, so a product could resolve pytest 9.2 beside an older xdist (PLAT-613).
+- Consumers: a product that installs `webbpulse[e2e]` now resolves pytest-xdist 3.9 or later; re-lock in the same bump. Under xdist 3.9, test reports no longer carry the `@group` suffix on node ids, so anything that parses that suffix must read the group from the `xdist_group` marker instead (PLAT-613).
+
+## 0.173.0
+
+### Security
+
+- The `github_install_router` setup callback binds an installation only when the signed-in session completing it is the admin who started the install. It resolves the browser's session with `claims_dependency` (default `claims_or_api_key()`) and, when there is no session, the dependency refuses, or the session's `sub` is not the `state`'s `user_id`, it spends the `state`, binds nothing and redirects to `fallback_url` with `forbidden`. Before this, a forwarded install link let whoever followed it install the App on their own GitHub account and bind it to the sender's org (PLAT-615).
+- `GitHubUserAccess.user_can_access` raises `GitHubUnavailable` when GitHub answers the user's installation list with a 2xx whose body is not JSON, so the setup callback refuses with `unavailable` instead of answering a 500 (PLAT-615).
+- A `GitHubUnavailable` for a call GitHub did not answer is raised `from None`, as the code exchange already was, so the transport error, which holds the request and its bearer token, is not chained as its cause (PLAT-615).
+- Consumers: a product mounting `github_install_router` must make the setup callback, a top-level browser redirect from GitHub with no `Authorization` header, carry the user's session, normally by passing a `claims_dependency` that reads the session cookie. A product that only reads bearer claims refuses every install with `forbidden`. No product mounts the router yet (PLAT-615).
+
+## 0.172.0
+
+### Added
+
+- `subject_dependency(bearer_fallback=True)` verifies the request's `Authorization: Bearer` token in process when the authorizer supplied no subject, for an optional auth route the gateway publishes no claims on and for a local or test run with no gateway. The token is checked against the issuer, audience and keys the `IDENTITY_` environment names: the token service where `IDENTITY_SIGNING_KEY_ARNS` is set (the identity function), otherwise the issuer's published key set at `IDENTITY_JWKS_URL` or its default, so the fallback never accepts a token the authorizer would refuse. `verifier=` supplies a product's own verifier source instead, and `detail=` its own 401 body. The default `bearer_fallback=False` reads the authorizer alone, so every existing dependency answers exactly as before (PLAT-201).
+- `webbpulse.identity.claims` exports the pieces: `verify_bearer_subject(request, *, verifier=)` and `caller_subject(request, *, verifier=)`, which answer `""` rather than raise; `subject_verifier()`, the process-wide verifier built on first use with its failure remembered; `reset_subject_verifier()` for tests; the `VerifyToken` and `VerifierSource` types; the `ISSUER_ENV`, `AUDIENCE_ENV`, `JWKS_URL_ENV` and `SIGNING_KEY_ARNS_ENV` names; and `UNAUTHENTICATED_DETAIL` (PLAT-201).
+
 ## 0.171.0
 
 ### Added
