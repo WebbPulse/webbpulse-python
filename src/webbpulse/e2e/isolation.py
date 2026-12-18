@@ -8,7 +8,9 @@ owner's ids and sent as the intruder. A route that names an org and a resource i
 once under the owner's org, and once under the intruder's own org with the owner's ids, the
 shape of a lookup that checks membership of the path's org and then fetches by id alone. The
 path parameters that name the org are `org_id` and `org_slug` unless a product names its own,
-such as `workspace_id`, through `org_params` or the `isolation_org_params` fixture.
+such as `workspace_id`, through `org_params` or the `isolation_org_params` fixture. A set of names
+fills `org_slug` with the org's slug and every other name with its id; a mapping of name to
+`"id"` or `"slug"` says which value each one takes, such as `{"workspace_slug": "slug"}`.
 
 A probe passes when the answer is 403 or 404 and the body carries none of the owner's
 identifiers: its org id, slug and name, and every seeded id the request did not itself send. A
@@ -69,6 +71,8 @@ __all__ = [
     "IsolationSeeding",
     "IsolationTableError",
     "JsonValue",
+    "OrgParamKind",
+    "OrgParams",
     "PathOrg",
     "ProbeResponse",
     "ProbeResult",
@@ -101,6 +105,10 @@ __all__ = [
 type HttpMethod = Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
 type RouteKey = tuple[str, str]
 type PathOrg = Literal["owner", "intruder"]
+type OrgParamKind = Literal["id", "slug"]
+"""Which of the org's values fills a tenant path parameter: its org id or its slug."""
+type OrgParams = Set[str] | Mapping[str, OrgParamKind]
+"""The tenant path parameters: names, where only `org_slug` takes the slug, or each name mapped to its kind."""
 type IsolationSeed = Callable[[Tenant], Mapping[str, str] | IsolationSeeding]
 """Creates resources in one org and answers its ids, `{path_param_name: id}`, or an `IsolationSeeding`."""
 type JsonSchema = Mapping[str, object]
@@ -116,6 +124,7 @@ DEFAULT_ORG_PARAMS: Final = frozenset({"org_id", "org_slug"})
 
 _MIN_ORGS: Final = 2
 _ORG_SLUG: Final = "org_slug"
+_ORG_PARAM_KINDS: Final[frozenset[str]] = frozenset({"id", "slug"})
 _PARAM: Final = re.compile(r"\{([^}:]+)(?::[^}]*)?\}")
 _BODY_METHODS: Final = frozenset({"POST", "PUT", "PATCH"})
 _UNPROCESSABLE: Final = 422
@@ -466,21 +475,42 @@ def tenant_pairs(tenants: Sequence[Tenant]) -> tuple[tuple[Tenant, Tenant], ...]
     return tuple(permutations(tenants, 2))
 
 
-def _org_param_names(org_params: Set[str]) -> frozenset[str]:
-    """The tenant path parameter names, refusing an empty set.
+def _is_org_param_kind(kind: object) -> TypeIs[OrgParamKind]:
+    """Whether a value is one of the kinds a tenant path parameter can take."""
+    return kind in _ORG_PARAM_KINDS
+
+
+def _org_param_kinds(org_params: OrgParams) -> dict[str, OrgParamKind]:
+    """Each tenant path parameter mapped to its kind, refusing an empty set and an unknown kind.
+
+    A set of names maps `org_slug` to `"slug"` and every other name to `"id"`.
+
+    Args:
+        org_params: The names, or each name mapped to its kind.
+
+    Returns:
+        Each name mapped to `"id"` or `"slug"`.
 
     Raises:
-        IsolationTableError: When no name is given.
+        IsolationTableError: When no name is given, or a mapping gives a kind other than `"id"` or `"slug"`.
     """
     if not org_params:
         msg = "org_params must name at least one tenant path parameter."
         raise IsolationTableError(msg)
-    return frozenset(org_params)
+    if not isinstance(org_params, Mapping):
+        return {name: "slug" if name == _ORG_SLUG else "id" for name in org_params}
+    kinds: dict[str, OrgParamKind] = {}
+    for name, kind in org_params.items():
+        if not _is_org_param_kind(kind):
+            msg = f"org_params maps {name!r} to {kind!r}; each kind must be 'id' or 'slug'."
+            raise IsolationTableError(msg)
+        kinds[name] = kind
+    return kinds
 
 
-def _org_params(tenant: Tenant, names: frozenset[str]) -> dict[str, str]:
-    """The path parameters that name a tenant's org: its slug for `org_slug`, else its org id."""
-    return {name: tenant.org.slug if name == _ORG_SLUG else tenant.org.org_id for name in sorted(names)}
+def _org_params(tenant: Tenant, kinds: Mapping[str, OrgParamKind]) -> dict[str, str]:
+    """The path parameters that name a tenant's org: its slug for a slug-valued name, else its org id."""
+    return {name: tenant.org.slug if kinds[name] == "slug" else tenant.org.org_id for name in sorted(kinds)}
 
 
 def _strings(value: JsonValue) -> Iterator[str]:
@@ -510,7 +540,7 @@ def _probe_resource(
     *,
     owner: Tenant,
     intruder: Tenant,
-    org_params: frozenset[str],
+    org_params: Mapping[str, OrgParamKind],
     body: JsonValue = None,
 ) -> tuple[ProbeResult, ...]:
     """Send one case for an already seeded resource as the intruder, then, if asked, as the owner."""
@@ -521,7 +551,8 @@ def _probe_resource(
     variants: dict[str, tuple[PathOrg, dict[str, str]]] = {
         expand_path(case.path, owner_params): ("owner", owner_params)
     }
-    if params & org_params and params - org_params:
+    names = frozenset(org_params)
+    if params & names and params - names:
         intruder_params = {**owner_params, **_org_params(intruder, org_params)}
         variants.setdefault(expand_path(case.path, intruder_params), ("intruder", intruder_params))
     results: list[ProbeResult] = []
@@ -550,7 +581,7 @@ def _probe_resource(
 
 
 def probe(
-    case: IsolationCase, *, owner: Tenant, intruder: Tenant, org_params: Set[str] = DEFAULT_ORG_PARAMS
+    case: IsolationCase, *, owner: Tenant, intruder: Tenant, org_params: OrgParams = DEFAULT_ORG_PARAMS
 ) -> tuple[ProbeResult, ...]:
     """Seed one case in the owner's org, send it as the intruder, then, if asked, as the owner.
 
@@ -562,24 +593,25 @@ def probe(
         case: The case.
         owner: The org whose resource is targeted.
         intruder: The org whose principal sends the request.
-        org_params: The path parameters that name the tenant, each filled with the org's id;
-            only the name `org_slug` gets the slug, so name only id-valued parameters.
+        org_params: The path parameters that name the tenant. A set of names fills `org_slug`
+            with the org's slug and every other name with its id; a mapping of name to `"id"` or
+            `"slug"`, such as `{"workspace_slug": "slug"}`, says which value each name takes.
 
     Returns:
         One result per distinct path the intruder sent.
 
     Raises:
         IsolationTableError: When the path names a parameter the seeded resource does not supply,
-            or `org_params` is empty.
+            `org_params` is empty, or it maps a name to a kind other than `"id"` or `"slug"`.
     """
-    names = _org_param_names(org_params)
+    kinds = _org_param_kinds(org_params)
     resource = case.seed(owner) if case.seed is not None else SeededResource()
     body = case.body(resource) if case.body is not None else None
-    return _probe_resource(case, resource, owner=owner, intruder=intruder, org_params=names, body=body)
+    return _probe_resource(case, resource, owner=owner, intruder=intruder, org_params=kinds, body=body)
 
 
 def run_isolation(
-    cases: Iterable[IsolationCase], tenants: Sequence[Tenant], *, org_params: Set[str] = DEFAULT_ORG_PARAMS
+    cases: Iterable[IsolationCase], tenants: Sequence[Tenant], *, org_params: OrgParams = DEFAULT_ORG_PARAMS
 ) -> tuple[ProbeResult, ...]:
     """Probe every case for every ordered pair of tenants.
 
@@ -592,15 +624,16 @@ def run_isolation(
         The results of `probe` for every case and pair.
 
     Raises:
-        IsolationTableError: When `org_params` is empty, or as `probe` and `tenant_pairs` raise.
+        IsolationTableError: When `org_params` is empty or maps a name to an unknown kind, or as
+            `probe` and `tenant_pairs` raise.
     """
-    names = _org_param_names(org_params)
+    kinds = _org_param_kinds(org_params)
     pairs = tenant_pairs(tenants)
     return tuple(
         result
         for case in cases
         for owner, intruder in pairs
-        for result in probe(case, owner=owner, intruder=intruder, org_params=names)
+        for result in probe(case, owner=owner, intruder=intruder, org_params=kinds)
     )
 
 
@@ -868,7 +901,7 @@ def _request_body(
     resource: SeededResource,
     owner: Tenant,
     seeding: IsolationSeeding,
-    org_params: frozenset[str],
+    org_params: Mapping[str, OrgParamKind],
 ) -> JsonValue:
     """The case's body, else the hook's for the route, else one generated from the route's request model."""
     if case.body is not None:
@@ -887,7 +920,7 @@ def check_app_isolation(
     seed: IsolationSeed,
     overrides: Iterable[IsolationCase] = (),
     *,
-    org_params: Set[str] = DEFAULT_ORG_PARAMS,
+    org_params: OrgParams = DEFAULT_ORG_PARAMS,
 ) -> IsolationReport:
     """Probe every route and method an app serves as every org against every other org's resources.
 
@@ -900,11 +933,11 @@ def check_app_isolation(
         seed: Creates resources in one org and answers its ids, or an `IsolationSeeding` with
             bodies for routes whose generated body would not validate; run once per org.
         overrides: Cases replacing the default probe for their route.
-        org_params: The path parameters that name the tenant, such as `{"workspace_id"}`. Each is
-            filled with the org's id; only the name `org_slug` gets the slug, so a slug-valued
-            parameter under another name, such as `workspace_slug`, would probe with the wrong
-            value and must not be named. A path naming one of them and a resource is also sent
-            with the intruder's org and the owner's resource ids.
+        org_params: The path parameters that name the tenant, such as `{"workspace_id"}`. A set
+            of names fills `org_slug` with the org's slug and every other name with its id; a
+            mapping of name to `"id"` or `"slug"`, such as `{"workspace_slug": "slug"}`, says which
+            value each name takes. A path naming one of them and a resource is also sent with the
+            intruder's org and the owner's resource ids.
 
     Returns:
         The report; pass it to `assert_isolated`.
@@ -912,9 +945,10 @@ def check_app_isolation(
     Raises:
         IsolationTableError: When an override or a seeded body names a route the app does not serve, a route
             uses a method the harness cannot send, two orgs share a seeded id, fewer than
-            two distinct orgs are given, or `org_params` is empty.
+            two distinct orgs are given, or `org_params` is empty or maps a name to an unknown kind.
     """
-    names = _org_param_names(org_params)
+    kinds = _org_param_kinds(org_params)
+    names = frozenset(kinds)
     pairs = tenant_pairs(tenants)
     served = _served_routes(app)
     by_route = {case.route: case for case in overrides}
@@ -950,8 +984,8 @@ def check_app_isolation(
             if gap:
                 missing |= gap
                 continue
-            body = _request_body(case, route, resource, owner, seeding, names)
-            results.extend(_probe_resource(case, resource, owner=owner, intruder=intruder, org_params=names, body=body))
+            body = _request_body(case, route, resource, owner, seeding, kinds)
+            results.extend(_probe_resource(case, resource, owner=owner, intruder=intruder, org_params=kinds, body=body))
         if missing:
             unseeded.append(UnseededRoute(route.method, route.path, tuple(sorted(missing))))
     return IsolationReport(results=tuple(results), unseeded=tuple(unseeded), exemptions=tuple(exemptions))
@@ -1054,8 +1088,15 @@ def isolation_overrides() -> tuple[IsolationCase, ...]:
 
 
 @pytest.fixture
-def isolation_org_params() -> frozenset[str]:
-    """The path parameters that name the tenant. Override when the product's is not `org_id` or `org_slug`."""
+def isolation_org_params() -> OrgParams:
+    """The path parameters that name the tenant, as for `check_app_isolation`.
+
+    Override when the product's is not `org_id` or `org_slug`, with a mapping such as
+    `{"workspace_slug": "slug"}` when a slug-valued parameter has another name.
+
+    Returns:
+        `DEFAULT_ORG_PARAMS`.
+    """
     return DEFAULT_ORG_PARAMS
 
 
@@ -1088,7 +1129,7 @@ def isolation_report(
     isolation_tenants: tuple[Tenant, ...],
     isolation_seed: IsolationSeed,
     isolation_overrides: tuple[IsolationCase, ...],
-    isolation_org_params: frozenset[str],
+    isolation_org_params: OrgParams,
 ) -> IsolationReport:
     """Run `check_app_isolation` over the app and record its exemptions for the terminal summary."""
     report = check_app_isolation(
