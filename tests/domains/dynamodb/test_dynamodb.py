@@ -712,6 +712,7 @@ _READ_METHODS: frozenset[str] = frozenset(
     {
         "batch_get",
         "count",
+        "count_pages",
         "get",
         "get_many",
         "get_many_by_keys",

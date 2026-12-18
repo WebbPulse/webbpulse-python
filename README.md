@@ -72,7 +72,8 @@ its dev dependencies.
 | `webbpulse.events.webhooks` | `WebhookDispatcher`, `WebhookSender`, `RetryPolicy`, `signature_headers`: signed outbound webhooks with jittered retries and a dead-letter hook | [Outbound webhooks](https://standupless.dev/w/webbpulse/documents/01M9CKDSE2JZPNVQBN4Z9RR4K4) |
 | `webbpulse.messages` | `STATUS_MESSAGES`, `refusal`, `forbidden`, `unauthenticated`, `rate_limited`: the user-facing sentence each refusal renders; `extract_mentions` for `@handle` mentions in Markdown | [Error handlers for DynamoDB and custom exceptions](https://standupless.dev/w/webbpulse/documents/01M9CKDCBDE53920SB2MZ04S6Y) |
 | `webbpulse.pagination` | First page first: `PageResult` (items and `next_cursor`), `PageSource`, and `iter_all(source, reason=...)`, the one way to fetch every page, whose `reason` must be a `FullFetchReason`; `AsyncPageSource` and `aiter_all` are the async twins | PLAT-698, PLAT-723 |
-| `webbpulse.dynamodb` | `Repository` with `set_attributes`, `remove_attributes` and `get_many`, `Page`, `encode_start_key` and `decode_start_key`, `query_pages`, `scan_pages` and `page_source` for `iter_all`, `table_name`, `ttl_at`, `ttl_in`, `encode_numbers`, `new_ulid`, `IdempotencyStore`, and the `DynamoError` family, whose `ConditionFailed` every conditional write raises | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
+| `webbpulse.dynamodb` | `Repository` with `set_attributes`, `remove_attributes` and `get_many`, `Page`, `encode_start_key` and `decode_start_key`, `query_pages`, `scan_pages` and `page_source` for `iter_all`, `count_pages` for a bounded count, `table_name`, `ttl_at`, `ttl_in`, `encode_numbers`, `new_ulid`, `IdempotencyStore`, and the `DynamoError` family, whose `ConditionFailed` every conditional write raises | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
+| `webbpulse.listing` | Real list totals without a Scan: `PagedResponse[T]` (`items`, `next_cursor`, `total`, `total_is_lower_bound`, total on the first page only), `ListTotal`, `include_total_query`; `CounterTable` for maintained counter rows changed atomically with the item write, with de-duplication claims, `GetItem` and `BatchGetItem` reads and a version-checked `backfill`; `count_within_budget` over `Repository.count_pages` for a bounded `Select=COUNT` fallback | PLAT-743 |
 | `webbpulse.seed` | Idempotent staging-scale DynamoDB seeding: `Profile`, `EntitySpec` and size distributions, deterministic `generate`, `SeedJob` writers, `run` (one manifest read when current, otherwise only missing items), `purge`, the fail-closed `check_guard`, and `python -m webbpulse.seed --profile module:obj [--dry-run] [--report PATH]` | [Changelog 0.186.0](CHANGELOG.md#01860) |
 | `webbpulse.storage` | `presigned_put`, `PresignedUpload`: a presigned S3 PUT bounded by a signed content type and content length; `presigned_get`, `PresignedDownload`: a presigned S3 GET with optional signed response headers; `UPLOAD_CONTENT_TYPES`, `is_allowed_upload` and `disposition_for` for what an upload may declare and how it is served back | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
 | `webbpulse.ratelimit` | `rate_limit`, `rate_limit_middleware`, `LimitClass`, `classify`, `identity_from_principal`, a fixed window limiter on one DynamoDB table, failing open | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
@@ -304,26 +305,30 @@ expires within the hour (SEC-13). Install it with the `gh-token` extra and hand 
 to `gh` through `GH_TOKEN`:
 
 ```bash
-uv tool install "webbpulse[gh-token,tf]"
 export GH_TOKEN="$(webbpulse-gh-token)"
 GH_TOKEN="$(webbpulse-gh-token)" gh pr checks 123 --watch
 eval "$(webbpulse-gh-token --shell)"   # also exports GH_TOKEN_EXPIRES_AT
 ```
 
-Install and upgrade with one command. It pins the version and authenticates to CodeArtifact
-through the `keyring` CLI with the `keyrings.codeartifact` backend, named in the environment
-because the global `keyringrc.cfg` no longer defaults to it (PLAT-465). A bare `uv tool upgrade
-webbpulse` does not authenticate: the tool receipt keeps the index URL but drops both the
-keyring provider and the `aws@` username (PLAT-468). A 401 whose trace ends in
-`TokenRetrievalError` means the SSO session expired: run `aws sso login --sso-session webbpulse`
-and retry.
+Install and upgrade with the same command. It authenticates to CodeArtifact through the
+`keyring` CLI with the `keyrings.codeartifact` backend, named in the environment because the
+global `keyringrc.cfg` no longer defaults to it (PLAT-465). Give a `>=` version floor, never an
+exact `==` pin, and `--refresh` skips a cached index page that predates the release. A 401 whose trace ends in `TokenRetrievalError`
+means the SSO session expired: run `aws sso login --sso-session webbpulse` and retry.
 
 ```bash
 PYTHON_KEYRING_BACKEND=keyrings.codeartifact.CodeArtifactBackend \
-  uv tool install --force --keyring-provider subprocess \
+  uv tool install --force --refresh --keyring-provider subprocess \
   --index-url https://aws@webbpulse-432410731887.d.codeartifact.us-west-2.amazonaws.com/pypi/python/simple/ \
-  "webbpulse[gh-token,tf]==<version>"
+  "webbpulse[gh-token,tf]>=<version>"
 ```
+
+A bare `uv tool upgrade webbpulse`, or `uv tool install` without these flags, stays on the old
+version (PLAT-468, PLAT-695). uv never writes credentials into the tool receipt, the `aws@`
+username included, so a command that falls back to the receipt's index URL gets a 401, and
+`uv tool upgrade` reports that as "Nothing to upgrade". An exact `==` pin in the receipt holds
+the tool at that version even when the flags are right. The command above replaces both: it
+supplies the username on every run and rewrites the receipt with the floor.
 
 It reads the App id and private key from the Management account's
 `webbpulse-platform/agent-github-app` secret with the `WebbPulse-Management/AgentToolkit` SSO
@@ -402,7 +407,7 @@ path), `confirm`, `discard`, `status` and `logs` on VCS-triggered runs, `workspa
 `wp-tf apply` is legacy: it keeps working but gets no new features.
 
 `plan` tars a directory, starts a run on a control plane workspace and streams the log. Install it with the `tf`
-extra (`uv tool install "webbpulse[tf]"` against the CodeArtifact index, or add the extra to a
+extra (the CodeArtifact `uv tool install` command under the GitHub token CLI, or add the extra to a
 project).
 
 ```bash

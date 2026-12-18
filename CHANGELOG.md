@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.194.0
+## 0.197.0
 
 ### Added
 
@@ -15,6 +15,36 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `webbpulse.identity.tokens` imports `build_jwks`, `build_discovery_document`, `kid_for_der`, `JWS_ALGORITHM`, `JWKS_PATH` and `DISCOVERY_PATH` from `webbpulse.jose` and re-exports them with `jwk`, `rsa_public_numbers` and `b64url`, so every existing import path keeps working. `public_jwk_from_kms` reads `n` and `e` with a strict standard-library DER parse instead of `cryptography`; the JWK it builds is byte-identical, and a non-RSA key still raises `ValueError` (PLAT-199).
+
+## 0.196.0
+
+### Added
+
+- `webbpulse.listing`: real list totals, exact or a lower bound, never by a Scan (PLAT-743). `PagedResponse[T]` renders exactly `{items, next_cursor, total, total_is_lower_bound}`: an exact total is `(N, false)`, a partial count `(N, true)`, and an unknown one `(null, false)`. The total is computed on the first page only; `PagedResponse.from_result` builds a page from a `webbpulse.pagination.PageResult`, calls the total only when the request sent no cursor and `?include_total` (`include_total_query`, default true) allows it, and answers `total=None` on every later page. Products subclass `PagedResponse` to add fields. `ListTotal` carries the count and whether it is a lower bound, with `ListTotal.from_loaded` for what a caller has loaded.
+- `CounterTable` keeps maintained counts in counter rows whose table, key and number attributes the caller chooses, so one row can hold a total and per-status counts. `apply` writes the item and `ADD`s each `CounterChange` in one `TransactWriteItems`, bumping `version` and setting `changed_at`; a change is conditioned on its row existing, so a collection that was never backfilled stays unknown instead of counting from zero, and the item is still written. An optional `DedupClaim` makes the transaction apply at most once per stream event. `read_total` is one `GetItem`, `read_many` one `BatchGetItem`, and both treat a missing row as unknown. `backfill` rewrites rows in the order given from a `recount` over `iter_all`, under a version check retried up to `BACKFILL_ATTEMPTS`.
+- `Repository.count_pages` is a `PageSource` of `Select=COUNT` query pages on a list's own key condition, and `count_within_budget` walks it under a page budget, answering a lower bound when the budget runs out: the bounded fallback for a collection with no counter row.
+
+## 0.195.0
+
+### Changed
+
+- The `gate_cookies` e2e fixture signs staging gate cookies with RSA-SHA256 and sends `CloudFront-Hash-Algorithm=SHA256` (`FIXTURE_HASH_ALGORITHM`), instead of RSA-SHA1 (PLAT-556). A product must pin `staging-access-gate` 2.89.0 or later, whose API authorizer verifies both algorithms, before it takes this release; an older authorizer refuses the fixture's cookies with a 401.
+
+## 0.194.0
+
+### Changed
+
+- `webbpulse-admin` and the seed CLI name the AWS profile they need in their help and errors: `<Account>/AgentToolkit` for `list` and `--dry-run`, `<Account>/AdministratorAccess` only for a grant or revoke that writes (SEC-59).
+
+### Documentation
+
+- The README's GitHub token CLI section documents one command that installs and upgrades the agent tool to the newest CodeArtifact release: `uv tool install --force --refresh` with the `aws@` index URL, the subprocess keyring provider and a `>=` version floor (PLAT-695). A bare `uv tool upgrade webbpulse` stayed on the old version because uv drops the `aws@` username from the tool receipt, and an exact `==` pin in the receipt froze upgrades.
+
+## 0.193.0
+
+### Fixed
+
+- `webbpulse-gh pr checks --watch` waits for a just-opened pull request's checks to register instead of stopping at once with "no checks reported", which a caller could read as a finished watch (PLAT-562). Before it starts the watch it lists the pull request's checks with `gh pr checks --json name`, and while none are reported it looks again every `--interval` seconds (`CHECKS_POLL_SECONDS`, 120, when none is given) for up to `CHECKS_GRACE_SECONDS` (300). When none register it exits `EXIT_NO_CHECKS` (69) without watching. A listing that fails for any other reason starts the watch at once, which reports the error itself.
 
 ## 0.192.0
 
