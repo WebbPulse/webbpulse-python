@@ -12,16 +12,18 @@ Three writers append to it:
   updates, read from the hook's standard input, so `git push origin HEAD:tw/other`, an SSH
   remote and a credential git cached in the keychain are all recorded (PLAT-803);
 - `webbpulse-gh auth git-credential get`, which git runs as the credential helper, records the
-  checkout's branch as a fallback for a machine without the hook.
+  checkout's branch as a fallback for a machine without the hook, but only for an agent that
+  set `WEBBPULSE_AGENT_ID`, because it cannot tell a push from a fetch.
 
 Every record names the agent and its session. The Claude Code harness sets
 `CLAUDE_CODE_SESSION_ID` in every agent shell, but every subagent of one session shares it and
 the harness exposes no per-agent id to a subagent's shell, so the agent id comes from
 `WEBBPULSE_AGENT_ID`, which the agent sets on the command that opens or pushes (its own agent id
-as its orchestrator gave it, or any id stable for that agent's work). Without it the line names
-the session alone, exactly like a line written before PLAT-814, and the reviewer then refuses
-every agent in that session, so an agent cannot slip past the gate by leaving its id out; it
-only costs its siblings the right to approve. A `WEBBPULSE_AGENT_ID` that is set but blank or
+as its orchestrator gave it, or any id stable for that agent's work). Without it, `pr create`
+and the `pre-push` hook, which know they are authoring, write a line that names the session
+alone, exactly like a line written before PLAT-814, and the reviewer then refuses every agent in
+that session, so an agent cannot slip past the gate by leaving its id out; it only costs its
+siblings the right to approve. A `WEBBPULSE_AGENT_ID` that is set but blank or
 not a plain identifier is a mistake, and `pr create` and the `pre-push` hook refuse it. Nothing
 is recorded or refused for a process outside an agent session, such as the owner pushing by
 hand.
@@ -388,8 +390,9 @@ def record_authorship(
 
     The branch is `pr create`'s `--head`, or the checkout's current branch; the repository is
     `pr create`'s `--repo`, or the checkout's `origin`. A `--head` of the form `owner:branch`
-    keeps the branch part. Without a valid `WEBBPULSE_AGENT_ID` the record names the session
-    alone, which makes the reviewer refuse every agent in that session.
+    keeps the branch part. Without a valid `WEBBPULSE_AGENT_ID` a `pr create` record names the
+    session alone, which makes the reviewer refuse every agent in that session; a credential
+    request records nothing, because it may be a fetch by an agent that authored nothing.
 
     Args:
         args: The arguments for `gh`.
@@ -407,6 +410,8 @@ def record_authorship(
     if via is None or session is None:
         return None
     agent = agent_id(environ)
+    if agent is None and via == "push":
+        return None
     target = ledger or AuthorshipLedger.from_environment(environ)
     if target is None:
         return "no HOME or WEBBPULSE_GH_LEDGER, so this agent's authorship was not recorded"

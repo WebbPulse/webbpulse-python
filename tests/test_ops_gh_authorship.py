@@ -130,13 +130,23 @@ def test_nothing_is_recorded_without_a_session(ledger: AuthorshipLedger) -> None
     assert not ledger.path.exists()
 
 
-@pytest.mark.parametrize(
-    "args", [["auth", "git-credential", "get"], ["pr", "create", "--head", "tw/plat-795-reviewer"]]
-)
-def test_an_author_without_an_agent_id_records_the_session_alone(ledger: AuthorshipLedger, args: list[str]) -> None:
-    """With no `WEBBPULSE_AGENT_ID` the line still records the session, with no agent."""
+def test_pr_create_without_an_agent_id_records_the_session_alone(ledger: AuthorshipLedger) -> None:
+    """With no `WEBBPULSE_AGENT_ID` a `pr create` still records the session, with no agent."""
+    args = ["pr", "create", "--head", "tw/plat-795-reviewer"]
     assert record_authorship(args, SESSION_ONLY, git=Git(), ledger=ledger) is None
     assert ledger.authors("WebbPulse/webbpulse-python", "tw/plat-795-reviewer") == {Author(SESSION, None)}
+
+
+def test_a_credential_request_without_an_agent_id_records_nothing(ledger: AuthorshipLedger) -> None:
+    """The credential helper may be serving a fetch, so without an agent id it records nothing."""
+    assert record_authorship(["auth", "git-credential", "get"], SESSION_ONLY, git=Git(), ledger=ledger) is None
+    assert not ledger.path.exists()
+
+
+def test_a_credential_request_with_an_agent_id_records_the_agent(ledger: AuthorshipLedger) -> None:
+    """With an agent id the credential helper records that agent against the checkout's branch."""
+    assert record_authorship(["auth", "git-credential", "get"], ENV, git=Git(), ledger=ledger) is None
+    assert ledger.authors("WebbPulse/webbpulse-python", "tw/plat-795-reviewer") == {AUTHOR}
 
 
 @pytest.mark.parametrize("agent", ["", "  ", "a b", "x" * 129])
