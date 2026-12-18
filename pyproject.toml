@@ -84,7 +84,7 @@ dev = [
 [tool.uv]
 required-version = ">=0.13"
 exclude-newer = "7 days"
-exclude-newer-package = { webbpulse = false, pytest-xdist = "2026-12-12T00:00:00Z" }
+exclude-newer-package = { webbpulse = false }
 
 [tool.hatch.version]
 path = "src/webbpulse/_version.py"

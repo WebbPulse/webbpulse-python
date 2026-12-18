@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.242.0
+
+### Changed
+
+- The `[tool.uv]` dependency cooldown now matches the org `.github` template exactly (PLAT-721). The dated `pytest-xdist = "2026-12-12T00:00:00Z"` cutoff in `exclude-newer-package`, which PLAT-697 added so pytest-xdist 3.9.0 could be locked inside the 7-day window, is gone now that 3.9.0 is older than the window. `uv.lock` drops the matching override and no package version changes. The published package is unchanged.
+
 ## 0.216.0
 
 ### Fixed
