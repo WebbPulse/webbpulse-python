@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from webbpulse.dynamodb import now_iso
-from webbpulse.identity.hooks import AuthenticationRefused, BaseIdentityHooks
+from webbpulse.identity.hooks import AuthenticationRefused, BaseIdentityHooks, SessionPayloadHooks
 from webbpulse.identity.lockout import (
     LockoutState,
     LoginAttemptStore,
@@ -49,7 +49,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
     from webbpulse.identity.desktop_handoff import DesktopHandoffService, MintedHandoff
     from webbpulse.identity.email import EmailMessage, EmailSender
-    from webbpulse.identity.hooks import IdentityHooks
+    from webbpulse.identity.hooks import IdentityHooks, SessionPayload
     from webbpulse.identity.passkeys import PasskeyService, RegistrationChallenge
     from webbpulse.identity.service import TokenService
     from webbpulse.identity.sessions import SessionSummary
@@ -156,7 +156,8 @@ class AuthResult:
     """A successful authentication: the access token and the refresh cookie to set.
 
     `refresh_token` is the plaintext and exists only to be written into a `Set-Cookie`.
-    Nothing stores it and nothing logs it.
+    Nothing stores it and nothing logs it. `session_payload` is the product's
+    `session_payload` hook result, set only on a sign-in, refresh or handoff it ran for.
     """
 
     access_token: str
@@ -165,6 +166,7 @@ class AuthResult:
     refresh_token: str
     family_id: str
     extra: Mapping[str, Any] = field(default_factory=dict)
+    session_payload: SessionPayload | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -652,6 +654,7 @@ class IdentityFlows:
             user=user,
             refresh_token=issued.token,
             family_id=issued.family_id,
+            session_payload=self._session_payload(user),
         )
 
     def _require_desktop_handoff(self) -> DesktopHandoffService:
@@ -1310,6 +1313,7 @@ class IdentityFlows:
             user=user,
             refresh_token=result.issued.token,
             family_id=result.issued.family_id,
+            session_payload=self._session_payload(user),
         )
 
     def logout(self, presented: str, *, ip: str = "") -> int:
@@ -2305,7 +2309,21 @@ class IdentityFlows:
             refresh_token=issued.token,
             family_id=issued.family_id,
             extra=dict(extra or {}),
+            session_payload=self._session_payload(user),
         )
+
+    def _session_payload(self, user: Mapping[str, Any]) -> SessionPayload | None:
+        """The product's `session_payload` for an accepted sign-in, or `None` without the hook.
+
+        Args:
+            user: The user the tokens were just minted for.
+
+        Returns:
+            What the hook returned, checked only when the response body is built.
+        """
+        if not isinstance(self._hooks, SessionPayloadHooks):
+            return None
+        return self._hooks.session_payload(user)
 
     def _sign_in_amr(self, session_id: str) -> tuple[str, ...]:
         """The `amr` the session signed in with, or `pwd` for a family that recorded none.
