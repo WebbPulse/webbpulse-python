@@ -21,6 +21,7 @@ from webbpulse.tenancy.export import (
     DEFAULT_DOWNLOAD_EXPIRES_IN,
     DEFAULT_RETENTION,
     EXPORT_EVENT,
+    MAX_DOWNLOAD_EXPIRES_IN,
     ExportInProgress,
     ExportJob,
     ExportRow,
@@ -502,6 +503,8 @@ def test_the_consumer_route_builds_a_queued_export(world: World) -> None:
         ({"filename_prefix": ""}, "safe filename"),
         ({"download_expires_in": 0}, "between 1 and"),
         ({"download_expires_in": 604_801}, "between 1 and"),
+        ({"download_expires_in": 3601}, "between 1 and 3600"),
+        ({"download_expires_in": 604_800}, "between 1 and 3600"),
     ],
 )
 def test_an_exporter_refuses_a_malformed_configuration(world: World, overrides: dict[str, Any], message: str) -> None:
@@ -509,6 +512,38 @@ def test_an_exporter_refuses_a_malformed_configuration(world: World, overrides: 
     settings: dict[str, Any] = {"store": world.store, "sources": [], "files": FILES, **overrides}
     with pytest.raises(ValueError, match=message):
         TenantExporter(**settings)
+
+
+def test_an_exporter_mints_links_up_to_one_hour(world: World) -> None:
+    """The one-hour ceiling itself is allowed and is the lifetime the presigned link carries."""
+    exporter = TenantExporter(
+        store=world.store,
+        sources=[ListSource([])],
+        files=FILES,
+        download_expires_in=MAX_DOWNLOAD_EXPIRES_IN,
+        clock=world.clock,
+    )
+    job = exporter.start_export(new_job())
+
+    read = exporter.read_export(TENANT, job.export_id)
+
+    assert MAX_DOWNLOAD_EXPIRES_IN == 3600
+    assert read is not None
+    assert read.download is not None
+    assert read.download.expires_at == START + timedelta(hours=1)
+    assert world.presigner.calls[-1]["ExpiresIn"] == 3600
+
+
+@pytest.mark.parametrize("expires_in", [0, 3601, 604_800])
+def test_a_store_refuses_a_link_outside_one_hour(world: World, expires_in: int) -> None:
+    """A direct presign through the store is held to the same ceiling and mints nothing."""
+    job = world.exporter(ListSource([])).start_export(new_job())
+    calls_before = len(world.presigner.calls)
+
+    with pytest.raises(ValueError, match="between 1 and 3600"):
+        world.store.presign_bundle(job, expires_in=expires_in, filename="export.zip")
+
+    assert len(world.presigner.calls) == calls_before
 
 
 def test_an_unset_bucket_means_exports_are_unavailable() -> None:

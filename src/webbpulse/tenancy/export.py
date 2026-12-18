@@ -35,7 +35,7 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from webbpulse.dynamodb import new_ulid
 from webbpulse.events import EventEnvelope, QueueClient, enqueue, handle_records
-from webbpulse.storage import MAX_EXPIRES_IN, PresignedDownload, S3Presigner, presigned_get
+from webbpulse.storage import PresignedDownload, S3Presigner, presigned_get
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import APIRouter
@@ -51,6 +51,7 @@ __all__ = [
     "EXPORT_PREFIX",
     "JOB_FILE",
     "MANIFEST_FILE",
+    "MAX_DOWNLOAD_EXPIRES_IN",
     "ExportDownload",
     "ExportInProgress",
     "ExportJob",
@@ -86,6 +87,9 @@ MANIFEST_FILE: Final = "manifest.json"
 
 DEFAULT_DOWNLOAD_EXPIRES_IN: Final = 900
 """Seconds a bundle's download link stays valid; a later read of the job mints a fresh one."""
+
+MAX_DOWNLOAD_EXPIRES_IN: Final = 3600
+"""The longest a bundle's download link may stay valid, so a leaked link dies within the hour."""
 
 DEFAULT_RETENTION: Final = timedelta(days=7)
 """How long a finished bundle is kept, which the bucket's lifecycle rule has to match."""
@@ -207,6 +211,20 @@ class ExportStore[JobT: ExportJob](Protocol):
     def presign_bundle(self, job: JobT, *, expires_in: int, filename: str) -> PresignedDownload:
         """Mint a short-lived link that downloads the job's bundle as `filename`."""
         ...
+
+
+def _check_download_expires_in(expires_in: int) -> None:
+    """Refuse a download link lifetime outside 1 to `MAX_DOWNLOAD_EXPIRES_IN` seconds.
+
+    Args:
+        expires_in: Seconds the link would stay valid.
+
+    Raises:
+        ValueError: When `expires_in` is outside 1 to `MAX_DOWNLOAD_EXPIRES_IN`.
+    """
+    if not 1 <= expires_in <= MAX_DOWNLOAD_EXPIRES_IN:
+        msg = f"download_expires_in must be between 1 and {MAX_DOWNLOAD_EXPIRES_IN} seconds, got {expires_in}."
+        raise ValueError(msg)
 
 
 def _safe_segment(value: str) -> bool:
@@ -370,9 +388,11 @@ class S3ExportStore[JobT: ExportJob]:
         """Mint a presigned GET for the job's bundle that saves as `filename`.
 
         Raises:
-            ValueError: When the tenant or export id is not one safe key segment.
+            ValueError: When the tenant or export id is not one safe key segment, or when
+                `expires_in` is outside 1 to `MAX_DOWNLOAD_EXPIRES_IN`.
         """
         self._checked_keys(job)
+        _check_download_expires_in(expires_in)
         return presigned_get(
             self.bucket,
             self.bundle_key(job.tenant_id, job.export_id),
@@ -462,7 +482,7 @@ class TenantExporter[JobT: ExportJob]:
     Raises:
         ValueError: When `files` is empty, repeats a name or holds a name that is not lower
             case letters, digits, `_` and `-`, when `filename_prefix` is not a safe filename,
-            or when `download_expires_in` is outside 1 to `MAX_EXPIRES_IN`.
+            or when `download_expires_in` is outside 1 to `MAX_DOWNLOAD_EXPIRES_IN`.
     """
 
     store: ExportStore[JobT]
@@ -494,9 +514,7 @@ class TenantExporter[JobT: ExportJob]:
         if not _safe_segment(self.filename_prefix):
             msg = f"filename_prefix must be a safe filename, got {self.filename_prefix!r}."
             raise ValueError(msg)
-        if not 1 <= self.download_expires_in <= MAX_EXPIRES_IN:
-            msg = f"download_expires_in must be between 1 and {MAX_EXPIRES_IN} seconds."
-            raise ValueError(msg)
+        _check_download_expires_in(self.download_expires_in)
 
     def start_export(self, job: JobT) -> JobT:
         """Queue an export, or build it inline where no queue is configured.
