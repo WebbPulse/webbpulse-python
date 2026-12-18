@@ -7,10 +7,11 @@ replaces itself with `gh` only once it holds a usable token:
 
     webbpulse-gh pr checks 123 --watch
 
-Every argument passes through to `gh` untouched; the wrapper has no flags of its own. Its
-settings come from the environment, each defaulting to the `webbpulse-gh-token` default:
-`WEBBPULSE_GH_ORGANIZATION`, `WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and
-`WEBBPULSE_GH_SECRET_ID`.
+Every argument passes through to `gh` untouched, `--version` included; the wrapper's one flag of
+its own is `--webbpulse-version`, which prints the installed `webbpulse` version and exits
+without obtaining a token or starting `gh` (PLAT-822). Its settings come from the environment,
+each defaulting to the `webbpulse-gh-token` default: `WEBBPULSE_GH_ORGANIZATION`,
+`WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`.
 
 When anything goes wrong (no `gh` on `PATH`, no AWS credentials, a missing secret, a GitHub
 refusal, or a token that is empty, expired or not shell-safe) it writes the failure to stderr
@@ -64,6 +65,10 @@ ledger, so `webbpulse-gh-review` can refuse to let that agent approve its own pu
 an agent session a `pr create` whose `WEBBPULSE_AGENT_ID` is set but blank or malformed is
 refused before any token is obtained. A record that cannot be written is reported on stderr
 and never stops the command.
+
+Before anything else that could obtain a token, `stack` and `auth git-credential` included, the
+wrapper applies the `WEBBPULSE_GH_MIN_VERSION` floor (see `webbpulse.ops.gh_token`): an install
+older than the floor, or a floor that is not a version, is refused with `EXIT_FAILURE`.
 """
 
 from __future__ import annotations
@@ -79,6 +84,7 @@ from typing import IO, TYPE_CHECKING, Final, Protocol
 
 import httpx
 
+from webbpulse._version import __version__
 from webbpulse.integrations.github import GitHubError, InstallationToken
 from webbpulse.ops.gh_authorship import (
     AuthorshipLedger,
@@ -100,6 +106,7 @@ from webbpulse.ops.gh_token import (
     TokenMintError,
     obtain_token,
     safe_keyring,
+    version_refusal,
 )
 
 if TYPE_CHECKING:
@@ -122,6 +129,7 @@ __all__ = [
     "REGION_VARIABLE",
     "SECRET_ID_VARIABLE",
     "STRIPPED_VARIABLES",
+    "VERSION_FLAG",
     "Child",
     "Executor",
     "PathFinder",
@@ -198,6 +206,7 @@ BUILTIN_COMMANDS: Final = frozenset(
     }
 )
 BARE_FLAGS: Final = frozenset({"--help", "-h", "--version"})
+VERSION_FLAG: Final = "--webbpulse-version"
 SHOW_TOKEN_FLAG: Final = "--show-token"
 SHORT_SHOW_TOKEN: Final = "t"
 SHORT_FLAGS_TAKING_VALUES: Final = frozenset("h")
@@ -759,6 +768,7 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     environ: Mapping[str, str] | None = None,
+    stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
     http: httpx.Client | None = None,
     keyring_backend: KeyringBackend | None = None,
@@ -776,11 +786,14 @@ def main(
 
     A watch command (see `watches`) runs under `supervise` instead, so it outlives one token,
     after `await_checks` gives a `pr checks --watch` time for its checks to register, and
-    `stack ...` runs the wrapper's own `stack` command without starting `gh`.
+    `stack ...` runs the wrapper's own `stack` command without starting `gh`. `--webbpulse-version`
+    alone prints the installed `webbpulse` version and does neither. Every
+    other path is refused before a token is obtained when `version_refusal` objects.
 
     Args:
         argv: The arguments for `gh`, defaulting to `sys.argv[1:]`.
         environ: The environment to read settings from and hand to `gh`, defaulting to `os.environ`.
+        stdout: Where `--webbpulse-version` writes, defaulting to `sys.stdout`.
         stderr: Where diagnostics go, defaulting to `sys.stderr`.
         http: An `httpx.Client` for GitHub, for tests.
         keyring_backend: The keyring to cache in, defaulting to the OS keyring when it is safe.
@@ -795,6 +808,7 @@ def main(
         ledger: The authorship ledger to record in, defaulting to the one `environ` points at.
 
     Returns:
+        `EXIT_OK` for `--webbpulse-version`;
         `EXIT_FAILURE` when `gh` was not started; the `stack` command's exit code for `stack`;
         `EXIT_NO_CHECKS` when a `pr checks --watch` found no checks to watch;
         the watch's exit code for a watch command;
@@ -803,8 +817,11 @@ def main(
     args = list(sys.argv[1:] if argv is None else argv)
     env: Mapping[str, str] = os.environ if environ is None else environ
     err: IO[str] = stderr if stderr is not None else sys.stderr
+    if args == [VERSION_FLAG]:
+        print(f"webbpulse {__version__}", file=stdout if stdout is not None else sys.stdout)
+        return EXIT_OK
     stacked = args[:1] == [STACK_COMMAND]
-    reason = None if stacked else refusal(args) or authorship_refusal(args, env)
+    reason = version_refusal(env) or (None if stacked else refusal(args) or authorship_refusal(args, env))
     if reason is not None:
         print(f"{PROG}: {reason}; not running {GH_EXECUTABLE}", file=err)
         return EXIT_FAILURE

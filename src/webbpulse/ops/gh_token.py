@@ -23,6 +23,12 @@ never written anywhere and the token is written only to stdout, which must not b
 `--shell` writes `export GH_TOKEN=...` and `export GH_TOKEN_EXPIRES_AT=<epoch seconds>` lines
 for `eval`.
 
+When `WEBBPULSE_GH_MIN_VERSION` is set, every tool here that mints a token (`webbpulse-gh-token`,
+`webbpulse-gh` and `webbpulse-gh-review`) first compares the installed `webbpulse` version with it,
+and refuses before any token is minted when the installed release is older or the floor is not
+a dotted run of numbers such as `0.211.0` (PLAT-822). A stale install then fails loudly instead
+of quietly skipping something a newer release does, such as the authorship ledger.
+
 Diagnostics go to stderr and never carry the key or the token. The exit codes are the `EXIT_*`
 constants.
 """
@@ -33,6 +39,7 @@ import argparse
 import contextlib
 import importlib
 import json
+import os
 import re
 import sys
 import time
@@ -43,6 +50,7 @@ from typing import IO, TYPE_CHECKING, Final, Protocol
 import httpx
 from pydantic import ValidationError
 
+from webbpulse._version import __version__
 from webbpulse.integrations.github import API_ROOT, GitHubAppClient, GitHubAppSettings, GitHubError, InstallationToken
 
 if TYPE_CHECKING:
@@ -58,6 +66,7 @@ __all__ = [
     "EXIT_OK",
     "EXIT_USAGE",
     "KEYRING_SERVICE",
+    "MIN_VERSION_VARIABLE",
     "PROG",
     "SECURE_KEYRINGS",
     "TOKEN_PATTERN",
@@ -67,9 +76,11 @@ __all__ = [
     "main",
     "mint_organization_token",
     "obtain_token",
+    "parse_version",
     "read_app_settings",
     "render_token",
     "safe_keyring",
+    "version_refusal",
 ]
 
 PROG: Final = "webbpulse-gh-token"
@@ -83,10 +94,59 @@ EXIT_OK: Final = 0
 EXIT_FAILURE: Final = 1
 EXIT_USAGE: Final = 2
 TOKEN_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
+MIN_VERSION_VARIABLE: Final = "WEBBPULSE_GH_MIN_VERSION"
+VERSION_PATTERN: Final = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 
 
 class TokenMintError(Exception):
     """A token that could not be read, minted or written. Its message never carries a secret."""
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """Parse a release version made only of dotted numbers, such as `0.211.0`.
+
+    Args:
+        text: The version, without a leading `v`, pre-release or local suffix.
+
+    Returns:
+        The numeric parts with trailing zeros dropped, so `0.211` and `0.211.0` compare equal.
+
+    Raises:
+        ValueError: `text` is not one or more dot-separated runs of ASCII digits.
+    """
+    if VERSION_PATTERN.fullmatch(text) is None:
+        msg = f"{text!r} is not a version such as 0.211.0"
+        raise ValueError(msg)
+    parts = [int(part) for part in text.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def version_refusal(environ: Mapping[str, str], installed: str = __version__) -> str | None:
+    """Explain why the installed release must not mint a token under `WEBBPULSE_GH_MIN_VERSION`.
+
+    Args:
+        environ: The environment to read the floor from.
+        installed: The installed `webbpulse` version, defaulting to this package's.
+
+    Returns:
+        None when the floor is unset or blank, or when `installed` is at or above it; otherwise
+        the reason to refuse, which also covers a floor that is not a version.
+    """
+    floor = environ.get(MIN_VERSION_VARIABLE, "").strip()
+    if not floor:
+        return None
+    try:
+        minimum = parse_version(floor)
+    except ValueError as exc:
+        return f"{MIN_VERSION_VARIABLE} is malformed: {exc}"
+    if parse_version(installed) < minimum:
+        return (
+            f"webbpulse {installed} is older than {MIN_VERSION_VARIABLE}={floor}; "
+            f"reinstall webbpulse[gh-token]>={floor} with uv tool install"
+        )
+    return None
 
 
 class SecretReader(Protocol):
@@ -375,6 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(
     argv: Sequence[str] | None = None,
     *,
+    environ: Mapping[str, str] | None = None,
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
     http: httpx.Client | None = None,
@@ -385,6 +446,7 @@ def main(
 
     Args:
         argv: The arguments, defaulting to `sys.argv[1:]`.
+        environ: The environment to read `WEBBPULSE_GH_MIN_VERSION` from, defaulting to `os.environ`.
         stdout: Where the token goes, defaulting to `sys.stdout`.
         stderr: Where diagnostics go, defaulting to `sys.stderr`.
         http: An `httpx.Client` for GitHub, for tests.
@@ -400,6 +462,10 @@ def main(
     if out.isatty():
         print(f'{PROG}: refusing to write a token to a terminal; use export GH_TOKEN="$({PROG})"', file=err)
         return EXIT_USAGE
+    stale = version_refusal(os.environ if environ is None else environ)
+    if stale is not None:
+        print(f"{PROG}: {stale}", file=err)
+        return EXIT_FAILURE
     try:
         from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
     except ImportError:
