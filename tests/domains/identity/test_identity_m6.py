@@ -1957,6 +1957,8 @@ def test_a_login_completes_in_the_browser_that_started_it(link_client: Any, hook
     cookies = response.headers.get_list("set-cookie")
     assert any(c.startswith(f"{settings.cookie_name}=") for c in cookies)
     assert any(c.startswith(f'{OAUTH_LINK_BINDING_COOKIE}=""') for c in cookies)
+    assert response.headers.get_list("cache-control") == ["no-store"]
+    assert response.headers.get_list("pragma") == ["no-cache"]
 
 
 def test_an_mfa_ticket_travels_in_the_fragment_not_the_query(

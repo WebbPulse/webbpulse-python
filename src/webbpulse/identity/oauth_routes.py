@@ -138,6 +138,7 @@ def register_oauth_routes(
     from fastapi.responses import JSONResponse, RedirectResponse  # noqa: PLC0415
 
     from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired  # noqa: PLC0415
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
     from webbpulse.identity.oauth import (  # noqa: PLC0415
         APPLE_PROVIDER,
         OAUTH_LINK_BINDING_COOKIE,
@@ -285,7 +286,7 @@ def register_oauth_routes(
         redirect = RedirectResponse(authorization.authorization_url, status_code=302)
         return set_binding_cookie(redirect, secret)
 
-    @router.get(f"{prefix}{OAUTH_CALLBACK_PATH}")
+    @no_store_route(router, f"{prefix}{OAUTH_CALLBACK_PATH}", methods=("GET",))
     async def oauth_callback(request: _FastAPIRequest) -> Any:
         """Finish an authorization: spend the state, verify the identity, act on the mode.
 

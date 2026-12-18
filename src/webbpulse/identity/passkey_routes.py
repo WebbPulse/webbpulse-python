@@ -154,6 +154,8 @@ def register_passkey_routes(
     from fastapi import Body  # noqa: PLC0415
     from fastapi.responses import JSONResponse  # noqa: PLC0415
 
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
+
     _bind_fastapi_request()
 
     from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired  # noqa: PLC0415
@@ -249,7 +251,8 @@ def register_passkey_routes(
             return rejected(request, exc)
         return JSONResponse({"challenge_id": challenge.challenge_id, "publicKey": challenge.options})
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{LOGIN_PASSKEY_VERIFY_PATH}",
         dependencies=limits(("passkey-login", PASSKEY_LOGIN_LIMIT, "ip")),
     )
@@ -397,6 +400,7 @@ def _mount_mfa_passkey(
 
     from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
     from webbpulse.identity.mfa import MfaRejected  # noqa: PLC0415
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
     from webbpulse.identity.passkeys import PasskeyRejected  # noqa: PLC0415
 
     @router.post(
@@ -415,7 +419,8 @@ def _mount_mfa_passkey(
             return rejected(request, exc)
         return JSONResponse({"challenge_id": challenge.challenge_id, "publicKey": challenge.options})
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{LOGIN_MFA_PASSKEY_VERIFY_PATH}",
         dependencies=limits(("passkey-login", PASSKEY_LOGIN_LIMIT, "ip")),
     )

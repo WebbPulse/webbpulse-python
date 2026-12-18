@@ -101,6 +101,7 @@ __all__ = [
     "SHARED_STATE_GROUP",
     "SIGNED_IN_FIXTURES",
     "SUITE_REQUESTS_KEY",
+    "WEB_ONLY",
     "WEB_ONLY_REASON",
     "WRITES_MARKER",
     "Click",
@@ -147,8 +148,10 @@ _GATEWAY_REQUIRED = ("E2E_API_ID", "E2E_ACCESS_LOG_GROUP")
 
 _API_REQUIRED = ("E2E_API_BASE_URL", "E2E_API_ID", "E2E_ACCESS_LOG_GROUP", "E2E_RUN_ID")
 
+WEB_ONLY = "E2E_WEB_ONLY"
+
 WEB_ONLY_REASON = (
-    "E2E_API_BASE_URL is unset, so this is a web-only run against a product with no API. "
+    f"{WEB_ONLY} is set, so this is a web-only run against a product with no API. "
     "This case needs the API, its gateway or its access log, so a web-only run cannot make it."
 )
 
@@ -252,10 +255,13 @@ class E2EEnvironment:
     `X-RateLimit-Remaining-Minute` header, and it is read from `E2E_RATE_LIMIT_PER_MINUTE`.
     It is ignored entirely where the target does not rate limit.
 
-    `is_web_only` is true when `E2E_API_BASE_URL` is empty outside a local stack: a
-    frontend-only product has no API, so `api_base_url`, `api_id`, `access_log_group` and
-    `run_id` may all be empty, the run signs in as nobody, and every fixture that needs the
-    API skips with `WEB_ONLY_REASON`. The web gate rules are unchanged.
+    `is_web_only` is true only when a product opts in with `E2E_WEB_ONLY` outside a local
+    stack: a frontend-only product has no API, so `api_base_url`, `api_id`,
+    `access_log_group` and `run_id` may all be empty, the run signs in as nobody, and every
+    fixture that needs the API skips with `WEB_ONLY_REASON`. An empty `E2E_API_BASE_URL`
+    without the opt-in is a missing variable like any other, never an inferred web-only
+    run, and the opt-in alongside any API variable is refused. The web gate rules are
+    unchanged.
 
     `browser_channel` is the Playwright channel named by `E2E_BROWSER_CHANNEL`, such as
     `chromium` for Chrome for Testing or `chrome` for an installed Google Chrome. Empty keeps
@@ -305,7 +311,8 @@ class E2EEnvironment:
         """Whether this run drives a frontend-only product, with no API behind it.
 
         Returns:
-            True when `api_base_url` is empty, which the parse allows only outside a local stack.
+            True when `api_base_url` is empty, which the parse allows only on a run outside a
+            local stack that opted in with `E2E_WEB_ONLY`.
         """
         return not self.api_base_url
 
@@ -363,9 +370,9 @@ class E2EEnvironment:
         source = os.environ if environ is None else environ
         read_only = _truthy(source.get("E2E_READ_ONLY", ""))
         is_local = source.get("E2E_ENVIRONMENT", "").strip().lower() == LOCAL_ENVIRONMENT
-        web_only = not is_local and not source.get("E2E_API_BASE_URL", "").strip()
+        web_only = _truthy(source.get(WEB_ONLY, ""))
         if web_only:
-            _refuse_stray_api_variables(source)
+            _refuse_web_only_with_api(source, is_local=is_local)
         optional = _API_REQUIRED if web_only else _GATEWAY_REQUIRED if is_local else ()
         required = tuple(name for name in _REQUIRED if name not in optional)
         missing = [name for name in required if not source.get(name, "").strip()]
@@ -383,6 +390,11 @@ class E2EEnvironment:
                 f"unset or empty: {', '.join(sorted(set(missing)))}. The reusable e2e.yml "
                 "workflow sets them from its inputs; locally, see the webbpulse-python e2e Standupless document."
             )
+            if "E2E_API_BASE_URL" in missing:
+                msg += (
+                    f" A frontend-only product with no API sets {WEB_ONLY}=true instead of "
+                    "leaving E2E_API_BASE_URL empty."
+                )
             raise MissingEnvironment(msg)
 
         gate_values = {name: source.get(name, "").strip() for name in _WEB_GATE}
@@ -465,25 +477,33 @@ def _require_read_only_credentials(source: Mapping[str, str]) -> None:
     raise MissingEnvironment(msg)
 
 
-def _refuse_stray_api_variables(source: Mapping[str, str]) -> None:
-    """Refuse a web-only parse that still names the API's gateway or access log.
+def _refuse_web_only_with_api(source: Mapping[str, str], *, is_local: bool) -> None:
+    """Refuse a web-only opt-in on a run that has, or names, an API.
 
-    An empty `E2E_API_BASE_URL` alongside an API id or an access log group is a workflow
-    that forgot the base URL, not a frontend-only product, and reading it as web-only would
-    skip every API case and go quietly green.
+    A local stack is built from the product's own backend, so it always has an API. An
+    opt-in alongside the API's base URL, id or access log group is a workflow wired for an
+    API product, and reading it as web-only would skip every API case and go quietly green.
 
     Args:
         source: The environment being parsed.
+        is_local: Whether the run drives a local stack.
 
     Raises:
-        MissingEnvironment: `E2E_API_ID` or `E2E_ACCESS_LOG_GROUP` is set.
+        MissingEnvironment: The run is local, or `E2E_API_BASE_URL`, `E2E_API_ID` or
+            `E2E_ACCESS_LOG_GROUP` is set.
     """
-    stray = [name for name in _GATEWAY_REQUIRED if source.get(name, "").strip()]
+    if is_local:
+        msg = (
+            f"{WEB_ONLY} is set on a local stack, which is built from the product's own "
+            f"backend and always has an API. Unset {WEB_ONLY} and set E2E_API_BASE_URL."
+        )
+        raise MissingEnvironment(msg)
+    stray = [name for name in ("E2E_API_BASE_URL", *_GATEWAY_REQUIRED) if source.get(name, "").strip()]
     if stray:
         msg = (
-            f"E2E_API_BASE_URL is unset but {', '.join(stray)} is set. A web-only run has no "
-            "API at all, so this is an API product whose base URL is missing: set "
-            "E2E_API_BASE_URL, or clear the API variables for a frontend-only product."
+            f"{WEB_ONLY} is set but {', '.join(stray)} is set too. A web-only run has no API "
+            f"at all, so this is an API product: unset {WEB_ONLY}, or clear the API variables "
+            "for a frontend-only product."
         )
         raise MissingEnvironment(msg)
 

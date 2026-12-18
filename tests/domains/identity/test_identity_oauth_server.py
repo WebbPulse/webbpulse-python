@@ -656,6 +656,7 @@ class TestTokenEndpoint:
         prefix = identity_prefix(build_settings())
         response = client.post(f"{prefix}{TOKEN_PATH}", data={"grant_type": "password"})
         assert response.headers["cache-control"] == "no-store"
+        assert response.headers["pragma"] == "no-cache"
 
     def test_revocation_accepts_an_unknown_token(self, client: TestClient) -> None:
         """RFC 7009 requires a 200 either way, so the endpoint is not a token oracle."""

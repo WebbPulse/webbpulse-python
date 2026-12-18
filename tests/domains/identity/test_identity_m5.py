@@ -1271,6 +1271,8 @@ class TestRoutes:
         assert signed_in.json()["access_token"]
         assert "refresh_token" not in signed_in.json()
         assert signed_in.cookies.get(make_settings().cookie_name)
+        assert signed_in.headers.get_list("cache-control") == ["no-store"]
+        assert signed_in.headers.get_list("pragma") == ["no-cache"]
 
     def test_rename_and_delete_over_http(self, client: TestClient, hooks: FakeHooks, stores: IdentityStores) -> None:
         """A passkey can be renamed and then deleted through the HTTP routes."""
@@ -2462,6 +2464,8 @@ class TestPasskeySecondFactorRoutes:
             )
             assert verified.status_code == 200, verified.text
             assert _claims_of(verified.json()["access_token"])["amr"] == ["pwd", "swk", "mfa"]
+            assert verified.headers.get_list("cache-control") == ["no-store"]
+            assert verified.headers.get_list("pragma") == ["no-cache"]
             assert "set-cookie" in verified.headers
 
     def test_a_bad_ticket_is_a_401(self, hooks: FakeHooks, stores: IdentityStores, kms: FakeKms) -> None:
