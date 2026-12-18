@@ -14,7 +14,12 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from webbpulse.dynamodb import now_iso
-from webbpulse.identity.hooks import AuthenticationRefused, BaseIdentityHooks, SessionPayloadHooks
+from webbpulse.identity.hooks import (
+    AuthenticationRefused,
+    BaseIdentityHooks,
+    SessionPayloadHooks,
+    merge_session_payload,
+)
 from webbpulse.identity.lockout import (
     LockoutState,
     LoginAttemptStore,
@@ -628,6 +633,7 @@ class IdentityFlows:
             raise LoginRejected(refused.message, error_code=refused.error_code, status_code=403) from refused
 
         amr = redeemed.amr or (AMR_PASSWORD,)
+        session_payload = self._session_payload(user)
         issued = self._sessions.start_family(
             redeemed.user_id,
             device=_device_class(user_agent),
@@ -654,7 +660,7 @@ class IdentityFlows:
             user=user,
             refresh_token=issued.token,
             family_id=issued.family_id,
-            session_payload=self._session_payload(user),
+            session_payload=session_payload,
         )
 
     def _require_desktop_handoff(self) -> DesktopHandoffService:
@@ -1290,6 +1296,20 @@ class IdentityFlows:
             )
             raise LoginRejected(refused.message, error_code=refused.error_code) from refused
 
+        try:
+            session_payload = self._session_payload(user)
+        except Exception:
+            self._sessions.revoke_family(result.issued.family_id)
+            _log.warning(
+                "Refresh failed in the product's session_payload hook; family revoked.",
+                extra={
+                    "event": "session.revoked",
+                    "user_id": result.issued.user_id,
+                    "family_id": result.issued.family_id,
+                },
+            )
+            raise
+
         access = self._mint_access(
             user,
             session_id=result.issued.family_id,
@@ -1313,7 +1333,7 @@ class IdentityFlows:
             user=user,
             refresh_token=result.issued.token,
             family_id=result.issued.family_id,
-            session_payload=self._session_payload(user),
+            session_payload=session_payload,
         )
 
     def logout(self, presented: str, *, ip: str = "") -> int:
@@ -2298,6 +2318,7 @@ class IdentityFlows:
     ) -> AuthResult:
         """Start a family that records `amr`, and mint the first access token for it."""
         user_id = _user_id(user)
+        session_payload = self._session_payload(user, extra=extra)
         issued = self._sessions.start_family(
             user_id, device=_device_class(user_agent), ip=ip, user_agent=user_agent, amr=amr
         )
@@ -2309,21 +2330,35 @@ class IdentityFlows:
             refresh_token=issued.token,
             family_id=issued.family_id,
             extra=dict(extra or {}),
-            session_payload=self._session_payload(user),
+            session_payload=session_payload,
         )
 
-    def _session_payload(self, user: Mapping[str, Any]) -> SessionPayload | None:
-        """The product's `session_payload` for an accepted sign-in, or `None` without the hook.
+    def _session_payload(
+        self, user: Mapping[str, Any], *, extra: Mapping[str, Any] | None = None
+    ) -> SessionPayload | None:
+        """The product's checked `session_payload` for an accepted sign-in, or `None` without the hook.
+
+        Called before the session family is started or its rotation is answered, so a hook
+        that raises or returns a refused key fails the request without leaving a family
+        behind that nobody holds the token for.
 
         Args:
-            user: The user the tokens were just minted for.
+            user: The user the sign-in or refresh was accepted for.
+            extra: The keys the flow adds to the token response body, which the payload
+                may not replace.
 
         Returns:
-            What the hook returned, checked only when the response body is built.
+            What the hook returned, already checked against the token response body.
+
+        Raises:
+            SessionPayloadRejected: The payload holds a key other than `user` and `boot`, or
+                one of `extra`'s keys.
         """
         if not isinstance(self._hooks, SessionPayloadHooks):
             return None
-        return self._hooks.session_payload(user)
+        payload = self._hooks.session_payload(user)
+        merge_session_payload(extra or {}, payload)
+        return payload
 
     def _sign_in_amr(self, session_id: str) -> tuple[str, ...]:
         """The `amr` the session signed in with, or `pwd` for a family that recorded none.

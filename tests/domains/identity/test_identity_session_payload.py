@@ -144,10 +144,13 @@ class PayloadHooks(PlainHooks):
         super().__init__()
         self.calls: list[str] = []
         self.override: dict[str, JsonValue] | None = None
+        self.failure: Exception | None = None
 
     def session_payload(self, user: Mapping[str, Any]) -> SessionPayload | None:
-        """The user's own profile and a boot blob, or the test's override."""
+        """The user's own profile and a boot blob, the test's override, or the test's failure."""
         self.calls.append(str(user["id"]))
+        if self.failure is not None:
+            raise self.failure
         if self.override is not None:
             return self.override  # type: ignore[return-value]
         return {"user": {"id": user["id"], "name": user["name"]}, "boot": {"teams": ["core"], "flags": {"beta": True}}}
@@ -249,6 +252,18 @@ class Harness:
         enrolment = service.begin_enrolment(USER_ID, account_name=EMAIL)
         service.confirm_enrolment(USER_ID, totp_module.generate_code(enrolment.secret, step=totp_module.current_step()))
         return enrolment.secret
+
+    def families(self, user_id: str = USER_ID) -> set[str]:
+        """The ids of the user's live session families.
+
+        Args:
+            user_id: The user whose families to list.
+
+        Returns:
+            Every family id the session list would show.
+        """
+        sessions = SessionService(self.settings, self.refresh_tokens).list_for_user(user_id)
+        return {session.family_id for session in sessions}
 
     def browser_headers(self) -> dict[str, str]:
         """A signed-in browser's bearer over a real refresh family.
@@ -509,3 +524,81 @@ class TestRefusedKeys:
         payload_hooks(harness).override = {"boot": {}, "settings": {"x": 1}}
         with pytest.raises(SessionPayloadRejected, match="settings"):
             harness.client.post(harness.url(REFRESH_PATH))
+
+
+class HookBroken(RuntimeError):
+    """The failure a broken `session_payload` hook raises in these tests."""
+
+
+def break_hook(harness: Harness, failure: str) -> type[Exception]:
+    """Make the harness's hook fail the way a test names.
+
+    Args:
+        harness: A harness built with `PayloadHooks`.
+        failure: `raises` for a hook that throws, `rejected` for one that returns a refused key.
+
+    Returns:
+        The exception the request is expected to raise.
+    """
+    hooks = payload_hooks(harness)
+    if failure == "raises":
+        hooks.failure = HookBroken("product bug")
+        return HookBroken
+    hooks.override = {"user": {}, "theme": "dark"}
+    return SessionPayloadRejected
+
+
+class TestNoOrphanedFamily:
+    """A failing hook leaves no session family that nobody holds the token for (PLAT-784)."""
+
+    @pytest.mark.parametrize("failure", ["raises", "rejected"])
+    def test_a_failed_login_starts_no_family(self, harness: Harness, failure: str) -> None:
+        """The hook runs before the family is stored, so the login leaves nothing behind."""
+        harness.seed()
+        expected = break_hook(harness, failure)
+        with pytest.raises(expected):
+            harness.login()
+        assert harness.families() == set()
+
+    @pytest.mark.parametrize("failure", ["raises", "rejected"])
+    def test_a_failed_registration_starts_no_family(self, harness: Harness, failure: str) -> None:
+        """Sign-up's first session is never stored when the hook fails."""
+        expected = break_hook(harness, failure)
+        with pytest.raises(expected):
+            harness.client.post(harness.url(REGISTER_PATH), json={"email": EMAIL, "password": PASSWORD})
+        assert harness.families() == set()
+
+    @pytest.mark.parametrize("failure", ["raises", "rejected"])
+    def test_a_failed_mfa_completion_starts_no_family(self, harness: Harness, failure: str) -> None:
+        """The second leg stores no family when the hook fails."""
+        harness.seed()
+        seed = harness.enrol_totp()
+        challenge = harness.login()
+        assert challenge.status_code == 200, challenge.text
+        expected = break_hook(harness, failure)
+        code = totp_module.generate_code(seed, step=totp_module.current_step() + 1)
+        with pytest.raises(expected):
+            harness.client.post(
+                harness.url(LOGIN_TOTP_PATH), json={"mfa_ticket": challenge.json()["mfa_ticket"], "code": code}
+            )
+        assert harness.families() == set()
+
+    @pytest.mark.parametrize("failure", ["raises", "rejected"])
+    def test_a_failed_desktop_handoff_starts_no_family(self, harness: Harness, failure: str) -> None:
+        """Only the browser's own family survives an exchange whose hook fails."""
+        harness.seed()
+        expected = break_hook(harness, failure)
+        with pytest.raises(expected):
+            harness.handoff()
+        assert len(harness.families()) == 1
+
+    @pytest.mark.parametrize("failure", ["raises", "rejected"])
+    def test_a_failed_refresh_revokes_the_family(self, harness: Harness, failure: str) -> None:
+        """The rotation already happened, so the family whose new token was lost is revoked."""
+        harness.seed()
+        assert harness.login().status_code == 200
+        assert len(harness.families()) == 1
+        expected = break_hook(harness, failure)
+        with pytest.raises(expected):
+            harness.client.post(harness.url(REFRESH_PATH))
+        assert harness.families() == set()

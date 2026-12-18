@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.234.0
+
+### Fixed
+
+- The identity flows now call a product's `session_payload` hook and check its result before the session family is stored (PLAT-784). Sign-up, login, the MFA second leg and the desktop handoff exchange run the hook, and the `user`/`boot` key check that `merge_session_payload` applies, before `start_family`, so a hook that raises or returns a refused key fails the request without leaving a family behind that nobody holds the token for. A refresh has already rotated the family by the time it knows the user, so when the hook fails there the family is revoked and the error re-raised, as a `may_authenticate` refusal already does. The router still merges the checked payload into the body unchanged.
+
 ## 0.212.0
 
 ### Added
