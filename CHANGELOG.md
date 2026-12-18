@@ -5,11 +5,72 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.199.0
+## 0.200.0
 
 ### Added
 
 - `webbpulse.http.health_router`, and so `create_app`'s `/health`, reports `commit`, the deployed git commit (PLAT-737). The deploy and e2e workflows compare it with the commit they target, so a frontend never goes live ahead of its backend unnoticed. It is resolved once when the router is built: the `DEPLOY_COMMIT_SHA` environment variable if valid (container images), otherwise the `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA` file with surrounding whitespace stripped (Lambda zips carry it at the package root). Both must be exactly 40 lowercase hex characters; uppercase, wrong-length and non-hex values are rejected, and a missing or unreadable file counts as absent. With no valid source `commit` is `null`; the field is always present, so a client asserting the exact `/health` body sees one new key. `version` is unchanged and remains the app version.
+
+## 0.199.0
+
+### Added
+
+- `GitHubAppClient` takes `token_source`, an `InstallationTokenSource` that hands it an installation token minted elsewhere, in place of `app_id` and `private_key`. Every installation call asks the source for the token, so the caller keeps it fresh; such a client has no App JWT, and its App-level calls raise `GitHubNotConfigured` (PLAT-704).
+- `GitHubAppClient.create_stack` links open pull requests, bottom first, into a new native stack, and `add_to_stack` appends them to one. Neither is retried (PLAT-704).
+- `GitHubAppClient.list_pull_requests` takes `head` as `owner:branch`, and `base` becomes optional (PLAT-704).
+- `PullRequest` gains `mergeable_state` and `head_repo_full_name`, both None when GitHub's answer has none (PLAT-704).
+- `parse_pull_request` and `parse_stack` read REST answers a caller fetched itself into `PullRequest` and `Stack`, exactly as the client does (PLAT-704).
+
+### Changed
+
+- `webbpulse-gh stack` reads and links stacks and reads pull requests through the shared `GitHubAppClient`, built on the token the wrapper already minted, and drops its own stack and pull request parsing (PLAT-704). Output, refusals (the unprotected-base refusal included) and the `verified:` line are unchanged, and it still never sets `bypass_rules`. Those reads now retry a transport failure, a 5xx or a refused token with backoff, as the shared client does. The async merge, check, rule and branch-deletion calls still go through the command's own requests, on the same token.
+
+## 0.198.0
+
+### Added
+
+- `ApiKeyStore.list_page_for_tenant(tenant_id, *, cursor=None, limit=TENANT_PAGE_SIZE, owner_id=None)` and `ShareTokenStore.list_page_for_tenant(tenant_id, *, cursor=None, limit=TENANT_PAGE_SIZE)` answer one page of a tenant's records, oldest first, as a `webbpulse.pagination.PageResult` with an opaque string cursor, so a settings page draws the first page without the rest of the tenant being read (PLAT-725). `DynamoApiKeyStore` and `DynamoShareTokenStore` read one bounded page of the tenant index; an API key owner filter reads on from the cursor until the page is full, up to `MAX_TENANT_PAGE_READS` queries, so a page can stop short and still carry a cursor. The cursor is bound to the table, tenant and owner filter it was minted for, and any other cursor raises `webbpulse.dynamodb.InvalidStartKey`. `limit` runs from 1 to `MAX_TENANT_PAGE_SIZE` (100) and defaults to `TENANT_PAGE_SIZE` (50); both are exported from `webbpulse.identity.api_keys` and `webbpulse.identity.share_tokens`. The base-class methods are concrete: a store that implements only `list_for_tenant` pages that full listing in memory, and one with no tenant listing answers an empty page.
+- `webbpulse.identity.api_key_routes.ApiKeyPage`, a `CursorPage[ApiKeyView]`, the body of `GET /api-keys`.
+
+### Changed
+
+- `GET /api-keys` from `webbpulse.identity.api_key_routes.router` answers one page as `{"items": [...], "next_cursor": ...}` instead of a bare JSON array of every key, and takes optional `limit` and `cursor` query parameters (PLAT-725). A malformed cursor, or one minted for another tenant or owner, is a 422 with `VALIDATION_ERROR`. No product in the estate mounts this router today, so no deployed client reads the old array. `router(...)`'s signature is unchanged.
+- `list_for_tenant` on both stores is unchanged and still walks every page with `iter_all(..., reason="operator-listing")`, because `count_for_tenant`, `get_by_id`, `revoke_all_for_tenant` and `delete_all_for_tenant` rely on the full list.
+
+## 0.197.0
+
+### Added
+
+- `webbpulse.jose`, the JWK, JWKS and OIDC discovery builders with no dependency outside the standard library: `jwk(der, *, kid=None)`, `build_jwks`, `build_discovery_document(issuer, **extra)`, `kid_for_der`, `rsa_public_numbers`, `b64url`, `JWS_ALGORITHM`, `JWKS_PATH` and `DISCOVERY_PATH` (PLAT-199). Importing it loads neither `webbpulse.identity`, boto3, FastAPI, pydantic nor `cryptography`, and the file runs vendored on its own, so a stdlib-only OIDC issuer Lambda such as WebbPulse Terraform's can use the shared builders instead of its own copies. `build_discovery_document` takes its issuer positionally and extra metadata members, such as `claims_supported`; a member sharing a default's name replaces it, and `issuer` or `jwks_uri` as an extra raises `ValueError`.
+- `KmsSigner(client, key_id, *, kid=None)` and `public_jwk_from_kms(client, key_id, *, kid=None)` take an explicit `kid`, for an issuer whose relying parties already trust another value, such as the KMS key id. An explicit `kid` costs no `kms:GetPublicKey` call in the signer. An explicit `kid` must be unique per key material: use the KMS key id, never an alias, or verifiers' cached JWKS reject new tokens after a rotation. An empty `kid` raises `ValueError` in `jwk`, `KmsSigner` and `public_jwk_from_kms`. Left out, both still use `kid_for_der`, so existing tokens and JWKS are unchanged (PLAT-199).
+
+### Changed
+
+- `webbpulse.identity.tokens` imports `build_jwks`, `build_discovery_document`, `kid_for_der`, `JWS_ALGORITHM`, `JWKS_PATH` and `DISCOVERY_PATH` from `webbpulse.jose` and re-exports them with `jwk`, `rsa_public_numbers` and `b64url`, so every existing import path keeps working. `public_jwk_from_kms` reads `n` and `e` with a strict standard-library DER parse instead of `cryptography`; the JWK it builds is byte-identical, and a non-RSA key still raises `ValueError` (PLAT-199).
+
+## 0.196.0
+
+### Added
+
+- `webbpulse.listing`: real list totals, exact or a lower bound, never by a Scan (PLAT-743). `PagedResponse[T]` renders exactly `{items, next_cursor, total, total_is_lower_bound}`: an exact total is `(N, false)`, a partial count `(N, true)`, and an unknown one `(null, false)`. The total is computed on the first page only; `PagedResponse.from_result` builds a page from a `webbpulse.pagination.PageResult`, calls the total only when the request sent no cursor and `?include_total` (`include_total_query`, default true) allows it, and answers `total=None` on every later page. Products subclass `PagedResponse` to add fields. `ListTotal` carries the count and whether it is a lower bound, with `ListTotal.from_loaded` for what a caller has loaded.
+- `CounterTable` keeps maintained counts in counter rows whose table, key and number attributes the caller chooses, so one row can hold a total and per-status counts. `apply` writes the item and `ADD`s each `CounterChange` in one `TransactWriteItems`, bumping `version` and setting `changed_at`; a change is conditioned on its row existing, so a collection that was never backfilled stays unknown instead of counting from zero, and the item is still written. An optional `DedupClaim` makes the transaction apply at most once per stream event. `read_total` is one `GetItem`, `read_many` one `BatchGetItem`, and both treat a missing row as unknown. `backfill` rewrites rows in the order given from a `recount` over `iter_all`, under a version check retried up to `BACKFILL_ATTEMPTS`.
+- `Repository.count_pages` is a `PageSource` of `Select=COUNT` query pages on a list's own key condition, and `count_within_budget` walks it under a page budget, answering a lower bound when the budget runs out: the bounded fallback for a collection with no counter row.
+
+## 0.195.0
+
+### Changed
+
+- The `gate_cookies` e2e fixture signs staging gate cookies with RSA-SHA256 and sends `CloudFront-Hash-Algorithm=SHA256` (`FIXTURE_HASH_ALGORITHM`), instead of RSA-SHA1 (PLAT-556). A product must pin `staging-access-gate` 2.89.0 or later, whose API authorizer verifies both algorithms, before it takes this release; an older authorizer refuses the fixture's cookies with a 401.
+
+## 0.194.0
+
+### Changed
+
+- `webbpulse-admin` and the seed CLI name the AWS profile they need in their help and errors: `<Account>/AgentToolkit` for `list` and `--dry-run`, `<Account>/AdministratorAccess` only for a grant or revoke that writes (SEC-59).
+
+### Documentation
+
+- The README's GitHub token CLI section documents one command that installs and upgrades the agent tool to the newest CodeArtifact release: `uv tool install --force --refresh` with the `aws@` index URL, the subprocess keyring provider and a `>=` version floor (PLAT-695). A bare `uv tool upgrade webbpulse` stayed on the old version because uv drops the `aws@` username from the tool receipt, and an exact `==` pin in the receipt froze upgrades.
 
 ## 0.193.0
 

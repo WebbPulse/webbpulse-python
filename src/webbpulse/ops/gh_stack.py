@@ -4,7 +4,9 @@
 extension runs with the App token in its environment (PLAT-463). This module is the wrapper's own
 answer to stacks instead (PLAT-630): it calls GitHub's stack and async-merge REST endpoints
 in-process, with the token in an `Authorization` header only, never in an argument, a log line or
-the output:
+the output. Stacks and pull requests are read and linked through the shared
+`webbpulse.integrations.github.GitHubAppClient`, built on the token the wrapper already minted
+(PLAT-704):
 
     webbpulse-gh stack create 21 22 23
     webbpulse-gh stack create --stack 24 25
@@ -72,11 +74,12 @@ from webbpulse.integrations.github import (
     ACCEPT,
     API_ROOT,
     API_VERSION,
+    GitHubAppClient,
+    GitHubError,
     InstallationToken,
+    InstallationTokenSource,
     PullRequest,
     Stack,
-    StackMember,
-    parse_pull_request_event,
 )
 from webbpulse.ops.gh_token import EXIT_FAILURE, EXIT_OK, TokenMintError
 
@@ -123,7 +126,6 @@ RULE_SUITE_PASS: Final = "pass"
 UNPROTECTED_HELP: Final = (
     "accept a base branch with no required status checks instead of refusing or failing verification"
 )
-PULL_READ_ACTION: Final = "read"
 MERGED_AT_ATTEMPTS: Final = 3
 RULE_SUITE_PERIODS: Final = (("hour", 3600.0), ("day", 86400.0), ("week", 604800.0), ("month", 2678400.0))
 MISSING_REF_STATUSES: Final = frozenset({404, 422})
@@ -132,7 +134,7 @@ REMOTE_PATTERN: Final = re.compile(
     r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
 )
 
-TokenSource = Callable[[], InstallationToken]
+TokenSource = InstallationTokenSource
 """Obtains a usable App token, raising `TokenMintError` with a printable message when it cannot."""
 
 
@@ -207,21 +209,6 @@ def _run_git(args: Sequence[str], /) -> GitResult:
     """
     completed = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
     return GitResult(returncode=completed.returncode, stdout=completed.stdout, stderr=completed.stderr)
-
-
-@dataclass(frozen=True)
-class _PullDetails:
-    """A pull request, with the two fields a merge decision reads that `PullRequest` does not carry.
-
-    Attributes:
-        pull: The pull request as the shared GitHub client reads it.
-        mergeable_state: GitHub's `mergeable_state`, such as `clean` or `blocked`.
-        head_repository: The `owner/name` the head branch lives in, or None when it is gone.
-    """
-
-    pull: PullRequest
-    mergeable_state: str
-    head_repository: str | None
 
 
 @dataclass(frozen=True)
@@ -355,82 +342,6 @@ def _text(data: Mapping[str, object], key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _number(data: Mapping[str, object], key: str, what: str) -> int:
-    """A required integer field.
-
-    Args:
-        data: The JSON object.
-        key: The field name.
-        what: The object it belongs to, for the error.
-
-    Returns:
-        The integer.
-
-    Raises:
-        StackError: The field is missing or not an integer.
-    """
-    value = data.get(key)
-    if not isinstance(value, int) or isinstance(value, bool):
-        msg = f"GitHub answered {what} without a {key}"
-        raise StackError(msg)
-    return value
-
-
-def _parse_stack(value: object) -> Stack:
-    """The shared `Stack` from a stacks-endpoint answer, refusing a malformed one.
-
-    Args:
-        value: The decoded JSON for one stack.
-
-    Returns:
-        The stack.
-    """
-    data = _mapping(value, "a stack")
-    members: list[StackMember] = []
-    for item in _items(data.get("pull_requests", []), "a stack's pull requests"):
-        entry = _mapping(item, "a stacked pull request")
-        head = _mapping(entry.get("head", {}), "a stacked pull request's head")
-        members.append(
-            StackMember(
-                number=_number(entry, "number", "a stacked pull request"),
-                open=_text(entry, "state") == "open",
-                merged=bool(_text(entry, "merged_at")),
-                head_ref=_text(head, "ref"),
-                head_sha=_text(head, "sha"),
-            )
-        )
-    base = _mapping(data.get("base", {}), "a stack's base")
-    return Stack(
-        number=_number(data, "number", "a stack"),
-        base_ref=_text(base, "ref"),
-        open=data.get("open") is True,
-        members=tuple(members),
-    )
-
-
-def _parse_pull(value: object) -> _PullDetails:
-    """A pull request from `GET /pulls/{n}`, read by the shared client's parser.
-
-    Args:
-        value: The decoded JSON.
-
-    Returns:
-        The shared `PullRequest` with its merge state and head repository.
-    """
-    data = dict(_mapping(value, "a pull request"))
-    _number(data, "number", "a pull request")
-    head = _mapping(data.get("head", {}), "a pull request's head")
-    _mapping(data.get("base", {}), "a pull request's base")
-    repository = head.get("repo")
-    head_repository = _text(_mapping(repository, "a head repository"), "full_name") if repository else None
-    event = parse_pull_request_event({"action": PULL_READ_ACTION, "pull_request": data})
-    return _PullDetails(
-        pull=event.pull_request,
-        mergeable_state=_text(data, "mergeable_state") or "unknown",
-        head_repository=head_repository,
-    )
-
-
 def _optional_number(data: Mapping[str, object], key: str) -> int | None:
     """An integer field, or None when it is missing or not an integer.
 
@@ -523,20 +434,32 @@ def _message(response: httpx.Response) -> str:
 
 @dataclass
 class StackApi:
-    """GitHub's stack, pull request and async merge endpoints for one repository."""
+    """GitHub's stack, pull request and async merge endpoints for one repository.
+
+    Stacks and pull requests go through `github`, the shared client built on this instance's
+    token; the async merge, checks, rules and branch deletion are called here, with the same token.
+    """
 
     repository: str
     http: httpx.Client
     token_source: TokenSource
     clock: Callable[[], float]
+    sleep: Callable[[float], None] = time.sleep
     _token: InstallationToken | None = field(default=None, init=False, repr=False)
     sent_merge_body: Mapping[str, object] | None = field(default=None, init=False)
+    github: GitHubAppClient = field(init=False, repr=False)
 
-    def _authorization(self) -> str:
-        """The `Authorization` header value, minting a token first when there is none or it is stale.
+    def __post_init__(self) -> None:
+        """Build the shared client on this instance's token, sharing its `httpx.Client`."""
+        self.github = GitHubAppClient(
+            token_source=self._current_token, client=self.http, clock=self.clock, sleep=self.sleep
+        )
+
+    def _current_token(self) -> InstallationToken:
+        """The token, minting one first when there is none or it is stale.
 
         Returns:
-            The header value.
+            The token.
         """
         token = self._token
         if token is None or (
@@ -544,7 +467,50 @@ class StackApi:
         ):
             token = self.token_source()
             self._token = token
-        return f"Bearer {token.token}"
+        return token
+
+    def _authorization(self) -> str:
+        """The `Authorization` header value, minting a token first when there is none or it is stale.
+
+        Returns:
+            The header value.
+        """
+        return f"Bearer {self._current_token().token}"
+
+    def _shared[T](self, call: Callable[[], T]) -> T:
+        """Run one call on the shared client, turning its failures into a printable `StackError`.
+
+        Args:
+            call: The shared client call.
+
+        Returns:
+            What the call answered.
+
+        Raises:
+            StackError: GitHub could not be reached, answered an error, or the call was refused locally.
+        """
+        try:
+            return call()
+        except GitHubError as exc:
+            raise StackError(self._failure(exc)) from None
+        except ValueError as exc:
+            msg = f"refusing to call GitHub: {exc}"
+            raise StackError(msg) from None
+
+    def _failure(self, exc: GitHubError) -> str:
+        """The printable message for a shared client failure, in the words `_request` uses.
+
+        Args:
+            exc: The failure.
+
+        Returns:
+            The message, naming the path under the repository.
+        """
+        path = exc.path.removeprefix(f"/repos/{self.repository}")
+        if not exc.status_code:
+            return f"could not reach GitHub for {exc.method} {path}: {type(exc).__name__}"
+        message = exc.github_message or httpx.codes.get_reason_phrase(exc.status_code)
+        return f"GitHub answered {exc.status_code} to {exc.method} {path}: {message[:MESSAGE_LIMIT]}"
 
     def _request(
         self,
@@ -590,14 +556,7 @@ class StackApi:
         Returns:
             The stacks, in GitHub's order.
         """
-        stacks: list[Stack] = []
-        for page in range(1, MAX_PAGES + 1):
-            response = self._request("GET", "/stacks", params={"per_page": PAGE_SIZE, "page": page})
-            batch = _items(response.json(), "the stack list")
-            stacks.extend(_parse_stack(item) for item in batch)
-            if len(batch) < PAGE_SIZE:
-                break
-        return stacks
+        return self._shared(lambda: self.github.list_stacks(self.repository, max_pages=MAX_PAGES))
 
     def stack_for(self, number: int) -> Stack | None:
         """The stack holding pull request `number`.
@@ -608,9 +567,8 @@ class StackApi:
         Returns:
             The stack, or None when the pull request is in none.
         """
-        response = self._request("GET", "/stacks", params={"pull_request": number})
-        stacks = _items(response.json(), "the stack lookup")
-        return _parse_stack(stacks[0]) if stacks else None
+        stacks = self._shared(lambda: self.github.list_stacks(self.repository, pull_request=number, max_pages=1))
+        return stacks[0] if stacks else None
 
     def create(self, numbers: Sequence[int]) -> Stack:
         """Link pull requests into a new stack.
@@ -621,7 +579,7 @@ class StackApi:
         Returns:
             The new stack.
         """
-        return _parse_stack(self._request("POST", "/stacks", body={"pull_requests": list(numbers)}).json())
+        return self._shared(lambda: self.github.create_stack(self.repository, numbers))
 
     def add(self, stack: int, numbers: Sequence[int]) -> Stack:
         """Append pull requests to the top of a stack.
@@ -633,18 +591,18 @@ class StackApi:
         Returns:
             The stack after the append.
         """
-        return _parse_stack(self._request("POST", f"/stacks/{stack}/add", body={"pull_requests": list(numbers)}).json())
+        return self._shared(lambda: self.github.add_to_stack(self.repository, stack, numbers))
 
-    def pull(self, number: int) -> _PullDetails:
+    def pull(self, number: int) -> PullRequest:
         """One pull request.
 
         Args:
             number: The pull request number.
 
         Returns:
-            The pull request with its merge state and head repository.
+            The pull request, with its merge state and head repository.
         """
-        return _parse_pull(self._request("GET", f"/pulls/{number}").json())
+        return self._shared(lambda: self.github.get_pull_request(self.repository, number))
 
     def pull_for_branch(self, branch: str) -> int:
         """The open pull request whose head is `branch` in this repository.
@@ -659,12 +617,13 @@ class StackApi:
             StackError: No open pull request has that head.
         """
         owner = self.repository.split("/", 1)[0]
-        response = self._request("GET", "/pulls", params={"head": f"{owner}:{branch}", "state": "open"})
-        pulls = _items(response.json(), "the pull request lookup")
+        pulls = self._shared(
+            lambda: self.github.list_pull_requests(self.repository, head=f"{owner}:{branch}", state="open", max_pages=1)
+        )
         if not pulls:
             msg = f"no open pull request has {branch} as its head; name one"
             raise StackError(msg)
-        return _number(_mapping(pulls[0], "a pull request"), "number", "a pull request")
+        return pulls[0].number
 
     def check_runs(self, sha: str) -> list[CheckRun]:
         """Every check run on `sha`.
@@ -994,23 +953,34 @@ def _list(ctx: _Context) -> int:
     return EXIT_OK
 
 
-def _require_mergeable(ctx: _Context, details: _PullDetails) -> None:
+def _merge_state(pull: PullRequest) -> str:
+    """GitHub's merge state for a pull request, `unknown` when it named none.
+
+    Args:
+        pull: The pull request.
+
+    Returns:
+        The merge state, such as `clean` or `blocked`.
+    """
+    return pull.mergeable_state or "unknown"
+
+
+def _require_mergeable(ctx: _Context, pull: PullRequest) -> None:
     """Refuse a pull request that is a draft, not CLEAN, or not green.
 
     Args:
         ctx: The command context.
-        details: The pull request.
+        pull: The pull request.
 
     Raises:
         StackError: It must not be merged now.
     """
-    pull = details.pull
     if pull.draft:
         msg = f"refusing to merge #{pull.number}: it is a draft"
         raise StackError(msg)
-    if details.mergeable_state not in MERGEABLE_STATES:
+    if _merge_state(pull) not in MERGEABLE_STATES:
         msg = (
-            f"refusing to merge #{pull.number}: its merge state is {details.mergeable_state.upper()}, not CLEAN;"
+            f"refusing to merge #{pull.number}: its merge state is {_merge_state(pull).upper()}, not CLEAN;"
             " a required review, check or rule is not satisfied, and this command never bypasses"
         )
         raise StackError(msg)
@@ -1113,9 +1083,9 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
     pulls = [ctx.api.pull(number) for number in pending[: pending.index(target) + 1]]
     for candidate in pulls:
         _require_mergeable(ctx, candidate)
-    base = stack.base_ref or pulls[0].pull.base_ref
+    base = stack.base_ref or pulls[0].base_ref
     _require_protected(ctx, base, target, allow_unprotected=allow_unprotected)
-    names = ", ".join(f"#{candidate.pull.number}" for candidate in pulls)
+    names = ", ".join(f"#{candidate.number}" for candidate in pulls)
     print(f"merging {names} into {stack.base_ref or 'the stack base'} by squash", file=ctx.out)
     result = _await_merge(ctx, target, ctx.api.merge_async(target))
     if result.status != MERGED:
@@ -1126,8 +1096,8 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
         raise StackError(msg)
     print(f"merged {names}{' as ' + result.sha[:SHA_DISPLAY_LENGTH] if result.sha else ''}", file=ctx.out)
     for merged in pulls:
-        head_ref = merged.pull.head_ref
-        if merged.head_repository != ctx.api.repository:
+        head_ref = merged.head_ref
+        if merged.head_repo_full_name != ctx.api.repository:
             print(f"left {head_ref} alone: it is not a branch of {ctx.api.repository}", file=ctx.out)
         elif ctx.api.delete_branch(head_ref):
             print(f"deleted branch {head_ref}", file=ctx.out)
@@ -1135,12 +1105,12 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
             print(f"branch {head_ref} was already gone", file=ctx.out)
     verifications: list[Verification] = []
     for candidate in pulls:
-        after = _merged_pull(ctx, candidate.pull.number)
+        after = _merged_pull(ctx, candidate.number)
         verifications.append(
             _verify(
                 ctx,
                 after,
-                base=stack.base_ref or after.pull.base_ref,
+                base=stack.base_ref or after.base_ref,
                 before=candidate,
                 sent_body=ctx.api.sent_merge_body,
                 allow_unprotected=allow_unprotected,
@@ -1149,7 +1119,7 @@ def _merge(ctx: _Context, pull: int | None, through: int | None, *, allow_unprot
     return _report(ctx, verifications)
 
 
-def _merged_pull(ctx: _Context, number: int) -> _PullDetails:
+def _merged_pull(ctx: _Context, number: int) -> PullRequest:
     """Read a pull request just merged, waiting briefly for GitHub to record `merged_at`.
 
     Args:
@@ -1161,7 +1131,7 @@ def _merged_pull(ctx: _Context, number: int) -> _PullDetails:
     """
     pull = ctx.api.pull(number)
     for _ in range(MERGED_AT_ATTEMPTS - 1):
-        if pull.pull.merged_at is not None:
+        if pull.merged_at is not None:
             break
         ctx.sleep(MERGE_POLL_SECONDS)
         pull = ctx.api.pull(number)
@@ -1232,10 +1202,10 @@ def _required_failure(
 
 def _verify(
     ctx: _Context,
-    after: _PullDetails,
+    after: PullRequest,
     *,
     base: str,
-    before: _PullDetails | None,
+    before: PullRequest | None,
     sent_body: Mapping[str, object] | None,
     allow_unprotected: bool,
 ) -> Verification:
@@ -1256,11 +1226,11 @@ def _verify(
     failures: list[str] = []
     if sent_body is not None and sent_body.get("bypass_rules", False) is not False:
         failures.append("the merge request set bypass_rules")
-    if before is not None and before.pull.draft:
+    if before is not None and before.draft:
         failures.append("it was a draft before the merge")
-    if before is not None and before.mergeable_state not in MERGEABLE_STATES:
-        failures.append(f"it was {before.mergeable_state.upper()} before the merge, not CLEAN")
-    merged = after.pull
+    if before is not None and _merge_state(before) not in MERGEABLE_STATES:
+        failures.append(f"it was {_merge_state(before).upper()} before the merge, not CLEAN")
+    merged = after
     if merged.draft:
         failures.append("it is a draft")
     merged_at = merged.merged_at
@@ -1278,7 +1248,7 @@ def _verify(
             rule_suite=None,
             failures=tuple(failures),
         )
-    head_sha = before.pull.head_sha if before is not None else merged.head_sha
+    head_sha = before.head_sha if before is not None else merged.head_sha
     required = ctx.api.required_checks(base)
     if not required and not allow_unprotected:
         failures.append(
@@ -1374,7 +1344,7 @@ def _verify_command(ctx: _Context, pulls: Sequence[int], base: str | None, *, al
             _verify(
                 ctx,
                 after,
-                base=base or _resolve_base(ctx, after.pull),
+                base=base or _resolve_base(ctx, after),
                 before=None,
                 sent_body=None,
                 allow_unprotected=allow_unprotected,
@@ -1510,11 +1480,11 @@ def run(
         return EXIT_USAGE
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_OK
-    client = http if http is not None else httpx.Client()
+    client = http if http is not None else httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS)
     try:
         repository: str = _repository(git, options.repo)
         ctx = _Context(
-            api=StackApi(repository=repository, http=client, token_source=token_source, clock=clock),
+            api=StackApi(repository=repository, http=client, token_source=token_source, clock=clock, sleep=sleep),
             git=git,
             out=out,
             clock=clock,
