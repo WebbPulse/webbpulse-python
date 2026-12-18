@@ -105,6 +105,14 @@ def test_an_unset_setting_trusts_only_the_source_ip(monkeypatch: pytest.MonkeyPa
     assert client_ip(request) == EDGE_IP
 
 
+def test_an_empty_secret_never_matches_an_empty_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty secret with the header sent empty is never trusted."""
+    monkeypatch.setenv(ORIGIN_VERIFY_SECRET, "")
+    reset_origin_verify_cache()
+    request = _request({HEADER: "", "CloudFront-Viewer-Address": f"{FORGED_IP}:1", "X-Forwarded-For": FORGED_IP})
+    assert client_ip(request) == EDGE_IP
+
+
 @pytest.mark.parametrize(
     ("viewer_address", "expected"),
     [
