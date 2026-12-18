@@ -422,13 +422,18 @@ WEBBPULSE_AGENT_ID=a0b1c2 git push origin HEAD:tw/my-branch
 ```
 
 Inside an agent session a `WEBBPULSE_AGENT_ID` that is set but blank or malformed is refused.
-Install `webbpulse-gh-pre-push` as git's `pre-push` hook so every push is recorded under the
-branch it actually updates, over HTTPS or SSH; it aborts a push it cannot record:
+Install `webbpulse-gh-pre-push` as git's `pre-push` hook in each agent worktree so every push
+is recorded under the branch it actually updates, over HTTPS or SSH; it aborts a push it cannot
+record:
 
 ```bash
-printf '#!/bin/sh\nexec webbpulse-gh-pre-push "$@"\n' > .git/hooks/pre-push
-chmod +x .git/hooks/pre-push
+webbpulse-gh-hooks install --worktree <repo>/.claude/worktrees/<slug>
 ```
+
+This sets only that worktree's `core.hooksPath`, to hook scripts kept in
+`~/.local/share/webbpulse/git-hooks`, which run the repository's own hooks from `.git/hooks`
+after recording the push. Inside an agent session a missing `webbpulse-gh-pre-push` aborts the
+push. `webbpulse-gh-hooks uninstall --worktree <path>` removes the setting again.
 
 This prevents mistakes; it is not a security boundary. An agent can name any id, and any process
 running as the same user can edit the ledger.

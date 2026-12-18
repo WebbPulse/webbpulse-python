@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.212.0
+
+### Added
+
+- `webbpulse-gh-hooks install|uninstall [--worktree PATH]`, which installs the `webbpulse-gh-pre-push` authorship hook for one git worktree (PLAT-816). It writes hook scripts to `$HOME/.local/share/webbpulse/git-hooks`, outside every repository and never group- or world-writable, enables `extensions.worktreeConfig` in the repository's shared config and sets the worktree's own `core.hooksPath` there; it never writes a global or system setting. The `pre-push` script runs `webbpulse-gh-pre-push` with git's standard input kept and, only when it exits 0, the repository's own `pre-push` from `$(git rev-parse --git-common-dir)/hooks`; every other client-side hook passes through to the repository's hook of the same name there. A tracked hooks directory (`.githooks`, `.husky`) is never run. Inside an agent session a missing `webbpulse-gh-pre-push` aborts the push; outside one the push is unchanged. The installer refuses a repository whose shared config sets `core.bare=true` or `core.worktree`, and refuses when another scope already sets `core.hooksPath`. Running it twice changes nothing, and `uninstall` unsets only the worktree key. `webbpulse.ops.gh_hooks.install` and `uninstall` are its library form.
+
 ## 0.211.0
 
 ### Added
