@@ -56,6 +56,11 @@ which no `gh` command answers, without starting the watch.
 refuses it and every route to the `gh stack` extension, and the wrapper instead runs its own
 `webbpulse.ops.gh_stack` command, which calls GitHub's stack endpoints in-process with the App
 token (PLAT-630).
+
+Before it execs `pr create` or `auth git-credential get`, the wrapper records the calling agent
+session against the branch in the `webbpulse.ops.gh_authorship` ledger, so
+`webbpulse-gh-review` can refuse to let that session approve its own pull request (PLAT-795).
+A record that cannot be written is reported on stderr and never stops the command.
 """
 
 from __future__ import annotations
@@ -72,6 +77,7 @@ from typing import IO, TYPE_CHECKING, Final, Protocol
 import httpx
 
 from webbpulse.integrations.github import GitHubError, InstallationToken
+from webbpulse.ops.gh_authorship import AuthorshipLedger, GitRunner, record_authorship, run_git
 from webbpulse.ops.gh_stack import STACK_COMMAND, StackRunner
 from webbpulse.ops.gh_stack import run as run_stack
 from webbpulse.ops.gh_token import (
@@ -754,6 +760,8 @@ def main(
     stack: StackRunner = run_stack,
     probe: Prober = _capture,
     sleep: Callable[[float], None] = time.sleep,
+    git: GitRunner = run_git,
+    ledger: AuthorshipLedger | None = None,
 ) -> int:
     """Obtain the App token and replace this process with `gh`, or fail without starting it.
 
@@ -774,6 +782,8 @@ def main(
         stack: Runs a `stack` command, for tests.
         probe: Lists a pull request's checks before its watch starts, for tests.
         sleep: Waits between those listings, for tests.
+        git: Runs `git` to find the branch a `pr create` or push is for, for tests.
+        ledger: The authorship ledger to record in, defaulting to the one `environ` points at.
 
     Returns:
         `EXIT_FAILURE` when `gh` was not started; the `stack` command's exit code for `stack`;
@@ -843,6 +853,9 @@ def main(
                 return waited
         if watches(args):
             return supervise([gh, *args], env, token, refresh=mint, spawn=spawn, clock=clock, stderr=err)
+        warning = record_authorship(args, env, git=git, ledger=ledger, clock=clock)
+        if warning is not None:
+            print(f"{PROG}: {warning}", file=err)
         execute(gh, [gh, *args], child_environment(env, token.token))
     except OSError as exc:
         print(f"{PROG}: could not start {GH_EXECUTABLE}: {exc.strerror}", file=err)
