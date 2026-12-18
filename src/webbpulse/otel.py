@@ -1855,10 +1855,6 @@ def configure_log_export(
     )
     provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
     handler = OtlpLoggingHandler(provider, level)
-    logging.getLogger().addHandler(handler)
-    _LOGGER_PROVIDER = provider
-    _LOG_HANDLER = handler
-    _register_shutdown_atexit()
     _log.info(
         "OpenTelemetry log export configured.",
         extra={
@@ -1867,6 +1863,10 @@ def configure_log_export(
             "otlp_authenticated": key is not None,
         },
     )
+    logging.getLogger().addHandler(handler)
+    _LOGGER_PROVIDER = provider
+    _LOG_HANDLER = handler
+    _register_shutdown_atexit()
     return True
 
 

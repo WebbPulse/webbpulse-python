@@ -611,3 +611,18 @@ def test_the_log_exporter_withholds_the_key_from_a_remote_http_endpoint() -> Non
         provider.shutdown()
 
     assert "authorization" not in _headers(recorder.requests[0])
+
+
+def test_the_configured_notice_is_not_exported_even_at_info() -> None:
+    """The startup notice is logged before the bridge attaches, so an INFO-level logger never exports it."""
+    otel_logger = logging.getLogger("webbpulse.otel")
+    previous = otel_logger.level
+    otel_logger.setLevel(logging.INFO)
+    try:
+        exporter = InMemoryLogRecordExporter()
+        assert configure_log_export("svc", exporter=exporter)
+        _logger().warning("only")
+        assert flush_logs(1000) is True
+        assert [log.log_record.body for log in exporter.get_finished_logs()] == ["only"]
+    finally:
+        otel_logger.setLevel(previous)
