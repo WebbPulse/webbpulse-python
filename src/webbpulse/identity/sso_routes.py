@@ -73,6 +73,7 @@ def register_sso_routes(
     from fastapi.responses import JSONResponse, RedirectResponse  # noqa: PLC0415
 
     from webbpulse.identity.flows import LoginRejected, MfaChallengeRequired  # noqa: PLC0415
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
     from webbpulse.identity.oauth import (  # noqa: PLC0415
         OAUTH_LINK_BINDING_COOKIE,
         OAUTH_STATE_TTL_SECONDS,
@@ -230,7 +231,7 @@ def register_sso_routes(
         redirect.set_cookie(settings.cookie_name, result.refresh_token, **settings.cookie_kwargs())
         return clear_binding_cookie(redirect)
 
-    @router.get(f"{prefix}{SSO_OIDC_CALLBACK_PATH}")
+    @no_store_route(router, f"{prefix}{SSO_OIDC_CALLBACK_PATH}", methods=("GET",))
     async def sso_oidc_callback(request: _FastAPIRequest, connection_id: str) -> Any:
         """Finish an OIDC sign-in: spend the state, verify the identity, issue the session.
 
@@ -297,6 +298,7 @@ def _register_saml_routes(
 
     from fastapi.responses import Response  # noqa: PLC0415
 
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
     from webbpulse.identity.oauth import OAUTH_LINK_BINDING_COOKIE, OAuthRejected, link_binding_matches  # noqa: PLC0415
     from webbpulse.identity.sso import SSO_PROTOCOL_SAML, SsoRejected  # noqa: PLC0415
 
@@ -315,7 +317,7 @@ def _register_saml_routes(
             return refused(request, exc)
         return Response(document, media_type="application/samlmetadata+xml")
 
-    @router.post(f"{prefix}{SSO_SAML_ACS_PATH}")
+    @no_store_route(router, f"{prefix}{SSO_SAML_ACS_PATH}")
     async def sso_saml_acs(request: _FastAPIRequest, connection_id: str) -> Any:
         """Finish a SAML sign-in: spend the `RelayState`, verify the response, issue the session.
 

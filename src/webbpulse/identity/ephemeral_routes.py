@@ -189,6 +189,7 @@ def register_ephemeral_routes(
     from fastapi.responses import JSONResponse as _JSONResponse  # noqa: PLC0415
 
     from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
     from webbpulse.identity.passwords import PasswordRejected  # noqa: PLC0415
     from webbpulse.identity.router import run_sync  # noqa: PLC0415
 
@@ -306,7 +307,8 @@ def register_ephemeral_routes(
             return rejected(request, exc)
         return _JSONResponse({"user_id": user_id, "deleted": deleted}, status_code=200)
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{EPHEMERAL_USER_VERIFICATION_LINK_PATH}",
         tags=["identity"],
         summary="Issue a verification link token for one unverified e2e user",

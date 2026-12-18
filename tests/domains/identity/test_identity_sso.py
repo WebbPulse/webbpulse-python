@@ -1051,6 +1051,8 @@ def test_the_routes_sign_a_user_in_end_to_end(
     assert any(c.startswith(f"{settings.cookie_name}=") for c in cookies)
     assert any(c.startswith(f'{OAUTH_LINK_BINDING_COOKIE}=""') for c in cookies)
     assert len(hooks.users) == 1
+    assert response.headers.get_list("cache-control") == ["no-store"]
+    assert response.headers.get_list("pragma") == ["no-cache"]
 
     refreshed = client.post(f"{PREFIX}/refresh")
     assert refreshed.status_code == 200, refreshed.text

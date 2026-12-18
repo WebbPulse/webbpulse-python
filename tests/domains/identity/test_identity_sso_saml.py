@@ -970,6 +970,8 @@ def test_the_routes_sign_a_user_in_end_to_end(harness: Harness, idp: Idp, module
     settings = make_settings()
     assert any(c.startswith(f"{settings.cookie_name}=") for c in response.headers.get_list("set-cookie"))
     assert len(harness.hooks.users) == 1
+    assert response.headers.get_list("cache-control") == ["no-store"]
+    assert response.headers.get_list("pragma") == ["no-cache"]
     assert harness.sso_hooks.logins[-1][1] == "provisioned"
 
     refreshed = client.post(f"{PREFIX}/refresh")
