@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.210.0
+
+### Changed
+
+- `webbpulse-gh-review` keys its self-approval gate on the agent, not the session (PLAT-814). Every subagent of one Claude Code session shares `CLAUDE_CODE_SESSION_ID`, so under 0.207.0 no agent could approve another agent's pull request. An approval is now refused (exit 3) when the approver's `--agent-id` is recorded against the pull request's head branch. A ledger line that names no agent (every 0.207.0 line, and any line from an author without `WEBBPULSE_AGENT_ID`) still refuses every agent in its session. A missing or blank `--agent-id` on `--approve` is refused with exit 3 before any token is minted, as is an `--agent-id` that differs from a `WEBBPULSE_AGENT_ID` set in the caller's environment. `--request-changes` and `--comment` still need an `--agent-id` (exit 2 without one). The gate prevents mistakes and is not a security boundary (PLAT-802).
+- Every authorship ledger line now carries `agent` alongside `repo`, `branch`, `session`, `via` and `at`; there is one line format. `AuthorshipLedger.sessions` is replaced by `AuthorshipLedger.authors`, which returns `Author(session, agent)` values, with `agent` None for a 0.207.0 line.
+- The agent id comes from `WEBBPULSE_AGENT_ID`, set by the agent on the command that opens or pushes; the harness exposes no per-subagent id. Without it, `pr create` and the `pre-push` hook still record a line with the session and no agent, and the reviewer then refuses every approver in that session, so an unnamed author fails closed for approval without being blocked. Inside an agent session a `WEBBPULSE_AGENT_ID` that is set but blank or malformed makes `webbpulse-gh pr create` refuse (exit 1) before a token is obtained. The credential helper records only when `WEBBPULSE_AGENT_ID` is set, because it cannot tell a push from a fetch, and a session-only line from a reviewer's fetch would block every approver in its session.
+
+### Added
+
+- `webbpulse-gh-pre-push`, a git `pre-push` hook that records the agent against every branch a push creates or updates, read from the hook's standard input (PLAT-803). `git push origin HEAD:tw/other` records `tw/other`, and pushes over SSH or with a keychain-cached credential, which never reach the credential helper, are recorded. Inside an agent session it aborts the push when `WEBBPULSE_AGENT_ID` is set but blank or malformed, or when the ledger cannot be written; an unset id records the session alone. Deletions, tags, remotes outside GitHub and pushes outside an agent session pass unrecorded. `webbpulse.ops.gh_authorship.parse_pre_push` and `pre_push_main` are its library form.
+
 ## 0.209.0
 
 ### Added

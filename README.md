@@ -396,6 +396,37 @@ webbpulse-gh stack sync
 webbpulse-gh stack verify 21 22
 ```
 
+### Reviewing as the Reviewer App (`webbpulse-gh-review`)
+
+`webbpulse-gh-review --repo OWNER/NAME --agent-id ID --approve|--request-changes|--comment --body
+TEXT NUMBER` submits one review as the WebbPulse Reviewer App and nothing else. It refuses to
+approve a pull request that the approving agent opened or pushed, using the authorship ledger
+`webbpulse-gh` keeps at `~/.local/state/webbpulse/gh-authorship.jsonl`. The gate compares agent
+ids, so two subagents of one Claude Code session can approve each other's work; a ledger line
+from 0.207.0, which names no agent, compares the session instead. An approval without an
+`--agent-id` is refused with exit `3`.
+
+An agent names itself with `WEBBPULSE_AGENT_ID` on every command that opens or pushes a pull
+request, because Claude Code gives a subagent's shell no id of its own. Without it the ledger
+records the session alone, and then no agent in that session may approve the pull request:
+
+```bash
+WEBBPULSE_AGENT_ID=a0b1c2 webbpulse-gh pr create --fill
+WEBBPULSE_AGENT_ID=a0b1c2 git push origin HEAD:tw/my-branch
+```
+
+Inside an agent session a `WEBBPULSE_AGENT_ID` that is set but blank or malformed is refused.
+Install `webbpulse-gh-pre-push` as git's `pre-push` hook so every push is recorded under the
+branch it actually updates, over HTTPS or SSH; it aborts a push it cannot record:
+
+```bash
+printf '#!/bin/sh\nexec webbpulse-gh-pre-push "$@"\n' > .git/hooks/pre-push
+chmod +x .git/hooks/pre-push
+```
+
+This prevents mistakes; it is not a security boundary. An agent can name any id, and any process
+running as the same user can edit the ledger.
+
 ## Terraform CLI (`wp-tf`)
 
 `wp-tf` covers what the stock `terraform` CLI cannot do against the WebbPulse Terraform

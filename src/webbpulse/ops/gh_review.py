@@ -25,13 +25,23 @@ secret whose `GITHUB_APP_ID` is not the Reviewer App's is refused, so the comman
 pointed at another App's key. `WEBBPULSE_GH_ORGANIZATION`, `WEBBPULSE_GH_PROFILE` and
 `WEBBPULSE_GH_REGION` are honoured as in `webbpulse-gh`; the secret id is fixed.
 
-Approval is gated on separation of duties. The calling session is the `CLAUDE_CODE_SESSION_ID`
-the Claude Code harness sets; `webbpulse-gh` records the sessions that open a pull request or
-push its branch in the `webbpulse.ops.gh_authorship` ledger. An approval is refused when the
-session is unknown, when it is recorded against the pull request's head branch, or when the
-pull request was authored by the Agent App and no authoring session was recorded. Request
-changes and comment are allowed from any session. The approval is pinned to the head commit
-that was checked, so a later push cannot ride on it.
+Approval is gated on separation of duties between agents, not sessions: every subagent of one
+Claude Code session shares its `CLAUDE_CODE_SESSION_ID`, so a session-keyed gate would stop any
+agent approving another's work (PLAT-814). `webbpulse-gh` and its `pre-push` hook record the
+agent (`WEBBPULSE_AGENT_ID`) and session that open a pull request or push its branch in the
+`webbpulse.ops.gh_authorship` ledger. An approval is refused when `--agent-id` is missing or
+blank, when it differs from a `WEBBPULSE_AGENT_ID` set in the caller's environment, when the
+session is unknown, when that agent id is recorded against the pull request's head branch, when
+a ledger line that names no agent (written before agent ids were recorded, or by an agent
+that did not set `WEBBPULSE_AGENT_ID`) names the calling session, or when the
+pull request was authored by the Agent App and no author was recorded. Two agents in one session
+may therefore approve each other's pull requests. Request changes and comment are allowed from
+any agent. The approval is pinned to the head commit that was checked, so a later push cannot
+ride on it.
+
+The gate prevents mistakes; it is not a security boundary. An agent can name any agent id, and
+any process running as the same user can edit the ledger or read the Reviewer App's key
+(PLAT-802).
 
 Every review body ends with the reviewing agent's `--agent-id` and session. The exit codes are
 the `EXIT_*` constants: `EXIT_REFUSED` for a refused approval, `EXIT_FAILURE` for anything that
@@ -60,7 +70,14 @@ from webbpulse.integrations.github import (
     InstallationToken,
 )
 from webbpulse.ops.gh import ORGANIZATION_VARIABLE, PROFILE_VARIABLE, REGION_VARIABLE, require_usable_token
-from webbpulse.ops.gh_authorship import IDENTIFIER_PATTERN, AuthorshipLedger, session_id
+from webbpulse.ops.gh_authorship import (
+    AGENT_VARIABLE,
+    IDENTIFIER_PATTERN,
+    Author,
+    AuthorshipLedger,
+    session_id,
+)
+from webbpulse.ops.gh_authorship import agent_id as environment_agent_id
 from webbpulse.ops.gh_token import (
     DEFAULT_ORGANIZATION,
     DEFAULT_PROFILE,
@@ -98,6 +115,7 @@ REPOSITORY_PATTERN: Final = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 UNKNOWN_SESSION: Final = (
     "the approving session is unknown (CLAUDE_CODE_SESSION_ID is unset), so separation of duties cannot be shown"
 )
+MISSING_AGENT_ID: Final = "no --agent-id names the approving agent, so separation of duties cannot be shown"
 BODY_LIMIT: Final = 60_000
 TIMEOUT_SECONDS: Final = 30.0
 
@@ -159,27 +177,40 @@ class PullRequestFacts:
     head_sha: str
 
 
-def approval_refusal(facts: PullRequestFacts, session: str | None, recorded: frozenset[str]) -> str | None:
-    """Why this session must not approve the pull request, or None when it may.
+def approval_refusal(
+    facts: PullRequestFacts, session: str | None, agent: str | None, recorded: frozenset[Author]
+) -> str | None:
+    """Why this agent must not approve the pull request, or None when it may.
+
+    A ledger line that names an agent is matched on its agent id alone, so a sibling agent in the
+    same session may approve. A line that names no agent is matched on its session instead.
 
     Args:
         facts: The pull request as GitHub described it.
         session: The approving session's id, or None when it is unknown.
-        recorded: Every session the authorship ledger holds for the pull request's head branch.
+        agent: The approving agent's id, or None when it was not given.
+        recorded: Every author the ledger holds for the pull request's head branch.
 
     Returns:
-        A reason when the session is unknown, the pull request is not open, the session opened
-        or pushed the branch, or the Agent App authored it with no recorded authoring session;
-        otherwise None.
+        A reason when the agent or session is unknown, the pull request is not open, the agent
+        (or, for a line without an agent id, the session) opened or pushed the branch, or the
+        Agent App authored it with nobody recorded; otherwise None.
     """
+    if agent is None:
+        return MISSING_AGENT_ID
     if session is None:
         return UNKNOWN_SESSION
     if facts.state != "open":
         return f"the pull request is {facts.state}, not open"
-    if session in recorded:
-        return "this session opened or pushed the pull request's branch, and may not approve its own work"
+    if any(author.agent == agent for author in recorded):
+        return "this agent opened or pushed the pull request's branch, and may not approve its own work"
+    if any(author.agent is None and author.session == session for author in recorded):
+        return (
+            "this session opened or pushed the pull request's branch without naming the agent, "
+            "so no agent in it may approve that work"
+        )
     if facts.author == AGENT_APP_LOGIN and not recorded:
-        return "no authoring session is recorded for this agent pull request, so separation of duties cannot be shown"
+        return "no author is recorded for this agent pull request, so separation of duties cannot be shown"
     return None
 
 
@@ -284,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("number", type=_number, help="the pull request number")
     parser.add_argument("--repo", "-R", required=True, type=_repository, help="the repository, as owner/name")
-    parser.add_argument("--agent-id", required=True, type=_identifier, help="the reviewing agent's id")
+    parser.add_argument("--agent-id", default="", help="the reviewing agent's id; required")
     parser.add_argument("--body", "-b", required=True, type=_body, help="the review text")
     event = parser.add_mutually_exclusive_group(required=True)
     event.add_argument("--approve", dest="event", action="store_const", const="APPROVE")
@@ -524,8 +555,8 @@ def submit_review(
             raise GitHubError(msg)
         facts = _facts(_json(response))
         if event == "APPROVE":
-            recorded = ledger.sessions(facts.head_repo, facts.head_branch) if ledger is not None else frozenset()
-            reason = approval_refusal(facts, session, recorded)
+            recorded = ledger.authors(facts.head_repo, facts.head_branch) if ledger is not None else frozenset()
+            reason = approval_refusal(facts, session, agent_id, recorded)
             if reason is not None:
                 msg = f"refusing to approve {repo}#{number}: {reason}"
                 raise ReviewRefused(msg)
@@ -537,6 +568,26 @@ def submit_review(
         data = _json(response)
     review_id = data.get("id") if isinstance(data, dict) else None
     return f"{event} review {review_id} submitted on {repo}#{number} at {facts.head_sha}"
+
+
+def _caller_refusal(environ: Mapping[str, str], agent: str, session: str | None) -> str | None:
+    """Why the caller may not approve before anything is minted, or None when it may go on.
+
+    Args:
+        environ: The caller's environment.
+        agent: The `--agent-id` given.
+        session: The caller's session id, or None when unknown.
+
+    Returns:
+        A reason when the session is unknown, or when `WEBBPULSE_AGENT_ID` is set and names a
+        different agent than `--agent-id`; otherwise None.
+    """
+    if session is None:
+        return UNKNOWN_SESSION
+    declared = environment_agent_id(environ)
+    if declared is not None and declared != agent:
+        return f"--agent-id {agent} differs from {AGENT_VARIABLE} {declared}, the agent this shell pushes as"
+    return None
 
 
 def _setting(environ: Mapping[str, str], name: str, default: str) -> str:
@@ -634,10 +685,21 @@ def main(
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return EXIT_OK if exc.code == 0 else EXIT_USAGE
-    session = session_id(env)
-    if args.event == "APPROVE" and session is None:
-        print(f"{PROG}: refusing to approve: {UNKNOWN_SESSION}", file=err)
+    reviewer: str = args.agent_id.strip()
+    if not reviewer and args.event == "APPROVE":
+        print(f"{PROG}: refusing to approve: {MISSING_AGENT_ID}", file=err)
         return EXIT_REFUSED
+    try:
+        reviewer = _identifier(reviewer)
+    except argparse.ArgumentTypeError as exc:
+        print(f"{PROG}: argument --agent-id: {exc}", file=err)
+        return EXIT_USAGE
+    session = session_id(env)
+    if args.event == "APPROVE":
+        reason = _caller_refusal(env, reviewer, session)
+        if reason is not None:
+            print(f"{PROG}: refusing to approve: {reason}", file=err)
+            return EXIT_REFUSED
     try:
         from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
     except ImportError:
@@ -650,7 +712,7 @@ def main(
             number=args.number,
             event=args.event,
             body=args.body,
-            agent_id=args.agent_id,
+            agent_id=reviewer,
             session=session,
             ledger=ledger or AuthorshipLedger.from_environment(env),
             token=token,
