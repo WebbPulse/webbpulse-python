@@ -838,6 +838,8 @@ class TestUnverifiedEphemeralUsers:
         assert issued.json()["user_id"] == user_id
         assert issued.json()["token"]
         assert sender.sent == []
+        assert issued.headers.get_list("cache-control") == ["no-store"]
+        assert issued.headers.get_list("pragma") == ["no-cache"]
 
     def test_the_routes_refusal_of_a_real_user_reads_as_the_application(
         self, hooks: FakeHooks, module_key: rsa.RSAPrivateKey, sender: Any

@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.231.0
+
+### Fixed
+
+- Every identity response that carries a token now sends `Cache-Control: no-store` and `Pragma: no-cache`, as RFC 6749 section 5.1 requires (PLAT-785). That covers sign-up, password login and its MFA challenge, the TOTP and passkey second legs, passkey login, refresh, step-up, the desktop handoff mint and exchange, the OAuth and single sign-on callbacks that set the refresh cookie, the MCP OAuth and device grant token endpoints, and the e2e verification-link route. The headers are on every response those routes send, refusals included, among them the 422 FastAPI renders for an unreadable body and a rate limit's 429; any `Cache-Control` or `Pragma` a route set itself is replaced rather than doubled. Before, the session routes sent neither header and the two OAuth token endpoints sent `Pragma` on success only.
+
+### Added
+
+- `webbpulse.identity.no_store.no_store_route`, a `router.post`-style decorator that registers a route as a `NoStoreRoute`, the `APIRoute` subclass that adds both headers as each response starts.
+
 ## 0.212.0
 
 ### Added

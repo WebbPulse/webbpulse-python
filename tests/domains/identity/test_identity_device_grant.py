@@ -428,6 +428,13 @@ class TestPolling:
         response = harness.client.post(harness.url(DEVICE_TOKEN_PATH), data={"grant_type": "password"})
         assert response.json()["error"] == "unsupported_grant_type"
 
+    def test_a_refused_poll_is_never_cached(self, harness: Harness) -> None:
+        """RFC 6749 section 5.1's headers hold on a token endpoint refusal as on its success."""
+        response = harness.client.post(harness.url(DEVICE_TOKEN_PATH), data={"grant_type": "password"})
+        assert response.status_code == 400
+        assert response.headers.get_list("cache-control") == ["no-store"]
+        assert response.headers.get_list("pragma") == ["no-cache"]
+
 
 class TestApproval:
     """The browser pages: entry, approval, the step-up and the signed form."""

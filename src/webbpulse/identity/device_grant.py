@@ -653,6 +653,8 @@ def build_device_grant_router(
     from fastapi import APIRouter  # noqa: PLC0415
     from fastapi.responses import JSONResponse, RedirectResponse, Response  # noqa: PLC0415
 
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
+
     _bind_fastapi_request()
     service = DeviceGrantService(settings, hooks, stores, tokens)
     router = APIRouter(tags=["identity", "device-grant"])
@@ -786,7 +788,8 @@ def build_device_grant_router(
             return error_response(exc)
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{DEVICE_TOKEN_PATH}",
         include_in_schema=False,
         dependencies=route_limits(("device_token", DEVICE_TOKEN_IP_LIMIT, "ip64")),
@@ -808,7 +811,7 @@ def build_device_grant_router(
             body = service.poll(params) if grant_type == DEVICE_CODE_GRANT_TYPE else service.refresh(params)
         except OAuthServerError as exc:
             return error_response(exc)
-        return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+        return JSONResponse(body)
 
     @router.get(
         f"{prefix}{DEVICE_VERIFY_PATH}",

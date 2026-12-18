@@ -654,6 +654,7 @@ def _mount_flows(
         MfaChallengeRequired,
         RateLimited,
     )
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
     from webbpulse.identity.passwords import PasswordRejected  # noqa: PLC0415
 
     _bind_fastapi_request()
@@ -767,7 +768,8 @@ def _mount_flows(
             result.session_payload,
         )
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{REGISTER_PATH}",
         dependencies=limits(("register", REGISTER_IP_LIMIT, "ip")),
     )
@@ -803,7 +805,8 @@ def _mount_flows(
             result.refresh_token,
         )
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{LOGIN_PATH}",
         dependencies=limits(
             ("login-ip", LOGIN_IP_LIMIT, "ip"),
@@ -860,7 +863,8 @@ def _mount_flows(
             return rejected(request, exc)
         return JSONResponse({"changed": True})
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{REFRESH_PATH}",
         dependencies=limits(("refresh", REFRESH_IP_LIMIT, "ip")),
     )
@@ -1317,6 +1321,7 @@ def _mount_mfa(
 
     from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
     from webbpulse.identity.mfa import MfaRejected  # noqa: PLC0415
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
 
     def require_subject(request: Request) -> str:
         """The verified subject of the request, or a `LoginRejected` when there is none."""
@@ -1326,7 +1331,8 @@ def _mount_mfa(
             raise LoginRejected(msg, error_code="NOT_AUTHENTICATED", status_code=401)
         return subject
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{LOGIN_TOTP_PATH}",
         dependencies=limits(("mfa-verify", TOTP_VERIFY_LIMIT, "ip")),
     )
@@ -1448,8 +1454,10 @@ def _mount_step_up(
 
     from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
     from webbpulse.identity.mfa import MfaRejected  # noqa: PLC0415
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{STEP_UP_PATH}",
         dependencies=limits(("mfa-verify", TOTP_VERIFY_LIMIT, "ip")),
     )
@@ -1541,8 +1549,10 @@ def _mount_desktop_handoff(
     from fastapi.responses import JSONResponse  # noqa: PLC0415
 
     from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{DESKTOP_HANDOFF_PATH}",
         dependencies=limits(("desktop-handoff", DESKTOP_HANDOFF_LIMIT, "ip")),
     )
@@ -1576,12 +1586,10 @@ def _mount_desktop_handoff(
             )
         except LoginRejected as exc:
             return rejected(request, exc)
-        return JSONResponse(
-            {"code": minted.code, "expires_in": minted.expires_in},
-            headers={"Cache-Control": "no-store"},
-        )
+        return JSONResponse({"code": minted.code, "expires_in": minted.expires_in})
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{DESKTOP_HANDOFF_EXCHANGE_PATH}",
         dependencies=limits(("desktop-handoff-exchange", DESKTOP_HANDOFF_LIMIT, "ip")),
     )

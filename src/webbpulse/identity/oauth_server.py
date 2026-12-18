@@ -1065,6 +1065,8 @@ def build_oauth_server_router(
     from fastapi import APIRouter  # noqa: PLC0415
     from fastapi.responses import JSONResponse, RedirectResponse  # noqa: PLC0415
 
+    from webbpulse.identity.no_store import no_store_route  # noqa: PLC0415
+
     _bind_fastapi_request()
 
     service = OAuthServerService(settings, stores, tokens, flows=flows, refresh_guard=refresh_guard)
@@ -1273,7 +1275,8 @@ def build_oauth_server_router(
             status_code=303,
         )
 
-    @router.post(
+    @no_store_route(
+        router,
         f"{prefix}{TOKEN_PATH}",
         include_in_schema=False,
         dependencies=route_limits(("oauth_token", TOKEN_IP_LIMIT, "ip")),
@@ -1305,7 +1308,7 @@ def build_oauth_server_router(
                 body = service.refresh(params, ip=ip, user_agent=user_agent)
         except OAuthServerError as exc:
             return error_response(exc)
-        return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+        return JSONResponse(body)
 
     @router.post(
         f"{prefix}{REGISTER_CLIENT_PATH}",

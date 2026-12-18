@@ -209,8 +209,9 @@ class SessionPayloadHooks(Protocol):
 
         Called synchronously, once per successful refresh, login, MFA completion, sign-up
         or desktop handoff, after the package has accepted it and minted the tokens; a
-        refused request never reaches it. `user` is the row the flow already loaded, so
-        build the payload from it and keep any further reads to a minimum.
+        refused request never reaches it. A step-up is not on that list: it answers with a
+        fresher access token alone and never calls this. `user` is the row the flow already
+        loaded, so build the payload from it and keep any further reads to a minimum.
 
         Return only data about the signed-in user that the user may see. Never a token, a
         secret, a password hash or another user's data: the body reaches the browser and
