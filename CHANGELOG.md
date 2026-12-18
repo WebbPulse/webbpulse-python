@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.232.0
+
+### Changed
+
+- `webbpulse.tenancy.export` caps tenant export download links at one hour (PLAT-772). The new `MAX_DOWNLOAD_EXPIRES_IN` is 3600 seconds, down from `storage.MAX_EXPIRES_IN` (7 days), so a leaked link no longer exposes a whole tenant's data for up to a week. `TenantExporter` raises `ValueError` when `download_expires_in` is above 3600, and `S3ExportStore.presign_bundle` refuses an `expires_in` above 3600 before minting anything. Values are rejected rather than clamped, so a misconfigured product fails at startup instead of silently minting a shorter link than it asked for. The default stays at 900 seconds. A product that sets `download_expires_in` above 3600 must lower it.
+
 ## 0.212.0
 
 ### Added
