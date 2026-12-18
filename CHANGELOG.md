@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.231.0
+## 0.215.0
 
 ### Fixed
 
@@ -14,6 +14,18 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `webbpulse.identity.no_store.no_store_route`, a `router.post`-style decorator that registers a route as a `NoStoreRoute`, the `APIRoute` subclass that adds both headers as each response starts.
+
+## 0.214.0
+
+### Changed
+
+- `webbpulse.e2e` enters its web-only mode only when a product opts in with `E2E_WEB_ONLY=true` (PLAT-771). An empty `E2E_API_BASE_URL` no longer infers a web-only run: without the opt-in it is a missing variable, so `E2EEnvironment.from_environ` raises `MissingEnvironment` naming it alongside the rest of the API run's variables, and the message points a frontend-only product at `E2E_WEB_ONLY`. A misconfigured staging run now fails instead of skipping every API case and going green. The opt-in is refused on a local stack, which always has an API, and alongside a set `E2E_API_BASE_URL`, `E2E_API_ID` or `E2E_ACCESS_LOG_GROUP`. `webbpulse.e2e.WEB_ONLY` names the variable, and `WEB_ONLY_REASON` now names it instead of `E2E_API_BASE_URL`. Product setup: a frontend-only product that loads the plugin must set `E2E_WEB_ONLY=true` in its e2e environment before taking this release. No product loads the plugin in web-only mode today (WebbPulse-Site imports only `webbpulse.e2e.gate`, and the reusable `e2e.yml` still requires `E2E_API_BASE_URL`), so no product needs a change to adopt it.
+
+## 0.213.0
+
+### Changed
+
+- `webbpulse.tenancy.export` caps tenant export download links at one hour (PLAT-772). The new `MAX_DOWNLOAD_EXPIRES_IN` is 3600 seconds, down from `storage.MAX_EXPIRES_IN` (7 days), so a leaked link no longer exposes a whole tenant's data for up to a week. `TenantExporter` raises `ValueError` when `download_expires_in` is above 3600, and `S3ExportStore.presign_bundle` refuses an `expires_in` above 3600 before minting anything. Values are rejected rather than clamped, so a misconfigured product fails at startup instead of silently minting a shorter link than it asked for. The default stays at 900 seconds. A product that sets `download_expires_in` above 3600 must lower it.
 
 ## 0.212.0
 
