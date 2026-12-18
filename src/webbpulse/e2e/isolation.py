@@ -572,8 +572,8 @@ def probe(
         case: The case.
         owner: The org whose resource is targeted.
         intruder: The org whose principal sends the request.
-        org_params: The path parameters that name the tenant, each filled with the org's id
-            (`org_slug` with its slug).
+        org_params: The path parameters that name the tenant, each filled with the org's id;
+            only the name `org_slug` gets the slug, so name only id-valued parameters.
 
     Returns:
         One result per distinct path the intruder sent.
@@ -911,8 +911,10 @@ def check_app_isolation(
             bodies for routes whose generated body would not validate; run once per org.
         overrides: Cases replacing the default probe for their route.
         org_params: The path parameters that name the tenant, such as `{"workspace_id"}`. Each is
-            filled with the org's id (`org_slug` with its slug), and a path naming one of them and
-            a resource is also sent with the intruder's org and the owner's resource ids.
+            filled with the org's id; only the name `org_slug` gets the slug, so a slug-valued
+            parameter under another name, such as `workspace_slug`, would probe with the wrong
+            value and must not be named. A path naming one of them and a resource is also sent
+            with the intruder's org and the owner's resource ids.
 
     Returns:
         The report; pass it to `assert_isolated`.
