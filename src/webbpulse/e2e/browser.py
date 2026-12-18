@@ -47,6 +47,7 @@ __all__ = [
     "artifact_name",
     "browser_is_available",
     "expected_browser_dirs",
+    "is_read_only_guarded",
     "is_session_probe",
     "message_location_url",
     "playwright_browsers_root",
@@ -61,6 +62,7 @@ SESSION_PROBE_PATH = "/api/auth/refresh"
 SESSION_PROBE_STATUS = 401
 REPORT_ONLY_CSP = "report-only content security policy"
 TRACE_REDACTION_MARKER = b"[redacted]"
+GUARD_ATTRIBUTE = "_webbpulse_read_only_guard"
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _RESOURCE_LOAD_PREFIX = re.compile(r"\b(?:Failed to load resource|HTTP load failed|NS_ERROR_|was loaded over)\b")
 _RESOURCE_LOAD_STATUS = re.compile(r"\bstatus(?: of|:)? (\d{3})\b")
@@ -539,6 +541,7 @@ def context(
     if guarded:
         guard = ReadOnlyRouteGuard.for_api(e2e_env.api_base_url)
         instance.route(guard.matches, guard)
+        setattr(instance, GUARD_ATTRIBUTE, guard)
     else:
         instance.tracing.start(screenshots=True, snapshots=True, sources=False)
     stem = artifact_name(request.node.nodeid)
@@ -754,6 +757,9 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
     was created and the durable user otherwise. Falling back to the environment's own
     fields keeps a caller that predates the ephemeral user working.
 
+    On a read-only run that signs in, this raises `BrowserFailure` before touching the page
+    unless the page's context routes the API through `ReadOnlyRouteGuard`.
+
     The password reaches `Locator.fill` and nowhere else. A timeout here is reported as
     the sign-in failing, with no value from the form in the message.
 
@@ -765,6 +771,7 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
     login form that never left. Waiting for the submit button to detach as well pins the
     navigation down, so a caller is handed a page showing only the signed-in state.
     """
+    _refuse_unguarded(page, env)
     email = credentials.email if credentials is not None else env.user_email
     password = credentials.password if credentials is not None else env.user_password
     page.goto(form.path, wait_until="domcontentloaded")
@@ -781,6 +788,38 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
             f"sign-in ({type(error).__name__})"
         )
         raise BrowserFailure(msg) from None
+
+
+def is_read_only_guarded(page: Any) -> bool:
+    """Whether a page's browser context routes the API through a `ReadOnlyRouteGuard`.
+
+    Args:
+        page: The Playwright page.
+
+    Returns:
+        True when the `context` fixture installed the guard on the page's context.
+    """
+    return isinstance(getattr(page.context, GUARD_ATTRIBUTE, None), ReadOnlyRouteGuard)
+
+
+def _refuse_unguarded(page: Any, env: Any) -> None:
+    """Refuse to sign in on a read-only run through a page whose API requests are not guarded.
+
+    Args:
+        page: The Playwright page about to sign in.
+        env: The parsed `E2EEnvironment`.
+
+    Raises:
+        BrowserFailure: The run signs in read-only and the page's context has no guard.
+    """
+    if not getattr(env, "signs_in_read_only", False) or is_read_only_guarded(page):
+        return
+    msg = (
+        "refusing to sign in: this read-only run signs in as the production e2e user, but "
+        "this page's browser context does not route the API through ReadOnlyRouteGuard. "
+        f"Use the plugin's context or page fixture in a case marked {READ_ONLY_SIGNED_IN_MARKER}."
+    )
+    raise BrowserFailure(msg)
 
 
 def sign_out(page: Any, form: LoginForm, env: Any) -> None:

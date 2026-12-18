@@ -229,6 +229,14 @@ class E2EEnvironment:
     e2e user through a client that refuses every write, so a production run can measure
     signed-in pages. Outside a read-only run the variable is ignored.
 
+    The opt-in is safe only under these conditions, which the plugin cannot check. The user
+    is server-side viewer-only in one dedicated synthetic workspace, and the read-only
+    client and browser guard are defence in depth on top of that, never the control. Its
+    credentials live only in the `production` GitHub Environment with deploy branch `main`,
+    are never reachable from a `pull_request` or fork trigger, and are injected only into the
+    signed-in step. They are rotated at least every 90 days, through stdin. MFA and SSO for
+    the workspace are never weakened for it, and the workspace holds synthetic data only.
+
     `rate_limit_per_minute` is only the fallback the pacer uses for answers that carry no
     `X-RateLimit-Remaining-Minute` header, and it is read from `E2E_RATE_LIMIT_PER_MINUTE`.
     It is ignored entirely where the target does not rate limit.
@@ -496,7 +504,13 @@ def pytest_configure(config: pytest.Config) -> None:
         "API client refuses every method but GET, HEAD and OPTIONS, and its browser context "
         "aborts any other request to the API origin except the login and refresh POSTs and "
         "records no trace or screenshot. A write made outside those two paths, such as "
-        "through a boto3 client, is not intercepted. A no-op outside a read-only run.",
+        "through a boto3 client, is not intercepted. A no-op outside a read-only run. Safe "
+        "only when the user is server-side viewer-only in one dedicated synthetic workspace, "
+        "with the client and browser guard as defence in depth only; its credentials live "
+        "only in the production GitHub Environment with deploy branch main, never on a "
+        "pull_request or fork trigger, and are injected only into the signed-in step; they "
+        "are rotated at least every 90 days via stdin; MFA and SSO for the workspace are not "
+        "weakened; and the workspace holds synthetic data only.",
     )
     config.addinivalue_line(
         "markers",

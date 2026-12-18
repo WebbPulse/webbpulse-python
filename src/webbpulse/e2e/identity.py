@@ -128,16 +128,19 @@ class IdentitySession:
     expired credential. Both take `_lock`, so concurrent callers refresh once between them and
     neither loses the rotated refresh token to the other.
 
-    `auth_client` is set only on a read-only session, whose `client` refuses every write. It
-    is the writable client the refresh POST goes through, and it is never handed to a case.
+    `_auth_client` is set only on a read-only session, whose `client` refuses every write. It
+    is the writable client the refresh POST goes through, and no fixture hands it to a case.
+
+    The access token, the refresh token and the refresh cookies stay out of `repr`, so a
+    failing assertion that prints the session prints no credential.
     """
 
     client: E2EClient
-    access_token: str
+    access_token: str = field(repr=False)
     claims: Mapping[str, Any]
     header: Mapping[str, Any]
-    refresh_token: str
-    refresh_cookies: Mapping[str, str]
+    refresh_token: str = field(repr=False)
+    refresh_cookies: Mapping[str, str] = field(repr=False)
     user_id: str
     refresh_path: str = DEFAULT_REFRESH_PATH
     refresh_skew: float = DEFAULT_REFRESH_SKEW
@@ -146,7 +149,7 @@ class IdentitySession:
     clock: Callable[[], float] = time.time
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     refreshes: int = 0
-    auth_client: E2EClient | None = field(default=None, repr=False)
+    _auth_client: E2EClient | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Point the session's client back at the session so it asks for a live token.
@@ -311,7 +314,7 @@ def login(
 
     With `read_only`, the session's `client` refuses every method but GET, HEAD and OPTIONS.
     The login POST goes through `client` and the refresh POST through the session's private
-    `auth_client`, so the token exchange is the only write the session ever sends.
+    `_auth_client`, so the token exchange is the only write the session ever sends.
     """
     response = client.post(login_path, json={"email": email, "password": password})
     if response.status_code != 200:
@@ -336,7 +339,7 @@ def login(
     authenticated = client.with_token(access_token)
     return IdentitySession(
         client=authenticated.as_read_only() if read_only else authenticated,
-        auth_client=authenticated if read_only else None,
+        _auth_client=authenticated if read_only else None,
         access_token=access_token,
         claims=claims,
         header=header,
@@ -389,7 +392,7 @@ def _post_refresh(session: IdentitySession, refresh_path: str) -> Any:
     revoke the whole family as a replay. The 429 pacing and retry still apply.
     """
     body = {"refresh_token": session.refresh_token} if session.refresh_token else None
-    issuer = session.auth_client if session.auth_client is not None else session.client
+    issuer = session._auth_client if session._auth_client is not None else session.client
     anonymous = issuer.with_token(None)
     return anonymous.post(refresh_path, json=body, headers=_cookie_header(session))
 

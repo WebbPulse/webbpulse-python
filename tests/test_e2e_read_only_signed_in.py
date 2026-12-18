@@ -25,9 +25,10 @@ from webbpulse.e2e import (
     MissingEnvironment,
     ReadOnlyViolation,
 )
-from webbpulse.e2e.browser import ReadOnlyRouteGuard
+from webbpulse.e2e.browser import GUARD_ATTRIBUTE, BrowserFailure, ReadOnlyRouteGuard, is_read_only_guarded, sign_in
 from webbpulse.e2e.client import E2EClient
 from webbpulse.e2e.identity import login, refresh
+from webbpulse.e2e.journeys import LoginForm
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -288,6 +289,15 @@ class TestReadOnlyClient:
         assert refresh(session).status_code == 200
         assert ("POST", "/api/auth/refresh") in recorder.sent
 
+    def test_repr_carries_no_credential(self) -> None:
+        """Neither the session nor its client prints the token or the refresh material."""
+        recorder = Recorder()
+        session = login(_client(recorder), "e2e@example.invalid", PASSWORD, read_only=True)
+        assert TOKEN not in repr(session)
+        assert TOKEN not in repr(session.client)
+        assert TOKEN not in repr(_client(recorder).with_token(TOKEN))
+        assert "r1" not in repr(session)
+
     def test_a_default_login_can_write(self) -> None:
         """Without `read_only`, the session's client writes as before."""
         recorder = Recorder()
@@ -405,8 +415,11 @@ import pytest
 
 @pytest.mark.e2e_signed_in_read_only
 def test_marked(context):
+    from webbpulse.e2e.browser import is_read_only_guarded
+
     assert not context.tracing.started
     assert len(context.routes) == 1
+    assert is_read_only_guarded(type("Page", (), {"context": context})())
 
 
 def test_anonymous(context):
@@ -433,3 +446,49 @@ class TestBrowserContext:
         pytester.makepyfile(test_cases=BROWSER_CASES)
         result = pytester.runpytest_inprocess("-p", "no:cacheprovider")
         result.assert_outcomes(passed=2)
+
+
+@dataclass
+class FakePage:
+    """A Playwright page whose only used part is its context, plus a record of navigations."""
+
+    context: object
+    visited: list[str] = field(default_factory=list)
+
+    def goto(self, path: str, **_: object) -> None:
+        """Record a navigation."""
+        self.visited.append(path)
+
+
+@dataclass
+class BareContext:
+    """A browser context with nothing installed on it."""
+
+
+@dataclass(frozen=True)
+class SignInEnvironment:
+    """The parts of an `E2EEnvironment` `sign_in` reads before it touches the page."""
+
+    signs_in_read_only: bool
+    user_email: str = "e2e@example.invalid"
+    user_password: str = PASSWORD
+    browser_timeout_ms: int = 1
+
+
+class TestSignInRefusal:
+    """`sign_in` on a read-only signed-in run refuses a page the guard does not cover."""
+
+    def test_an_unguarded_page_is_refused_before_navigating(self) -> None:
+        """The refusal comes before the login form is opened and never names the password."""
+        page = FakePage(BareContext())
+        with pytest.raises(BrowserFailure, match="ReadOnlyRouteGuard") as raised:
+            sign_in(page, LoginForm(path="/login"), SignInEnvironment(signs_in_read_only=True))
+        assert page.visited == []
+        assert PASSWORD not in str(raised.value)
+
+    def test_a_guarded_page_is_recognised(self) -> None:
+        """A context carrying the guard passes the check."""
+        context = BareContext()
+        setattr(context, GUARD_ATTRIBUTE, ReadOnlyRouteGuard.for_api("https://api.example.invalid"))
+        assert is_read_only_guarded(FakePage(context))
+        assert not is_read_only_guarded(FakePage(BareContext()))
