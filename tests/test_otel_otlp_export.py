@@ -34,8 +34,8 @@ from webbpulse.otel import (
     shutdown_tracing,
 )
 
-COLLECTOR_TRACES: str = "http://collector.test/v1/traces"
-COLLECTOR_LOGS: str = "http://collector.test/v1/logs"
+COLLECTOR_TRACES: str = "https://collector.test/v1/traces"
+COLLECTOR_LOGS: str = "https://collector.test/v1/logs"
 XRAY_TRACES: str = "https://xray.us-west-2.amazonaws.com/v1/traces"
 
 
@@ -555,3 +555,59 @@ def test_shutdown_tracing_alone_leaves_log_export_running() -> None:
     shutdown_tracing()
 
     assert flush_logs(500) is True
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "sends_key"),
+    [
+        ("http://collector.test/v1/traces", False),
+        ("https://collector.test/v1/traces", True),
+        ("http://localhost:4318/v1/traces", True),
+        ("http://127.0.0.1:4318/v1/traces", True),
+        ("http://[::1]:4318/v1/traces", True),
+    ],
+)
+def test_the_key_is_sent_only_over_https_or_to_loopback(
+    endpoint: str,
+    *,
+    sends_key: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A remote plain-http collector never receives the key in cleartext; it is warned about by host."""
+    with caplog.at_level(logging.WARNING, logger="webbpulse.otel"):
+        assert configure_tracing("svc", endpoint=endpoint, api_key="k-transport", sample_ratio=1.0, force=True)
+    recorder = _configured_span_recorder()
+
+    _export_one_span()
+
+    headers = _headers(recorder.requests[0])
+    warnings = [record for record in caplog.records if "non-https" in record.getMessage()]
+    if sends_key:
+        assert headers["authorization"] == "Bearer k-transport"
+        assert warnings == []
+    else:
+        assert "authorization" not in headers
+        assert len(warnings) == 1
+        assert cast("Any", warnings[0]).otlp_endpoint_host == "collector.test"
+    assert "k-transport" not in caplog.text
+
+
+def test_the_log_exporter_withholds_the_key_from_a_remote_http_endpoint() -> None:
+    """The log exporter shares the transport check, so a plain-http collector gets no key."""
+    exporter = otel._build_log_exporter("http://collector.test/v1/logs", 1000, "k-logs")
+    assert exporter is not None
+    recorder = _record_requests(exporter)
+    provider = LoggerProvider(shutdown_on_exit=False)
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    logger = _logger("tests.otlp.cleartext")
+    handler = OtlpLoggingHandler(provider)
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        logger.error("no key please")
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+        provider.shutdown()
+
+    assert "authorization" not in _headers(recorder.requests[0])

@@ -120,6 +120,7 @@ import warnings
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -179,6 +180,8 @@ OTLP_API_KEY_SECRET: Final = "WEBBPULSE_OTLP_API_KEY"
 type SecretResolver = Callable[[str], str | None]
 
 _OTEL_LOGGER_PREFIX: Final = "opentelemetry"
+
+_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 _SEVERITY_FLOORS: Final[tuple[tuple[int, int], ...]] = (
     (logging.CRITICAL, 21),
@@ -1393,12 +1396,16 @@ def _resolve_api_key(api_key: str | None, secret_resolver: SecretResolver | None
     return (resolved or "").strip() or None
 
 
-def _plain_export_headers(api_key: str | None) -> dict[str, str] | None:
+def _plain_export_headers(endpoint: str, api_key: str | None) -> dict[str, str] | None:
     """The request headers for a plain OTLP exporter: a bearer key, or `None` for the exporter's own.
 
-    `None` leaves the exporter reading `OTEL_EXPORTER_OTLP_HEADERS` as it does by default.
+    `None` leaves the exporter reading `OTEL_EXPORTER_OTLP_HEADERS` as it does by default. The
+    key is attached only over `https`, or over `http` to a loopback host such as a local
+    collector, so it never crosses a network in cleartext. Any other endpoint gets a warning
+    naming its host, never the key, and the export goes ahead without auth.
 
     Args:
+        endpoint: The collector URL the headers will be sent to.
         api_key: The collector's key, if any.
 
     Returns:
@@ -1406,7 +1413,16 @@ def _plain_export_headers(api_key: str | None) -> dict[str, str] | None:
     """
     if api_key is None:
         return None
-    return {"authorization": f"Bearer {api_key}"}
+    parts = urlsplit(endpoint)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme == "https" or (scheme == "http" and host in _LOOPBACK_HOSTS):
+        return {"authorization": f"Bearer {api_key}"}
+    _log.warning(
+        "Not sending the OTLP API key to a non-https endpoint; exporting without auth.",
+        extra={"otlp_endpoint_host": host or None, "otlp_endpoint_scheme": scheme or None},
+    )
+    return None
 
 
 def _export_timeout_seconds(timeout_millis: int) -> int:
@@ -1438,7 +1454,7 @@ def _build_span_exporter(endpoint: str, timeout_millis: int, *, api_key: str | N
         exporter = OTLPSpanExporter(
             endpoint=endpoint,
             timeout=timeout_seconds,
-            headers=_plain_export_headers(api_key),
+            headers=_plain_export_headers(endpoint, api_key),
             compression=Compression.Gzip,
         )
         _log_export_response_bodies(exporter)
@@ -1761,7 +1777,7 @@ def _build_log_exporter(endpoint: str, timeout_millis: int, api_key: str | None)
     exporter = OTLPLogExporter(
         endpoint=endpoint,
         timeout=_export_timeout_seconds(timeout_millis),
-        headers=_plain_export_headers(api_key),
+        headers=_plain_export_headers(endpoint, api_key),
         compression=Compression.Gzip,
     )
     _log_export_response_bodies(exporter)
