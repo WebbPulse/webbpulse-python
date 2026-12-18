@@ -664,6 +664,38 @@ password)` or the `stepped_up_session` fixture steps up the run's user and refre
 new `auth_time`. Tokens minted by the OAuth authorization server for MCP clients carry no
 `auth_time`, so the gate refuses them by design.
 
+## Session payload
+
+A product can let one token response restore the session, the user and the web app's boot
+data together. Implement `session_payload(user) -> SessionPayload | None` on the identity
+hooks (`SessionPayloadHooks`; `BaseIdentityHooks` returns `None`):
+
+```python
+from webbpulse.identity import BaseIdentityHooks, SessionPayload
+
+
+class Hooks(BaseIdentityHooks):
+    def session_payload(self, user) -> SessionPayload | None:
+        return {"user": {"id": user["id"], "name": user["name"]}, "boot": {"plan": user["plan"]}}
+```
+
+`user` and `boot` are then added to the success body of `POST /refresh`, login, the MFA
+second leg, sign-up and the desktop handoff exchange, after `access_token`, `token_type`,
+`expires_in` and anything the flow adds; `@webbpulse/auth`'s `receiveBootData` reads them.
+The contract:
+
+- Only `user` and `boot`, each any JSON value. Any other key, or one the body already holds,
+  raises `SessionPayloadRejected` and fails the request, so the hook can never replace a
+  token field, `mfa_*` or `factors`.
+- Only the signed-in user's own data that the user may see. Never a token, a secret, a
+  password hash or another user's data: the body reaches the browser.
+- It runs synchronously, once per response, after the sign-in or refresh is accepted and
+  the tokens are minted. A refused refresh (401, reuse detection, rate limit), a failed
+  login and an MFA challenge never call it. `user` is the row the flow already loaded, so
+  keep further reads to a minimum.
+- Without the hook, or when it returns `None`, the body is exactly the one it was before.
+  Step-up responses never carry it.
+
 ## Page-load budget
 
 `webbpulse.e2e.page_budget` measures how fast a page becomes usable in a staging e2e case and
@@ -751,6 +783,7 @@ where the data lives.
 | --- | --- | --- | --- |
 | `IdentityHooks` | Protocol, `runtime_checkable` | `src/webbpulse/identity/hooks.py` | Who may sign in and what they may do: `load_user_by_id`, `load_user_by_email`, `may_authenticate`, `claims_for`, `on_user_created`, `create_user`, `mark_email_verified`, `user_repository`, `has_other_sign_in_method` |
 | `BaseIdentityHooks` | Concrete base class | `src/webbpulse/identity/hooks.py` | The same surface, where every unimplemented hook raises `HookNotImplemented` at the call rather than at instantiation |
+| `SessionPayloadHooks` | Optional Protocol, `runtime_checkable` | `src/webbpulse/identity/hooks.py` | `session_payload(user) -> SessionPayload \| None`: the caller's own `user` and `boot` data added to token responses. See [Session payload](#session-payload) |
 | `CredentialStore` | ABC | `src/webbpulse/identity/storage.py` | Where passwords live. `DynamoCredentialStore` and `InMemoryCredentialStore` ship |
 | `RefreshTokenStore` | ABC | `src/webbpulse/identity/storage.py` | Refresh families and their rotation state |
 | `IdentityTokenStore` | ABC | `src/webbpulse/identity/storage.py` | Single-use emailed verification and reset links |

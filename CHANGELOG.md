@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.216.0
+
+### Added
+
+- `webbpulse.identity` token responses can carry a product's `user` and `boot` data, so a web app restores its session, user and boot data in one round trip. The optional `session_payload(user) -> SessionPayload | None` hook (`SessionPayloadHooks`, defaulting to `None` on `BaseIdentityHooks`) runs once per accepted refresh, login, MFA completion, sign-up or desktop handoff, and its keys are added after the token fields. Only `user` and `boot` are accepted: any other key, or one the body already holds, raises `SessionPayloadRejected`. Without the hook the body is unchanged. `merge_session_payload` and `SESSION_PAYLOAD_KEYS` are exported (PLAT-780).
+
 ## 0.199.0
 
 ### Added
