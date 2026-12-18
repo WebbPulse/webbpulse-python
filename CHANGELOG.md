@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.217.0
+
+### Fixed
+
+- The `SessionPayloadHooks.session_payload` docstring now says when the hook runs since PLAT-784: before the session is stored for a login, sign-up, MFA completion or desktop handoff, and after rotation on a refresh, where a failure revokes the session. It no longer claims the hook runs after the tokens are minted.
+
 ## 0.216.0
 
 ### Fixed
