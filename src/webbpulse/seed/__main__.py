@@ -4,6 +4,13 @@ Exit codes: `EXIT_OK` (0) on success, a no-op and a dry run included; `EXIT_REFU
 when the production guard refuses; `EXIT_FAILED` (1) for anything else, argument errors
 included. One summary line always goes to stderr. `--report PATH` also writes the Markdown
 report there; nothing is written to `GITHUB_STEP_SUMMARY`.
+
+`--profile` names the SeedJob, not an AWS profile; AWS credentials come from the SDK's
+chain, so choose them with `AWS_PROFILE`. Use the staging account's read-only
+`<Account>/AgentToolkit` profile for `--dry-run` and its `<Account>/AdministratorAccess`
+profile only for a run that writes:
+
+    AWS_PROFILE=CarModPicker-Staging/AgentToolkit python -m webbpulse.seed --profile app.seed:JOB --dry-run
 """
 
 from __future__ import annotations
@@ -52,7 +59,14 @@ def build_parser() -> argparse.ArgumentParser:
     Returns:
         The parser.
     """
-    parser = _Parser(prog=PROG, description="Seed a declared data profile into DynamoDB, writing only what is missing.")
+    parser = _Parser(
+        prog=PROG,
+        description="Seed a declared data profile into DynamoDB, writing only what is missing.",
+        epilog=(
+            "AWS credentials come from AWS_PROFILE: <Account>/AgentToolkit for --dry-run, "
+            "<Account>/AdministratorAccess for a run that writes."
+        ),
+    )
     parser.add_argument("--profile", required=True, help="the SeedJob to run, as module:obj")
     parser.add_argument("--dry-run", action="store_true", help="read and plan, write nothing")
     parser.add_argument("--report", type=Path, default=None, help="also write the Markdown report to this path")
