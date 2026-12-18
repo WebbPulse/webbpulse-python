@@ -40,9 +40,11 @@ if TYPE_CHECKING:  # pragma: no cover
     from fastapi import APIRouter, FastAPI
 
     from webbpulse.http import Readiness
+    from webbpulse.otel import SecretResolver
 
 __all__ = [
     "OTLP_ENDPOINT_ENV",
+    "OTLP_LOGS_ENDPOINT_ENV",
     "AppConfigurer",
     "BundleRegistry",
     "Domain",
@@ -55,6 +57,7 @@ __all__ = [
     "build_domain_app",
     "bundle_for",
     "check_secrets",
+    "configure_log_export",
     "configure_logging",
     "configure_tracing",
     "domain_entrypoint",
@@ -67,6 +70,9 @@ _log = logging.getLogger(__name__)
 
 OTLP_ENDPOINT_ENV: Final = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 """The variable whose presence decides whether this process exports traces at all."""
+
+OTLP_LOGS_ENDPOINT_ENV: Final = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
+"""The variable whose presence decides whether this process exports log records at all."""
 
 type RouterSpec = "APIRouter | tuple[APIRouter, str, tuple[str, ...]]"
 """What a loader may return: a bare router, or one with its own prefix suffix and tags.
@@ -291,7 +297,13 @@ def configure_tracing(
 
     Call it before the application is built, because the server span middleware can only be
     injected into a middleware stack that has not been built yet.
+
+    Log export is configured here too, through `configure_log_export`, behind its own
+    `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` gate, so it is on whether or not traces are. A plain
+    collector's key, `WEBBPULSE_OTLP_API_KEY`, is resolved through `settings.resolve_secret`
+    when the settings have one: the environment first, then the app secret.
     """
+    configure_log_export(domain, settings, registry=registry)
     if not os.environ.get(OTLP_ENDPOINT_ENV, "").strip():
         _log.debug("Tracing not configured: %s is unset.", OTLP_ENDPOINT_ENV)
         return False
@@ -301,11 +313,70 @@ def configure_tracing(
 
     resolved = resolve_domains(domain, registry)[0]
     tracing_kwargs.setdefault("sample_ratio", resolve_sample_ratio())
+    tracing_kwargs.setdefault("secret_resolver", _secret_resolver(settings))
     return _configure_tracing(
         resolved.service_name,
         environment=settings.environment,
         **tracing_kwargs,
     )
+
+
+def configure_log_export(
+    domain: Domain | str,
+    settings: SettingsLike,
+    *,
+    registry: Mapping[str, Domain] | None = None,
+    **log_kwargs: Any,
+) -> bool:
+    """Export one domain's log records over OTLP, but only when a logs endpoint is set.
+
+    With `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` unset nothing is installed and logging is exactly
+    as `configure_logging` left it. Call it after `configure_logging`, so the bridge handler is
+    added to the root logger that configuration built.
+
+    Args:
+        domain: The domain, or its name in `registry`.
+        settings: The product's settings; `resolve_secret`, when present, resolves the key.
+        registry: The registry a domain name is looked up in.
+        **log_kwargs: Passed through to `webbpulse.otel.configure_log_export`.
+
+    Returns:
+        Whether log export was configured.
+    """
+    if not os.environ.get(OTLP_LOGS_ENDPOINT_ENV, "").strip():
+        _log.debug("Log export not configured: %s is unset.", OTLP_LOGS_ENDPOINT_ENV)
+        return False
+
+    from webbpulse.otel import configure_log_export as _configure_log_export  # noqa: PLC0415
+
+    resolved = resolve_domains(domain, registry)[0]
+    log_kwargs.setdefault("secret_resolver", _secret_resolver(settings))
+    return _configure_log_export(
+        resolved.service_name,
+        environment=settings.environment,
+        **log_kwargs,
+    )
+
+
+def _secret_resolver(settings: object) -> SecretResolver | None:
+    """The settings' `resolve_secret`, when they have one.
+
+    Args:
+        settings: The product's settings object.
+
+    Returns:
+        The bound resolver, or `None` so the exporter reads the environment instead.
+    """
+    resolve: object = getattr(settings, "resolve_secret", None)
+    if not callable(resolve):
+        return None
+
+    def resolver(name: str) -> str | None:
+        """Resolve one secret, treating anything but a string as unset."""
+        value: object = resolve(name)
+        return value if isinstance(value, str) else None
+
+    return resolver
 
 
 class SecretsChecker(Protocol):

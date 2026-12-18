@@ -5,11 +5,38 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.216.0
+## 0.204.0
 
 ### Added
 
 - `webbpulse.identity` token responses can carry a product's `user` and `boot` data, so a web app restores its session, user and boot data in one round trip. The optional `session_payload(user) -> SessionPayload | None` hook (`SessionPayloadHooks`, defaulting to `None` on `BaseIdentityHooks`) runs once per accepted refresh, login, MFA completion, sign-up or desktop handoff, and its keys are added after the token fields. Only `user` and `boot` are accepted: any other key, or one the body already holds, raises `SessionPayloadRejected`. Without the hook the body is unchanged. `merge_session_payload` and `SESSION_PAYLOAD_KEYS` are exported (PLAT-780).
+
+## 0.203.0
+
+### Added
+
+- Plain OTLP/HTTP export for a collector other than X-Ray, such as the Spanwake ingest (PLAT-296). The plain span exporter now compresses with gzip and, when `WEBBPULSE_OTLP_API_KEY` resolves, sends it as `Authorization: Bearer <key>`, but only over `https` or to a loopback host (`localhost`, `127.0.0.1`, `::1`); a remote plain-`http` endpoint gets a warning naming its host and the export goes on without auth, so the key never crosses a network in cleartext. `configure_tracing` takes `api_key` and `secret_resolver`; with neither it reads the environment variable. `webbpulse.composition.configure_tracing` passes the settings' `resolve_secret`, so the key comes from the environment or the app secret. A resolver that raises is logged by error type only and the export goes on without a key; the key itself is never logged. X-Ray endpoints stay SigV4 signed and never look the key up.
+- `webbpulse.otel.configure_log_export`: opt-in OTLP log export behind `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (`LOGS_ENDPOINT_ENV`). It installs a `LoggerProvider` with a `BatchLogRecordProcessor` and adds `OtlpLoggingHandler` to the root logger, which exports each record with its severity, code location, scalar `extra` fields and the active span's trace context, and drops `opentelemetry.*` records so exporter failures cannot feed back. The exporter is gzip compressed and carries the same bearer key. With the variable unset nothing changes. Needs `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http` 1.46 or later; on older versions it warns and exports nothing. `webbpulse.composition.configure_tracing` calls it through `webbpulse.composition.configure_log_export` (`OTLP_LOGS_ENDPOINT_ENV`), independently of the traces gate.
+- `flush_logs` and `shutdown_log_export`. `TelemetryFlushMiddleware`, and so `install_telemetry_flush`, `instrument_fastapi` and the `webbpulse.lambda_entry.run_uvicorn` per-invocation flush, flushes logs after spans and metrics within the same budget; the lifespan shutdown and the `atexit` net shut log export down after tracing.
+
+## 0.202.0
+
+### Added
+
+- `webbpulse.tenancy.export`, the queued whole-tenant data export hoisted from Standupless (PLAT-216). `TenantExporter.start_export(job)` refuses a second export while one of the tenant's is queued or running (`ExportInProgress`, until `stale_after`, an hour), writes the `ExportJob` and enqueues only its tenant and export ids as a `tenant.export` event; with no `queue_url` it builds inline for local development. The worker (`handle_batch` for a plain Lambda, `register_consumer` for a FastAPI consumer route) walks every registered `ExportSource`, each yielding `(file, row)` pairs into the declared NDJSON files, and uploads a zip of `manifest.json` plus one file per declared entity. A redelivered message builds nothing twice, and a source error marks the job failed instead of retrying. `read_export(tenant_id, export_id)` holds the read to its tenant and mints a fresh presigned link with a 900-second TTL on every read of a ready job, and none once the seven-day retention has passed. `S3ExportStore` keeps `job.json` beside `bundle.zip` under `exports/<tenant_id>/<export_id>/`, the layout Standupless already uses, and `ExportJob.tenant_id` also reads a stored `workspace_id`, so existing Standupless jobs and queued messages stay readable. Products subclass `ExportJob` for their own fields and keep their own routes and authorization.
+
+## 0.201.0
+
+### Added
+
+- `webbpulse.e2e.build_openapi_document(app_factory, **overrides)` builds a product's OpenAPI document offline, with the `webbpulse.identity` routes mounted and no AWS call, inside `webbpulse.e2e.identity_document_environment(**overrides)`, a context manager that sets the `IDENTITY_*` variables for the block and restores every one of them after (PLAT-198). The defaults come from `webbpulse.e2e.document.identity_document_settings`: the issuer and MCP resource URL derive from `E2E_API_BASE_URL` (`E2E_ISSUER` and `E2E_AUDIENCE` win where set), the signer is `local`, a deployed environment's `IDENTITY_ENVIRONMENT` carries the `-openapi-build` suffix so the local signer is accepted, and production turns the ephemeral user routes off. Product flags such as passkeys or an OAuth client id come in as overrides. It replaces the copies in the Standupless, CarModPicker and WebbPulse Terraform e2e conftests.
+- A web-only mode for `webbpulse.e2e`, so a frontend-only product can use the shared `e2e_env`, `gate_cookies` and `http` fixtures (PLAT-198). When `E2E_API_BASE_URL` is empty outside a local stack, `E2EEnvironment.is_web_only` is true and `E2E_API_ID`, `E2E_ACCESS_LOG_GROUP`, `E2E_RUN_ID`, the durable user and the mint variables are no longer required. The run signs in as nobody, every fixture that needs the API (`gate_headers`, `anon` and everything built on it, `gateway_routes`, `gateway_authorizers`, `gate_identity_route_keys`, `access_log`, the default `openapi_document`) and the `live_route` and `operation` cases skip with `WEB_ONLY_REASON`, and `gate_cookies` still mints. An empty base URL alongside `E2E_API_ID` or `E2E_ACCESS_LOG_GROUP` is refused as a wiring mistake, and the `E2E_GATE_*` all-or-none rule is unchanged.
+
+## 0.200.0
+
+### Added
+
+- `webbpulse.http.health_router`, and so `create_app`'s `/health`, reports `commit`, the deployed git commit (PLAT-737). The deploy and e2e workflows compare it with the commit they target, so a frontend never goes live ahead of its backend unnoticed. It is resolved once when the router is built: the `DEPLOY_COMMIT_SHA` environment variable if valid (container images), otherwise the `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA` file with surrounding whitespace stripped (Lambda zips carry it at the package root). Both must be exactly 40 lowercase hex characters; uppercase, wrong-length and non-hex values are rejected, and a missing or unreadable file counts as absent. With no valid source `commit` is `null`; the field is always present, so a client asserting the exact `/health` body sees one new key. `version` is unchanged and remains the app version.
 
 ## 0.199.0
 
