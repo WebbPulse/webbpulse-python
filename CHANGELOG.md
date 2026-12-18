@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.240.0
+
+### Added
+
+- The cross-tenant isolation harness's `org_params` (on `check_app_isolation`, `probe`, `run_isolation` and the `isolation_org_params` fixture) also takes a mapping of path parameter name to `"id"` or `"slug"` (PLAT-810). A slug-valued tenant parameter under a name other than `org_slug`, such as `{"workspace_slug": "slug"}`, is now filled with the owner's slug and, in the intruder-org probe, the intruder's own slug, where before it was filled with the org id and could pass a check it should fail. A plain set of names keeps its behavior: `org_slug` gets the slug and every other name the org id. A mapping that gives any other kind is refused with `IsolationTableError`. `webbpulse.e2e.isolation` exports the `OrgParamKind` and `OrgParams` types.
+
 ## 0.216.0
 
 ### Fixed

@@ -861,6 +861,81 @@ def test_an_empty_org_params_is_refused(app: FastAPI, items: Items, tenants: tup
         probe(IsolationCase("GET", "/orgs/{org_id}"), owner=tenants[0], intruder=tenants[1], org_params=set())
 
 
+def workspace_slug_app(items: Items, tenants: tuple[Tenant, ...]) -> FastAPI:
+    """An app keyed by `workspace_slug` that checks membership of the path's workspace, then fetches by id alone."""
+    workspace_of = {tenant.owner_user_id: tenant.org.slug for tenant in tenants}
+    app = FastAPI()
+
+    @app.get("/w/{workspace_slug}/items/{item_id}")
+    def read_item(workspace_slug: str, item_id: str, request: Request) -> dict[str, str]:
+        """Refuse a foreign workspace, but read the item without checking its org."""
+        if workspace_of.get(request.headers.get("x-sub", "")) != workspace_slug or item_id not in items.rows:
+            raise HTTPException(status_code=404, detail="Not found")
+        return items.rows[item_id]
+
+    return app
+
+
+def test_a_slug_valued_org_param_probes_with_the_intruder_slug(items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """Mapping `workspace_slug` to `"slug"` probes the intruder's own slug with the owner's item, and catches it."""
+    app = workspace_slug_app(items, tenants)
+    report = check_app_isolation(app, retarget(tenants, app), item_seed(items), org_params={"workspace_slug": "slug"})
+    slugs = {tenant.org.org_id: tenant.org.slug for tenant in tenants}
+    owner_items = {row["org_id"]: item_id for item_id, row in items.rows.items()}
+    intruder_results = [result for result in report.results if result.path_org == "intruder"]
+    assert len(intruder_results) == len(tenant_pairs(tenants))
+    for result in intruder_results:
+        assert result.path == f"/w/{slugs[result.intruder_org_id]}/items/{owner_items[result.owner_org_id]}"
+        assert result.status == 200
+    owner_results = [result for result in report.results if result.path_org == "owner"]
+    for result in owner_results:
+        assert result.path.startswith(f"/w/{slugs[result.owner_org_id]}/")
+    with pytest.raises(AssertionError, match=r"GET /w/\{workspace_slug\}/items/\{item_id\} as .*got 200"):
+        assert_isolated(report)
+
+
+def test_a_mapping_can_mix_id_and_slug_org_params(tenants: tuple[Tenant, ...]) -> None:
+    """Each mapped name takes the value its kind names, whatever the name."""
+    owner, intruder = tenants[0], tenants[1]
+    case = IsolationCase(
+        "GET",
+        "/x/{org_slug}/{workspace_slug}/{tenant_ref}/items/{item_id}",
+        seed=lambda _: SeededResource(path_params={"item_id": "item-1"}),
+    )
+    results = probe(
+        case,
+        owner=owner,
+        intruder=intruder,
+        org_params={"org_slug": "id", "workspace_slug": "slug", "tenant_ref": "id"},
+    )
+    by_org = {result.path_org: result.path for result in results}
+    assert by_org["owner"] == f"/x/{owner.org.org_id}/{owner.org.slug}/{owner.org.org_id}/items/item-1"
+    assert by_org["intruder"] == f"/x/{intruder.org.org_id}/{intruder.org.slug}/{intruder.org.org_id}/items/item-1"
+
+
+def test_a_set_of_org_params_fills_only_org_slug_with_the_slug(tenants: tuple[Tenant, ...]) -> None:
+    """The set form keeps its behavior: `org_slug` gets the slug and every other name, `workspace_slug` too, the id."""
+    owner, intruder = tenants[0], tenants[1]
+    case = IsolationCase(
+        "GET",
+        "/x/{org_slug}/{workspace_slug}/items/{item_id}",
+        seed=lambda _: SeededResource(path_params={"item_id": "item-1"}),
+    )
+    results = probe(case, owner=owner, intruder=intruder, org_params=frozenset({"org_slug", "workspace_slug"}))
+    by_org = {result.path_org: result.path for result in results}
+    assert by_org["owner"] == f"/x/{owner.org.slug}/{owner.org.org_id}/items/item-1"
+    assert by_org["intruder"] == f"/x/{intruder.org.slug}/{intruder.org.org_id}/items/item-1"
+
+
+def test_an_unknown_org_param_kind_is_refused(app: FastAPI, items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """A kind other than `"id"` or `"slug"` would probe with neither value, so the run refuses it."""
+    unknown: Any = {"workspace_slug": "name"}
+    with pytest.raises(IsolationTableError, match="'workspace_slug' to 'name'"):
+        check_app_isolation(app, tenants, item_seed(items), org_params=unknown)
+    with pytest.raises(IsolationTableError, match="org_params must name at least one"):
+        run_isolation([IsolationCase("GET", "/orgs/{org_id}")], tenants, org_params={})
+
+
 AUTO_CONFTEST = """
 from datetime import UTC, datetime
 
