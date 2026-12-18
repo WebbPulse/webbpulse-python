@@ -14,10 +14,13 @@ from typing import Final
 import pytest
 
 from webbpulse.e2e.page_budget import (
+    CPU_BENCHMARK_SCRIPT,
     CPU_SLOWDOWN,
     DEFAULT_NETWORK,
     DEFAULT_RUNS,
     DEFAULT_SUMMARY_TITLE,
+    MAX_CPU_RATE,
+    MIN_CPU_RATE,
     NETWORK_CONDITIONS,
     TREND_HEADER,
     ApiCall,
@@ -32,12 +35,14 @@ from webbpulse.e2e.page_budget import (
     api_host_filter,
     append_result,
     budget_breaches,
+    cpu_throttle_rate,
     critical_path,
     duplicates,
     fan_outs,
     find_budget_file,
     load_budget_file,
     load_page_budgets,
+    measure_cpu_benchmark,
     network_profile,
     perf_runs,
     summarize,
@@ -326,6 +331,15 @@ def test_load_budget_file_reads_timing_ceilings_and_runs(tmp_path: Path) -> None
     assert load_page_budgets(path) == {"home": home}
 
 
+def test_load_budget_file_reads_the_cpu_benchmark_target(tmp_path: Path) -> None:
+    """`cpu_benchmark_target_ms` loads as a float, and a file without it calibrates nothing."""
+    path = tmp_path / "page-budget.json"
+    path.write_text(json.dumps({"cpu_benchmark_target_ms": 240, "pages": {}}), encoding="utf-8")
+    assert load_budget_file(path).cpu_benchmark_target_ms == 240.0
+    path.write_text(json.dumps({"pages": {}}), encoding="utf-8")
+    assert load_budget_file(path).cpu_benchmark_target_ms is None
+
+
 def test_load_page_budgets_still_reads_a_0_165_0_count_only_file(tmp_path: Path) -> None:
     """A file with only `max_requests` and `max_depth` loads, with the default run count."""
     path = tmp_path / "page-budget.json"
@@ -350,6 +364,10 @@ def test_load_page_budgets_still_reads_a_0_165_0_count_only_file(tmp_path: Path)
         {"pages": {"home": {"max_inp_ms": False}}},
         {"runs": 0, "pages": {}},
         {"runs": "5", "pages": {}},
+        {"cpu_benchmark_target_ms": 0, "pages": {}},
+        {"cpu_benchmark_target_ms": -5, "pages": {}},
+        {"cpu_benchmark_target_ms": True, "pages": {}},
+        {"cpu_benchmark_target_ms": "200", "pages": {}},
     ],
 )
 def test_load_page_budgets_refuses_a_malformed_file(tmp_path: Path, document: object) -> None:
@@ -582,11 +600,13 @@ class _FakePage:
 
     Attributes:
         lcp: What the LCP probe evaluates to.
+        benchmark: What the CPU benchmark script evaluates to.
         handlers: The event handlers registered on the page.
         scripts: Every script evaluated on the page.
     """
 
     lcp: object
+    benchmark: object = 50.0
     handlers: dict[str, object] = field(default_factory=dict)
     scripts: list[str] = field(default_factory=list)
 
@@ -631,16 +651,16 @@ class _FakePage:
         """
 
     def evaluate(self, script: str) -> object:
-        """Record the script and answer with the canned LCP.
+        """Record the script and answer with the canned benchmark or LCP.
 
         Args:
             script: The script.
 
         Returns:
-            The canned LCP.
+            The canned benchmark for the CPU benchmark script, the canned LCP otherwise.
         """
         self.scripts.append(script)
-        return self.lcp
+        return self.benchmark if script == CPU_BENCHMARK_SCRIPT else self.lcp
 
     def close(self) -> None:
         """Close the page."""
@@ -690,13 +710,85 @@ def test_record_measures_each_run_under_slow4g_and_writes_a_line_per_run(tmp_pat
         (1, 1530.2, "slow4g"),
         (2, 1530.2, "slow4g"),
     ]
-    assert "largest-contentful-paint" in context.page.scripts[0]
-    assert "buffered: true" in context.page.scripts[0]
+    (probe,) = {script for script in context.page.scripts if script != CPU_BENCHMARK_SCRIPT}
+    assert "largest-contentful-paint" in probe
+    assert "buffered: true" in probe
     sent = dict(context.session.sent)
     assert sent["Network.emulateNetworkConditions"] == dict(NETWORK_CONDITIONS["slow4g"])
     assert sent["Emulation.setCPUThrottlingRate"] == {"rate": 4.0}
     lines = [json.loads(text) for text in target.read_text(encoding="utf-8").splitlines()]
     assert [(line["run"], line["lcp_ms"], line["request_count"]) for line in lines] == [(1, 1530.2, 1), (2, 1530.2, 1)]
+
+
+def test_record_without_a_target_keeps_the_fixed_rate_and_reports_the_benchmark(tmp_path: Path) -> None:
+    """Without a calibration target the fixed 4x applies, and each line still carries the benchmark."""
+    target = tmp_path / "results.jsonl"
+    context = _FakeContext(_FakePage(lcp=1000.0, benchmark=62.0))
+    harness = PageBudgetHarness(include=api_host_filter(API), environ={"PERF_RESULTS_PATH": str(target)})
+    (report,) = harness.record(context, "/w/acme", "Shipped", name="home", runs=1)  # type: ignore[arg-type]
+    assert (report.cpu_benchmark_ms, report.cpu_rate) == (62.0, CPU_SLOWDOWN["slow4g"])
+    (line,) = [json.loads(text) for text in target.read_text(encoding="utf-8").splitlines()]
+    assert (line["cpu_benchmark_ms"], line["cpu_rate"]) == (62.0, 4.0)
+
+
+@pytest.mark.parametrize(("benchmark", "rate"), [(25.0, 8.0), (50.0, 4.0), (100.0, 2.0)])
+def test_record_calibrates_the_cpu_rate_so_every_runner_emulates_one_device(benchmark: float, rate: float) -> None:
+    """A faster runner is throttled harder, so the throttled benchmark lands on the target."""
+    context = _FakeContext(_FakePage(lcp=1000.0, benchmark=benchmark))
+    harness = PageBudgetHarness(include=api_host_filter(API), runs=1, environ={}, cpu_benchmark_target_ms=200.0)
+    (report,) = harness.record(context, "/w/acme", "Shipped", name="home")  # type: ignore[arg-type]
+    assert (report.cpu_benchmark_ms, report.cpu_rate) == (benchmark, rate)
+    assert dict(context.session.sent)["Emulation.setCPUThrottlingRate"] == {"rate": rate}
+    assert context.page.scripts.count(CPU_BENCHMARK_SCRIPT) == 5
+
+
+def test_record_falls_back_to_the_fixed_rate_when_the_benchmark_is_unusable() -> None:
+    """A benchmark the browser could not time leaves the profile's fixed rate in force."""
+    context = _FakeContext(_FakePage(lcp=1000.0, benchmark=None))
+    harness = PageBudgetHarness(include=api_host_filter(API), runs=1, environ={}, cpu_benchmark_target_ms=200.0)
+    (report,) = harness.record(context, "/w/acme", "Shipped", name="home")  # type: ignore[arg-type]
+    assert (report.cpu_benchmark_ms, report.cpu_rate) == (None, 4.0)
+
+
+def test_cpu_throttle_rate_clamps_and_rounds_the_calibrated_rate() -> None:
+    """The rate never speeds a CPU up, never exceeds the cap, and `none` throttles nothing."""
+    assert cpu_throttle_rate("slow4g") == 4.0
+    assert cpu_throttle_rate("slow4g", 40.0) == 4.0
+    assert cpu_throttle_rate("slow4g", 30.0, 100.0) == 3.33
+    assert cpu_throttle_rate("slow4g", 400.0, 100.0) == MIN_CPU_RATE
+    assert cpu_throttle_rate("slow4g", 1.0, 100.0) == MAX_CPU_RATE
+    assert cpu_throttle_rate("slow4g", 0.0, 100.0) == 4.0
+    assert cpu_throttle_rate("none", 30.0, 100.0) is None
+
+
+def test_measure_cpu_benchmark_keeps_the_median_of_its_repeats() -> None:
+    """The median damps a single slow repeat, and zero repeats is refused."""
+
+    @dataclass
+    class _Varying(_FakePage):
+        """A page whose benchmark readings come from a list.
+
+        Attributes:
+            readings: The readings to answer with, in order.
+        """
+
+        readings: list[float] = field(default_factory=list)
+
+        def evaluate(self, script: str) -> object:
+            """Answer with the next reading.
+
+            Args:
+                script: The script.
+
+            Returns:
+                The next reading.
+            """
+            return self.readings.pop(0)
+
+    context = _FakeContext(_Varying(lcp=None, readings=[40.0, 90.0, 41.0, 39.0, 42.5]))
+    assert measure_cpu_benchmark(context) == 41.0  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at least 1"):
+        measure_cpu_benchmark(context, repeats=0)  # type: ignore[arg-type]
 
 
 def test_record_reports_no_lcp_when_the_browser_has_none() -> None:
@@ -756,11 +848,17 @@ def test_page_budget_fixture_takes_the_file_and_product_overrides(
             assert not page_budget.include("GET", "https://web.example.test/x")
             assert page_budget.budgets["home"].max_lcp_ms == 2500
             assert page_budget.budgets["home"].max_depth == 7
+            assert page_budget.cpu_benchmark_target_ms == 180.0
         """
     )
     pytester.makefile(
         ".json",
-        **{"page-budget": '{"runs": 3, "pages": {"home": {"max_lcp_ms": 2500, "max_requests": 32, "max_depth": 7}}}'},
+        **{
+            "page-budget": (
+                '{"runs": 3, "cpu_benchmark_target_ms": 180, '
+                '"pages": {"home": {"max_lcp_ms": 2500, "max_requests": 32, "max_depth": 7}}}'
+            )
+        },
     )
     monkeypatch.delenv("E2E_PERF_NETWORK", raising=False)
     monkeypatch.delenv("PERF_RUNS", raising=False)
@@ -768,7 +866,12 @@ def test_page_budget_fixture_takes_the_file_and_product_overrides(
     result.assert_outcomes(passed=1)
     monkeypatch.setenv("PERF_RUNS", "3")
     pytester.makefile(
-        ".json", **{"page-budget": '{"runs": 8, "pages": {"home": {"max_lcp_ms": 2500, "max_depth": 7}}}'}
+        ".json",
+        **{
+            "page-budget": (
+                '{"runs": 8, "cpu_benchmark_target_ms": 180, "pages": {"home": {"max_lcp_ms": 2500, "max_depth": 7}}}'
+            )
+        },
     )
     pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:xdist").assert_outcomes(passed=1)
 
