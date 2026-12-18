@@ -31,7 +31,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from .client import READ_ONLY_SIGNED_IN_MARKER, SAFE_METHODS
 from .gate import GateCookies
+from .identity import DEFAULT_LOGIN_PATH, DEFAULT_REFRESH_PATH
 from .journeys import Journey, LoginForm, RouteSpec
 
 __all__ = [
@@ -41,6 +43,7 @@ __all__ = [
     "BrowserFailure",
     "ConsoleErrors",
     "FailedRequests",
+    "ReadOnlyRouteGuard",
     "artifact_name",
     "browser_is_available",
     "expected_browser_dirs",
@@ -434,6 +437,78 @@ def browser(playwright: Any, e2e_env: Any) -> Iterator[Any]:
         instance.close()
 
 
+@dataclass(frozen=True)
+class ReadOnlyRouteGuard:
+    """A Playwright route handler that lets a signed-in page read the API and never write to it.
+
+    GET, HEAD and OPTIONS pass, and so does a POST to one of `token_paths`, which are the
+    login and refresh routes the UI needs to hold a session. Every other request to the API
+    origin is aborted before it leaves the browser.
+    """
+
+    api_base_url: str
+    token_paths: frozenset[str]
+
+    @classmethod
+    def for_api(cls, api_base_url: str) -> ReadOnlyRouteGuard:
+        """The guard for one API, allowing its identity login and refresh POSTs.
+
+        Args:
+            api_base_url: The API origin, with any path prefix the routes sit under.
+
+        Returns:
+            The guard.
+        """
+        prefix = urlsplit(api_base_url).path.rstrip("/")
+        return cls(
+            api_base_url=api_base_url.rstrip("/"),
+            token_paths=frozenset({prefix + DEFAULT_LOGIN_PATH, prefix + DEFAULT_REFRESH_PATH}),
+        )
+
+    def matches(self, url: str) -> bool:
+        """Whether a request URL is on the guarded API.
+
+        Args:
+            url: The request URL.
+
+        Returns:
+            True for the API base URL and anything under it.
+        """
+        return url == self.api_base_url or url.startswith((f"{self.api_base_url}/", f"{self.api_base_url}?"))
+
+    def allows(self, method: str, url: str) -> bool:
+        """Whether one request may reach the API.
+
+        Args:
+            method: The request's HTTP method.
+            url: The request URL.
+
+        Returns:
+            True for a safe method, or a POST to a login or refresh route.
+        """
+        verb = method.upper()
+        if verb in SAFE_METHODS:
+            return True
+        return verb == "POST" and urlsplit(url).path in self.token_paths
+
+    def __call__(self, route: Any) -> None:
+        """Continue an allowed request and abort any other.
+
+        Args:
+            route: The Playwright `Route` being intercepted.
+        """
+        if self.allows(route.request.method, route.request.url):
+            route.continue_()
+        else:
+            route.abort("blockedbyclient")
+
+
+def _guards_read_only(request: pytest.FixtureRequest, e2e_env: Any) -> bool:
+    """Whether this case runs signed in on a read-only run, so its browser must not write."""
+    marked = request.node.get_closest_marker(READ_ONLY_SIGNED_IN_MARKER) is not None
+    return marked and bool(getattr(e2e_env, "signs_in_read_only", False))
+
+
 @pytest.fixture
 def context(
     request: pytest.FixtureRequest,
@@ -451,28 +526,47 @@ def context(
     On failure the trace and a full-page screenshot are written under the artifacts
     directory, named after the node id. On success the trace is discarded, because a
     passing run's traces are a hundred megabytes of nothing anyone reads.
+
+    A case marked `e2e_signed_in_read_only` on an opted-in read-only run gets a context
+    that records no trace and saves no screenshot, because it holds a production session,
+    and whose requests to the API pass through `ReadOnlyRouteGuard`. Routing disables the
+    context's HTTP cache, so each of its page loads is cold.
     """
+    guarded = _guards_read_only(request, e2e_env)
     instance = browser.new_context(base_url=e2e_env.web_base_url, ignore_https_errors=False)
     if gate_cookies is not None:
         instance.add_cookies(gate_cookies.as_playwright_cookies())
-    instance.tracing.start(screenshots=True, snapshots=True, sources=False)
+    if guarded:
+        guard = ReadOnlyRouteGuard.for_api(e2e_env.api_base_url)
+        instance.route(guard.matches, guard)
+    else:
+        instance.tracing.start(screenshots=True, snapshots=True, sources=False)
     stem = artifact_name(request.node.nodeid)
     try:
         yield instance
     finally:
-        failed = _test_failed(request)
         try:
-            if failed:
-                _stop_tracing_redacted(
-                    instance,
-                    browser_artifacts_dir / f"{stem}-trace.zip",
-                    e2e_env.user_password,
-                )
-                _screenshot_open_pages(instance, browser_artifacts_dir, stem)
-            else:
-                instance.tracing.stop()
+            if not guarded:
+                _finish_tracing(instance, request, browser_artifacts_dir, stem, e2e_env.user_password)
         finally:
             instance.close()
+
+
+def _finish_tracing(instance: Any, request: pytest.FixtureRequest, directory: Any, stem: str, secret: str) -> None:
+    """Write a failed case's redacted trace and screenshots, or discard a passing case's trace.
+
+    Args:
+        instance: The browser context whose tracing is running.
+        request: The case's fixture request.
+        directory: The artifacts directory.
+        stem: The file name stem for this case.
+        secret: The password to scrub from the trace.
+    """
+    if _test_failed(request):
+        _stop_tracing_redacted(instance, directory / f"{stem}-trace.zip", secret)
+        _screenshot_open_pages(instance, directory, stem)
+    else:
+        instance.tracing.stop()
 
 
 def _stop_tracing_redacted(instance: Any, destination: Any, secret: str) -> None:

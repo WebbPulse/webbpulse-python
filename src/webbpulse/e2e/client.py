@@ -26,9 +26,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_PER_MINUTE",
+    "READ_ONLY_SIGNED_IN_MARKER",
+    "SAFE_METHODS",
     "E2EClient",
     "Pacer",
     "RateLimitExhausted",
+    "ReadOnlyViolation",
     "RequestRecord",
     "TokenSource",
     "carries_error_envelope",
@@ -44,6 +47,8 @@ RETRY_ATTEMPTS = 4
 RETRY_CAP_SECONDS = 75
 GATE_HEADER = "x-origin-verify"
 GATEWAY_FORBIDDEN_BODY = "Forbidden"
+SAFE_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+READ_ONLY_SIGNED_IN_MARKER = "e2e_signed_in_read_only"
 
 
 class TokenSource(Protocol):
@@ -65,6 +70,14 @@ class TokenSource(Protocol):
         a genuinely stale token from one another caller has already replaced.
         """
         ...
+
+
+class ReadOnlyViolation(RuntimeError):
+    """A read-only client was asked to send a method that can change state.
+
+    Raised before anything is sent, so a case marked `e2e_signed_in_read_only` that tries to
+    write in a production run fails on its own line rather than mutating production.
+    """
 
 
 class RateLimitExhausted(RuntimeError):
@@ -260,6 +273,7 @@ class E2EClient:
     clock: Callable[[], float] = time.monotonic
     user_agent: str = "webbpulse-e2e"
     records: list[RequestRecord] = field(default_factory=list)
+    read_only: bool = False
 
     def __post_init__(self) -> None:
         """Build the underlying httpx client and the pacer."""
@@ -311,8 +325,24 @@ class E2EClient:
             clock=self.clock,
             user_agent=self.user_agent,
             records=self.records,
+            read_only=self.read_only,
         )
         clone._pacer = self._pacer
+        return clone
+
+    def as_read_only(self) -> E2EClient:
+        """A clone of this client that refuses every method but GET, HEAD and OPTIONS.
+
+        The clone keeps this client's token, token source, pacer and records, and every
+        clone made from it stays read-only, so a case cannot reach a writable client through
+        `with_token` or `unrecorded`.
+
+        Returns:
+            The read-only clone.
+        """
+        clone = self.with_token(self.token)
+        clone.token_source = self.token_source
+        clone.read_only = True
         return clone
 
     def unrecorded(self, token: str | None) -> E2EClient:
@@ -371,6 +401,9 @@ class E2EClient:
         `application/x-www-form-urlencoded` content type itself. Passing both is a caller
         error and raises `ValueError` before anything goes out.
 
+        A read-only client raises `ReadOnlyViolation` for any method but GET, HEAD and
+        OPTIONS before anything is sent.
+
         Raises `RateLimitExhausted` when every attempt answered 429, since a probe that
         never got an answer must not be banked as a pass.
 
@@ -384,6 +417,7 @@ class E2EClient:
         if json is not None and data is not None:
             msg = "Pass either json= or data=, not both: a request carries one body."
             raise ValueError(msg)
+        self._refuse_unsafe(method, path)
         token = self._bearer()
         response, throttled = self._send(method, path, json, data, headers, params, send_gate_header, retry_on_429)
 
@@ -411,6 +445,26 @@ class E2EClient:
             )
         )
         return response
+
+    def _refuse_unsafe(self, method: str, path: str) -> None:
+        """Refuse a state-changing method on a read-only client, before anything is sent.
+
+        Args:
+            method: The HTTP method about to be sent.
+            path: The path it would be sent to.
+
+        Raises:
+            ReadOnlyViolation: The client is read-only and `method` is not GET, HEAD or OPTIONS.
+        """
+        if not self.read_only or method.upper() in SAFE_METHODS:
+            return
+        msg = (
+            f"{method.upper()} {recorded_path(path)} was refused before sending: this client "
+            "belongs to a read-only signed-in run, which may send only "
+            f"{', '.join(sorted(SAFE_METHODS))}. A case marked {READ_ONLY_SIGNED_IN_MARKER} "
+            "must not write, so drop the marker or the write."
+        )
+        raise ReadOnlyViolation(msg)
 
     def _send(
         self,

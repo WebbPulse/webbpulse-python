@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.215.0
+
+### Added
+
+- `E2E_READ_ONLY_SIGNED_IN=true` lets a read-only e2e run (`E2E_READ_ONLY=true`) sign in as the durable production e2e user, so the page-load budget can measure signed-in pages in production (PLAT-752). It is honoured only on a read-only run, and there it requires `E2E_USER_EMAIL` and `E2E_USER_PASSWORD`: the opt-in without them raises `MissingEnvironment` naming the missing variables. Outside a read-only run it is ignored, and without it a read-only run stays anonymous exactly as before. Exported as `webbpulse.e2e.READ_ONLY_SIGNED_IN`, with `E2EEnvironment.read_only_signed_in` and `E2EEnvironment.signs_in_read_only`.
+- The `e2e_signed_in_read_only` marker (`webbpulse.e2e.READ_ONLY_SIGNED_IN_MARKER`) declares a case that signs in but never writes. On an opted-in read-only run only these cases sign in, even if they also carry `e2e_writes`; every other case that carries `e2e_writes` or requests `user_session` or `credentials` (`webbpulse.e2e.SIGNED_IN_FIXTURES`) is skipped with the existing `READ_ONLY_REASON`. Outside a read-only run the marker is a no-op.
+- `login(..., read_only=True)` returns a session whose `client` refuses every method but GET, HEAD and OPTIONS with `webbpulse.e2e.ReadOnlyViolation` before sending, through every clone. The refresh POST goes through the session's private `IdentitySession.auth_client`, so the login and refresh token exchange are the only writes it sends. `E2EClient.read_only`, `E2EClient.as_read_only()` and `webbpulse.e2e.client.SAFE_METHODS` back it.
+- `webbpulse.e2e.browser.ReadOnlyRouteGuard`: a marked case's browser `context` on an opted-in run routes every request to the API origin through it, so only safe methods and the identity login and refresh POSTs pass and everything else is aborted. That context records no trace and saves no screenshot, and routing disables its HTTP cache, so its page loads are cold. Writes made outside the API client and the browser, such as through a boto3 client, are not intercepted.
+
 ## 0.198.0
 
 ### Added

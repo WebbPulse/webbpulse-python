@@ -44,7 +44,7 @@ from webbpulse.config import rate_limits_apply
 
 from . import runwide
 from .access_log import AccessLogEntry, AccessLogLookup, logs_client
-from .client import DEFAULT_PER_MINUTE, E2EClient, RequestRecord
+from .client import DEFAULT_PER_MINUTE, READ_ONLY_SIGNED_IN_MARKER, E2EClient, ReadOnlyViolation, RequestRecord
 from .ephemeral import (
     CREATE_PATH,
     Credentials,
@@ -94,8 +94,11 @@ __all__ = [
     "NO_ENVIRONMENT_REASON",
     "PRODUCTION_GATED",
     "READ_ONLY_REASON",
+    "READ_ONLY_SIGNED_IN",
+    "READ_ONLY_SIGNED_IN_MARKER",
     "RUN_WIDE_GROUPS",
     "SHARED_STATE_GROUP",
+    "SIGNED_IN_FIXTURES",
     "SUITE_REQUESTS_KEY",
     "WRITES_MARKER",
     "Click",
@@ -111,6 +114,7 @@ __all__ = [
     "Journey",
     "LoginForm",
     "MissingEnvironment",
+    "ReadOnlyViolation",
     "Record",
     "RouteSpec",
     "StepUpFailed",
@@ -158,6 +162,10 @@ _WEB_GATE = (
 )
 
 PRODUCTION_GATED = "E2E_PRODUCTION_GATED"
+
+READ_ONLY_SIGNED_IN = "E2E_READ_ONLY_SIGNED_IN"
+
+SIGNED_IN_FIXTURES: tuple[str, ...] = ("user_session", "credentials")
 
 BROWSER_NAMES = ("chromium", "firefox", "webkit")
 DEFAULT_BROWSER_TIMEOUT_MS = 15000
@@ -215,6 +223,12 @@ class E2EEnvironment:
     that production sits behind the web gate too. The parse accepts it only alongside
     `read_only` and the three web gate variables, so it mints gate cookies and nothing else.
 
+    `read_only_signed_in` is set from `E2E_READ_ONLY_SIGNED_IN`, and only on a read-only run
+    that also has `E2E_USER_EMAIL` and `E2E_USER_PASSWORD`; the parse refuses the opt-in
+    without them. It lets the cases marked `e2e_signed_in_read_only` sign in as the durable
+    e2e user through a client that refuses every write, so a production run can measure
+    signed-in pages. Outside a read-only run the variable is ignored.
+
     `rate_limit_per_minute` is only the fallback the pacer uses for answers that carry no
     `X-RateLimit-Remaining-Minute` header, and it is read from `E2E_RATE_LIMIT_PER_MINUTE`.
     It is ignored entirely where the target does not rate limit.
@@ -244,6 +258,7 @@ class E2EEnvironment:
     browser_artifacts_dir: str = ""
     browser_timeout_ms: int = DEFAULT_BROWSER_TIMEOUT_MS
     read_only: bool = False
+    read_only_signed_in: bool = False
     production_gated: bool = False
     mint_enabled: bool = False
     kms_key_id: str = ""
@@ -260,6 +275,15 @@ class E2EEnvironment:
         user, so there is no credential to sign in with and nothing that needs one can run.
         """
         return not self.read_only
+
+    @property
+    def signs_in_read_only(self) -> bool:
+        """Whether this read-only run signs its marked cases in through a client that cannot write.
+
+        Returns:
+            True only on a read-only run that opted in with `E2E_READ_ONLY_SIGNED_IN`.
+        """
+        return self.read_only and self.read_only_signed_in
 
     @property
     def is_production(self) -> bool:
@@ -308,8 +332,11 @@ class E2EEnvironment:
         is_local = source.get("E2E_ENVIRONMENT", "").strip().lower() == LOCAL_ENVIRONMENT
         required = tuple(name for name in _REQUIRED if not (is_local and name in _GATEWAY_REQUIRED))
         missing = [name for name in required if not source.get(name, "").strip()]
+        read_only_signed_in = read_only and _truthy(source.get(READ_ONLY_SIGNED_IN, ""))
         if not read_only:
             missing.extend(name for name in _USER_REQUIRED if not source.get(name, "").strip())
+        elif read_only_signed_in:
+            _require_read_only_credentials(source)
         mint_enabled = _truthy(source.get("E2E_MINT_ENABLED", "")) and not is_local
         if mint_enabled:
             missing.extend(name for name in _MINT_REQUIRED if not source.get(name, "").strip())
@@ -369,6 +396,7 @@ class E2EEnvironment:
             browser_artifacts_dir=source.get("E2E_BROWSER_ARTIFACTS_DIR", "").strip(),
             browser_timeout_ms=_positive_int(source.get("E2E_BROWSER_TIMEOUT_MS", ""), DEFAULT_BROWSER_TIMEOUT_MS),
             read_only=read_only,
+            read_only_signed_in=read_only_signed_in,
             production_gated=production_gated,
             mint_enabled=mint_enabled,
             kms_key_id=source.get("E2E_KMS_KEY_ID", "").strip(),
@@ -377,6 +405,27 @@ class E2EEnvironment:
             legacy_route_names=legacy,
             rate_limit_per_minute=_positive_int(source.get("E2E_RATE_LIMIT_PER_MINUTE", ""), DEFAULT_PER_MINUTE),
         )
+
+
+def _require_read_only_credentials(source: Mapping[str, str]) -> None:
+    """Refuse a read-only sign-in opt-in that names no durable e2e user.
+
+    Args:
+        source: The environment being parsed.
+
+    Raises:
+        MissingEnvironment: `E2E_USER_EMAIL` or `E2E_USER_PASSWORD` is unset or empty.
+    """
+    missing = [name for name in _USER_REQUIRED if not source.get(name, "").strip()]
+    if not missing:
+        return
+    msg = (
+        f"{READ_ONLY_SIGNED_IN} is set on a read-only run, so the cases marked "
+        f"{READ_ONLY_SIGNED_IN_MARKER} sign in as the durable e2e user, but these are unset or "
+        f"empty: {', '.join(missing)}. Pass the production e2e user's credentials, or unset "
+        f"{READ_ONLY_SIGNED_IN} to run the anonymous smoke."
+    )
+    raise MissingEnvironment(msg)
 
 
 def _production_gated(source: Mapping[str, str], *, read_only: bool, gate_set: bool) -> bool:
@@ -426,7 +475,7 @@ GROUPING_PLUGIN_NAME = "webbpulse-e2e-xdist-grouping"
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register the `e2e_writes` marker and the xdist grouping pass.
+    """Register the `e2e_writes` and `e2e_signed_in_read_only` markers and the xdist grouping pass.
 
     The grouping is its own `tryfirst` plugin so it runs ahead of xdist's worker hook, which
     reads the group markers, while the rest of this plugin's collection hook keeps its order
@@ -438,6 +487,16 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         f"{WRITES_MARKER}: this case signs in as the e2e user, writes, or mutates state. "
         "Skipped when E2E_READ_ONLY is set.",
+    )
+    config.addinivalue_line(
+        "markers",
+        f"{READ_ONLY_SIGNED_IN_MARKER}: this case signs in as the durable e2e user but sends no "
+        f"write. When E2E_READ_ONLY and {READ_ONLY_SIGNED_IN} are both set, it runs signed in, "
+        "even if it also carries e2e_writes, and every other signed-in case is skipped. Its "
+        "API client refuses every method but GET, HEAD and OPTIONS, and its browser context "
+        "aborts any other request to the API origin except the login and refresh POSTs and "
+        "records no trace or screenshot. A write made outside those two paths, such as "
+        "through a boto3 client, is not intercepted. A no-op outside a read-only run.",
     )
     config.addinivalue_line(
         "markers",
@@ -477,10 +536,34 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         _skip_gateway_only_cases(items)
     if not _read_only_from_environ():
         return
+    signed_in = _read_only_signed_in_from_environ()
     skip = pytest.mark.skip(reason=READ_ONLY_REASON)
     for item in items:
-        if item.get_closest_marker(WRITES_MARKER) is not None:
+        if _skips_in_read_only(item, signed_in=signed_in):
             item.add_marker(skip)
+
+
+def _skips_in_read_only(item: pytest.Item, *, signed_in: bool) -> bool:
+    """Whether a read-only run skips this case.
+
+    Without the opt-in, only the `e2e_writes` cases are skipped here, and `user_session`
+    skips the rest at setup. With it, a case marked `e2e_signed_in_read_only` always runs,
+    and any other case that signs in is skipped here, because `user_session` signs in on
+    this run and would otherwise hand them the durable user.
+
+    Args:
+        item: The collected case.
+        signed_in: Whether the run opted in with `E2E_READ_ONLY_SIGNED_IN`.
+
+    Returns:
+        True when the case must be skipped.
+    """
+    if signed_in and item.get_closest_marker(READ_ONLY_SIGNED_IN_MARKER) is not None:
+        return False
+    if item.get_closest_marker(WRITES_MARKER) is not None:
+        return True
+    fixtures = getattr(item, "fixturenames", ())
+    return signed_in and any(name in fixtures for name in SIGNED_IN_FIXTURES)
 
 
 def _arrange_run_wide_groups(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -557,6 +640,11 @@ def environment_for_collection(
 def _read_only_from_environ() -> bool:
     """Whether `E2E_READ_ONLY` is set, readable at collection with no fixture."""
     return _truthy(os.environ.get("E2E_READ_ONLY", ""))
+
+
+def _read_only_signed_in_from_environ() -> bool:
+    """Whether a read-only run opted in to signing its marked cases in, readable at collection."""
+    return _read_only_from_environ() and _truthy(os.environ.get(READ_ONLY_SIGNED_IN, ""))
 
 
 def _local_from_environ() -> bool:
@@ -805,10 +893,16 @@ def user_session(e2e_env: E2EEnvironment, anon: E2EClient, credentials: Credenti
     Skips in read-only mode rather than attempting a login with no credential. The marker
     already skips every case the plugin ships that would reach here, so this is the backstop
     that catches a product case which forgot the marker: it can only skip, never sign in.
+
+    A read-only run that opted in with `E2E_READ_ONLY_SIGNED_IN` signs in instead, with a
+    session whose client refuses every write. Collection has already skipped every case
+    that requests this fixture without the `e2e_signed_in_read_only` marker.
     """
-    if not e2e_env.signs_in:
+    if e2e_env.signs_in:
+        return login(anon, credentials.email, credentials.password)
+    if not e2e_env.signs_in_read_only:
         pytest.skip(READ_ONLY_REASON)
-    return login(anon, credentials.email, credentials.password)
+    return login(anon, credentials.email, credentials.password, read_only=True)
 
 
 @pytest.fixture
