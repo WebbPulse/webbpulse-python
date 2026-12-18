@@ -5,6 +5,20 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.199.0
+
+### Added
+
+- `GitHubAppClient` takes `token_source`, an `InstallationTokenSource` that hands it an installation token minted elsewhere, in place of `app_id` and `private_key`. Every installation call asks the source for the token, so the caller keeps it fresh; such a client has no App JWT, and its App-level calls raise `GitHubNotConfigured` (PLAT-704).
+- `GitHubAppClient.create_stack` links open pull requests, bottom first, into a new native stack, and `add_to_stack` appends them to one. Neither is retried (PLAT-704).
+- `GitHubAppClient.list_pull_requests` takes `head` as `owner:branch`, and `base` becomes optional (PLAT-704).
+- `PullRequest` gains `mergeable_state` and `head_repo_full_name`, both None when GitHub's answer has none (PLAT-704).
+- `parse_pull_request` and `parse_stack` read REST answers a caller fetched itself into `PullRequest` and `Stack`, exactly as the client does (PLAT-704).
+
+### Changed
+
+- `webbpulse-gh stack` reads and links stacks and reads pull requests through the shared `GitHubAppClient`, built on the token the wrapper already minted, and drops its own stack and pull request parsing (PLAT-704). Output, refusals (the unprotected-base refusal included) and the `verified:` line are unchanged, and it still never sets `bypass_rules`. Those reads now retry a transport failure, a 5xx or a refused token with backoff, as the shared client does. The async merge, check, rule and branch-deletion calls still go through the command's own requests, on the same token.
+
 ## 0.198.0
 
 ### Added
