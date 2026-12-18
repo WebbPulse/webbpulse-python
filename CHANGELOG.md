@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.218.0
+
+### Added
+
+- `webbpulse.e2e.isolation` lets a product name its own tenant path parameter, so the intruder-org probe (the intruder's own tenant in the path with the owner's resource ids) fires for routes such as `/workspaces/{workspace_id}/issues/{issue_id}`. `check_app_isolation`, `probe` and `run_isolation` take a keyword-only `org_params`, defaulting to the new `DEFAULT_ORG_PARAMS` (`org_id`, `org_slug`), and the `isolation_org_params` fixture feeds it to `isolation_report`. Each named parameter is filled with the org's id (`org_slug` with its slug); an empty set raises `IsolationTableError`. The default behaviour is unchanged (PLAT-806).
+
 ## 0.204.0
 
 ### Added

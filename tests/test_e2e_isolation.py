@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
 from webbpulse.dynamodb import Repository, create_tables
 from webbpulse.e2e.isolation import (
+    DEFAULT_ORG_PARAMS,
     DENIED_STATUSES,
     IsolationCase,
     IsolationOrg,
@@ -802,6 +803,61 @@ def test_ids_shared_between_orgs_are_refused(app: FastAPI, tenants: tuple[Tenant
         check_app_isolation(app, tenants, lambda _: {"item_id": "same"})
 
 
+def workspace_app(items: Items, tenants: tuple[Tenant, ...]) -> FastAPI:
+    """An app keyed by `workspace_id` that checks membership of the path's workspace, then fetches by id alone."""
+    workspace_of = {tenant.owner_user_id: tenant.org.org_id for tenant in tenants}
+    app = FastAPI()
+
+    @app.get("/t/{workspace_id}/items/{item_id}")
+    def read_item(workspace_id: str, item_id: str, request: Request) -> dict[str, str]:
+        """Refuse a foreign workspace, but read the item without checking its org."""
+        if workspace_of.get(request.headers.get("x-sub", "")) != workspace_id or item_id not in items.rows:
+            raise HTTPException(status_code=404, detail="Not found")
+        return items.rows[item_id]
+
+    return app
+
+
+def test_the_default_org_params_are_org_id_and_org_slug(items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """By default only `org_id` and `org_slug` name the org, so a `workspace_id` path is sent once."""
+    assert frozenset({"org_id", "org_slug"}) == DEFAULT_ORG_PARAMS
+    app = workspace_app(items, tenants)
+    seed = item_seed(items)
+
+    def seed_with_workspace(tenant: Tenant) -> dict[str, str]:
+        """Seed one item and answer the tenant's workspace id with it."""
+        return {**seed(tenant), "workspace_id": tenant.org.org_id}
+
+    report = check_app_isolation(app, retarget(tenants, app), seed_with_workspace)
+    assert {result.path_org for result in report.results} == {"owner"}
+    assert report.passed
+
+
+def test_a_custom_org_param_sends_the_intruder_org_with_the_owner_ids(
+    items: Items, tenants: tuple[Tenant, ...]
+) -> None:
+    """Naming `workspace_id` probes the intruder's workspace with the owner's item, and catches the lookup by id."""
+    app = workspace_app(items, tenants)
+    report = check_app_isolation(app, retarget(tenants, app), item_seed(items), org_params=frozenset({"workspace_id"}))
+    assert report.unseeded == ()
+    intruder_results = [result for result in report.results if result.path_org == "intruder"]
+    assert len(intruder_results) == len(tenant_pairs(tenants))
+    owner_items = {row["org_id"]: item_id for item_id, row in items.rows.items()}
+    for result in intruder_results:
+        assert result.path == f"/t/{result.intruder_org_id}/items/{owner_items[result.owner_org_id]}"
+        assert result.status == 200
+    with pytest.raises(AssertionError, match=r"GET /t/\{workspace_id\}/items/\{item_id\} as .*got 200"):
+        assert_isolated(report)
+
+
+def test_an_empty_org_params_is_refused(app: FastAPI, items: Items, tenants: tuple[Tenant, ...]) -> None:
+    """With no tenant parameter the intruder-org probe could never fire, so the run refuses."""
+    with pytest.raises(IsolationTableError, match="org_params must name at least one"):
+        check_app_isolation(app, tenants, item_seed(items), org_params=frozenset())
+    with pytest.raises(IsolationTableError, match="org_params must name at least one"):
+        probe(IsolationCase("GET", "/orgs/{org_id}"), owner=tenants[0], intruder=tenants[1], org_params=set())
+
+
 AUTO_CONFTEST = """
 from datetime import UTC, datetime
 
@@ -912,3 +968,33 @@ def test_the_plugin_fails_until_the_seed_is_overridden(pytester: pytest.Pytester
     result = pytester.runpytest("-p", "no:cacheprovider")
     result.assert_outcomes(errors=1)
     result.stdout.fnmatch_lines(["*Override the isolation_seed fixture*"])
+
+
+def test_the_plugin_probes_a_product_tenant_param_from_its_fixture(pytester: pytest.Pytester) -> None:
+    """Overriding `isolation_org_params` makes the plugin send the intruder-org probe for `workspace_id` paths."""
+    conftest = (
+        AUTO_CONFTEST.replace("/orgs/{org_id}", "/t/{workspace_id}")
+        .replace("org_id: str", "workspace_id: str")
+        .replace("!= org_id", "!= workspace_id")
+    )
+    pytester.makeconftest(
+        conftest
+        + """
+
+@pytest.fixture
+def isolation_org_params():
+    return frozenset({"workspace_id"})
+"""
+    )
+    pytester.makepyfile(
+        """
+        from webbpulse.e2e.isolation import assert_isolated
+
+        def test_isolation(isolation_report):
+            assert {result.path_org for result in isolation_report.results} == {"owner", "intruder"}
+            assert len(isolation_report.results) == 8
+            assert_isolated(isolation_report)
+        """
+    )
+    result = pytester.runpytest("-p", "no:cacheprovider")
+    result.assert_outcomes(passed=1)

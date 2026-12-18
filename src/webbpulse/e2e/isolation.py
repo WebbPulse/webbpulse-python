@@ -6,7 +6,9 @@ no change. A product supplies one seeding hook that creates resources in an org 
 `{path_param_name: id}`. For every ordered pair of orgs, each route's path is filled with the
 owner's ids and sent as the intruder. A route that names an org and a resource is sent twice:
 once under the owner's org, and once under the intruder's own org with the owner's ids, the
-shape of a lookup that checks membership of the path's org and then fetches by id alone.
+shape of a lookup that checks membership of the path's org and then fetches by id alone. The
+path parameters that name the org are `org_id` and `org_slug` unless a product names its own,
+such as `workspace_id`, through `org_params` or the `isolation_org_params` fixture.
 
 A probe passes when the answer is 403 or 404 and the body carries none of the owner's
 identifiers: its org id, slug and name, and every seeded id the request did not itself send. A
@@ -38,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import re
 import secrets
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from itertools import permutations
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeIs
@@ -53,6 +55,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.tenancy.core import Org, OrgDirectory
 
 __all__ = [
+    "DEFAULT_ORG_PARAMS",
     "DENIED_STATUSES",
     "ISOLATION_MARKER",
     "IsolationCase",
@@ -109,8 +112,11 @@ ISOLATION_MARKER: Final = "x-webbpulse-isolation"
 PUBLIC_REASON: Final = "public"
 """The reason reported for a route marked with `isolation_public`."""
 
+DEFAULT_ORG_PARAMS: Final = frozenset({"org_id", "org_slug"})
+"""The path parameters that name the tenant unless a product names its own."""
+
 _MIN_ORGS: Final = 2
-_ORG_PARAMS: Final = frozenset({"org_id", "org_slug"})
+_ORG_SLUG: Final = "org_slug"
 _PARAM: Final = re.compile(r"\{([^}:]+)(?::[^}]*)?\}")
 _BODY_METHODS: Final = frozenset({"POST", "PUT", "PATCH"})
 _UNPROCESSABLE: Final = 422
@@ -480,9 +486,21 @@ def tenant_pairs(tenants: Sequence[Tenant]) -> tuple[tuple[Tenant, Tenant], ...]
     return tuple(permutations(tenants, 2))
 
 
-def _org_params(tenant: Tenant) -> dict[str, str]:
-    """The path parameters that name a tenant's org."""
-    return {"org_id": tenant.org.org_id, "org_slug": tenant.org.slug}
+def _org_param_names(org_params: Set[str]) -> frozenset[str]:
+    """The tenant path parameter names, refusing an empty set.
+
+    Raises:
+        IsolationTableError: When no name is given.
+    """
+    if not org_params:
+        msg = "org_params must name at least one tenant path parameter."
+        raise IsolationTableError(msg)
+    return frozenset(org_params)
+
+
+def _org_params(tenant: Tenant, names: frozenset[str]) -> dict[str, str]:
+    """The path parameters that name a tenant's org: its slug for `org_slug`, else its org id."""
+    return {name: tenant.org.slug if name == _ORG_SLUG else tenant.org.org_id for name in sorted(names)}
 
 
 def _strings(value: JsonValue) -> Iterator[str]:
@@ -498,17 +516,23 @@ def _strings(value: JsonValue) -> Iterator[str]:
 
 
 def _probe_resource(
-    case: IsolationCase, resource: SeededResource, *, owner: Tenant, intruder: Tenant, body: JsonValue = None
+    case: IsolationCase,
+    resource: SeededResource,
+    *,
+    owner: Tenant,
+    intruder: Tenant,
+    org_params: frozenset[str],
+    body: JsonValue = None,
 ) -> tuple[ProbeResult, ...]:
     """Send one case for an already seeded resource as the intruder, then, if asked, as the owner."""
     owner_ids = (*owner.markers, owner.org.org_id, owner.org.slug, *resource.markers)
     params = _template_params(case.path)
-    owner_params = {**_org_params(owner), **resource.path_params}
+    owner_params = {**_org_params(owner, org_params), **resource.path_params}
     variants: dict[str, tuple[PathOrg, dict[str, str]]] = {
         expand_path(case.path, owner_params): ("owner", owner_params)
     }
-    if params & _ORG_PARAMS and params - _ORG_PARAMS:
-        intruder_params = {**owner_params, **_org_params(intruder)}
+    if params & org_params and params - org_params:
+        intruder_params = {**owner_params, **_org_params(intruder, org_params)}
         variants.setdefault(expand_path(case.path, intruder_params), ("intruder", intruder_params))
     results: list[ProbeResult] = []
     responses = {path: intruder.requester.request(case.method, path, json=body) for path in variants}
@@ -535,7 +559,9 @@ def _probe_resource(
     return tuple(results)
 
 
-def probe(case: IsolationCase, *, owner: Tenant, intruder: Tenant) -> tuple[ProbeResult, ...]:
+def probe(
+    case: IsolationCase, *, owner: Tenant, intruder: Tenant, org_params: Set[str] = DEFAULT_ORG_PARAMS
+) -> tuple[ProbeResult, ...]:
     """Seed one case in the owner's org, send it as the intruder, then, if asked, as the owner.
 
     The intruder sends the request twice: once with the owner's org in the path, and once
@@ -546,31 +572,45 @@ def probe(case: IsolationCase, *, owner: Tenant, intruder: Tenant) -> tuple[Prob
         case: The case.
         owner: The org whose resource is targeted.
         intruder: The org whose principal sends the request.
+        org_params: The path parameters that name the tenant, each filled with the org's id
+            (`org_slug` with its slug).
 
     Returns:
         One result per distinct path the intruder sent.
 
     Raises:
-        IsolationTableError: When the path names a parameter the seeded resource does not supply.
+        IsolationTableError: When the path names a parameter the seeded resource does not supply,
+            or `org_params` is empty.
     """
+    names = _org_param_names(org_params)
     resource = case.seed(owner) if case.seed is not None else SeededResource()
     body = case.body(resource) if case.body is not None else None
-    return _probe_resource(case, resource, owner=owner, intruder=intruder, body=body)
+    return _probe_resource(case, resource, owner=owner, intruder=intruder, org_params=names, body=body)
 
 
-def run_isolation(cases: Iterable[IsolationCase], tenants: Sequence[Tenant]) -> tuple[ProbeResult, ...]:
+def run_isolation(
+    cases: Iterable[IsolationCase], tenants: Sequence[Tenant], *, org_params: Set[str] = DEFAULT_ORG_PARAMS
+) -> tuple[ProbeResult, ...]:
     """Probe every case for every ordered pair of tenants.
 
     Args:
         cases: The cases to send.
         tenants: Two or more tenants in distinct orgs.
+        org_params: The path parameters that name the tenant, as for `probe`.
 
     Returns:
         The results of `probe` for every case and pair.
+
+    Raises:
+        IsolationTableError: When `org_params` is empty, or as `probe` and `tenant_pairs` raise.
     """
+    names = _org_param_names(org_params)
     pairs = tenant_pairs(tenants)
     return tuple(
-        result for case in cases for owner, intruder in pairs for result in probe(case, owner=owner, intruder=intruder)
+        result
+        for case in cases
+        for owner, intruder in pairs
+        for result in probe(case, owner=owner, intruder=intruder, org_params=names)
     )
 
 
@@ -833,7 +873,12 @@ def _seeded_resource(case: IsolationCase, owner: Tenant, hook_params: Mapping[st
 
 
 def _request_body(
-    case: IsolationCase, route: _ServedRoute, resource: SeededResource, owner: Tenant, seeding: IsolationSeeding
+    case: IsolationCase,
+    route: _ServedRoute,
+    resource: SeededResource,
+    owner: Tenant,
+    seeding: IsolationSeeding,
+    org_params: frozenset[str],
 ) -> JsonValue:
     """The case's body, else the hook's for the route, else one generated from the route's request model."""
     if case.body is not None:
@@ -843,7 +888,7 @@ def _request_body(
         return seeding.bodies[key]
     if route.body_schema is None or route.method not in _BODY_METHODS:
         return None
-    return generate_body(route.body_schema, {**_org_params(owner), **resource.path_params})
+    return generate_body(route.body_schema, {**_org_params(owner, org_params), **resource.path_params})
 
 
 def check_app_isolation(
@@ -851,6 +896,8 @@ def check_app_isolation(
     tenants: Sequence[Tenant],
     seed: IsolationSeed,
     overrides: Iterable[IsolationCase] = (),
+    *,
+    org_params: Set[str] = DEFAULT_ORG_PARAMS,
 ) -> IsolationReport:
     """Probe every route and method an app serves as every org against every other org's resources.
 
@@ -863,15 +910,19 @@ def check_app_isolation(
         seed: Creates resources in one org and answers its ids, or an `IsolationSeeding` with
             bodies for routes whose generated body would not validate; run once per org.
         overrides: Cases replacing the default probe for their route.
+        org_params: The path parameters that name the tenant, such as `{"workspace_id"}`. Each is
+            filled with the org's id (`org_slug` with its slug), and a path naming one of them and
+            a resource is also sent with the intruder's org and the owner's resource ids.
 
     Returns:
         The report; pass it to `assert_isolated`.
 
     Raises:
         IsolationTableError: When an override or a seeded body names a route the app does not serve, a route
-            uses a method the harness cannot send, two orgs share a seeded id, or fewer than
-            two distinct orgs are given.
+            uses a method the harness cannot send, two orgs share a seeded id, fewer than
+            two distinct orgs are given, or `org_params` is empty.
     """
+    names = _org_param_names(org_params)
     pairs = tenant_pairs(tenants)
     served = _served_routes(app)
     by_route = {case.route: case for case in overrides}
@@ -898,7 +949,7 @@ def check_app_isolation(
                 msg = f"{route.method} {route.path} uses a method the isolation harness cannot send."
                 raise IsolationTableError(msg)
             case = IsolationCase(method=route.method, path=route.path)
-        needed = _template_params(case.path) - _ORG_PARAMS
+        needed = _template_params(case.path) - names
         missing: set[str] = set()
         for owner, intruder in pairs:
             seeding = seeded[owner.org.org_id]
@@ -907,8 +958,8 @@ def check_app_isolation(
             if gap:
                 missing |= gap
                 continue
-            body = _request_body(case, route, resource, owner, seeding)
-            results.extend(_probe_resource(case, resource, owner=owner, intruder=intruder, body=body))
+            body = _request_body(case, route, resource, owner, seeding, names)
+            results.extend(_probe_resource(case, resource, owner=owner, intruder=intruder, org_params=names, body=body))
         if missing:
             unseeded.append(UnseededRoute(route.method, route.path, tuple(sorted(missing))))
     return IsolationReport(results=tuple(results), unseeded=tuple(unseeded), exemptions=tuple(exemptions))
@@ -1011,6 +1062,12 @@ def isolation_overrides() -> tuple[IsolationCase, ...]:
 
 
 @pytest.fixture
+def isolation_org_params() -> frozenset[str]:
+    """The path parameters that name the tenant. Override when the product's is not `org_id` or `org_slug`."""
+    return DEFAULT_ORG_PARAMS
+
+
+@pytest.fixture
 def isolation_orgs(isolation_directory: OrgDirectory, isolation_org_count: int) -> tuple[IsolationOrg, ...]:
     """Fresh orgs from `provision_orgs`. Post deploy, override with the stage's dedicated test orgs."""
     return asyncio.run(provision_orgs(isolation_directory, isolation_org_count))
@@ -1039,9 +1096,12 @@ def isolation_report(
     isolation_tenants: tuple[Tenant, ...],
     isolation_seed: IsolationSeed,
     isolation_overrides: tuple[IsolationCase, ...],
+    isolation_org_params: frozenset[str],
 ) -> IsolationReport:
     """Run `check_app_isolation` over the app and record its exemptions for the terminal summary."""
-    report = check_app_isolation(isolation_app, isolation_tenants, isolation_seed, isolation_overrides)
+    report = check_app_isolation(
+        isolation_app, isolation_tenants, isolation_seed, isolation_overrides, org_params=isolation_org_params
+    )
     lines = [exemption.describe() for exemption in report.exemptions]
     request.node.user_properties.append((_EXEMPTIONS_PROPERTY, lines))
     return report
