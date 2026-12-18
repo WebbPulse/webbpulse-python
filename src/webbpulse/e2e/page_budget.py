@@ -5,6 +5,9 @@ Each navigation is measured under one fixed throttling profile, `slow4g`, and re
 - `ready_ms`: from navigation start until the page's usable-content marker shows.
 - `lcp_ms`: the page's Largest Contentful Paint, from a buffered PerformanceObserver.
 - `inp_ms`: Interaction to Next Paint, null until the harness drives interactions.
+- `cpu_benchmark_ms`: how long a fixed script took in the unthrottled browser right before
+  the navigation, which shows how fast the runner's CPU was at that moment.
+- `cpu_rate`: the DevTools CPU throttling rate the navigation ran under.
 - `request_count`: how many API calls the navigation made.
 - `waterfall_depth`: the length of the critical path, the longest chain of calls in which
   each one started within `DEPENDENCY_GAP_MS` of an earlier one finishing, which is how a
@@ -19,6 +22,14 @@ fails a run only on the outcome timings, `max_ready_ms`, `max_lcp_ms` and `max_i
 Request count and depth are proxies, so their ceilings are report-only, here and in the
 gate. `GITHUB_STEP_SUMMARY` shows every run with any overage named. The one failure left is
 a page that recorded no API call, which means the measurement is broken.
+
+A fixed CPU throttling rate on runners of different speeds measures different devices, so
+the same commit swings by tens of percent from one CI job to the next. With
+`cpu_benchmark_target_ms` set in `page-budget.json`, each navigation is throttled at the
+target over the benchmark it just measured instead, clamped to `MIN_CPU_RATE` through
+`MAX_CPU_RATE`, so every run emulates the same device, Lighthouse's calibration of its CPU
+multiplier by benchmark. Without it the profile's fixed rate applies and the benchmark is
+only reported.
 
 Paths are templated before they are compared or reported. `PathTemplater` replaces ULIDs,
 UUIDs, numbers and long hex ids with `{id}` and keeps only query parameter names, so a
@@ -35,10 +46,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import statistics
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import parse_qsl, urlsplit
@@ -50,6 +62,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BUDGET_FILE_NAME",
+    "CPU_BENCHMARK_REPEATS",
     "CPU_SLOWDOWN",
     "DEFAULT_NETWORK",
     "DEFAULT_RUNS",
@@ -57,6 +70,8 @@ __all__ = [
     "DEPENDENCY_GAP_MS",
     "FAN_OUT_MIN_CALLS",
     "GENERIC_ID_PATTERNS",
+    "MAX_CPU_RATE",
+    "MIN_CPU_RATE",
     "NETWORK_CONDITIONS",
     "NETWORK_ENV_VAR",
     "RESULTS_ENV_VAR",
@@ -80,12 +95,14 @@ __all__ = [
     "append_result",
     "browser_label",
     "budget_breaches",
+    "cpu_throttle_rate",
     "critical_path",
     "duplicates",
     "fan_outs",
     "find_budget_file",
     "load_budget_file",
     "load_page_budgets",
+    "measure_cpu_benchmark",
     "measure_navigation",
     "network_profile",
     "perf_runs",
@@ -168,6 +185,24 @@ NETWORK_CONDITIONS: Final[Mapping[str, Mapping[str, float | bool]]] = {
 
 CPU_SLOWDOWN: Final[Mapping[str, float]] = {"slow4g": 4.0}
 """The DevTools CPU throttling rate per profile, Lighthouse's mobile 4x for `slow4g`."""
+
+MIN_CPU_RATE: Final = 1.0
+"""The lowest calibrated throttling rate; DevTools cannot make a CPU faster than it is."""
+
+MAX_CPU_RATE: Final = 16.0
+"""The highest calibrated throttling rate, so a stalled benchmark cannot freeze the page."""
+
+CPU_BENCHMARK_REPEATS: Final = 5
+"""How many times the CPU benchmark runs before a navigation; its median is kept."""
+
+CPU_BENCHMARK_SCRIPT: Final = (
+    "() => { const start = performance.now(); const values = [];"
+    " for (let i = 0; i < 200000; i += 1) { values.push((i * 7919) % 100003); }"
+    " values.sort((a, b) => a - b); let text = '';"
+    " for (let i = 0; i < 100000; i += 1) { text += String.fromCharCode(97 + (values[i] % 26)); }"
+    " return text.length > 0 ? performance.now() - start : -1; }"
+)
+"""A fixed allocation, sort and string workload whose duration measures the browser's CPU."""
 
 _LCP_SCRIPT: Final = (
     "() => new Promise((resolve) => {"
@@ -364,6 +399,10 @@ class PageLoadReport:
         lcp_ms: The Largest Contentful Paint, or None when the browser reported none.
         inp_ms: Interaction to Next Paint, or None when no interaction was measured.
         run: Which of the page's measurements this is, counted from 1.
+        cpu_benchmark_ms: The unthrottled CPU benchmark measured before the navigation, or
+            None when none was measured.
+        cpu_rate: The DevTools CPU throttling rate the navigation ran under, or None when
+            the CPU was not throttled.
     """
 
     page: str
@@ -381,6 +420,8 @@ class PageLoadReport:
     lcp_ms: float | None = None
     inp_ms: float | None = None
     run: int = 1
+    cpu_benchmark_ms: float | None = None
+    cpu_rate: float | None = None
 
 
 def summarize(
@@ -662,10 +703,13 @@ class PageBudgetFile:
     Attributes:
         pages: Each page's ceilings, by page name.
         runs: How many times each page is measured.
+        cpu_benchmark_target_ms: The CPU benchmark time every navigation is throttled to
+            emulate, or None to apply the profile's fixed rate.
     """
 
     pages: dict[str, PageBudget]
     runs: int = DEFAULT_RUNS
+    cpu_benchmark_target_ms: float | None = None
 
 
 def _count_ceiling(page: str, entry: Mapping[str, object], key: str) -> int | None:
@@ -719,8 +763,9 @@ def load_budget_file(path: str | Path) -> PageBudgetFile:
 
     Args:
         path: The file, shaped `{"runs": int, "pages": {"<page>": {"max_ready_ms",
-            "max_lcp_ms", "max_inp_ms", "max_requests", "max_depth"}}}`, every key but
-            `pages` optional. Unknown keys are ignored.
+            "max_lcp_ms", "max_inp_ms", "max_requests", "max_depth"}},
+            "cpu_benchmark_target_ms": number}`, every key but `pages` optional. Unknown
+            keys are ignored.
 
     Returns:
         The file's contents.
@@ -737,6 +782,10 @@ def load_budget_file(path: str | Path) -> PageBudgetFile:
     if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
         msg = f"{BUDGET_FILE_NAME}: runs must be a positive integer, not {runs!r}"
         raise PageBudgetFileError(msg)
+    target = document.get("cpu_benchmark_target_ms")
+    if target is not None and (isinstance(target, bool) or not isinstance(target, (int, float)) or target <= 0):
+        msg = f"{BUDGET_FILE_NAME}: cpu_benchmark_target_ms must be a positive number, not {target!r}"
+        raise PageBudgetFileError(msg)
     budgets: dict[str, PageBudget] = {}
     for page, entry in pages.items():
         if not isinstance(entry, dict):
@@ -750,7 +799,11 @@ def load_budget_file(path: str | Path) -> PageBudgetFile:
             max_requests=_count_ceiling(name, entry, "max_requests"),
             max_depth=_count_ceiling(name, entry, "max_depth"),
         )
-    return PageBudgetFile(pages=budgets, runs=runs)
+    return PageBudgetFile(
+        pages=budgets,
+        runs=runs,
+        cpu_benchmark_target_ms=None if target is None else float(target),
+    )
 
 
 def load_page_budgets(path: str | Path) -> dict[str, PageBudget]:
@@ -989,6 +1042,64 @@ def _largest_contentful_paint(page: Page) -> float | None:
     return float(value)
 
 
+def cpu_throttle_rate(
+    network: NetworkProfile,
+    benchmark_ms: float | None = None,
+    target_ms: float | None = None,
+) -> float | None:
+    """The DevTools CPU throttling rate a navigation runs under.
+
+    With a target and a measured benchmark the rate is the target over the benchmark, so a
+    fast runner is slowed more than a slow one and both emulate the same device; it is
+    clamped to `MIN_CPU_RATE` through `MAX_CPU_RATE` and rounded to two places. Otherwise
+    it is the profile's fixed rate.
+
+    Args:
+        network: The throttling profile.
+        benchmark_ms: The unthrottled CPU benchmark just measured, or None.
+        target_ms: The benchmark time the throttled CPU should take, or None.
+
+    Returns:
+        The rate, or None when the profile throttles no CPU.
+    """
+    fixed = CPU_SLOWDOWN.get(network)
+    if fixed is None:
+        return None
+    if target_ms is None or benchmark_ms is None or benchmark_ms <= 0:
+        return fixed
+    return round(min(max(target_ms / benchmark_ms, MIN_CPU_RATE), MAX_CPU_RATE), 2)
+
+
+def measure_cpu_benchmark(context: BrowserContext, *, repeats: int = CPU_BENCHMARK_REPEATS) -> float | None:
+    """Time a fixed script in a fresh, unthrottled page and keep the median.
+
+    Args:
+        context: The browser context the navigations run in.
+        repeats: How many times to run the script.
+
+    Returns:
+        The median duration in milliseconds, rounded to one place, or None when the browser
+        returned no usable timing.
+
+    Raises:
+        ValueError: When `repeats` is less than 1.
+    """
+    if repeats < 1:
+        msg = f"repeats must be at least 1, not {repeats}"
+        raise ValueError(msg)
+    page = context.new_page()
+    try:
+        timings: list[float] = []
+        for _ in range(repeats):
+            value: object = page.evaluate(CPU_BENCHMARK_SCRIPT)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                return None
+            timings.append(float(value))
+    finally:
+        page.close()
+    return round(statistics.median(timings), 1)
+
+
 def measure_navigation(
     context: BrowserContext,
     path: str,
@@ -1001,6 +1112,8 @@ def measure_navigation(
     templater: Templater = _DEFAULT_TEMPLATER,
     settle_quiet_ms: float = SETTLE_QUIET_MS,
     settle_cap_ms: float = SETTLE_CAP_MS,
+    cpu_rate: float | None = None,
+    cpu_benchmark_ms: float | None = None,
 ) -> PageLoadReport:
     """Open one page cold in `context` and report its timings and the API calls it made.
 
@@ -1021,10 +1134,14 @@ def measure_navigation(
         templater: Turns a URL into its templated path.
         settle_quiet_ms: How long without a new API call counts as settled.
         settle_cap_ms: The longest the page is watched after it became ready.
+        cpu_rate: The CPU throttling rate to apply; the profile's fixed rate when None.
+            Ignored under `none`, which throttles nothing.
+        cpu_benchmark_ms: The CPU benchmark measured before the navigation, for the report.
 
     Returns:
         The page's report.
     """
+    rate = None if network == "none" else cpu_throttle_rate(network) if cpu_rate is None else cpu_rate
     page = context.new_page()
     recorder = RequestRecorder(include)
     try:
@@ -1032,8 +1149,8 @@ def measure_navigation(
             session = context.new_cdp_session(page)
             session.send("Network.enable")
             session.send("Network.emulateNetworkConditions", dict(NETWORK_CONDITIONS[network]))
-            if network in CPU_SLOWDOWN:
-                session.send("Emulation.setCPUThrottlingRate", {"rate": CPU_SLOWDOWN[network]})
+            if rate is not None:
+                session.send("Emulation.setCPUThrottlingRate", {"rate": rate})
         page.on("requestfinished", recorder.on_finished)
         page.on("requestfailed", recorder.on_failed)
         started = time.time() * 1000
@@ -1052,7 +1169,7 @@ def measure_navigation(
         lcp = _largest_contentful_paint(page)
         calls = [call for call in recorder.calls if call.start_ms >= started]
         browser = context.browser
-        return summarize(
+        report = summarize(
             name,
             calls,
             navigation_start_ms=started,
@@ -1063,6 +1180,7 @@ def measure_navigation(
             run=run,
             templater=templater,
         )
+        return replace(report, cpu_benchmark_ms=cpu_benchmark_ms, cpu_rate=rate)
     finally:
         page.close()
 
@@ -1092,6 +1210,8 @@ class PageBudgetHarness:
         environ: The environment `GITHUB_STEP_SUMMARY` and `PERF_RESULTS_PATH` are read
             from; the process's when None.
         budgets: Per-page ceilings the summary compares each run with.
+        cpu_benchmark_target_ms: The CPU benchmark time each navigation is throttled to
+            emulate, or None for the profile's fixed rate.
     """
 
     include: RequestFilter
@@ -1101,6 +1221,7 @@ class PageBudgetHarness:
     summary_title: str = DEFAULT_SUMMARY_TITLE
     environ: Mapping[str, str] | None = None
     budgets: Mapping[str, PageBudget] = field(default_factory=dict)
+    cpu_benchmark_target_ms: float | None = None
 
     def measure(
         self,
@@ -1113,6 +1234,9 @@ class PageBudgetHarness:
     ) -> PageLoadReport:
         """Open one page cold once and report its timings and API calls.
 
+        Under a profile that throttles the CPU, the CPU benchmark is measured first and the
+        navigation's throttling rate calibrated from it.
+
         Args:
             context: A browser context whose `base_url` is the web origin.
             path: The route to open.
@@ -1123,6 +1247,7 @@ class PageBudgetHarness:
         Returns:
             The page's report.
         """
+        benchmark = measure_cpu_benchmark(context) if self.network in CPU_SLOWDOWN else None
         return measure_navigation(
             context,
             path,
@@ -1132,6 +1257,8 @@ class PageBudgetHarness:
             network=self.network,
             run=run,
             templater=self.templater,
+            cpu_rate=cpu_throttle_rate(self.network, benchmark, self.cpu_benchmark_target_ms),
+            cpu_benchmark_ms=benchmark,
         )
 
     def record(
@@ -1284,12 +1411,26 @@ def page_budget_runs(page_budget_file: PageBudgetFile | None) -> int:
 
 
 @pytest.fixture(scope="session")
+def page_budget_cpu_benchmark_target_ms(page_budget_file: PageBudgetFile | None) -> float | None:
+    """The CPU benchmark time navigations are throttled to emulate, from `page-budget.json`.
+
+    Args:
+        page_budget_file: The repository's budget file, or None.
+
+    Returns:
+        The file's `cpu_benchmark_target_ms`, or None for the profile's fixed rate.
+    """
+    return None if page_budget_file is None else page_budget_file.cpu_benchmark_target_ms
+
+
+@pytest.fixture(scope="session")
 def page_budget(
     page_budget_templater: Templater,
     page_budget_request_filter: RequestFilter,
     page_budget_summary_title: str,
     page_budget_ceilings: Mapping[str, PageBudget],
     page_budget_runs: int,
+    page_budget_cpu_benchmark_target_ms: float | None,
 ) -> PageBudgetHarness:
     """Measures pages and records every run for the shared workflow gate.
 
@@ -1301,6 +1442,7 @@ def page_budget(
         page_budget_summary_title: The heading of the trend table.
         page_budget_ceilings: Per-page ceilings the summary compares runs with.
         page_budget_runs: How many times `record` measures each page.
+        page_budget_cpu_benchmark_target_ms: The CPU benchmark time to calibrate to, or None.
 
     Returns:
         The harness.
@@ -1312,4 +1454,5 @@ def page_budget(
         runs=page_budget_runs,
         summary_title=page_budget_summary_title,
         budgets=page_budget_ceilings,
+        cpu_benchmark_target_ms=page_budget_cpu_benchmark_target_ms,
     )
