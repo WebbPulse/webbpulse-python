@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.211.0
+
+### Added
+
+- `webbpulse-gh --webbpulse-version` prints the installed `webbpulse` version, such as `webbpulse 0.211.0`, and exits 0 without obtaining a token or starting `gh` (PLAT-822). A plain `--version` still passes through to `gh` unchanged, so scripts that parse `gh version ...` keep working.
+- A `WEBBPULSE_GH_MIN_VERSION` floor. When it is set, `webbpulse-gh` (every command, `stack` and the `auth git-credential` helper included), `webbpulse-gh-token` and `webbpulse-gh-review` refuse with exit 1 before any token is minted when the installed release is older than the floor, or when the floor is not a dotted run of numbers such as `0.211.0`. Unset or blank means no check. A stale install, such as one below the authorship ledger release, now fails loudly instead of silently skipping what a newer release does. `webbpulse.ops.gh_token.parse_version` and `version_refusal` are its library form, and `webbpulse.ops.gh_token.main` takes an `environ` keyword for it.
+
 ## 0.210.0
 
 ### Changed

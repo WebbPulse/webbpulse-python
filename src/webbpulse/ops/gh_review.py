@@ -88,6 +88,7 @@ from webbpulse.ops.gh_token import (
     SecretReader,
     TokenMintError,
     read_app_settings,
+    version_refusal,
 )
 
 __all__ = [
@@ -676,7 +677,8 @@ def main(
         clock: The epoch-seconds clock.
 
     Returns:
-        `EXIT_OK`, `EXIT_REFUSED`, `EXIT_FAILURE` or `EXIT_USAGE`.
+        `EXIT_OK`, `EXIT_REFUSED`, `EXIT_FAILURE` or `EXIT_USAGE`; `EXIT_FAILURE` before any
+        token is minted when `version_refusal` objects to the installed release.
     """
     env: Mapping[str, str] = os.environ if environ is None else environ
     out: IO[str] = stdout if stdout is not None else sys.stdout
@@ -685,6 +687,10 @@ def main(
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return EXIT_OK if exc.code == 0 else EXIT_USAGE
+    stale = version_refusal(env)
+    if stale is not None:
+        print(f"{PROG}: {stale}", file=err)
+        return EXIT_FAILURE
     reviewer: str = args.agent_id.strip()
     if not reviewer and args.event == "APPROVE":
         print(f"{PROG}: refusing to approve: {MISSING_AGENT_ID}", file=err)

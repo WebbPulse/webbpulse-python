@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from moto import mock_aws
 from pytest import MonkeyPatch
 
+from webbpulse._version import __version__
 from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
@@ -32,9 +33,12 @@ from webbpulse.ops.gh_token import (
     EXIT_OK,
     EXIT_USAGE,
     KEYRING_SERVICE,
+    MIN_VERSION_VARIABLE,
     TokenMintError,
     main,
+    parse_version,
     render_token,
+    version_refusal,
 )
 
 if TYPE_CHECKING:
@@ -520,3 +524,73 @@ def test_render_token_refuses_each_shell_metacharacter(token: str) -> None:
 def test_installation_token_repr_hides_the_token() -> None:
     """The token never appears in the repr."""
     assert "ghs_secret" not in repr(InstallationToken(token="ghs_secret", expires_at=NOW))
+
+
+@pytest.mark.parametrize(
+    ("text", "parsed"),
+    [("0.211.0", (0, 211)), ("0.211", (0, 211)), ("1", (1,)), ("0", (0,)), ("0.0.0", (0,)), ("2.10.3", (2, 10, 3))],
+)
+def test_parse_version_drops_trailing_zeros(text: str, parsed: tuple[int, ...]) -> None:
+    """`0.211` and `0.211.0` are the same release."""
+    assert parse_version(text) == parsed
+
+
+@pytest.mark.parametrize("text", ["", "v1.0", "1.0rc1", "1..0", ".1", "1.", "1.0 ", "\u0661.\u0660"])
+def test_parse_version_refuses_anything_but_dotted_digits(text: str) -> None:
+    """Prefixes, suffixes, empty parts and non-ASCII digits are not versions."""
+    with pytest.raises(ValueError, match="is not a version"):
+        parse_version(text)
+
+
+@pytest.mark.parametrize(
+    ("floor", "installed", "refused"),
+    [
+        ("0.211.0", "0.210.9", True),
+        ("0.211.0", "0.211.0", False),
+        ("0.211", "0.211.0", False),
+        ("0.9.0", "0.10.0", False),
+        ("0.10.0", "0.9.0", True),
+        ("1", "0.999.999", True),
+    ],
+)
+def test_version_refusal_compares_numerically(floor: str, installed: str, *, refused: bool) -> None:
+    """Parts compare as numbers, so `0.10.0` is newer than `0.9.0`."""
+    reason = version_refusal({MIN_VERSION_VARIABLE: floor}, installed)
+
+    assert (reason is not None) is refused
+    if refused:
+        assert reason == (
+            f"webbpulse {installed} is older than {MIN_VERSION_VARIABLE}={floor}; "
+            f"reinstall webbpulse[gh-token]>={floor} with uv tool install"
+        )
+
+
+def test_version_refusal_ignores_an_unset_floor() -> None:
+    """No floor means no check."""
+    assert version_refusal({}) is None
+
+
+def test_the_cli_refuses_an_install_below_the_floor_before_minting(
+    run: Runner, github: GitHub, monkeypatch: MonkeyPatch
+) -> None:
+    """`webbpulse-gh-token` honours `WEBBPULSE_GH_MIN_VERSION` before it reads AWS or GitHub."""
+    _store_secret(_app_secret())
+    monkeypatch.setenv(MIN_VERSION_VARIABLE, "999.0.0")
+
+    code, out, err = run()
+
+    assert (code, out) == (EXIT_FAILURE, "")
+    assert f"webbpulse {__version__} is older than {MIN_VERSION_VARIABLE}=999.0.0" in err
+    assert github.requests == []
+
+
+def test_the_cli_refuses_a_malformed_floor(run: Runner, github: GitHub, monkeypatch: MonkeyPatch) -> None:
+    """A floor that is not a version fails closed."""
+    _store_secret(_app_secret())
+    monkeypatch.setenv(MIN_VERSION_VARIABLE, "latest")
+
+    code, out, err = run()
+
+    assert (code, out) == (EXIT_FAILURE, "")
+    assert f"{MIN_VERSION_VARIABLE} is malformed" in err
+    assert github.requests == []
