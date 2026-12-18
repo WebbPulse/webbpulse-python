@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.196.0
+
+### Added
+
+- `webbpulse.listing`: real list totals, exact or a lower bound, never by a Scan (PLAT-743). `PagedResponse[T]` renders exactly `{items, next_cursor, total, total_is_lower_bound}`: an exact total is `(N, false)`, a partial count `(N, true)`, and an unknown one `(null, false)`. The total is computed on the first page only; `PagedResponse.from_result` builds a page from a `webbpulse.pagination.PageResult`, calls the total only when the request sent no cursor and `?include_total` (`include_total_query`, default true) allows it, and answers `total=None` on every later page. Products subclass `PagedResponse` to add fields. `ListTotal` carries the count and whether it is a lower bound, with `ListTotal.from_loaded` for what a caller has loaded.
+- `CounterTable` keeps maintained counts in counter rows whose table, key and number attributes the caller chooses, so one row can hold a total and per-status counts. `apply` writes the item and `ADD`s each `CounterChange` in one `TransactWriteItems`, bumping `version` and setting `changed_at`; a change is conditioned on its row existing, so a collection that was never backfilled stays unknown instead of counting from zero, and the item is still written. An optional `DedupClaim` makes the transaction apply at most once per stream event. `read_total` is one `GetItem`, `read_many` one `BatchGetItem`, and both treat a missing row as unknown. `backfill` rewrites rows in the order given from a `recount` over `iter_all`, under a version check retried up to `BACKFILL_ATTEMPTS`.
+- `Repository.count_pages` is a `PageSource` of `Select=COUNT` query pages on a list's own key condition, and `count_within_budget` walks it under a page budget, answering a lower bound when the budget runs out: the bounded fallback for a collection with no counter row.
+
 ## 0.195.0
 
 ### Changed

@@ -1834,6 +1834,60 @@ class Repository:
                 return total
             kwargs["ExclusiveStartKey"] = last_key
 
+    def count_pages(
+        self,
+        key_condition: Any,
+        *,
+        page_size: int | None = None,
+        index_name: str | None = None,
+        filter_expression: Any | None = None,
+        consistent: bool = False,
+    ) -> PageSource[int, Item]:
+        """A `PageSource` of `Select=COUNT` query pages, one count per page, read one page at a time.
+
+        The counting form of `query_pages`: the same key condition, index and filter, but
+        DynamoDB returns each page's `Count` instead of its items. Each `PageResult` holds one
+        item, that page's count, and the page's `LastEvaluatedKey` as its cursor, so a caller
+        can stop after a page budget and still know whether more remain, which `count` cannot
+        say. `webbpulse.listing.count_within_budget` walks it under a budget.
+
+        Args:
+            key_condition: The key condition, as for `query`.
+            page_size: The `Limit` of each page, or `None` for DynamoDB's 1 MB page.
+            index_name: A secondary index to count on instead of the table.
+            filter_expression: An optional filter applied before counting.
+            consistent: Use a strongly consistent read. Ignored on an index.
+
+        Returns:
+            A source whose pages each hold one count and whose cursor is the page's
+            `LastEvaluatedKey`.
+        """
+        request: dict[str, Any] = {"KeyConditionExpression": key_condition, "Select": "COUNT"}
+        if page_size is not None:
+            request["Limit"] = page_size
+        if index_name is not None:
+            request["IndexName"] = index_name
+        else:
+            request["ConsistentRead"] = consistent
+        if filter_expression is not None:
+            request["FilterExpression"] = filter_expression
+
+        def read_page(cursor: Item | None) -> PageResult[int, Item]:
+            """One counted query page after `cursor`.
+
+            Args:
+                cursor: The `LastEvaluatedKey` to resume after, or `None` for the first page.
+
+            Returns:
+                The page's count as its only item, and its `LastEvaluatedKey`.
+            """
+            kwargs = request if cursor is None else {**request, "ExclusiveStartKey": cursor}
+            response = self.table.query(**_render_conditions(kwargs))
+            last_key = response.get("LastEvaluatedKey")
+            return PageResult(items=[int(response.get("Count", 0))], next_cursor=dict(last_key) if last_key else None)
+
+        return read_page
+
     @contextmanager
     def _conditional(self, condition: Any, key: Key | None) -> Iterator[None]:
         """Turn a rejected condition inside the block into `ConditionFailed`.
