@@ -5,13 +5,47 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.217.0
+## 0.207.0
 
 ### Added
 
 - `webbpulse-gh-review`, a review-only command for the WebbPulse Reviewer App (PLAT-795, SEC conditions 1b, 1c and 2d on PLAT-793). `webbpulse-gh-review --repo OWNER/NAME --agent-id ID --approve|--request-changes|--comment --body TEXT NUMBER` takes exactly those arguments and refuses anything else before it obtains a token. It mints a Reviewer installation token in-process for every call from the Secrets Manager secret `webbpulse-platform/reviewer-github-app` (the same SSO path as the Agent App's, never 1Password), refuses a secret whose `GITHUB_APP_ID` is not the Reviewer App's, scopes the token to the one named repository with only `pull_requests: write` and `contents: write`, refuses a `--repo` outside the organization before minting, and never caches, prints or exports the token. With that token it sends only `GET /repos/{o}/{r}/pulls/{n}` and `POST /repos/{o}/{r}/pulls/{n}/reviews` for the named pull request; `AllowlistTransport` refuses every other request. The review is pinned to the head commit it read, and every review body ends with the reviewing agent's id and session.
 - Approval is refused (exit 3) when the calling session (`CLAUDE_CODE_SESSION_ID`) is unknown, when the pull request is not open, when the session is recorded against the pull request's head branch, or when the Agent App authored the pull request and no authoring session is recorded. Request changes and comment are not gated.
 - `webbpulse.ops.gh_authorship`, the ledger that gate reads. `webbpulse-gh` appends the calling session, repository and branch to `$WEBBPULSE_GH_LEDGER` or `~/.local/state/webbpulse/gh-authorship.jsonl` (mode 0600) before it execs `pr create` or `auth git-credential get`, the credential request git makes to push. Nothing is recorded outside an agent session, and a record that cannot be written is reported on stderr without stopping the command.
+
+## 0.206.0
+
+### Added
+
+- `E2E_READ_ONLY_SIGNED_IN=true` lets a read-only e2e run (`E2E_READ_ONLY=true`) sign in as the durable production e2e user, so the page-load budget can measure signed-in pages in production (PLAT-752). It is honoured only on a read-only run, and there it requires `E2E_USER_EMAIL` and `E2E_USER_PASSWORD`: the opt-in without them raises `MissingEnvironment` naming the missing variables. Outside a read-only run it is ignored, and without it a read-only run stays anonymous exactly as before. Exported as `webbpulse.e2e.READ_ONLY_SIGNED_IN`, with `E2EEnvironment.read_only_signed_in` and `E2EEnvironment.signs_in_read_only`.
+- The `e2e_signed_in_read_only` marker (`webbpulse.e2e.READ_ONLY_SIGNED_IN_MARKER`) declares a case that signs in but never writes. On an opted-in read-only run only these cases sign in, even if they also carry `e2e_writes`; every other case that carries `e2e_writes` or requests `user_session` or `credentials` (`webbpulse.e2e.SIGNED_IN_FIXTURES`) is skipped with the existing `READ_ONLY_REASON`. Outside a read-only run the marker is a no-op.
+- `login(..., read_only=True)` returns a session whose `client` refuses every method but GET, HEAD and OPTIONS with `webbpulse.e2e.ReadOnlyViolation` before sending, through every clone. The refresh POST goes through the session's private `IdentitySession.auth_client`, so the login and refresh token exchange are the only writes it sends. `E2EClient.read_only`, `E2EClient.as_read_only()` and `webbpulse.e2e.client.SAFE_METHODS` back it.
+- `webbpulse.e2e.browser.ReadOnlyRouteGuard`: a marked case's browser `context` on an opted-in run routes every request to the API origin through it, so only safe methods and the identity login and refresh POSTs pass and everything else is aborted. That context records no trace and saves no screenshot, and routing disables its HTTP cache, so its page loads are cold. Writes made outside the API client and the browser, such as through a boto3 client, are not intercepted.
+
+## 0.205.0
+
+### Added
+
+- `BaseServiceSettings.origin_verify_header` (environment `ORIGIN_VERIFY_HEADER`) and the secret `webbpulse.http.ORIGIN_VERIFY_SECRET` (`ORIGIN_VERIFY_SECRET`, resolved through `resolve_secret`, so from the environment or the app secret). A CloudFront `/api/*` behavior adds that header as a custom origin header carrying the secret (PLAT-768). Products that serve the API same-origin through CloudFront must set both before they do, or every caller's rate limit and audit IP is a CloudFront edge address.
+- `webbpulse.http.reset_origin_verify_cache()`, which forgets the setting and secret `client_ip` resolves once per process.
+
+### Changed
+
+- `webbpulse.http.client_ip` returns the real viewer IP for a request that carries the origin-verify header with the right value, compared in constant time with `hmac.compare_digest`: the IP in `CloudFront-Viewer-Address` (`ip:port`, `[ipv6]:port` or bare IPv6 with a trailing `:port`), else the viewer's `X-Forwarded-For` entry, the last one once a trailing entry equal to API Gateway's `sourceIp` is dropped (PLAT-768). Without the header, with the wrong value, or with either setting unset, it returns API Gateway's `sourceIp` as before, and a client's own `X-Forwarded-For` is never read. The signature and `local_fallback` are unchanged.
+
+## 0.204.0
+
+### Added
+
+- `webbpulse.identity` token responses can carry a product's `user` and `boot` data, so a web app restores its session, user and boot data in one round trip. The optional `session_payload(user) -> SessionPayload | None` hook (`SessionPayloadHooks`, defaulting to `None` on `BaseIdentityHooks`) runs once per accepted refresh, login, MFA completion, sign-up or desktop handoff, and its keys are added after the token fields. Only `user` and `boot` are accepted: any other key, or one the body already holds, raises `SessionPayloadRejected`. Without the hook the body is unchanged. `merge_session_payload` and `SESSION_PAYLOAD_KEYS` are exported (PLAT-780).
+
+## 0.203.0
+
+### Added
+
+- Plain OTLP/HTTP export for a collector other than X-Ray, such as the Spanwake ingest (PLAT-296). The plain span exporter now compresses with gzip and, when `WEBBPULSE_OTLP_API_KEY` resolves, sends it as `Authorization: Bearer <key>`, but only over `https` or to a loopback host (`localhost`, `127.0.0.1`, `::1`); a remote plain-`http` endpoint gets a warning naming its host and the export goes on without auth, so the key never crosses a network in cleartext. `configure_tracing` takes `api_key` and `secret_resolver`; with neither it reads the environment variable. `webbpulse.composition.configure_tracing` passes the settings' `resolve_secret`, so the key comes from the environment or the app secret. A resolver that raises is logged by error type only and the export goes on without a key; the key itself is never logged. X-Ray endpoints stay SigV4 signed and never look the key up.
+- `webbpulse.otel.configure_log_export`: opt-in OTLP log export behind `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (`LOGS_ENDPOINT_ENV`). It installs a `LoggerProvider` with a `BatchLogRecordProcessor` and adds `OtlpLoggingHandler` to the root logger, which exports each record with its severity, code location, scalar `extra` fields and the active span's trace context, and drops `opentelemetry.*` records so exporter failures cannot feed back. The exporter is gzip compressed and carries the same bearer key. With the variable unset nothing changes. Needs `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http` 1.46 or later; on older versions it warns and exports nothing. `webbpulse.composition.configure_tracing` calls it through `webbpulse.composition.configure_log_export` (`OTLP_LOGS_ENDPOINT_ENV`), independently of the traces gate.
+- `flush_logs` and `shutdown_log_export`. `TelemetryFlushMiddleware`, and so `install_telemetry_flush`, `instrument_fastapi` and the `webbpulse.lambda_entry.run_uvicorn` per-invocation flush, flushes logs after spans and metrics within the same budget; the lifespan shutdown and the `atexit` net shut log export down after tracing.
 
 ## 0.202.0
 

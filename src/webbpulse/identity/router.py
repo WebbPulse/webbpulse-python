@@ -11,6 +11,7 @@ import json
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit
 
+from webbpulse.identity.hooks import merge_session_payload
 from webbpulse.identity.storage import IdentityStores
 from webbpulse.identity.tokens import DISCOVERY_PATH, JWKS_PATH
 
@@ -752,15 +753,19 @@ def _mount_flows(
     def success_body(result: Any) -> dict[str, Any]:
         """The success envelope for an authentication.
 
-        `access_token` and `expires_in` only, plus whatever the flow added. The refresh
-        token is never in the body: it goes in the cookie.
+        `access_token` and `expires_in` only, plus whatever the flow added, plus the
+        product's `user` and `boot` when its `session_payload` hook supplied them. The
+        refresh token is never in the body: it goes in the cookie.
         """
-        return {
-            "access_token": result.access_token,
-            "token_type": "Bearer",
-            "expires_in": result.expires_in,
-            **dict(result.extra),
-        }
+        return merge_session_payload(
+            {
+                "access_token": result.access_token,
+                "token_type": "Bearer",
+                "expires_in": result.expires_in,
+                **dict(result.extra),
+            },
+            result.session_payload,
+        )
 
     @router.post(
         f"{prefix}{REGISTER_PATH}",
