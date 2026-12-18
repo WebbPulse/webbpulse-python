@@ -1390,7 +1390,7 @@ def _resolve_api_key(api_key: str | None, secret_resolver: SecretResolver | None
     except Exception as error:
         _log.warning(
             "Resolving the OTLP API key failed; exporting without it.",
-            extra={"otlp_api_key_secret": OTLP_API_KEY_SECRET, "error_type": type(error).__name__},
+            extra={"error_type": type(error).__name__},
         )
         return None
     return (resolved or "").strip() or None
