@@ -58,9 +58,11 @@ refuses it and every route to the `gh stack` extension, and the wrapper instead 
 token (PLAT-630).
 
 Before it execs `pr create` or `auth git-credential get`, the wrapper records the calling agent
-session against the branch in the `webbpulse.ops.gh_authorship` ledger, so
-`webbpulse-gh-review` can refuse to let that session approve its own pull request (PLAT-795).
-A record that cannot be written is reported on stderr and never stops the command.
+(`WEBBPULSE_AGENT_ID`) and its session against the branch in the `webbpulse.ops.gh_authorship`
+ledger, so `webbpulse-gh-review` can refuse to let that agent approve its own pull request
+(PLAT-795, PLAT-814). Inside an agent session a `pr create` without a valid `WEBBPULSE_AGENT_ID`
+is refused before any token is obtained. A record that cannot be written is reported on stderr
+and never stops the command.
 """
 
 from __future__ import annotations
@@ -77,7 +79,13 @@ from typing import IO, TYPE_CHECKING, Final, Protocol
 import httpx
 
 from webbpulse.integrations.github import GitHubError, InstallationToken
-from webbpulse.ops.gh_authorship import AuthorshipLedger, GitRunner, record_authorship, run_git
+from webbpulse.ops.gh_authorship import (
+    AuthorshipLedger,
+    GitRunner,
+    authorship_refusal,
+    record_authorship,
+    run_git,
+)
 from webbpulse.ops.gh_stack import STACK_COMMAND, StackRunner
 from webbpulse.ops.gh_stack import run as run_stack
 from webbpulse.ops.gh_token import (
@@ -795,7 +803,7 @@ def main(
     env: Mapping[str, str] = os.environ if environ is None else environ
     err: IO[str] = stderr if stderr is not None else sys.stderr
     stacked = args[:1] == [STACK_COMMAND]
-    reason = None if stacked else refusal(args)
+    reason = None if stacked else refusal(args) or authorship_refusal(args, env)
     if reason is not None:
         print(f"{PROG}: {reason}; not running {GH_EXECUTABLE}", file=err)
         return EXIT_FAILURE

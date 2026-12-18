@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.230.0
+
+### Changed
+
+- `webbpulse-gh-review` keys its self-approval gate on the agent, not the session (PLAT-814). Every subagent of one Claude Code session shares `CLAUDE_CODE_SESSION_ID`, so under 0.207.0 no agent could approve another agent's pull request. An approval is now refused (exit 3) when the approver's `--agent-id` is recorded against the pull request's head branch. A ledger line written by 0.207.0, which names no agent, still refuses every agent in its session. A missing or blank `--agent-id` on `--approve` is refused with exit 3 before any token is minted, as is an `--agent-id` that differs from a `WEBBPULSE_AGENT_ID` set in the caller's environment. `--request-changes` and `--comment` still need an `--agent-id` (exit 2 without one). The gate prevents mistakes and is not a security boundary (PLAT-802).
+- Every authorship ledger line now carries `agent` alongside `repo`, `branch`, `session`, `via` and `at`; there is one line format. `AuthorshipLedger.sessions` is replaced by `AuthorshipLedger.authors`, which returns `Author(session, agent)` values, with `agent` None for a 0.207.0 line.
+- The agent id comes from `WEBBPULSE_AGENT_ID`, set by the agent on the command that opens or pushes; the harness exposes no per-subagent id. Inside an agent session `webbpulse-gh pr create` without a valid `WEBBPULSE_AGENT_ID` is refused (exit 1) before a token is obtained. `auth git-credential get` without one records nothing, because the same request serves fetches.
+
+### Added
+
+- `webbpulse-gh-pre-push`, a git `pre-push` hook that records the agent against every branch a push creates or updates, read from the hook's standard input (PLAT-803). `git push origin HEAD:tw/other` records `tw/other`, and pushes over SSH or with a keychain-cached credential, which never reach the credential helper, are recorded. Inside an agent session it aborts the push when `WEBBPULSE_AGENT_ID` is missing or the ledger cannot be written. Deletions, tags, remotes outside GitHub and pushes outside an agent session pass unrecorded. `webbpulse.ops.gh_authorship.parse_pre_push` and `pre_push_main` are its library form.
 ## 0.208.0
 
 ### Added

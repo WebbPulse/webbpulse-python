@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import io
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +42,7 @@ HEAD_SHA = "a" * 40
 REVIEWER_SESSION = "11111111-2222-3333-4444-555555555555"
 AUTHOR_SESSION = "99999999-8888-7777-6666-555555555555"
 AGENT_ID = "a0b70143a44fb77c3"
+AUTHOR_AGENT = "a9f8e7d6c5b4a3921"
 
 
 def _private_pem() -> str:
@@ -181,14 +182,28 @@ def ledger(tmp_path: Path) -> AuthorshipLedger:
     return AuthorshipLedger(tmp_path / "ledger.jsonl")
 
 
-def _record(ledger: AuthorshipLedger, session: str) -> None:
-    """Record `session` against the pull request's head branch.
+def _record(ledger: AuthorshipLedger, session: str, agent: str = AUTHOR_AGENT) -> None:
+    """Record an agent and its session against the pull request's head branch.
+
+    Args:
+        ledger: The ledger.
+        session: The session id.
+        agent: The agent id.
+    """
+    ledger.append(AuthorshipRecord(repo=REPO, branch=BRANCH, session=session, agent=agent, via="pr-create", at=NOW))
+
+
+def _record_legacy(ledger: AuthorshipLedger, session: str) -> None:
+    """Write a ledger line in the 0.207.0 shape, which names a session and no agent.
 
     Args:
         ledger: The ledger.
         session: The session id.
     """
-    ledger.append(AuthorshipRecord(repo=REPO, branch=BRANCH, session=session, via="pr-create", at=NOW))
+    ledger.path.parent.mkdir(parents=True, exist_ok=True)
+    line = {"at": NOW, "branch": BRANCH, "repo": REPO, "session": session, "via": "push"}
+    with ledger.path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(line) + "\n")
 
 
 def _run(
@@ -196,6 +211,7 @@ def _run(
     ledger: AuthorshipLedger,
     *argv: str,
     session: str | None = REVIEWER_SESSION,
+    environ: Mapping[str, str] | None = None,
 ) -> Result:
     """Run `webbpulse-gh-review` once.
 
@@ -204,15 +220,19 @@ def _run(
         ledger: The authorship ledger.
         *argv: The arguments.
         session: The calling session id, or None for none.
+        environ: More environment for the call.
 
     Returns:
         The exit code and output.
     """
     out, err = io.StringIO(), io.StringIO()
     transport = httpx.MockTransport(github.handler)
+    env = dict(environ or {})
+    if session is not None:
+        env["CLAUDE_CODE_SESSION_ID"] = session
     code = main(
         list(argv),
-        environ={} if session is None else {"CLAUDE_CODE_SESSION_ID": session},
+        environ=env,
         stdout=out,
         stderr=err,
         secrets=boto3.client("secretsmanager", region_name=DEFAULT_REGION),
@@ -224,17 +244,18 @@ def _run(
     return Result(code=code, stdout=out.getvalue(), stderr=err.getvalue())
 
 
-def _review_args(event: str, body: str = "Plan matches the intent; CI green.") -> list[str]:
+def _review_args(event: str, body: str = "Plan matches the intent; CI green.", agent: str = AGENT_ID) -> list[str]:
     """The arguments for one review of the scripted pull request.
 
     Args:
         event: `--approve`, `--request-changes` or `--comment`.
         body: The review text.
+        agent: The reviewing agent's id.
 
     Returns:
         The argv.
     """
-    return ["--repo", REPO, "--agent-id", AGENT_ID, event, "--body", body, str(NUMBER)]
+    return ["--repo", REPO, "--agent-id", agent, event, "--body", body, str(NUMBER)]
 
 
 def test_an_approval_from_another_session_is_submitted_on_the_head_commit(
@@ -289,24 +310,94 @@ def test_a_github_refusal_is_reported_without_the_token(github: GitHub, ledger: 
     assert TOKEN not in result.stderr + result.stdout
 
 
-def test_the_authoring_session_may_not_approve(github: GitHub, ledger: AuthorshipLedger) -> None:
-    """A session recorded against the head branch is refused, and no review is posted."""
+def test_the_authoring_agent_may_not_approve(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """The agent recorded against the head branch is refused, and no review is posted."""
     _store_secret()
-    _record(ledger, REVIEWER_SESSION)
+    _record(ledger, REVIEWER_SESSION, agent=AGENT_ID)
     result = _run(github, ledger, *_review_args("--approve"))
     assert result.code == EXIT_REFUSED
-    assert "may not approve its own work" in result.stderr
+    assert "this agent opened or pushed" in result.stderr
     assert github.reviews() == []
 
 
-def test_a_session_that_only_pushed_may_not_approve(github: GitHub, ledger: AuthorshipLedger) -> None:
-    """A later pusher is refused even when another session opened the pull request."""
+def test_the_authoring_agent_is_refused_from_another_session(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """The agent id, not the session, decides: the same agent in a new session is still refused."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION, agent=AGENT_ID)
+    assert _run(github, ledger, *_review_args("--approve")).code == EXIT_REFUSED
+    assert github.reviews() == []
+
+
+def test_another_agent_in_the_same_session_may_approve(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A sibling subagent sharing the author's session approves, because only the agent id is compared."""
+    _store_secret()
+    _record(ledger, REVIEWER_SESSION, agent=AUTHOR_AGENT)
+    result = _run(github, ledger, *_review_args("--approve"))
+    assert result.code == EXIT_OK, result.stderr
+    [review] = github.reviews()
+    assert review["event"] == "APPROVE"
+
+
+def test_an_agent_that_only_pushed_may_not_approve(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A later pusher is refused even when another agent opened the pull request."""
     _store_secret()
     _record(ledger, AUTHOR_SESSION)
-    ledger.append(AuthorshipRecord(repo=REPO.lower(), branch=BRANCH, session=REVIEWER_SESSION, via="push", at=NOW))
+    ledger.append(
+        AuthorshipRecord(
+            repo=REPO.lower(), branch=BRANCH, session=REVIEWER_SESSION, agent=AGENT_ID, via="pre-push", at=NOW
+        )
+    )
     result = _run(github, ledger, *_review_args("--approve"))
     assert result.code == EXIT_REFUSED
     assert github.reviews() == []
+
+
+def test_a_legacy_line_without_an_agent_id_falls_back_to_the_session(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A 0.207.0 ledger line naming the caller's session refuses every agent in that session."""
+    _store_secret()
+    _record_legacy(ledger, REVIEWER_SESSION)
+    result = _run(github, ledger, *_review_args("--approve"))
+    assert result.code == EXIT_REFUSED
+    assert "before agent ids were recorded" in result.stderr
+    assert github.reviews() == []
+
+
+def test_a_legacy_line_from_another_session_allows_approval(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A 0.207.0 ledger line for a different session counts as a recorded author and does not refuse."""
+    _store_secret()
+    _record_legacy(ledger, AUTHOR_SESSION)
+    assert _run(github, ledger, *_review_args("--approve")).code == EXIT_OK
+    assert len(github.reviews()) == 1
+
+
+@pytest.mark.parametrize("agent_args", [[], ["--agent-id", ""], ["--agent-id", "   "]])
+def test_an_approval_without_an_agent_id_is_refused_before_minting(
+    github: GitHub, ledger: AuthorshipLedger, agent_args: list[str]
+) -> None:
+    """A missing or blank `--agent-id` cannot slip past the gate; it is refused with the refusal code."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    result = _run(github, ledger, "--repo", REPO, *agent_args, "--approve", "--body", "x", str(NUMBER))
+    assert result.code == EXIT_REFUSED
+    assert "--agent-id" in result.stderr
+    assert github.requests == []
+
+
+def test_an_agent_id_that_contradicts_the_shells_agent_is_refused(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """An approver whose `WEBBPULSE_AGENT_ID` names another agent than `--agent-id` is refused before minting."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    result = _run(github, ledger, *_review_args("--approve"), environ={"WEBBPULSE_AGENT_ID": AUTHOR_AGENT})
+    assert result.code == EXIT_REFUSED
+    assert "differs from WEBBPULSE_AGENT_ID" in result.stderr
+    assert github.requests == []
+
+
+def test_an_agent_id_matching_the_shells_agent_may_approve(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """`WEBBPULSE_AGENT_ID` equal to `--agent-id` is accepted."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    assert _run(github, ledger, *_review_args("--approve"), environ={"WEBBPULSE_AGENT_ID": AGENT_ID}).code == EXIT_OK
 
 
 def test_an_unknown_session_may_not_approve_and_no_token_is_minted(github: GitHub, ledger: AuthorshipLedger) -> None:
@@ -326,7 +417,7 @@ def test_an_agent_pull_request_with_no_recorded_author_may_not_be_approved(
     _store_secret()
     result = _run(github, ledger, *_review_args("--approve"))
     assert result.code == EXIT_REFUSED
-    assert "no authoring session is recorded" in result.stderr
+    assert "no author is recorded" in result.stderr
     assert github.reviews() == []
 
 
@@ -376,7 +467,8 @@ def test_the_authoring_session_may_still_request_changes_or_comment(
         [*_review_args("--approve"), "--show-token"],
         ["--repo", REPO, "--agent-id", AGENT_ID, "--approve", "--comment", "--body", "x", "1"],
         ["--repo", REPO, "--agent-id", AGENT_ID, "--body", "x", "1"],
-        ["--repo", REPO, "--approve", "--body", "x", "1"],
+        ["--repo", REPO, "--comment", "--body", "x", "1"],
+        ["--repo", REPO, "--agent-id", "", "--comment", "--body", "x", "1"],
         ["--repo", REPO, "--agent-id", AGENT_ID, "--approve", "1"],
         ["--repo", REPO, "--agent-id", AGENT_ID, "--approve", "--body", "  ", "1"],
         ["--repo", "../../user", "--agent-id", AGENT_ID, "--approve", "--body", "x", "1"],
