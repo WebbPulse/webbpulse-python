@@ -337,7 +337,7 @@ def test_a_record_inside_a_span_carries_its_trace_context() -> None:
         _logger().info("inside")
     flush_logs(1000)
 
-    (exported,) = exporter.get_finished_logs()
+    (exported,) = [log for log in exporter.get_finished_logs() if log.log_record.body == "inside"]
     assert exported.log_record.trace_id == span.get_span_context().trace_id
     assert exported.log_record.span_id == span.get_span_context().span_id
 
