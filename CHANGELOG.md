@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.207.0
+
+### Added
+
+- `webbpulse-gh-review`, a review-only command for the WebbPulse Reviewer App (PLAT-795, SEC conditions 1b, 1c and 2d on PLAT-793). `webbpulse-gh-review --repo OWNER/NAME --agent-id ID --approve|--request-changes|--comment --body TEXT NUMBER` takes exactly those arguments and refuses anything else before it obtains a token. It mints a Reviewer installation token in-process for every call from the Secrets Manager secret `webbpulse-platform/reviewer-github-app` (the same SSO path as the Agent App's, never 1Password), refuses a secret whose `GITHUB_APP_ID` is not the Reviewer App's, scopes the token to the one named repository with only `pull_requests: write` and `contents: write`, refuses a `--repo` outside the organization before minting, and never caches, prints or exports the token. With that token it sends only `GET /repos/{o}/{r}/pulls/{n}` and `POST /repos/{o}/{r}/pulls/{n}/reviews` for the named pull request; `AllowlistTransport` refuses every other request. The review is pinned to the head commit it read, and every review body ends with the reviewing agent's id and session.
+- Approval is refused (exit 3) when the calling session (`CLAUDE_CODE_SESSION_ID`) is unknown, when the pull request is not open, when the session is recorded against the pull request's head branch, or when the Agent App authored the pull request and no authoring session is recorded. Request changes and comment are not gated.
+- `webbpulse.ops.gh_authorship`, the ledger that gate reads. `webbpulse-gh` appends the calling session, repository and branch to `$WEBBPULSE_GH_LEDGER` or `~/.local/state/webbpulse/gh-authorship.jsonl` (mode 0600) before it execs `pr create` or `auth git-credential get`, the credential request git makes to push. Nothing is recorded outside an agent session, and a record that cannot be written is reported on stderr without stopping the command.
+
 ## 0.206.0
 
 ### Added
