@@ -30,6 +30,7 @@ from moto import mock_aws
 from pytest import MonkeyPatch
 
 import webbpulse.ops.gh_token as gh_token
+from webbpulse._version import __version__
 from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh import (
     CHECKS_GRACE_SECONDS,
@@ -55,6 +56,7 @@ from webbpulse.ops.gh_token import (
     EXIT_FAILURE,
     EXIT_OK,
     KEYRING_SERVICE,
+    MIN_VERSION_VARIABLE,
     TokenMintError,
 )
 
@@ -1553,3 +1555,106 @@ def test_a_checks_watch_lists_with_a_real_child_by_default(run: Wrapper) -> None
 
     assert result == EXIT_OK
     assert err.getvalue() == ""
+
+
+def _floor_above_installed() -> str:
+    """A `WEBBPULSE_GH_MIN_VERSION` one minor release above the installed package.
+
+    Returns:
+        The floor.
+    """
+    major, minor, *_ = (int(part) for part in __version__.split("."))
+    return f"{major}.{minor + 1}.0"
+
+
+def test_webbpulse_version_prints_the_package_version_without_a_token(
+    github: GitHub, keyring: FakeKeyring, clock: Clock, execute: Exec, which: Which
+) -> None:
+    """`--webbpulse-version` reports the installed release and never reaches GitHub or `gh`."""
+    out, err = io.StringIO(), io.StringIO()
+
+    code = main(
+        ["--webbpulse-version"],
+        environ={MIN_VERSION_VARIABLE: _floor_above_installed()},
+        stdout=out,
+        stderr=err,
+        http=httpx.Client(transport=httpx.MockTransport(github.handler)),
+        keyring_backend=keyring,
+        clock=clock,
+        execute=execute,
+        which=which,
+    )
+
+    assert (code, out.getvalue(), err.getvalue()) == (EXIT_OK, f"webbpulse {__version__}\n", "")
+    assert github.minted == 0
+    assert execute.calls == []
+    assert which.asked == []
+
+
+def test_plain_version_still_passes_through_to_gh(run: Wrapper, execute: Exec) -> None:
+    """`--version` stays `gh`'s, so scripts that parse `gh version ...` keep working."""
+    _store_secret()
+
+    result = run("--version")
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    [(_, argv, _)] = execute.calls
+    assert argv == [GH_PATH, "--version"]
+
+
+def test_webbpulse_version_with_more_arguments_is_refused(run: Wrapper, github: GitHub, execute: Exec) -> None:
+    """Only a lone `--webbpulse-version` is the wrapper's; anything after it is not a gh command."""
+    result = run("--webbpulse-version", "pr", "list")
+
+    assert result.code == EXIT_FAILURE
+    assert github.minted == 0
+    assert execute.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("pr", "list"),
+        ("--version",),
+        ("auth", "git-credential", "get"),
+        ("pr", "checks", "1", "--watch"),
+        ("stack", "list"),
+    ],
+)
+def test_an_install_below_the_floor_is_refused_before_minting(
+    run: Wrapper, github: GitHub, execute: Exec, argv: tuple[str, ...]
+) -> None:
+    """Every path that could obtain a token, the credential helper and `stack` included, honours the floor."""
+    _store_secret()
+    floor = _floor_above_installed()
+
+    result = run(*argv, environ={MIN_VERSION_VARIABLE: floor})
+
+    assert result.code == EXIT_FAILURE
+    assert f"webbpulse {__version__} is older than {MIN_VERSION_VARIABLE}={floor}" in result.stderr
+    assert github.minted == 0
+    assert execute.calls == []
+
+
+@pytest.mark.parametrize("floor", ["latest", "v0.1.0", "0.211.0rc1", "1..2", "0.211.0\n1"])
+def test_a_malformed_floor_is_refused_before_minting(run: Wrapper, github: GitHub, execute: Exec, floor: str) -> None:
+    """A floor that is not a dotted run of numbers fails closed rather than being ignored."""
+    _store_secret()
+
+    result = run("pr", "list", environ={MIN_VERSION_VARIABLE: floor})
+
+    assert result.code == EXIT_FAILURE
+    assert f"{MIN_VERSION_VARIABLE} is malformed" in result.stderr
+    assert github.minted == 0
+    assert execute.calls == []
+
+
+@pytest.mark.parametrize("floor", [__version__, "0.1", "0", "  ", ""])
+def test_a_floor_at_or_below_the_install_runs_gh(run: Wrapper, execute: Exec, floor: str) -> None:
+    """A satisfied, blank or empty floor changes nothing."""
+    _store_secret()
+
+    result = run("pr", "list", environ={MIN_VERSION_VARIABLE: floor})
+
+    assert result == Result(code=EXIT_OK, stderr="")
+    assert len(execute.calls) == 1

@@ -622,3 +622,28 @@ def test_the_allowlist_refuses_a_query_string() -> None:
     ):
         client.get(PULL, params={"x": "1"})
     assert inner.sent == []
+
+
+@pytest.mark.parametrize(
+    ("floor", "message"), [("999.0.0", "is older than WEBBPULSE_GH_MIN_VERSION=999.0.0"), ("latest", "is malformed")]
+)
+def test_an_install_below_or_a_malformed_floor_is_refused_before_minting(
+    github: GitHub, ledger: AuthorshipLedger, floor: str, message: str
+) -> None:
+    """The reviewer honours `WEBBPULSE_GH_MIN_VERSION` before any token is minted or review sent."""
+    _store_secret()
+
+    result = _run(github, ledger, *_review_args("--comment"), environ={"WEBBPULSE_GH_MIN_VERSION": floor})
+
+    assert result.code == EXIT_FAILURE
+    assert message in result.stderr
+    assert github.requests == []
+
+
+def test_a_satisfied_floor_lets_the_review_through(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A floor at or below the installed release changes nothing."""
+    _store_secret()
+
+    result = _run(github, ledger, *_review_args("--comment"), environ={"WEBBPULSE_GH_MIN_VERSION": "0.1.0"})
+
+    assert result.code == EXIT_OK

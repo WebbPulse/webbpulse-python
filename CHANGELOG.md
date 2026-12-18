@@ -5,11 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.230.0
+## 0.212.0
 
 ### Added
 
 - `webbpulse-gh-hooks install|uninstall [--worktree PATH]`, which installs the `webbpulse-gh-pre-push` authorship hook for one git worktree (PLAT-816). It writes hook scripts to `$HOME/.local/share/webbpulse/git-hooks`, outside every repository and never group- or world-writable, enables `extensions.worktreeConfig` in the repository's shared config and sets the worktree's own `core.hooksPath` there; it never writes a global or system setting. The `pre-push` script runs `webbpulse-gh-pre-push` with git's standard input kept and, only when it exits 0, the repository's own `pre-push` from `$(git rev-parse --git-common-dir)/hooks`; every other client-side hook passes through to the repository's hook of the same name there. A tracked hooks directory (`.githooks`, `.husky`) is never run. Inside an agent session a missing `webbpulse-gh-pre-push` aborts the push; outside one the push is unchanged. The installer refuses a repository whose shared config sets `core.bare=true` or `core.worktree`, and refuses when another scope already sets `core.hooksPath`. Running it twice changes nothing, and `uninstall` unsets only the worktree key. `webbpulse.ops.gh_hooks.install` and `uninstall` are its library form.
+
+## 0.211.0
+
+### Added
+
+- `webbpulse-gh --webbpulse-version` prints the installed `webbpulse` version, such as `webbpulse 0.211.0`, and exits 0 without obtaining a token or starting `gh` (PLAT-822). A plain `--version` still passes through to `gh` unchanged, so scripts that parse `gh version ...` keep working.
+- A `WEBBPULSE_GH_MIN_VERSION` floor. When it is set, `webbpulse-gh` (every command, `stack` and the `auth git-credential` helper included), `webbpulse-gh-token` and `webbpulse-gh-review` refuse with exit 1 before any token is minted when the installed release is older than the floor, or when the floor is not a dotted run of numbers such as `0.211.0`. Unset or blank means no check. A stale install, such as one below the authorship ledger release, now fails loudly instead of silently skipping what a newer release does. `webbpulse.ops.gh_token.parse_version` and `version_refusal` are its library form, and `webbpulse.ops.gh_token.main` takes an `environ` keyword for it.
 
 ## 0.210.0
 

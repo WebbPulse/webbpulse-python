@@ -354,6 +354,12 @@ built-in, which would run a user alias or extension with the token in its enviro
 `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to `cat`, `false` and `echo`. `auth
 git-credential` still works as git's credential helper.
 
+`webbpulse-gh --webbpulse-version` prints the installed release (`webbpulse 0.211.0`) without
+obtaining a token; `--version` is still `gh`'s own (PLAT-822). Set `WEBBPULSE_GH_MIN_VERSION`
+to a release such as `0.211.0` and `webbpulse-gh`, `webbpulse-gh-token` and
+`webbpulse-gh-review` refuse with exit `1`, before any token is minted, when the installed
+release is older or the floor is not a dotted run of numbers. Unset or blank means no check.
+
 An installation token lives one hour and `gh` reads `GH_TOKEN` only at start, so the two
 read-only watch commands, `pr checks --watch` and `run watch`, run as a child instead (PLAT-512):
 five minutes before the token expires the wrapper obtains a fresh one, stops the child and starts
