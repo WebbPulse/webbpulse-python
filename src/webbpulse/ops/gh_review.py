@@ -32,7 +32,8 @@ agent (`WEBBPULSE_AGENT_ID`) and session that open a pull request or push its br
 `webbpulse.ops.gh_authorship` ledger. An approval is refused when `--agent-id` is missing or
 blank, when it differs from a `WEBBPULSE_AGENT_ID` set in the caller's environment, when the
 session is unknown, when that agent id is recorded against the pull request's head branch, when
-a ledger line written before agent ids were recorded names the calling session, or when the
+a ledger line that names no agent (written before agent ids were recorded, or by an agent
+that did not set `WEBBPULSE_AGENT_ID`) names the calling session, or when the
 pull request was authored by the Agent App and no author was recorded. Two agents in one session
 may therefore approve each other's pull requests. Request changes and comment are allowed from
 any agent. The approval is pinned to the head commit that was checked, so a later push cannot
@@ -182,8 +183,7 @@ def approval_refusal(
     """Why this agent must not approve the pull request, or None when it may.
 
     A ledger line that names an agent is matched on its agent id alone, so a sibling agent in the
-    same session may approve. A line written before agent ids were recorded is matched on its
-    session instead.
+    same session may approve. A line that names no agent is matched on its session instead.
 
     Args:
         facts: The pull request as GitHub described it.
@@ -206,8 +206,8 @@ def approval_refusal(
         return "this agent opened or pushed the pull request's branch, and may not approve its own work"
     if any(author.agent is None and author.session == session for author in recorded):
         return (
-            "this session opened or pushed the pull request's branch before agent ids were recorded, "
-            "so it may not approve that work"
+            "this session opened or pushed the pull request's branch without naming the agent, "
+            "so no agent in it may approve that work"
         )
     if facts.author == AGENT_APP_LOGIN and not recorded:
         return "no author is recorded for this agent pull request, so separation of duties cannot be shown"

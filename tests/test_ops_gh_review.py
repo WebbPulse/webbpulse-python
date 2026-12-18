@@ -358,7 +358,21 @@ def test_a_legacy_line_without_an_agent_id_falls_back_to_the_session(github: Git
     _record_legacy(ledger, REVIEWER_SESSION)
     result = _run(github, ledger, *_review_args("--approve"))
     assert result.code == EXIT_REFUSED
-    assert "before agent ids were recorded" in result.stderr
+    assert "without naming the agent" in result.stderr
+    assert github.reviews() == []
+
+
+def test_an_author_without_an_agent_id_blocks_every_approver_in_its_session(
+    github: GitHub, ledger: AuthorshipLedger
+) -> None:
+    """A session-only line from an author that named no agent refuses a sibling approver in that session."""
+    _store_secret()
+    ledger.append(
+        AuthorshipRecord(repo=REPO, branch=BRANCH, session=REVIEWER_SESSION, agent=None, via="pre-push", at=NOW)
+    )
+    result = _run(github, ledger, *_review_args("--approve"))
+    assert result.code == EXIT_REFUSED
+    assert "without naming the agent" in result.stderr
     assert github.reviews() == []
 
 

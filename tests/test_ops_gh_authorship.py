@@ -130,18 +130,13 @@ def test_nothing_is_recorded_without_a_session(ledger: AuthorshipLedger) -> None
     assert not ledger.path.exists()
 
 
-def test_a_credential_request_without_an_agent_id_records_nothing_and_says_nothing(ledger: AuthorshipLedger) -> None:
-    """The credential helper also serves fetches, so a missing agent id is left to the `pre-push` hook."""
-    assert record_authorship(["auth", "git-credential", "get"], SESSION_ONLY, git=Git(), ledger=ledger) is None
-    assert not ledger.path.exists()
-
-
-def test_pr_create_without_an_agent_id_records_nothing_and_warns(ledger: AuthorshipLedger) -> None:
-    """A `pr create` that reaches the recorder without an agent id is reported, never recorded by session alone."""
-    warning = record_authorship(["pr", "create", "--head", "tw/x"], SESSION_ONLY, git=Git(), ledger=ledger)
-    assert warning is not None
-    assert AGENT_VARIABLE in warning
-    assert not ledger.path.exists()
+@pytest.mark.parametrize(
+    "args", [["auth", "git-credential", "get"], ["pr", "create", "--head", "tw/plat-795-reviewer"]]
+)
+def test_an_author_without_an_agent_id_records_the_session_alone(ledger: AuthorshipLedger, args: list[str]) -> None:
+    """With no `WEBBPULSE_AGENT_ID` the line still records the session, with no agent."""
+    assert record_authorship(args, SESSION_ONLY, git=Git(), ledger=ledger) is None
+    assert ledger.authors("WebbPulse/webbpulse-python", "tw/plat-795-reviewer") == {Author(SESSION, None)}
 
 
 @pytest.mark.parametrize("agent", ["", "  ", "a b", "x" * 129])
@@ -151,15 +146,17 @@ def test_an_agent_id_must_be_a_plain_identifier(agent: str) -> None:
     assert agent_id({AGENT_VARIABLE: f" {AGENT} "}) == AGENT
 
 
-def test_pr_create_in_an_agent_session_needs_an_agent_id() -> None:
-    """Only `pr create` inside an agent session without an agent id is refused."""
-    refusal = authorship_refusal(["pr", "create", "--fill"], SESSION_ONLY)
+@pytest.mark.parametrize("value", ["", "   ", "a b"])
+def test_pr_create_with_a_set_but_invalid_agent_id_is_refused(value: str) -> None:
+    """Only `pr create` in an agent session with a blank or malformed `WEBBPULSE_AGENT_ID` is refused."""
+    invalid = {**SESSION_ONLY, AGENT_VARIABLE: value}
+    refusal = authorship_refusal(["pr", "create", "--fill"], invalid)
     assert refusal is not None
     assert AGENT_VARIABLE in refusal
     assert authorship_refusal(["pr", "create", "--fill"], ENV) is None
-    assert authorship_refusal(["pr", "create", "--fill"], {}) is None
-    assert authorship_refusal(["auth", "git-credential", "get"], SESSION_ONLY) is None
-    assert authorship_refusal(["pr", "view", "1"], SESSION_ONLY) is None
+    assert authorship_refusal(["pr", "create", "--fill"], SESSION_ONLY) is None
+    assert authorship_refusal(["pr", "create", "--fill"], {AGENT_VARIABLE: value}) is None
+    assert authorship_refusal(["auth", "git-credential", "get"], invalid) is None
 
 
 def test_an_unknown_checkout_is_reported_not_recorded(ledger: AuthorshipLedger) -> None:
@@ -297,9 +294,15 @@ def test_a_push_of_several_branches_records_each(ledger: AuthorshipLedger) -> No
     assert ledger.authors("WebbPulse/webbpulse-python", "tw/b") == {AUTHOR}
 
 
-def test_a_push_without_an_agent_id_is_refused(ledger: AuthorshipLedger) -> None:
-    """Inside an agent session the hook aborts a push whose agent is unnamed, and records nothing."""
-    code, err = _pre_push(ledger, _push_line("tw/x"), environ=SESSION_ONLY)
+def test_a_push_without_an_agent_id_records_the_session_alone(ledger: AuthorshipLedger) -> None:
+    """An unnamed agent's push goes through and is recorded against its session with no agent."""
+    assert _pre_push(ledger, _push_line("tw/x"), environ=SESSION_ONLY) == (0, "")
+    assert ledger.authors("WebbPulse/webbpulse-python", "tw/x") == {Author(SESSION, None)}
+
+
+def test_a_push_with_a_blank_agent_id_is_refused(ledger: AuthorshipLedger) -> None:
+    """A `WEBBPULSE_AGENT_ID` that is set but blank aborts the push and records nothing."""
+    code, err = _pre_push(ledger, _push_line("tw/x"), environ={**SESSION_ONLY, AGENT_VARIABLE: " "})
     assert code == 1
     assert AGENT_VARIABLE in err
     assert not ledger.path.exists()
@@ -424,8 +427,8 @@ def test_webbpulse_gh_records_a_push_before_it_runs_gh(ledger: AuthorshipLedger)
     assert ledger.authors("WebbPulse/webbpulse-python", "tw/plat-795-reviewer") == {AUTHOR}
 
 
-def test_webbpulse_gh_refuses_pr_create_without_an_agent_id_before_minting(ledger: AuthorshipLedger) -> None:
-    """Inside an agent session `pr create` with no agent id never obtains a token or starts `gh`."""
+def test_webbpulse_gh_refuses_pr_create_with_a_blank_agent_id_before_minting(ledger: AuthorshipLedger) -> None:
+    """Inside an agent session `pr create` with a blank agent id never obtains a token or starts `gh`."""
 
     def obtain(**_: object) -> InstallationToken:
         """Fail the test if a token is requested.
@@ -444,7 +447,7 @@ def test_webbpulse_gh_refuses_pr_create_without_an_agent_id_before_minting(ledge
         patch.setattr(gh_module, "obtain_token", obtain)
         code = gh_main(
             ["pr", "create", "--fill"],
-            environ=SESSION_ONLY,
+            environ={**SESSION_ONLY, AGENT_VARIABLE: ""},
             stderr=err,
             clock=lambda: NOW,
             which=lambda _: "/opt/bin/gh",
