@@ -68,6 +68,7 @@ class GitHub:
     state: str = "open"
     author: str = AGENT_APP_LOGIN
     review_status: int = 200
+    pull_body: bytes | None = None
     requests: list[httpx.Request] = field(default_factory=list)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -87,6 +88,8 @@ class GitHub:
             expires = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             return httpx.Response(201, json={"token": TOKEN, "expires_at": expires})
         if request.method == "GET" and path == f"/repos/{REPO}/pulls/{NUMBER}":
+            if self.pull_body is not None:
+                return httpx.Response(200, content=self.pull_body)
             return httpx.Response(
                 200,
                 json={
@@ -380,6 +383,8 @@ def test_the_authoring_session_may_still_request_changes_or_comment(
         ["--repo", REPO, "--agent-id", "a b", "--approve", "--body", "x", "1"],
         ["--repo", REPO, "--agent-id", AGENT_ID, "--approve", "--body", "x", "1/merge"],
         ["--repo", REPO, "--agent-id", AGENT_ID, "--approv", "--body", "x", "1"],
+        ["--repo", "WebbPulse/..", "--agent-id", AGENT_ID, "--comment", "--body", "x", "1"],
+        ["--repo", "WebbPulse/.", "--agent-id", AGENT_ID, "--comment", "--body", "x", "1"],
     ],
 )
 def test_anything_but_one_review_is_refused_before_a_token_is_minted(
@@ -400,6 +405,42 @@ def test_a_secret_holding_another_apps_key_is_refused(github: GitHub, ledger: Au
     assert result.code == EXIT_FAILURE
     assert "another App's credentials" in result.stderr
     assert github.requests == []
+
+
+def test_the_token_is_scoped_to_the_named_repository(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """The exchange asks for the one repository with pull request and contents write only."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    assert _run(github, ledger, *_review_args("--comment")).code == EXIT_OK
+    [exchange] = [request for request in github.requests if request.url.path.endswith("/access_tokens")]
+    assert json.loads(exchange.content) == {
+        "repositories": ["webbpulse-python"],
+        "permissions": {"pull_requests": "write", "contents": "write"},
+    }
+
+
+def test_a_repository_outside_the_organization_is_refused_before_minting(
+    github: GitHub, ledger: AuthorshipLedger
+) -> None:
+    """A `--repo` owned by anyone but the organization never reaches Secrets Manager or GitHub."""
+    _store_secret()
+    argv = ["--repo", "someone/webbpulse-python", "--agent-id", AGENT_ID, "--comment", "--body", "x", str(NUMBER)]
+    result = _run(github, ledger, *argv)
+    assert result.code == EXIT_REFUSED
+    assert "not in the WebbPulse organization" in result.stderr
+    assert github.requests == []
+
+
+def test_a_body_that_is_not_json_fails_cleanly(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A malformed GitHub answer is a failure with a message, not a traceback, and no review."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    github.pull_body = b"<html>oops</html>"
+    result = _run(github, ledger, *_review_args("--comment"))
+    assert result.code == EXIT_FAILURE
+    assert "not JSON" in result.stderr
+    assert TOKEN not in result.stderr
+    assert github.reviews() == []
 
 
 def test_a_missing_secret_fails_closed(github: GitHub, ledger: AuthorshipLedger) -> None:

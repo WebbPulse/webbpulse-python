@@ -15,9 +15,11 @@ token, and makes exactly two GitHub requests with the token, both on the named p
 `AllowlistTransport` refuses any other request on that client, so no path, `git push`, tag or
 token-printing command is reachable.
 
-The token is minted in-process for every call and never cached, written, printed or put in an
-environment. The App's id and key come only from the Secrets Manager secret
-`webbpulse-platform/reviewer-github-app` in the Management account, read with the operator's
+The token is minted in-process for every call, scoped to the one named repository with only
+pull request and contents write, and never cached, written, printed or put in an environment. A
+`--repo` outside the organization is refused before anything is minted. The App's id and key
+come only from the Secrets Manager secret `webbpulse-platform/reviewer-github-app` in the
+Management account, read with the operator's
 SSO session exactly as `webbpulse-gh-token` reads the Agent App's, never from 1Password. A
 secret whose `GITHUB_APP_ID` is not the Reviewer App's is refused, so the command cannot be
 pointed at another App's key. `WEBBPULSE_GH_ORGANIZATION`, `WEBBPULSE_GH_PROFILE` and
@@ -45,11 +47,18 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import IO, Final, Literal
 
 import httpx
 
-from webbpulse.integrations.github import API_ROOT, GitHubError
+from webbpulse.integrations.github import (
+    API_ROOT,
+    GitHubAppClient,
+    GitHubAppSettings,
+    GitHubError,
+    InstallationToken,
+)
 from webbpulse.ops.gh import ORGANIZATION_VARIABLE, PROFILE_VARIABLE, REGION_VARIABLE, require_usable_token
 from webbpulse.ops.gh_authorship import IDENTIFIER_PATTERN, AuthorshipLedger, session_id
 from webbpulse.ops.gh_token import (
@@ -61,7 +70,6 @@ from webbpulse.ops.gh_token import (
     EXIT_USAGE,
     SecretReader,
     TokenMintError,
-    mint_organization_token,
     read_app_settings,
 )
 
@@ -78,6 +86,7 @@ __all__ = [
     "approval_refusal",
     "main",
     "review_body",
+    "scoped_token_request",
 ]
 
 PROG: Final = "webbpulse-gh-review"
@@ -220,7 +229,7 @@ def _repository(value: str) -> str:
     Raises:
         argparse.ArgumentTypeError: It is not `owner/name`.
     """
-    if not REPOSITORY_PATTERN.fullmatch(value):
+    if not REPOSITORY_PATTERN.fullmatch(value) or value.split("/", 1)[1] in {".", ".."}:
         msg = "must be owner/name"
         raise argparse.ArgumentTypeError(msg)
     return value
@@ -323,6 +332,113 @@ def _error_message(response: httpx.Response) -> str:
     return f"{response.status_code} {message[:200]}" if isinstance(message, str) else str(response.status_code)
 
 
+def _json(response: httpx.Response) -> object:
+    """A successful response's JSON body.
+
+    Args:
+        response: The response.
+
+    Returns:
+        The parsed body.
+
+    Raises:
+        GitHubError: The body is not JSON.
+    """
+    try:
+        data: object = response.json()
+    except ValueError:
+        msg = f"GitHub answered {response.request.method} {response.request.url.path} with a body that is not JSON"
+        raise GitHubError(msg) from None
+    return data
+
+
+def _expiry(value: object) -> float | None:
+    """The epoch second of an ISO 8601 `expires_at`, or None when it is missing or malformed.
+
+    Args:
+        value: GitHub's `expires_at`.
+
+    Returns:
+        The expiry, or None.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def scoped_token_request(repo: str) -> dict[str, object]:
+    """The token exchange body that scopes a Reviewer token to one repository.
+
+    Args:
+        repo: The repository's `owner/name`.
+
+    Returns:
+        The JSON body: the repository's name, pull request write, and the contents write GitHub
+        needs before it counts the App's approval.
+    """
+    return {
+        "repositories": [repo.split("/", 1)[1]],
+        "permissions": {"pull_requests": "write", "contents": "write"},
+    }
+
+
+def _exchange(
+    settings: GitHubAppSettings,
+    organization: str,
+    repo: str,
+    *,
+    http: httpx.Client | None,
+    clock: Callable[[], float],
+) -> InstallationToken:
+    """Exchange a fresh App JWT for an installation token scoped to `repo`.
+
+    Args:
+        settings: The Reviewer App's settings.
+        organization: The organization the App is installed on.
+        repo: The repository the token may touch.
+        http: An `httpx.Client` to send through, left open; one is built and closed when omitted.
+        clock: The epoch-seconds clock the JWT is stamped with.
+
+    Returns:
+        The scoped token and its expiry.
+
+    Raises:
+        GitHubError: GitHub refused the JWT or the exchange, or answered no token.
+    """
+    with GitHubAppClient.from_settings(settings, client=http, api_url=API_ROOT, clock=clock) as app:
+        app_jwt = app.app_jwt()
+        installation = settings.installation_id or app.organization_installation(organization)
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {app_jwt}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": PROG,
+    }
+    client = http or httpx.Client(timeout=TIMEOUT_SECONDS)
+    try:
+        response = client.post(
+            f"{API_ROOT}/app/installations/{installation}/access_tokens",
+            headers=headers,
+            json=scoped_token_request(repo),
+        )
+    finally:
+        if http is None:
+            client.close()
+    if response.status_code != httpx.codes.CREATED:
+        msg = f"GitHub refused the Reviewer token exchange: {_error_message(response)}"
+        raise GitHubError(msg)
+    data = _json(response)
+    token = data.get("token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token:
+        msg = "the Reviewer token exchange answered no token"
+        raise GitHubError(msg)
+    expires = data.get("expires_at") if isinstance(data, dict) else None
+    return InstallationToken(token=token, expires_at=_expiry(expires))
+
+
 def _facts(data: object) -> PullRequestFacts:
     """Read the pull request fields the gate needs.
 
@@ -406,7 +522,7 @@ def submit_review(
         if response.status_code != httpx.codes.OK:
             msg = f"could not read {repo}#{number}: {_error_message(response)}"
             raise GitHubError(msg)
-        facts = _facts(response.json())
+        facts = _facts(_json(response))
         if event == "APPROVE":
             recorded = ledger.sessions(facts.head_repo, facts.head_branch) if ledger is not None else frozenset()
             reason = approval_refusal(facts, session, recorded)
@@ -418,7 +534,7 @@ def submit_review(
         if response.status_code != httpx.codes.OK:
             msg = f"GitHub refused the review on {repo}#{number}: {_error_message(response)}"
             raise GitHubError(msg)
-        data: object = response.json()
+        data = _json(response)
     review_id = data.get("id") if isinstance(data, dict) else None
     return f"{event} review {review_id} submitted on {repo}#{number} at {facts.head_sha}"
 
@@ -439,15 +555,20 @@ def _setting(environ: Mapping[str, str], name: str, default: str) -> str:
 
 def mint_reviewer_token(
     environ: Mapping[str, str],
+    repo: str,
     *,
     secrets: SecretReader | None = None,
     http: httpx.Client | None = None,
     clock: Callable[[], float] = time.time,
 ) -> str:
-    """Mint a fresh Reviewer App installation token, held only by the caller.
+    """Mint a fresh Reviewer App installation token scoped to one repository, held only by the caller.
+
+    The token is limited to `repo` with pull request and contents write, so even a request that
+    slipped past `AllowlistTransport` could not reach another repository or another permission.
 
     Args:
         environ: The environment, read for the organization, profile and region.
+        repo: The repository's `owner/name`; its owner must be the organization.
         secrets: A Secrets Manager client, defaulting to one on the configured SSO profile.
         http: An `httpx.Client` for the token exchange, for tests.
         clock: The epoch-seconds clock.
@@ -456,12 +577,17 @@ def mint_reviewer_token(
         The token value, known to be non-empty, unexpired and shell-safe.
 
     Raises:
+        ReviewRefused: `repo` is outside the organization.
         TokenMintError: The secret is missing or malformed, belongs to another App, or the
             token is unusable. The message never carries the key or the token.
         GitHubError: GitHub refused the App JWT or the exchange.
         BotoCoreError: boto3 could not find or refresh credentials.
         ClientError: Secrets Manager refused the read.
     """
+    organization = _setting(environ, ORGANIZATION_VARIABLE, DEFAULT_ORGANIZATION)
+    if repo.split("/", 1)[0].lower() != organization.lower():
+        msg = f"{repo} is not in the {organization} organization"
+        raise ReviewRefused(msg)
     reader = secrets or _secrets_client(
         _setting(environ, PROFILE_VARIABLE, DEFAULT_PROFILE), _setting(environ, REGION_VARIABLE, DEFAULT_REGION)
     )
@@ -469,9 +595,7 @@ def mint_reviewer_token(
     if settings.app_id != REVIEWER_APP_ID:
         msg = f"{REVIEWER_SECRET_ID} holds another App's credentials, not the WebbPulse Reviewer App's"
         raise TokenMintError(msg)
-    token = mint_organization_token(
-        settings, _setting(environ, ORGANIZATION_VARIABLE, DEFAULT_ORGANIZATION), http=http, clock=clock
-    )
+    token = _exchange(settings, organization, repo, http=http, clock=clock)
     return require_usable_token(token, clock=clock)
 
 
@@ -520,7 +644,7 @@ def main(
         print(f"{PROG}: needs boto3; install webbpulse[gh-token]", file=err)
         return EXIT_FAILURE
     try:
-        token = mint_reviewer_token(env, secrets=secrets, http=http, clock=clock)
+        token = mint_reviewer_token(env, args.repo, secrets=secrets, http=http, clock=clock)
         summary = submit_review(
             repo=args.repo,
             number=args.number,
