@@ -36,6 +36,8 @@ jobs:
   workflow-lint:
     name: Lint workflows
     uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
+    with:
+      zizmor-audits: template-injection
 
   dependency-pins:
     name: Dependency pins
