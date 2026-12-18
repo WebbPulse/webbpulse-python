@@ -54,6 +54,7 @@ from webbpulse.http import ROUTE_KEY_HEADER
 from . import (
     NO_ENVIRONMENT_REASON,
     READ_ONLY_REASON,
+    WEB_ONLY_REASON,
     E2EEnvironment,
     _read_only_from_environ,
     environment_for_collection,
@@ -199,12 +200,16 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if not names:
         return
 
-    if environment_for_collection() is None:
+    env = environment_for_collection()
+    if env is None:
         _parametrise_without_an_environment(metafunc, names)
         return
     if any(name in metafunc.fixturenames for name in browser_names):
         _parametrise_browser_cases(metafunc)
     if not any(name in metafunc.fixturenames for name in ("live_route", "operation")):
+        return
+    if env.is_web_only:
+        _parametrise_skipped(metafunc, [name for name in ("live_route", "operation") if name in names], WEB_ONLY_REASON)
         return
     inputs = collection_inputs(metafunc.config)
     if "live_route" in metafunc.fixturenames:
@@ -223,8 +228,19 @@ def _parametrise_without_an_environment(metafunc: pytest.Metafunc, names: Sequen
     e2e suite alone. A single placeholder per fixture keeps the cases collected and reported
     as skipped, which is what an unconfigured shell should see.
     """
+    _parametrise_skipped(metafunc, names, NO_ENVIRONMENT_REASON)
+
+
+def _parametrise_skipped(metafunc: pytest.Metafunc, names: Sequence[str], reason: str) -> None:
+    """Parametrise each named fixture with one placeholder, skipped for `reason`.
+
+    Args:
+        metafunc: The collection hook's metafunc.
+        names: The fixtures to parametrise.
+        reason: Why the cases cannot run.
+    """
     for name in names:
-        metafunc.parametrize(name, [pytest.param(None, marks=pytest.mark.skip(reason=NO_ENVIRONMENT_REASON))])
+        metafunc.parametrize(name, [pytest.param(None, marks=pytest.mark.skip(reason=reason))])
 
 
 _ANONYMOUS_BROWSER_CASES = frozenset({"protected_route"})
@@ -1222,6 +1238,8 @@ class TestFrontend:
 
     def test_bundle_references_this_environments_api(self, http: Any, e2e_env: Any) -> None:
         """The deployed bundle names this environment's API base URL."""
+        if e2e_env.is_web_only:
+            pytest.skip(WEB_ONLY_REASON)
         shell = http.get(e2e_env.web_base_url + "/")
         report = fetch_bundle(http, e2e_env.web_base_url, shell.text)
         assert report.chunks, "no JS chunk could be fetched from the deployed shell"

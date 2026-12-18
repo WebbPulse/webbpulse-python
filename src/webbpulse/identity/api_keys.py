@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import logging
 import re
 import secrets
@@ -34,12 +35,22 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 
-from webbpulse.dynamodb import ConditionFailed, IndexSpec, KeyAttribute, ReadOnlyTable, TableSpec, now_iso
+from webbpulse.dynamodb import (
+    ConditionFailed,
+    IndexSpec,
+    InvalidStartKey,
+    KeyAttribute,
+    ReadOnlyTable,
+    TableSpec,
+    decode_start_key,
+    encode_start_key,
+    now_iso,
+)
 from webbpulse.identity.claims import AuthorizerClaims
 from webbpulse.identity.storage import (
     constant_time_equals,
 )
-from webbpulse.pagination import iter_all
+from webbpulse.pagination import PageResult, iter_all
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -56,8 +67,11 @@ __all__ = [
     "HEX32_DISPLAY_LENGTH",
     "KEY_BYTES",
     "KIND_USER",
+    "MAX_TENANT_PAGE_READS",
+    "MAX_TENANT_PAGE_SIZE",
     "PREFIX_DISPLAY_LENGTH",
     "TENANT_CLAIM",
+    "TENANT_PAGE_SIZE",
     "ApiKeyRecord",
     "ApiKeyStore",
     "DynamoApiKeyStore",
@@ -98,6 +112,20 @@ A multi-tenant product's key list is "every key in this workspace", which the `k
 partition cannot answer and `API_KEY_USER_INDEX` answers only one person at a time. Without
 this index that listing is a scan, so a product either grew its own table beside this one or
 paid for a scan on a human-facing page. Both are what this index removes.
+"""
+
+TENANT_PAGE_SIZE: Final = 50
+"""The page `ApiKeyStore.list_page_for_tenant` answers when the caller names no `limit`."""
+
+MAX_TENANT_PAGE_SIZE: Final = 100
+"""The largest page `ApiKeyStore.list_page_for_tenant` answers, so one request stays bounded."""
+
+MAX_TENANT_PAGE_READS: Final = 5
+"""How many index queries one owner-filtered page may spend filling itself.
+
+DynamoDB applies `Limit` before a filter, so a page of one owner's keys inside a busy tenant
+can come back short. The store reads on from the cursor until the page is full, the index is
+exhausted, or this many reads have run; a page that stops short still carries its cursor.
 """
 
 API_KEY_PREFIX: Final = "wpk_"
@@ -494,6 +522,62 @@ class ApiKeyStore(ABC):
         """
         return len(self.list_for_tenant(tenant_id))
 
+    def list_page_for_tenant(
+        self,
+        tenant_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = TENANT_PAGE_SIZE,
+        owner_id: str | None = None,
+    ) -> PageResult[ApiKeyRecord, str]:
+        """One page of a tenant's keys, oldest first, and the cursor for the next page.
+
+        The listing a settings page reads: the first page answers without the rest of the
+        tenant being read, and `next_cursor` fetches the next. Revoked and expired keys are
+        included, as `list_for_tenant` includes them. The cursor is opaque and bound to the
+        tenant and owner it was minted for, so it cannot be replayed against another listing.
+
+        Concrete rather than abstract so a store written before this method existed keeps
+        satisfying the protocol. The default pages `list_for_tenant` in memory, so it is exact
+        but reads the whole tenant on every call, and a store with no tenant index answers an
+        empty page. `DynamoApiKeyStore` overrides it with a bounded index query.
+
+        Args:
+            tenant_id: The tenant to list. An empty one answers an empty page.
+            cursor: The `next_cursor` of the previous page, or `None` for the first page.
+            limit: The most keys the page holds, from 1 to `MAX_TENANT_PAGE_SIZE`.
+            owner_id: Only keys bound to this owner, `""` for the tenant's own keys, or
+                `None` for every key in the tenant.
+
+        Returns:
+            The page's keys and the cursor for the next page, `None` at the end.
+
+        Raises:
+            ValueError: When `limit` is outside 1 to `MAX_TENANT_PAGE_SIZE`.
+            InvalidStartKey: When `cursor` is malformed or was minted for another listing.
+        """
+        _check_page_size(limit)
+        if not tenant_id:
+            return PageResult(items=[], next_cursor=None)
+        scope = _tenant_page_scope(tenant_id, owner_id)
+        resume = _resume_position(decode_start_key(cursor, scope=scope), tenant_id)
+        remaining = sorted(
+            (
+                record
+                for record in self.list_for_tenant(tenant_id)
+                if record.tenant_id == tenant_id
+                and (owner_id is None or record.owner_id == owner_id)
+                and (resume is None or _listing_position(record) > resume)
+            ),
+            key=_listing_position,
+        )
+        page = remaining[:limit]
+        if len(remaining) <= limit:
+            return PageResult(items=page, next_cursor=None)
+        created_at, key_hash = _listing_position(page[-1])
+        last = {"tenant_id": tenant_id, "created_at": created_at, "key_hash": key_hash}
+        return PageResult(items=page, next_cursor=encode_start_key(last, scope=scope))
+
     def supersede(
         self,
         key_hash: str,
@@ -573,6 +657,71 @@ class ApiKeyStore(ABC):
             return 0
         msg = f"{type(self).__name__} lists keys for a tenant but does not implement delete_all_for_tenant."
         raise NotImplementedError(msg)
+
+
+def _check_page_size(limit: int) -> None:
+    """Refuse a page size outside 1 to `MAX_TENANT_PAGE_SIZE`.
+
+    Args:
+        limit: The requested page size.
+
+    Raises:
+        ValueError: When `limit` is out of range.
+    """
+    if not 1 <= limit <= MAX_TENANT_PAGE_SIZE:
+        msg = f"limit must be between 1 and {MAX_TENANT_PAGE_SIZE}, got {limit}."
+        raise ValueError(msg)
+
+
+def _tenant_page_scope(tenant_id: str, owner_id: str | None) -> str:
+    """The scope a tenant listing's cursor is minted under: the table, tenant and owner filter.
+
+    Args:
+        tenant_id: The tenant listed.
+        owner_id: The owner filter, or `None` for none.
+
+    Returns:
+        An unambiguous scope string, so no two listings share one.
+    """
+    return json.dumps([API_KEYS_TABLE, tenant_id, owner_id], separators=(",", ":"))
+
+
+def _listing_position(record: ApiKeyRecord) -> tuple[str, str]:
+    """Where a record sits in a tenant listing: by `created_at`, ties broken by hash.
+
+    Args:
+        record: The record.
+
+    Returns:
+        Its sort position.
+    """
+    return (record.created_at, record.key_hash)
+
+
+def _resume_position(start: Mapping[str, Any] | None, tenant_id: str) -> tuple[str, str] | None:
+    """The position a decoded cursor resumes after, refusing one that names another tenant.
+
+    The cursor carries the tenant index's key, `tenant_id`, `created_at` and `key_hash`, which
+    is what DynamoDB returns as the index's `LastEvaluatedKey` and so what the table resumes
+    from as well.
+
+    Args:
+        start: The decoded cursor, or `None` for the first page.
+        tenant_id: The tenant being listed.
+
+    Returns:
+        The `(created_at, key_hash)` to resume after, or `None` for the first page.
+
+    Raises:
+        InvalidStartKey: When the cursor is not a tenant index key of this tenant.
+    """
+    if start is None:
+        return None
+    created_at = start.get("created_at")
+    key_hash = start.get("key_hash")
+    if start.get("tenant_id") != tenant_id or not isinstance(created_at, str) or not isinstance(key_hash, str):
+        raise InvalidStartKey
+    return (created_at, key_hash)
 
 
 def _superseded(
@@ -908,6 +1057,69 @@ class DynamoApiKeyStore(ApiKeyStore):
                 reason="operator-listing",
             )
         ]
+
+    def list_page_for_tenant(
+        self,
+        tenant_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = TENANT_PAGE_SIZE,
+        owner_id: str | None = None,
+    ) -> PageResult[ApiKeyRecord, str]:
+        """One page of a tenant's keys from `API_KEY_TENANT_INDEX`, oldest first.
+
+        One query of at most `limit` index entries, so the first page costs the same however
+        many keys the tenant holds. An owner filter is a `FilterExpression`, which DynamoDB
+        applies after `Limit`, so the store reads on from the cursor until the page is full,
+        up to `MAX_TENANT_PAGE_READS` queries. A page can therefore hold fewer than `limit`
+        keys and still carry a cursor, and the last full page can carry one to an empty page;
+        only a `None` cursor ends the listing. The index is eventually consistent, as for
+        `list_for_tenant`.
+
+        Args:
+            tenant_id: The tenant to list. An empty one answers an empty page and is never
+                queried, since DynamoDB refuses an empty key value.
+            cursor: The `next_cursor` of the previous page, or `None` for the first page.
+            limit: The most keys the page holds, from 1 to `MAX_TENANT_PAGE_SIZE`.
+            owner_id: Only keys bound to this owner, `""` for the tenant's own keys, or
+                `None` for every key in the tenant.
+
+        Returns:
+            The page's keys and the cursor for the next page, `None` at the end.
+
+        Raises:
+            ValueError: When `limit` is outside 1 to `MAX_TENANT_PAGE_SIZE`.
+            InvalidStartKey: When `cursor` is malformed or was minted for another listing.
+        """
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
+        from boto3.dynamodb.conditions import Key as KeyCondition  # noqa: PLC0415
+
+        _check_page_size(limit)
+        if not tenant_id:
+            return PageResult(items=[], next_cursor=None)
+        scope = _tenant_page_scope(tenant_id, owner_id)
+        start = decode_start_key(cursor, scope=scope)
+        _resume_position(start, tenant_id)
+        owner_filter: Any = None
+        if owner_id:
+            owner_filter = Attr("owner_id").eq(owner_id)
+        elif owner_id is not None:
+            owner_filter = Attr("owner_id").not_exists() | Attr("owner_id").eq("")
+        records: list[ApiKeyRecord] = []
+        last: dict[str, Any] | None = start
+        for _ in range(MAX_TENANT_PAGE_READS):
+            page = self._repo.query(
+                KeyCondition("tenant_id").eq(tenant_id),
+                index_name=API_KEY_TENANT_INDEX,
+                filter_expression=owner_filter,
+                limit=limit - len(records),
+                start_key=last,
+            )
+            records.extend(_record_from_item(item) for item in page.items)
+            last = dict(page.last_evaluated_key) if page.last_evaluated_key else None
+            if last is None or len(records) >= limit:
+                break
+        return PageResult(items=records, next_cursor=encode_start_key(last, scope=scope))
 
     def count_for_tenant(self, tenant_id: str) -> int:
         """How many keys one tenant holds, as a counted query on `API_KEY_TENANT_INDEX`.

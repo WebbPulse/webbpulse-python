@@ -19,9 +19,9 @@ fourth `CloudFront-Hash-Algorithm=SHA256` cookie; CloudFront assumes SHA1 when t
 is absent, and needs no distribution or key group setting to accept either, since the
 algorithm travels with each cookie set. SHA1 stays available for a gate whose login Lambda
 and API authorizer still verify only RSA-SHA1, and a SHA1 session keeps the original three
-cookies exactly. The `gate_cookies` fixture signs with `FIXTURE_HASH_ALGORITHM`, which
-stays SHA1 until the `staging-access-gate` module verifies both algorithms on every gated
-staging, because its cookies also reach the API authorizer.
+cookies exactly. The `gate_cookies` fixture signs with `FIXTURE_HASH_ALGORITHM`, SHA256, so a
+product must run `staging-access-gate` 2.89.0 or later, whose API authorizer verifies both
+algorithms, before it takes this release.
 
 Nothing here prints, logs or puts a PEM or a cookie value into an error message.
 """
@@ -58,7 +58,7 @@ HASH_ALGORITHM_COOKIE = "CloudFront-Hash-Algorithm"
 GateHashAlgorithm = Literal["SHA256", "SHA1"]
 
 DEFAULT_HASH_ALGORITHM: Final[GateHashAlgorithm] = "SHA256"
-FIXTURE_HASH_ALGORITHM: Final[GateHashAlgorithm] = "SHA1"
+FIXTURE_HASH_ALGORITHM: Final[GateHashAlgorithm] = "SHA256"
 
 
 def cloudfront_safe_base64(payload: bytes) -> str:
