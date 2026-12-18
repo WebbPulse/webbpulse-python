@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -31,6 +31,7 @@ from webbpulse.e2e.isolation import (
     IsolationSeeding,
     IsolationTableError,
     JsonValue,
+    ProbeResult,
     SeededResource,
     Tenant,
     assert_isolated,
@@ -297,7 +298,9 @@ def test_a_refusal_that_names_the_owner_org_is_a_leak(tenants: tuple[Tenant, ...
     class Chatty:
         """A requester whose 404 names the owner org."""
 
-        def request(self, method: str, url: str, /, *, json: object = None) -> Echo:
+        def request(
+            self, method: str, url: str, /, *, json: object = None, params: Mapping[str, str] | None = None
+        ) -> Echo:
             """Refuse, naming the owner org."""
             return Echo(404, f"{tenants[0].org.name} has no such item")
 
@@ -998,3 +1001,93 @@ def isolation_org_params():
     )
     result = pytester.runpytest("-p", "no:cacheprovider")
     result.assert_outcomes(passed=1)
+
+
+def add_lookup_route(app: FastAPI, directory: DynamoOrgDirectory, items: Items) -> None:
+    """A read that needs the item's secret as a required query parameter, echoing it in a refusal."""
+
+    @app.get("/orgs/{org_id}/items/{item_id}/lookup", response_model=None)
+    async def lookup(item_id: str, secret: str, request: Request) -> dict[str, str] | JSONResponse:
+        """Read one item by id and secret, scoped to the caller's org."""
+        row = items.rows.get(item_id)
+        ctx = await _resolve(directory, request)
+        if ctx is None or row is None or row["org_id"] != ctx.org_id or row["secret"] != secret:
+            return JSONResponse({"error_code": "NOT_FOUND", "secret": secret}, status_code=404)
+        return row
+
+
+def lookup_case() -> IsolationCase:
+    """The override sending the seeded item's secret as the lookup's query."""
+    return IsolationCase(
+        "GET",
+        "/orgs/{org_id}/items/{item_id}/lookup",
+        query=lambda resource: {"secret": resource.path_params["item_secret"]},
+        owner_statuses=frozenset({200}),
+    )
+
+
+def secret_seed(items: Items) -> Callable[[Tenant], dict[str, str]]:
+    """The seeding hook answering each org's item id and its secret."""
+
+    def seed(tenant: Tenant) -> dict[str, str]:
+        """Create one item in the tenant's org and answer its id and secret."""
+        secret = f"secret-{secrets.token_hex(8)}"
+        return {"item_id": items.create(tenant.org.org_id, secret), "item_secret": secret}
+
+    return seed
+
+
+def lookup_results(report: IsolationReport) -> list[ProbeResult]:
+    """The results for the lookup route."""
+    return [result for result in report.results if result.case.label == "GET /orgs/{org_id}/items/{item_id}/lookup"]
+
+
+def test_a_route_with_a_required_query_fails_on_422_without_a_query_case(
+    app: FastAPI, directory: DynamoOrgDirectory, items: Items, tenants: tuple[Tenant, ...]
+) -> None:
+    """Without a query the lookup answers 422 before its handler runs, which proves nothing and fails."""
+    add_lookup_route(app, directory, items)
+    report = check_app_isolation(app, tenants, secret_seed(items))
+    results = lookup_results(report)
+    assert results
+    assert {result.status for result in results} == {422}
+    assert not report.passed
+
+
+def test_a_query_case_sends_its_query_on_every_variant_and_the_owner_control(
+    app: FastAPI, directory: DynamoOrgDirectory, items: Items, tenants: tuple[Tenant, ...]
+) -> None:
+    """With a query the intruder gets 404 on both path variants and the owner control gets 200."""
+    add_lookup_route(app, directory, items)
+    report = check_app_isolation(app, tenants, secret_seed(items), overrides=(lookup_case(),))
+    results = lookup_results(report)
+    assert {result.path_org for result in results} == {"owner", "intruder"}
+    assert len(results) == 2 * len(tenant_pairs(tenants))
+    assert {result.status for result in results} == {404}
+    assert {result.owner_status for result in results} == {200}
+    assert report.passed
+    assert_isolated(report)
+
+
+def test_probe_sends_a_case_query_and_does_not_count_its_echo_as_a_leak(
+    app: FastAPI, directory: DynamoOrgDirectory, items: Items, tenants: tuple[Tenant, ...]
+) -> None:
+    """A refusal echoing the caller's own query value leaks nothing; the owner's other ids are still checked."""
+    add_lookup_route(app, directory, items)
+    owner, intruder = tenants[0], tenants[1]
+    secret = f"secret-{secrets.token_hex(8)}"
+    item_id = items.create(owner.org.org_id, secret)
+    case = IsolationCase(
+        "GET",
+        "/orgs/{org_id}/items/{item_id}/lookup",
+        seed=lambda _: SeededResource(path_params={"item_id": item_id}, markers=(secret,)),
+        query=lambda _: {"secret": secret},
+        owner_statuses=frozenset({200}),
+    )
+    results = probe(case, owner=owner, intruder=intruder)
+    assert [(result.path_org, result.status, result.owner_status) for result in results] == [
+        ("owner", 404, 200),
+        ("intruder", 404, 200),
+    ]
+    assert all(result.leaked == () for result in results)
+    assert_isolated(results)

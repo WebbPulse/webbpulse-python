@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.209.0
+
+### Added
+
+- `webbpulse.isolation_markers` holds `isolation_public`, `isolation_exempt`, `ISOLATION_MARKER` and `JsonValue`, and imports nothing outside the standard library, so route modules in a production image without pytest can mark routes with `openapi_extra=isolation_public()` or `isolation_exempt(reason)` (PLAT-811). `webbpulse.e2e.isolation` re-exports the same objects, so existing imports keep working. Products that copied the `x-webbpulse-isolation` literal into their app, or set markers on routes from test code, can import from the new module instead.
+- `IsolationCase.query`, a builder from the seeded resource to query parameters, for routes with a required query parameter such as `GET /workspaces/{workspace_id}/cycles/{cycle_id}?team_id=` (PLAT-813). The query is sent on every intruder variant and on the owner control, and its values count as echoed input, so a refusal that repeats them is not a leak. Without it such a route answers 422 before its handler runs, which proves nothing about isolation. Products that accepted 422 for these routes and covered them with a direct test can drop both workarounds and add a case with a `query`.
+
+### Changed
+
+- `Requester.request` takes a keyword-only `params: Mapping[str, str] | None`. `TestClient`, `httpx.Client` and `E2EClient` already accept it; a product's own typed requester fake needs the keyword to keep satisfying the protocol. The harness passes `params` only for a case with a `query`, so at runtime a requester without it still serves every other case (PLAT-813).
+
 ## 0.208.0
 
 ### Added
