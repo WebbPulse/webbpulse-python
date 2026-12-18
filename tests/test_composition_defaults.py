@@ -79,7 +79,12 @@ def test_an_application_built_with_no_default_has_only_health() -> None:
     with TestClient(app) as client:
         assert client.get("/").status_code == 404
         assert client.get("/ready").status_code == 404
-        assert client.get("/health").json() == {"status": "healthy", "service": "notes", "version": "0.0.0"}
+        assert client.get("/health").json() == {
+            "status": "healthy",
+            "service": "notes",
+            "version": "0.0.0",
+            "commit": None,
+        }
 
 
 def test_root_names_the_service_and_points_at_the_probes() -> None:
@@ -93,7 +98,12 @@ def test_root_names_the_service_and_points_at_the_probes() -> None:
             "docs": "/docs",
             "health": "/health",
         }
-        assert client.get("/health").json() == {"status": "healthy", "service": "Notes API", "version": "1.0.0"}
+        assert client.get("/health").json() == {
+            "status": "healthy",
+            "service": "Notes API",
+            "version": "1.0.0",
+            "commit": None,
+        }
 
 
 @pytest.mark.parametrize("result", [True, None])

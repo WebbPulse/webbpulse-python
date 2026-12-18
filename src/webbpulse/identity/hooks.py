@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, TypedDict, runtime_checkable
+
+from pydantic import JsonValue
 
 __all__ = [
+    "SESSION_PAYLOAD_KEYS",
     "AuthenticationRefused",
     "BaseIdentityHooks",
     "EmailChangeHooks",
@@ -18,7 +21,13 @@ __all__ = [
     "IdentityHooks",
     "ProviderAccountEvent",
     "ProviderAccountEventHooks",
+    "SessionPayload",
+    "SessionPayloadHooks",
+    "SessionPayloadRejected",
+    "merge_session_payload",
 ]
+
+SESSION_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset({"user", "boot"})
 
 
 class HookNotImplemented(NotImplementedError):
@@ -168,6 +177,82 @@ class ProviderAccountEvent:
     has_other_sign_in: bool = False
 
 
+class SessionPayload(TypedDict, total=False):
+    """The product data a successful token response may carry beside the tokens.
+
+    `user` is the caller's own profile as the product shows it, and `boot` whatever else the
+    web app needs to draw its first screen. Both are JSON values; neither is required.
+    """
+
+    user: JsonValue
+    boot: JsonValue
+
+
+class SessionPayloadRejected(ValueError):
+    """A `session_payload` hook returned a key the token response does not accept.
+
+    Only `user` and `boot` are accepted, and neither may replace a key the body already
+    holds. A product bug rather than a caller's fault, so it fails the request loudly.
+    """
+
+
+@runtime_checkable
+class SessionPayloadHooks(Protocol):
+    """The optional hook that adds a product's `user` and `boot` data to token responses.
+
+    Kept out of `IdentityHooks` so a product written before the payload existed still
+    satisfies that protocol. Without it every token response is the tokens alone.
+    """
+
+    def session_payload(self, user: Mapping[str, Any]) -> SessionPayload | None:
+        """The caller's own `user` and `boot` data for a token response, or `None` for none.
+
+        Called synchronously, once per successful refresh, login, MFA completion, sign-up
+        or desktop handoff, after the package has accepted it and minted the tokens; a
+        refused request never reaches it. `user` is the row the flow already loaded, so
+        build the payload from it and keep any further reads to a minimum.
+
+        Return only data about the signed-in user that the user may see. Never a token, a
+        secret, a password hash or another user's data: the body reaches the browser and
+        may be cached by the web app. Any key but `user` and `boot` fails the request with
+        `SessionPayloadRejected`.
+        """
+        ...
+
+
+def merge_session_payload(body: Mapping[str, Any], payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Add a `session_payload` hook's result to a token response body.
+
+    Args:
+        body: The success body the flow built: the tokens and anything the flow added.
+        payload: The hook's result, or `None` when there is none.
+
+    Returns:
+        A new body holding every key of `body` unchanged, plus `user` and `boot` when the
+        payload carried them. Equal to `body` when `payload` is `None` or empty.
+
+    Raises:
+        SessionPayloadRejected: The payload holds a key other than `user` and `boot`, or
+            one the body already holds.
+    """
+    merged = dict(body)
+    if not payload:
+        return merged
+    unknown = sorted(set(payload) - SESSION_PAYLOAD_KEYS)
+    if unknown:
+        msg = (
+            f"session_payload returned {unknown!r}; a token response accepts only "
+            f"{sorted(SESSION_PAYLOAD_KEYS)!r} from it."
+        )
+        raise SessionPayloadRejected(msg)
+    clashing = sorted(set(payload) & set(merged))
+    if clashing:
+        msg = f"session_payload may not replace {clashing!r}, which the token response already holds."
+        raise SessionPayloadRejected(msg)
+    merged.update(payload)
+    return merged
+
+
 @runtime_checkable
 class ProviderAccountEventHooks(Protocol):
     """The optional hook where a product decides what a provider account change means to it.
@@ -262,4 +347,8 @@ class BaseIdentityHooks:
 
     def on_provider_account_event(self, event: ProviderAccountEvent) -> bool | None:
         """Nothing, so the package default applies. A product overrides this for its own policy."""
+        return None
+
+    def session_payload(self, user: Mapping[str, Any]) -> SessionPayload | None:
+        """No payload, so token responses carry the tokens alone. A product overrides this."""
         return None

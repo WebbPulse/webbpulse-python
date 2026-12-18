@@ -227,6 +227,7 @@ if TYPE_CHECKING:  # pragma: no cover
         dynamo_stores,
     )
     from webbpulse.identity.hooks import (
+        SESSION_PAYLOAD_KEYS,
         AuthenticationRefused,
         BaseIdentityHooks,
         EmailChangeHooks,
@@ -234,6 +235,10 @@ if TYPE_CHECKING:  # pragma: no cover
         IdentityHooks,
         ProviderAccountEvent,
         ProviderAccountEventHooks,
+        SessionPayload,
+        SessionPayloadHooks,
+        SessionPayloadRejected,
+        merge_session_payload,
     )
     from webbpulse.identity.local_authorizer import (
         LOCAL_ENVIRONMENT,
@@ -884,6 +889,11 @@ _EXPORTS: Final[dict[str, tuple[str, ...]]] = {
         "IdentityHooks",
         "ProviderAccountEvent",
         "ProviderAccountEventHooks",
+        "SESSION_PAYLOAD_KEYS",
+        "SessionPayload",
+        "SessionPayloadHooks",
+        "SessionPayloadRejected",
+        "merge_session_payload",
     ),
     "local_authorizer": (
         "LOCAL_ENVIRONMENT",
@@ -1489,6 +1499,7 @@ __all__ = [
     "SECOND_FACTOR_METHODS",
     "SESSIONS_PATH",
     "SESSIONS_REVOKE_OTHERS_PATH",
+    "SESSION_PAYLOAD_KEYS",
     "STEP_UP_PASSKEY_OPTIONS_PATH",
     "STEP_UP_PATH",
     "STEP_UP_REQUIRED_ERROR_CODE",
@@ -1687,6 +1698,9 @@ __all__ = [
     "SecretMasterKeyCipher",
     "SesV2Client",
     "SesV2EmailSender",
+    "SessionPayload",
+    "SessionPayloadHooks",
+    "SessionPayloadRejected",
     "SessionService",
     "SessionSummary",
     "SessionTenantResolver",
@@ -1769,6 +1783,7 @@ __all__ = [
     "is_recently_authenticated",
     "kid_for_der",
     "lockout_state",
+    "merge_session_payload",
     "mfa_key",
     "mint_api_key",
     "mint_test_token",

@@ -45,6 +45,7 @@ from webbpulse.config import rate_limits_apply
 from . import runwide
 from .access_log import AccessLogEntry, AccessLogLookup, logs_client
 from .client import DEFAULT_PER_MINUTE, READ_ONLY_SIGNED_IN_MARKER, E2EClient, ReadOnlyViolation, RequestRecord
+from .document import build_openapi_document, identity_document_environment
 from .ephemeral import (
     CREATE_PATH,
     Credentials,
@@ -100,6 +101,7 @@ __all__ = [
     "SHARED_STATE_GROUP",
     "SIGNED_IN_FIXTURES",
     "SUITE_REQUESTS_KEY",
+    "WEB_ONLY_REASON",
     "WRITES_MARKER",
     "Click",
     "Credentials",
@@ -119,7 +121,9 @@ __all__ = [
     "RouteSpec",
     "StepUpFailed",
     "access_log_health",
+    "build_openapi_document",
     "environment_for_collection",
+    "identity_document_environment",
     "pytest_addhooks",
     "step_up",
     "suite_requests",
@@ -140,6 +144,13 @@ _REQUIRED = (
 LOCAL_ENVIRONMENT = "local"
 
 _GATEWAY_REQUIRED = ("E2E_API_ID", "E2E_ACCESS_LOG_GROUP")
+
+_API_REQUIRED = ("E2E_API_BASE_URL", "E2E_API_ID", "E2E_ACCESS_LOG_GROUP", "E2E_RUN_ID")
+
+WEB_ONLY_REASON = (
+    "E2E_API_BASE_URL is unset, so this is a web-only run against a product with no API. "
+    "This case needs the API, its gateway or its access log, so a web-only run cannot make it."
+)
 
 LOCAL_GATEWAY_REASON = "gateway only, runs post deploy"
 
@@ -241,6 +252,11 @@ class E2EEnvironment:
     `X-RateLimit-Remaining-Minute` header, and it is read from `E2E_RATE_LIMIT_PER_MINUTE`.
     It is ignored entirely where the target does not rate limit.
 
+    `is_web_only` is true when `E2E_API_BASE_URL` is empty outside a local stack: a
+    frontend-only product has no API, so `api_base_url`, `api_id`, `access_log_group` and
+    `run_id` may all be empty, the run signs in as nobody, and every fixture that needs the
+    API skips with `WEB_ONLY_REASON`. The web gate rules are unchanged.
+
     `browser_channel` is the Playwright channel named by `E2E_BROWSER_CHANNEL`, such as
     `chromium` for Chrome for Testing or `chrome` for an installed Google Chrome. Empty keeps
     Playwright's default, which for a headless Chromium is the headless shell. A channel is a
@@ -282,7 +298,16 @@ class E2EEnvironment:
         False in read-only mode, which is what a production run is: production has no e2e
         user, so there is no credential to sign in with and nothing that needs one can run.
         """
-        return not self.read_only
+        return not self.read_only and not self.is_web_only
+
+    @property
+    def is_web_only(self) -> bool:
+        """Whether this run drives a frontend-only product, with no API behind it.
+
+        Returns:
+            True when `api_base_url` is empty, which the parse allows only outside a local stack.
+        """
+        return not self.api_base_url
 
     @property
     def signs_in_read_only(self) -> bool:
@@ -338,14 +363,18 @@ class E2EEnvironment:
         source = os.environ if environ is None else environ
         read_only = _truthy(source.get("E2E_READ_ONLY", ""))
         is_local = source.get("E2E_ENVIRONMENT", "").strip().lower() == LOCAL_ENVIRONMENT
-        required = tuple(name for name in _REQUIRED if not (is_local and name in _GATEWAY_REQUIRED))
+        web_only = not is_local and not source.get("E2E_API_BASE_URL", "").strip()
+        if web_only:
+            _refuse_stray_api_variables(source)
+        optional = _API_REQUIRED if web_only else _GATEWAY_REQUIRED if is_local else ()
+        required = tuple(name for name in _REQUIRED if name not in optional)
         missing = [name for name in required if not source.get(name, "").strip()]
         read_only_signed_in = read_only and _truthy(source.get(READ_ONLY_SIGNED_IN, ""))
-        if not read_only:
+        if not read_only and not web_only:
             missing.extend(name for name in _USER_REQUIRED if not source.get(name, "").strip())
         elif read_only_signed_in:
             _require_read_only_credentials(source)
-        mint_enabled = _truthy(source.get("E2E_MINT_ENABLED", "")) and not is_local
+        mint_enabled = _truthy(source.get("E2E_MINT_ENABLED", "")) and not is_local and not web_only
         if mint_enabled:
             missing.extend(name for name in _MINT_REQUIRED if not source.get(name, "").strip())
         if missing:
@@ -386,14 +415,14 @@ class E2EEnvironment:
         legacy = tuple(name.strip() for name in raw_legacy.split(",") if name.strip())
         return cls(
             environment=source["E2E_ENVIRONMENT"].strip(),
-            api_base_url=source["E2E_API_BASE_URL"].strip().rstrip("/"),
+            api_base_url=source.get("E2E_API_BASE_URL", "").strip().rstrip("/"),
             web_base_url=source["E2E_WEB_BASE_URL"].strip().rstrip("/"),
             aws_region=source["E2E_AWS_REGION"].strip(),
             api_id=source.get("E2E_API_ID", "").strip(),
             access_log_group=source.get("E2E_ACCESS_LOG_GROUP", "").strip(),
             user_email=source.get("E2E_USER_EMAIL", "").strip(),
             user_password=source.get("E2E_USER_PASSWORD", ""),
-            run_id=source["E2E_RUN_ID"].strip(),
+            run_id=source.get("E2E_RUN_ID", "").strip(),
             gate_ssm_parameter=source.get("E2E_GATE_SSM_PARAMETER", "").strip(),
             gate_signing_key_ssm_parameter=gate_values["E2E_GATE_SIGNING_KEY_SSM_PARAMETER"],
             gate_key_pair_id=gate_values["E2E_GATE_KEY_PAIR_ID"],
@@ -434,6 +463,39 @@ def _require_read_only_credentials(source: Mapping[str, str]) -> None:
         f"{READ_ONLY_SIGNED_IN} to run the anonymous smoke."
     )
     raise MissingEnvironment(msg)
+
+
+def _refuse_stray_api_variables(source: Mapping[str, str]) -> None:
+    """Refuse a web-only parse that still names the API's gateway or access log.
+
+    An empty `E2E_API_BASE_URL` alongside an API id or an access log group is a workflow
+    that forgot the base URL, not a frontend-only product, and reading it as web-only would
+    skip every API case and go quietly green.
+
+    Args:
+        source: The environment being parsed.
+
+    Raises:
+        MissingEnvironment: `E2E_API_ID` or `E2E_ACCESS_LOG_GROUP` is set.
+    """
+    stray = [name for name in _GATEWAY_REQUIRED if source.get(name, "").strip()]
+    if stray:
+        msg = (
+            f"E2E_API_BASE_URL is unset but {', '.join(stray)} is set. A web-only run has no "
+            "API at all, so this is an API product whose base URL is missing: set "
+            "E2E_API_BASE_URL, or clear the API variables for a frontend-only product."
+        )
+        raise MissingEnvironment(msg)
+
+
+def _skip_without_api(env: E2EEnvironment) -> None:
+    """Skip the requesting fixture when the run is web-only and so has no API.
+
+    Args:
+        env: The environment under test.
+    """
+    if env.is_web_only:
+        pytest.skip(WEB_ONLY_REASON)
 
 
 def _production_gated(source: Mapping[str, str], *, read_only: bool, gate_set: bool) -> bool:
@@ -700,6 +762,7 @@ def gate_headers(e2e_env: E2EEnvironment, request: pytest.FixtureRequest) -> Map
     than answering 401 to every probe, which is the failure mode the prior art warns about
     loudest: the gate's 401 reads exactly like a broken route.
     """
+    _skip_without_api(e2e_env)
     if not e2e_env.gate_ssm_parameter:
         if not e2e_env.is_production and not e2e_env.is_local:
             pytest.fail(
@@ -730,6 +793,7 @@ def anon(
     down, so it cannot ask for one, and under xdist the worker has to write its own records
     out for the controller to aggregate.
     """
+    _skip_without_api(e2e_env)
     client = E2EClient(
         base_url=e2e_env.api_base_url,
         gate_headers=gate_headers,
@@ -1014,6 +1078,7 @@ def gateway_routes(request: pytest.FixtureRequest, e2e_env: E2EEnvironment) -> t
     cached list was synthesized from the product's own OpenAPI document and no AWS call is
     made here either.
     """
+    _skip_without_api(e2e_env)
     cached = request.config.pluginmanager.get_plugin("webbpulse-e2e-collection")
     routes = getattr(cached, "routes", None)
     if routes is None:
@@ -1037,6 +1102,7 @@ def gateway_authorizers(e2e_env: E2EEnvironment, request: pytest.FixtureRequest)
     Empty on a local stack, which has no gateway and so no authorizers, and no AWS client
     is constructed to find that out.
     """
+    _skip_without_api(e2e_env)
     if e2e_env.is_local:
         return ()
     boto3_session = request.getfixturevalue("boto3_session")
@@ -1069,6 +1135,7 @@ def gate_identity_route_keys(
     gate and build no AWS client here. A malformed variable fails the run rather than
     quietly skipping the cases that depend on it.
     """
+    _skip_without_api(e2e_env)
     if e2e_env.is_local:
         return IdentityRouteKeys(None, "a local stack has no access gate")
     try:
@@ -1097,6 +1164,7 @@ def access_log(e2e_env: E2EEnvironment, request: pytest.FixtureRequest) -> Acces
     is a gateway case that the local collection hook has already skipped; this is the
     backstop for a product case that asks for it anyway.
     """
+    _skip_without_api(e2e_env)
     if e2e_env.is_local:
         pytest.skip(LOCAL_ACCESS_LOG_REASON)
     boto3_session = request.getfixturevalue("boto3_session")
@@ -1145,12 +1213,15 @@ def access_log_health(
 
 
 @pytest.fixture(scope="session")
-def openapi_document() -> Mapping[str, Any]:
+def openapi_document(e2e_env: E2EEnvironment) -> Mapping[str, Any]:
     """The deployed commit's OpenAPI document, which the product conftest must override.
 
     The plugin cannot produce it: only the product's own app factory knows the document,
     and taking it from anywhere else would describe a different commit than the one running.
+    A web-only product has no API and so no document, and skips rather than failing.
+    `build_openapi_document` builds one offline from the product's app factory.
     """
+    _skip_without_api(e2e_env)
     pytest.fail(
         "The webbpulse.e2e plugin needs an `openapi_document` fixture from the product's "
         "e2e/conftest.py, built from its own app factory so the document describes exactly "
