@@ -30,12 +30,14 @@ import binascii
 import hashlib
 import hmac
 import inspect
+import ipaddress
 import json
 import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final
 
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -86,6 +88,7 @@ __all__ = [
     "LAMBDA_CONTEXT_HEADER",
     "MANGUM_EVENT_SCOPE_KEY",
     "MONOLITH_DOMAIN",
+    "ORIGIN_VERIFY_SECRET",
     "REQUEST_CONTEXT_HEADER",
     "REQUEST_ID_HEADER",
     "RETRY_AFTER_HEADER",
@@ -134,6 +137,7 @@ __all__ = [
     "register_error_handlers",
     "request_context",
     "request_id",
+    "reset_origin_verify_cache",
     "resolve_error_envelope",
     "route_key",
     "send_with_retry",
@@ -150,6 +154,12 @@ LAMBDA_CONTEXT_HEADER: Final = "x-amzn-lambda-context"
 
 MANGUM_EVENT_SCOPE_KEY: Final = "aws.event"
 """The ASGI scope key Mangum stores the raw Lambda event under."""
+
+ORIGIN_VERIFY_SECRET: Final = "ORIGIN_VERIFY_SECRET"
+"""The secret name, resolved by `resolve_secret`, whose value CloudFront sends in `origin_verify_header`."""
+
+VIEWER_ADDRESS_HEADER: Final = "cloudfront-viewer-address"
+"""The CloudFront header carrying the viewer's `ip:port`."""
 
 REQUEST_ID_HEADER: Final = "X-Request-ID"
 
@@ -296,26 +306,113 @@ def _source_ip(context: Any) -> str:
     return ""
 
 
-def client_ip(request: Request, *, local_fallback: bool = True) -> str:
-    """The caller's IP address, as API Gateway or Lambda observed it.
+@dataclass(frozen=True)
+class _OriginVerify:
+    """The configured origin-verify header name, lower case, and its expected value."""
 
-    Read first from the `requestContext` of the event Mangum put in the scope, whatever
-    host it names: Lambda sets that `sourceIp` itself, so it is trusted even on a Lambda
-    Function URL, which lacks only authorizer output. Without one, it is read from the
-    trusted request context `request_context` returns, which never reads a client's copy of
-    the header under Mangum and refuses a Function URL context. Either context is read flat
-    or nested under `requestContext`, the HTTP API v2 `http.sourceIp` before the REST v1
-    `identity.sourceIp`. `X-Forwarded-For` is never read.
+    header: str
+    secret: bytes
+
+
+@lru_cache(maxsize=1)
+def _origin_verify() -> _OriginVerify | None:
+    """The origin-verify header and secret, resolved once per process.
+
+    Returns:
+        Both values, or `None` when `origin_verify_header` or `ORIGIN_VERIFY_SECRET` is unset.
+
+    Raises:
+        SecretNotJsonObjectError: When the app secret is not a JSON object.
+    """
+    from webbpulse.config import BaseServiceSettings  # noqa: PLC0415
+
+    settings = BaseServiceSettings()
+    header = settings.origin_verify_header.strip().lower()
+    if not header:
+        return None
+    secret = settings.resolve_secret(ORIGIN_VERIFY_SECRET)
+    if not secret:
+        return None
+    return _OriginVerify(header=header, secret=secret.encode())
+
+
+def reset_origin_verify_cache() -> None:
+    """Forget the origin-verify header and secret, so the next `client_ip` resolves them again."""
+    _origin_verify.cache_clear()
+
+
+def _verified_origin(request: Request) -> bool:
+    """Whether the request carries the configured origin-verify header with the right value.
 
     Args:
         request: The incoming request.
-        local_fallback: Whether to fall back to the peer address when no trusted context
-            carries a source IP.
 
     Returns:
-        The source IP, else the peer address when `local_fallback` is set and there is one,
-        else `"unknown"`.
+        True only when the setting and secret are both configured and the header's value
+        matches the secret, compared in constant time.
     """
+    config = _origin_verify()
+    if config is None:
+        return False
+    presented = request.headers.get(config.header)
+    if presented is None:
+        return False
+    return hmac.compare_digest(presented.encode(), config.secret)
+
+
+def _normalised_ip(value: str) -> str:
+    """The address in `value` in canonical form, or "" when it is not an IP address."""
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return ""
+
+
+def _viewer_address_ip(value: str) -> str:
+    """The IP in a `CloudFront-Viewer-Address` value.
+
+    Args:
+        value: The header value: `ip:port`, `[ipv6]:port`, or a bare IPv6 address followed
+            by `:port`.
+
+    Returns:
+        The address in canonical form, or "" when the value holds none.
+    """
+    stripped = value.strip()
+    if stripped.startswith("["):
+        host, bracket, _ = stripped[1:].partition("]")
+        return _normalised_ip(host) if bracket else ""
+    host, colon, port = stripped.rpartition(":")
+    if not colon or not port.isdigit():
+        return _normalised_ip(stripped)
+    return _normalised_ip(host) or _normalised_ip(stripped)
+
+
+def _forwarded_for_ip(value: str, source_ip: str) -> str:
+    """The viewer's entry in an `X-Forwarded-For` value that came through CloudFront.
+
+    CloudFront appends the address that connected to it, the viewer, after anything the
+    viewer sent. API Gateway may then append the address that connected to it, the
+    CloudFront edge, which is its `sourceIp`. So the viewer is the last entry once a
+    trailing entry equal to `source_ip` is dropped: the second from the right when API
+    Gateway appended, the rightmost when it did not. Entries to the left of the viewer are
+    whatever the client sent and are never read.
+
+    Args:
+        value: The `X-Forwarded-For` header value.
+        source_ip: The `sourceIp` API Gateway observed, or "" when there is none.
+
+    Returns:
+        The viewer's IP in canonical form, or "" when there is no such entry.
+    """
+    entries = [entry.strip() for entry in value.split(",") if entry.strip()]
+    if len(entries) > 1 and source_ip and _normalised_ip(entries[-1]) == _normalised_ip(source_ip):
+        entries.pop()
+    return _normalised_ip(entries[-1]) if entries else ""
+
+
+def _trusted_source_ip(request: Request) -> str:
+    """The `sourceIp` from the Mangum event or the trusted request context, else ""."""
     event = request.scope.get(MANGUM_EVENT_SCOPE_KEY)
     if isinstance(event, Mapping):
         source_ip = _source_ip(event.get("requestContext"))
@@ -324,10 +421,53 @@ def client_ip(request: Request, *, local_fallback: bool = True) -> str:
 
     context = request_context(request)
     if context is not None:
-        source_ip = _source_ip(context) or _source_ip(context.get("requestContext"))
-        if source_ip:
-            return source_ip
+        return _source_ip(context) or _source_ip(context.get("requestContext"))
+    return ""
 
+
+def client_ip(request: Request, *, local_fallback: bool = True) -> str:
+    """The caller's IP address, as CloudFront, API Gateway or Lambda observed it.
+
+    When the request carries the `origin_verify_header` setting's header and its value
+    matches the `ORIGIN_VERIFY_SECRET` secret, compared in constant time, the request came
+    through a CloudFront behavior that adds that header, and the viewer IP CloudFront
+    reports is returned: `CloudFront-Viewer-Address` first, else the viewer's
+    `X-Forwarded-For` entry as `_forwarded_for_ip` picks it. Products serving the API
+    same-origin through CloudFront must set both, or every caller shares an edge IP.
+
+    Otherwise, and when the verified headers hold no address, the source IP is read first
+    from the `requestContext` of the event Mangum put in the scope, whatever host it names:
+    Lambda sets that `sourceIp` itself, so it is trusted even on a Lambda Function URL,
+    which lacks only authorizer output. Without one, it is read from the trusted request
+    context `request_context` returns, which never reads a client's copy of the header
+    under Mangum and refuses a Function URL context. Either context is read flat or nested
+    under `requestContext`, the HTTP API v2 `http.sourceIp` before the REST v1
+    `identity.sourceIp`. `X-Forwarded-For` is never read without the verified header.
+
+    Args:
+        request: The incoming request.
+        local_fallback: Whether to fall back to the peer address when no trusted context
+            carries a source IP.
+
+    Returns:
+        The viewer IP behind a verified CloudFront origin, else the source IP, else the
+        peer address when `local_fallback` is set and there is one, else `"unknown"`.
+
+    Raises:
+        SecretNotJsonObjectError: When the origin-verify secret must come from an app
+            secret that is not a JSON object.
+    """
+    source_ip = _trusted_source_ip(request)
+
+    if _verified_origin(request):
+        viewer_ip = _viewer_address_ip(request.headers.get(VIEWER_ADDRESS_HEADER, ""))
+        if not viewer_ip:
+            viewer_ip = _forwarded_for_ip(request.headers.get("x-forwarded-for", ""), source_ip)
+        if viewer_ip:
+            return viewer_ip
+
+    if source_ip:
+        return source_ip
     if local_fallback and request.client is not None and request.client.host:
         return request.client.host
     return "unknown"

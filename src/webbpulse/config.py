@@ -245,6 +245,15 @@ class BaseServiceSettings(BaseSettings):
         default=True,
         description="Whether CORS permits cookies. Both apps authenticate by cookie.",
     )
+    origin_verify_header: str = Field(
+        default="",
+        description=(
+            "Name of the header a CloudFront `/api/*` behavior adds as a custom origin header, "
+            "whose value is the `ORIGIN_VERIFY_SECRET` secret. When both are set and a request "
+            "carries the header with that value, `webbpulse.http.client_ip` trusts the viewer "
+            "IP CloudFront reports. Empty disables it, so only API Gateway's `sourceIp` counts."
+        ),
+    )
     aws_region: str | None = Field(
         default=None,
         validation_alias=AliasChoices("aws_region", "AWS_REGION", "AWS_DEFAULT_REGION"),
