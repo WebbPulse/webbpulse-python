@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.205.0
+
+### Added
+
+- `BaseServiceSettings.origin_verify_header` (environment `ORIGIN_VERIFY_HEADER`) and the secret `webbpulse.http.ORIGIN_VERIFY_SECRET` (`ORIGIN_VERIFY_SECRET`, resolved through `resolve_secret`, so from the environment or the app secret). A CloudFront `/api/*` behavior adds that header as a custom origin header carrying the secret (PLAT-768). Products that serve the API same-origin through CloudFront must set both before they do, or every caller's rate limit and audit IP is a CloudFront edge address.
+- `webbpulse.http.reset_origin_verify_cache()`, which forgets the setting and secret `client_ip` resolves once per process.
+
+### Changed
+
+- `webbpulse.http.client_ip` returns the real viewer IP for a request that carries the origin-verify header with the right value, compared in constant time with `hmac.compare_digest`: the IP in `CloudFront-Viewer-Address` (`ip:port`, `[ipv6]:port` or bare IPv6 with a trailing `:port`), else the viewer's `X-Forwarded-For` entry, the last one once a trailing entry equal to API Gateway's `sourceIp` is dropped (PLAT-768). Without the header, with the wrong value, or with either setting unset, it returns API Gateway's `sourceIp` as before, and a client's own `X-Forwarded-For` is never read. The signature and `local_fallback` are unchanged.
+
 ## 0.204.0
 
 ### Added
