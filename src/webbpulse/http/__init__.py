@@ -32,10 +32,13 @@ import hmac
 import inspect
 import json
 import logging
+import os
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -904,6 +907,51 @@ def guard_exception_groups(app: FastAPI, *, logger: logging.Logger | None = None
         app.middleware_stack = _guard_beneath_server_errors(app.middleware_stack, logger)
 
 
+_DEPLOY_COMMIT_SHA: Final = "DEPLOY_COMMIT_SHA"
+_COMMIT_SHA: Final = re.compile(r"[0-9a-f]{40}")
+
+
+def _valid_commit(value: str | None) -> str | None:
+    """Accept a commit sha only in its canonical form.
+
+    Args:
+        value: The candidate sha, or `None` when its source was absent.
+
+    Returns:
+        The value when it is exactly 40 lowercase hex characters, otherwise `None`.
+    """
+    if value is None or _COMMIT_SHA.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _commit_from_task_root() -> str | None:
+    """Read the commit sha a Lambda zip carries at `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`.
+
+    Returns:
+        The stripped file contents when they are a valid sha, otherwise `None`, including
+        when `LAMBDA_TASK_ROOT` is unset or the file is missing or unreadable.
+    """
+    task_root = os.environ.get("LAMBDA_TASK_ROOT")
+    if not task_root:
+        return None
+    try:
+        contents = (Path(task_root) / _DEPLOY_COMMIT_SHA).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return _valid_commit(contents.strip())
+
+
+def _deployed_commit() -> str | None:
+    """Resolve the deployed commit sha from the environment variable, then the package file.
+
+    Returns:
+        A valid `DEPLOY_COMMIT_SHA` environment variable, otherwise a valid
+        `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA` file, otherwise `None`.
+    """
+    return _valid_commit(os.environ.get(_DEPLOY_COMMIT_SHA)) or _commit_from_task_root()
+
+
 def health_router(
     *,
     service: str,
@@ -923,6 +971,13 @@ def health_router(
     raises. The route is a plain function, so a blocking probe such as a DynamoDB
     `DescribeTable` runs in the threadpool rather than on the event loop.
 
+    `/health` also reports `commit`, the deployed git commit, resolved once when the router is
+    built: the `DEPLOY_COMMIT_SHA` environment variable if it is valid (container images set
+    it), otherwise the `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA` file with surrounding whitespace
+    stripped (Lambda zips carry it at the package root). Both must be exactly 40 lowercase hex
+    characters. When neither source gives a valid sha, `commit` is `null`; the field is always
+    present. `version` stays the app version.
+
     `include_root` adds `/`, naming the service and version and pointing at the docs and the
     liveness probe. None of the three is published in the OpenAPI document.
 
@@ -938,6 +993,7 @@ def health_router(
     """
     router = APIRouter(tags=["health"])
     static: dict[str, Any] = dict(checks or {})
+    commit = _deployed_commit()
 
     if include_root:
 
@@ -948,8 +1004,8 @@ def health_router(
 
     @router.get("/health", include_in_schema=False)
     async def health() -> dict[str, Any]:
-        """Report the service as live, with its name, version and any static checks."""
-        return {"status": "healthy", "service": service, "version": version, **static}
+        """Report the service as live, with its name, version, deployed commit and static checks."""
+        return {"status": "healthy", "service": service, "version": version, "commit": commit, **static}
 
     if readiness is not None:
         probe = readiness

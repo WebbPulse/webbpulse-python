@@ -25,7 +25,8 @@ role rather than handed the whole vocabulary, so a member cannot mint an admin's
     )
 
 That serves `POST`, `GET` and `DELETE` under `/orgs/{org_id}/projects/{project_id}/api-keys`,
-plus `POST .../api-keys/{key_id}/rotate`.
+plus `POST .../api-keys/{key_id}/rotate`. The `GET` answers one page, `{"items": [...],
+"next_cursor": ...}`, and takes `limit` and `cursor` query parameters for the next.
 """
 
 import logging
@@ -35,12 +36,16 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, Protocol, Self
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from webbpulse.dynamodb import MAX_START_KEY_LENGTH, InvalidStartKey
+from webbpulse.http import CursorPage
 from webbpulse.identity.api_keys import (
     KIND_USER,
+    MAX_TENANT_PAGE_SIZE,
+    TENANT_PAGE_SIZE,
     ApiKeyRecord,
     ApiKeyStore,
     KeyFormat,
@@ -63,6 +68,7 @@ __all__ = [
     "ApiKeyEvent",
     "ApiKeyHook",
     "ApiKeyOwnerCheck",
+    "ApiKeyPage",
     "ApiKeyPermissionCheck",
     "ApiKeyPrincipal",
     "ApiKeyRotateRequest",
@@ -291,6 +297,15 @@ class ApiKeyView(BaseModel):
             last_used_at=record.last_used_at,
             revoked_at=record.revoked_at,
         )
+
+
+class ApiKeyPage(CursorPage[ApiKeyView]):
+    """One page of a listing and the cursor for the next, the `GET /api-keys` body.
+
+    Attributes:
+        items: The page's keys, oldest first.
+        next_cursor: The `cursor` that fetches the next page, or `None` at the end.
+    """
 
 
 class ApiKeyCreatedResponse(ApiKeyView):
@@ -532,7 +547,11 @@ def router(
     Routes, relative to the prefix it is mounted under:
 
     - `POST /api-keys`: create. 201 with the plaintext in `secret`, shown this once.
-    - `GET /api-keys`: list the tenant's (and owner's) keys, revoked ones included, no secrets.
+    - `GET /api-keys`: one page of the tenant's (and owner's) keys, oldest first, revoked ones
+      included, no secrets, as an `ApiKeyPage`. `limit` (1 to `MAX_TENANT_PAGE_SIZE`, default
+      `TENANT_PAGE_SIZE`) bounds the page and `cursor`, a previous page's `next_cursor`,
+      continues the listing. A page can hold fewer keys than `limit` and still carry a cursor;
+      only a `null` cursor ends it.
     - `POST /api-keys/{key_id}/rotate`: mint a replacement with the same owner, scopes and
       format, and revoke the old key now or after `grace_seconds`. 201 with the new secret.
     - `DELETE /api-keys/{key_id}`: revoke, effective on the very next verify. 204.
@@ -546,7 +565,8 @@ def router(
     Refusals: 403 when the permission check refuses or a key's scopes exceed what the
     principal holds; 404 for an unknown, foreign-tenant, foreign-owner, revoked or expired key
     id alike; 409 for a key already rotated; 422 for an unknown scope, a disallowed format, a
-    past expiry or a grace period longer than `max_grace_seconds`.
+    past expiry, a grace period longer than `max_grace_seconds`, or a listing `cursor` that is
+    malformed or was minted for another tenant or owner.
 
     Args:
         store: The key store, normally a `DynamoApiKeyStore` over the `api-keys` table.
@@ -638,15 +658,35 @@ def router(
         await config.after(event)
         return ApiKeyCreatedResponse.from_minted(minted)
 
-    async def list_keys(request: Request, caller: ApiKeyPrincipal = Depends(principal)) -> list[ApiKeyView]:
-        """List the tenant's keys for this owner, without secrets."""
+    async def list_keys(
+        request: Request,
+        caller: ApiKeyPrincipal = Depends(principal),
+        limit: int = Query(TENANT_PAGE_SIZE, ge=1, le=MAX_TENANT_PAGE_SIZE),
+        cursor: str | None = Query(None, max_length=MAX_START_KEY_LENGTH),
+    ) -> ApiKeyPage:
+        """List one page of the tenant's keys for this owner, without secrets."""
         owner_id = await config.authorize(request, caller, "list")
-        records = await run_in_threadpool(config.store.list_for_tenant, caller.tenant_id)
-        return [
-            ApiKeyView.from_record(record)
-            for record in records
-            if record.tenant_id == caller.tenant_id and record.owner_id == owner_id
-        ]
+        try:
+            page = await run_in_threadpool(
+                partial(
+                    config.store.list_page_for_tenant,
+                    caller.tenant_id,
+                    cursor=cursor or None,
+                    limit=limit,
+                    owner_id=owner_id,
+                )
+            )
+        except InvalidStartKey:
+            msg = "The cursor does not belong to this listing."
+            raise _invalid(msg) from None
+        return ApiKeyPage(
+            items=[
+                ApiKeyView.from_record(record)
+                for record in page.items
+                if record.tenant_id == caller.tenant_id and record.owner_id == owner_id
+            ],
+            next_cursor=page.next_cursor,
+        )
 
     async def rotate_key(
         request: Request,
