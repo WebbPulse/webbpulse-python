@@ -26,8 +26,9 @@ passes it.
 
 A route leaves the walk only through a marker in its `openapi_extra`, set by
 `isolation_public()` or `isolation_exempt(reason)`; the pytest terminal summary lists every
-exemption with its reason. An `IsolationCase` overrides one route's probe, such as to send a
-valid body or accept another status.
+exemption with its reason. Both live in `webbpulse.isolation_markers`, which imports no pytest,
+so route modules import them from there. An `IsolationCase` overrides one route's probe, such
+as to send a valid body, add a required query string, or accept another status.
 
 Load the fixtures with `pytest_plugins = ["webbpulse.e2e.isolation"]`, override
 `isolation_app`, `isolation_seed`, `isolation_directory` and `isolation_requester`, and assert
@@ -47,6 +48,8 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeIs
 from urllib.parse import quote
 
 import pytest
+
+from webbpulse.isolation_markers import ISOLATION_MARKER, JsonValue, isolation_exempt, isolation_public
 
 if TYPE_CHECKING:  # pragma: no cover
     from starlette.applications import Starlette
@@ -95,7 +98,6 @@ __all__ = [
     "tenant_pairs",
 ]
 
-type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 type HttpMethod = Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
 type RouteKey = tuple[str, str]
 type PathOrg = Literal["owner", "intruder"]
@@ -105,9 +107,6 @@ type JsonSchema = Mapping[str, object]
 
 DENIED_STATUSES: Final = frozenset({403, 404})
 """The statuses a foreign principal may get: forbidden, or not found so existence never leaks."""
-
-ISOLATION_MARKER: Final = "x-webbpulse-isolation"
-"""The `openapi_extra` key `isolation_public` and `isolation_exempt` set."""
 
 PUBLIC_REASON: Final = "public"
 """The reason reported for a route marked with `isolation_public`."""
@@ -155,45 +154,22 @@ class ProbeResponse(Protocol):
 class Requester(Protocol):
     """Sends requests as one principal; `TestClient`, `httpx.Client` and `E2EClient` satisfy it."""
 
-    def request(self, method: str, url: str, /, *, json: JsonValue = None) -> ProbeResponse:
+    def request(
+        self, method: str, url: str, /, *, json: JsonValue = None, params: Mapping[str, str] | None = None
+    ) -> ProbeResponse:
         """Send one request.
 
         Args:
             method: The HTTP method.
             url: The path, relative to the API base.
             json: The JSON body, or `None` for no body.
+            params: The query parameters. The harness passes them only for a case with a
+                `query`, so a requester that never serves one may leave them unhandled.
 
         Returns:
             The response, whatever its status.
         """
         ...
-
-
-def isolation_public() -> dict[str, JsonValue]:
-    """The `openapi_extra` that exempts a public route, such as a health check, from isolation.
-
-    Returns:
-        The marker, to pass as `openapi_extra=` or merge into an existing one.
-    """
-    return {ISOLATION_MARKER: {"public": True}}
-
-
-def isolation_exempt(reason: str) -> dict[str, JsonValue]:
-    """The `openapi_extra` that exempts a route from isolation for a stated reason.
-
-    Args:
-        reason: Why the route is not org-scoped, printed in the pytest terminal summary.
-
-    Returns:
-        The marker, to pass as `openapi_extra=` or merge into an existing one.
-
-    Raises:
-        ValueError: When the reason is blank.
-    """
-    if not reason.strip():
-        msg = "An isolation exemption needs a reason."
-        raise ValueError(msg)
-    return {ISOLATION_MARKER: {"exempt": reason.strip()}}
 
 
 @dataclass(frozen=True)
@@ -270,6 +246,9 @@ class IsolationCase:
             uses the hook's alone.
         body: Builds the request body from the seeded resource; `None` sends the seeding hook's
             body for the route, or else one generated from the route's request model.
+        query: Builds the query parameters from the seeded resource, sent on every intruder
+            variant and on the owner control, for a route with a required query parameter;
+            `None` sends no query string.
         denied: The statuses a foreign principal may get.
         owner_statuses: When set, the owner sends the same request after the intruder and must
             get one of these, proving the path is real and that a foreign write did not land.
@@ -279,6 +258,7 @@ class IsolationCase:
     path: str
     seed: Callable[[Tenant], SeededResource] | None = None
     body: Callable[[SeededResource], JsonValue] | None = None
+    query: Callable[[SeededResource], Mapping[str, str]] | None = None
     denied: frozenset[int] = DENIED_STATUSES
     owner_statuses: frozenset[int] | None = None
 
@@ -515,6 +495,15 @@ def _strings(value: JsonValue) -> Iterator[str]:
             yield from _strings(item)
 
 
+def _send(
+    requester: Requester, method: str, path: str, body: JsonValue, query: Mapping[str, str] | None
+) -> ProbeResponse:
+    """Send one probe as a requester, with `params` only when the case builds a query."""
+    if query is None:
+        return requester.request(method, path, json=body)
+    return requester.request(method, path, json=body, params=query)
+
+
 def _probe_resource(
     case: IsolationCase,
     resource: SeededResource,
@@ -525,6 +514,7 @@ def _probe_resource(
     body: JsonValue = None,
 ) -> tuple[ProbeResult, ...]:
     """Send one case for an already seeded resource as the intruder, then, if asked, as the owner."""
+    query = dict(case.query(resource)) if case.query is not None else None
     owner_ids = (*owner.markers, owner.org.org_id, owner.org.slug, *resource.markers)
     params = _template_params(case.path)
     owner_params = {**_org_params(owner, org_params), **resource.path_params}
@@ -535,13 +525,13 @@ def _probe_resource(
         intruder_params = {**owner_params, **_org_params(intruder, org_params)}
         variants.setdefault(expand_path(case.path, intruder_params), ("intruder", intruder_params))
     results: list[ProbeResult] = []
-    responses = {path: intruder.requester.request(case.method, path, json=body) for path in variants}
+    responses = {path: _send(intruder.requester, case.method, path, body, query) for path in variants}
     owner_status: int | None = None
     if case.owner_statuses is not None:
         owner_path = next(iter(variants))
-        owner_status = owner.requester.request(case.method, owner_path, json=body).status_code
+        owner_status = _send(owner.requester, case.method, owner_path, body, query).status_code
     for path, (path_org, sent) in variants.items():
-        echoed = {sent[name] for name in params if name in sent} | set(_strings(body))
+        echoed = {sent[name] for name in params if name in sent} | set(_strings(body)) | set((query or {}).values())
         checked = tuple(dict.fromkeys(marker for marker in owner_ids if marker and marker not in echoed))
         response = responses[path]
         results.append(
