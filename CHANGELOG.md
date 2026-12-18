@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.216.0
+
+### Added
+
+- `webbpulse.e2e.page_budget` times a fixed script in the unthrottled browser before every throttled navigation and writes it to each result line as `cpu_benchmark_ms`, with the throttling rate applied as `cpu_rate` (STUP-1184). On Standupless staging, page timings on one commit swung by up to 2x between CI jobs, and 86 to 95 percent of that followed one per-job factor shared by every page: the runner's CPU speed, not the backend. A fixed 4x on hosts of different speeds emulates different devices.
+- `page-budget.json` takes an optional `cpu_benchmark_target_ms`. When set, each navigation is throttled at the target over the benchmark it just measured, clamped to 1x through 16x, so every runner emulates the same device, as Lighthouse calibrates its CPU multiplier by benchmark. Without it the fixed 4x applies as before. `cpu_throttle_rate` and `measure_cpu_benchmark` are public, and the `page_budget_cpu_benchmark_target_ms` fixture reads the key.
+
 ## 0.215.0
 
 ### Fixed
