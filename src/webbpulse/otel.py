@@ -93,6 +93,19 @@ replaces it with an idempotent one, so a process that never ran a lifespan still
 status, response body and `x-amzn-*` diagnostic headers, which the stock exporter discards
 before reporting the failure. Only response data is read, never request headers, so no
 credential or signature can reach the logs.
+
+## Plain OTLP collectors and log export
+
+An endpoint that is not X-Ray, such as the Spanwake ingest, gets the plain OTLP/HTTP
+exporter with gzip compression. When `WEBBPULSE_OTLP_API_KEY` resolves, from the
+environment or through the settings' `resolve_secret`, it is sent as
+`Authorization: Bearer <key>`; it is never logged, and only whether one was found is.
+
+`configure_log_export` is opt-in behind `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`. It installs a
+`LoggerProvider` with a `BatchLogRecordProcessor` and bridges the root logger into it with
+`OtlpLoggingHandler`. The batch processor's timer cannot be trusted across a Lambda freeze
+any more than the span one could, so `flush_logs` runs next to `flush_tracing` in the
+per-request flush and in the shutdown paths. With the variable unset nothing is installed.
 """
 
 from __future__ import annotations
@@ -114,6 +127,9 @@ if TYPE_CHECKING:  # pragma: no cover
     from fastapi import FastAPI
     from opentelemetry.context import Context
     from opentelemetry.instrumentation.botocore import BotocoreInstrumentor
+    from opentelemetry.logs import SeverityNumber
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import LogRecordExporter
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
     from opentelemetry.sdk.trace.export import SpanExporter
     from opentelemetry.sdk.trace.sampling import Sampler, SamplingResult
@@ -122,12 +138,18 @@ if TYPE_CHECKING:  # pragma: no cover
     from opentelemetry.util.types import Attributes
 
 __all__ = [
+    "LOGS_ENDPOINT_ENV",
     "OTEL_DISABLED_ENV",
+    "OTLP_API_KEY_SECRET",
     "SAMPLE_RATIO_ENV",
     "SHUTDOWN_FLUSH_TIMEOUT_ENV",
+    "OtlpLoggingHandler",
+    "SecretResolver",
     "TailSamplingSpanProcessor",
     "TelemetryFlushMiddleware",
+    "configure_log_export",
     "configure_tracing",
+    "flush_logs",
     "flush_metrics",
     "flush_tracing",
     "install_telemetry_flush",
@@ -136,6 +158,7 @@ __all__ = [
     "note_shutdown_signal",
     "resolve_sample_ratio",
     "resolve_shutdown_flush_timeout",
+    "shutdown_log_export",
     "shutdown_signalled",
     "shutdown_tracing",
     "xray_otlp_endpoint",
@@ -148,6 +171,28 @@ OTEL_DISABLED_ENV: Final = "WEBBPULSE_OTEL_DISABLED"
 SAMPLE_RATIO_ENV: Final = "WEBBPULSE_OTEL_SAMPLE_RATIO"
 
 SHUTDOWN_FLUSH_TIMEOUT_ENV: Final = "WEBBPULSE_OTEL_SHUTDOWN_FLUSH_TIMEOUT_MILLIS"
+
+LOGS_ENDPOINT_ENV: Final = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
+
+OTLP_API_KEY_SECRET: Final = "WEBBPULSE_OTLP_API_KEY"
+
+type SecretResolver = Callable[[str], str | None]
+
+_OTEL_LOGGER_PREFIX: Final = "opentelemetry"
+
+_SEVERITY_FLOORS: Final[tuple[tuple[int, int], ...]] = (
+    (logging.CRITICAL, 21),
+    (logging.ERROR, 17),
+    (logging.WARNING, 13),
+    (logging.INFO, 9),
+    (logging.DEBUG, 5),
+)
+
+_TRACE_SEVERITY: Final = 1
+
+_STANDARD_RECORD_FIELDS: Final[frozenset[str]] = frozenset(
+    {*vars(logging.LogRecord("", 0, "", 0, "", (), None)), "message", "asctime", "taskName"},
+)
 
 _LEGACY_LOGS_DEPRECATION: Final = r"The opentelemetry\._logs module is deprecated"
 
@@ -184,6 +229,10 @@ OverflowPolicy = Literal["export", "drop"]
 _CONFIGURED = False
 
 _PROCESSOR: TailSamplingSpanProcessor | None = None
+
+_LOGGER_PROVIDER: LoggerProvider | None = None
+
+_LOG_HANDLER: OtlpLoggingHandler | None = None
 
 _EXPORT_TIMEOUT_MILLIS: int = _DEFAULT_FLUSH_TIMEOUT_MILLIS
 
@@ -1314,19 +1363,84 @@ def _log_export_response_bodies(exporter: Any) -> None:
     setattr(owner, name, _send)
 
 
-def _build_span_exporter(endpoint: str, timeout_millis: int) -> SpanExporter:
+def _resolve_api_key(api_key: str | None, secret_resolver: SecretResolver | None) -> str | None:
+    """The key a plain OTLP collector is sent, or `None` when nothing supplies one.
+
+    First match wins: `api_key`, then `secret_resolver` asked for `WEBBPULSE_OTLP_API_KEY`,
+    then that environment variable when no resolver is given. A resolver that raises, such as
+    one whose app secret the function has no grant to read, is logged by error type only and
+    the export goes ahead without a key, because a missing key must never stop the process.
+
+    Args:
+        api_key: An explicit key, which wins over every other source.
+        secret_resolver: Resolves a secret by name, such as `BaseServiceSettings.resolve_secret`.
+
+    Returns:
+        The stripped key, or `None`.
+    """
+    if api_key and api_key.strip():
+        return api_key.strip()
+    if secret_resolver is None:
+        return os.environ.get(OTLP_API_KEY_SECRET, "").strip() or None
+    try:
+        resolved = secret_resolver(OTLP_API_KEY_SECRET)
+    except Exception as error:
+        _log.warning(
+            "Resolving the OTLP API key failed; exporting without it.",
+            extra={"otlp_api_key_secret": OTLP_API_KEY_SECRET, "error_type": type(error).__name__},
+        )
+        return None
+    return (resolved or "").strip() or None
+
+
+def _plain_export_headers(api_key: str | None) -> dict[str, str] | None:
+    """The request headers for a plain OTLP exporter: a bearer key, or `None` for the exporter's own.
+
+    `None` leaves the exporter reading `OTEL_EXPORTER_OTLP_HEADERS` as it does by default.
+
+    Args:
+        api_key: The collector's key, if any.
+
+    Returns:
+        The headers to pass, or `None`.
+    """
+    if api_key is None:
+        return None
+    return {"authorization": f"Bearer {api_key}"}
+
+
+def _export_timeout_seconds(timeout_millis: int) -> int:
+    """An exporter timeout in whole seconds, never under one.
+
+    Args:
+        timeout_millis: The deadline in milliseconds.
+
+    Returns:
+        The deadline rounded to seconds, at least 1.
+    """
+    return max(1, round(timeout_millis / 1000))
+
+
+def _build_span_exporter(endpoint: str, timeout_millis: int, *, api_key: str | None = None) -> SpanExporter:
     """The exporter for an endpoint: SigV4 signing for X-Ray, plain OTLP for anything else.
 
     Both are the OTLP/HTTP exporter; X-Ray's sends through `SigV4Session`, which needs
     botocore from the `aws-otel` extra. Without botocore this warns and falls back to the
     unsigned exporter. `timeout_millis` is the deadline that bounds an in-request flush.
+    The plain exporter compresses with gzip and sends `api_key` as a bearer token.
     """
+    from opentelemetry.exporter.otlp.proto.http import Compression  # noqa: PLC0415
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter  # noqa: PLC0415
 
-    timeout_seconds = max(1, round(timeout_millis / 1000))
+    timeout_seconds = _export_timeout_seconds(timeout_millis)
 
     if not _is_xray_endpoint(endpoint):
-        exporter = OTLPSpanExporter(endpoint=endpoint, timeout=timeout_seconds)
+        exporter = OTLPSpanExporter(
+            endpoint=endpoint,
+            timeout=timeout_seconds,
+            headers=_plain_export_headers(api_key),
+            compression=Compression.Gzip,
+        )
         _log_export_response_bodies(exporter)
         _guard_export_timeouts(exporter)
         return exporter
@@ -1402,6 +1516,8 @@ def configure_tracing(
     force: bool = False,
     max_export_batch_size: int = _DEFAULT_MAX_EXPORT_BATCH_SIZE,
     max_queue_size: int = _DEFAULT_MAX_EXPORT_QUEUE_SIZE,
+    api_key: str | None = None,
+    secret_resolver: SecretResolver | None = None,
 ) -> bool:
     """Set up the tracer provider and the tail sampling span exporter. Returns whether it did.
 
@@ -1429,6 +1545,9 @@ def configure_tracing(
         max_export_batch_size: most spans sent in one exporter call.
         max_queue_size: most kept spans waiting for export; past it they are dropped and
             counted.
+        api_key: bearer key for a plain OTLP collector. Ignored for X-Ray, which is signed.
+        secret_resolver: resolves `WEBBPULSE_OTLP_API_KEY` when `api_key` is not given, such
+            as `BaseServiceSettings.resolve_secret`. `None` reads the environment.
 
     Returns:
         Whether a provider was installed by this call.
@@ -1450,27 +1569,17 @@ def configure_tracing(
         return False
 
     resolved_endpoint = endpoint or os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or xray_otlp_endpoint()
-
-    attributes: dict[str, Any] = {"service.name": service_name, "service.namespace": "webbpulse"}
-    if environment:
-        attributes["deployment.environment.name"] = environment
-        attributes["deployment.environment"] = environment
-    if function_name := os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
-        attributes["faas.name"] = function_name
-    if version := os.environ.get("AWS_LAMBDA_FUNCTION_VERSION"):
-        attributes["faas.version"] = version
-    if resource_attributes:
-        attributes.update(resource_attributes)
+    key = None if _is_xray_endpoint(resolved_endpoint) else _resolve_api_key(api_key, secret_resolver)
 
     ratio = resolve_sample_ratio(sample_ratio)
 
     provider = TracerProvider(
         sampler=ParentBased(root=_parentless_aws_call_sampler()),
-        resource=Resource.create(attributes),
+        resource=Resource.create(_resource_attributes(service_name, environment, resource_attributes)),
         shutdown_on_exit=False,
     )
     processor = TailSamplingSpanProcessor(
-        _build_span_exporter(resolved_endpoint, export_timeout_millis),
+        _build_span_exporter(resolved_endpoint, export_timeout_millis, api_key=key),
         sample_ratio=ratio,
         always_sample_errors=always_sample_errors,
         max_spans_per_trace=max_spans_per_trace,
@@ -1498,9 +1607,292 @@ def configure_tracing(
             "otel_service_name": service_name,
             "otel_sample_ratio": ratio,
             "otel_always_sample_errors": always_sample_errors,
+            "otlp_authenticated": key is not None,
         },
     )
     return True
+
+
+def _resource_attributes(
+    service_name: str,
+    environment: str | None,
+    resource_attributes: dict[str, str] | None,
+) -> dict[str, Any]:
+    """The resource attributes every span and log record from this process carries.
+
+    Args:
+        service_name: `service.name`.
+        environment: `deployment.environment.name`, and the superseded `deployment.environment`.
+        resource_attributes: extra attributes, applied last so they win.
+
+    Returns:
+        The attributes to build the `Resource` from.
+    """
+    attributes: dict[str, Any] = {"service.name": service_name, "service.namespace": "webbpulse"}
+    if environment:
+        attributes["deployment.environment.name"] = environment
+        attributes["deployment.environment"] = environment
+    if function_name := os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        attributes["faas.name"] = function_name
+    if version := os.environ.get("AWS_LAMBDA_FUNCTION_VERSION"):
+        attributes["faas.version"] = version
+    if resource_attributes:
+        attributes.update(resource_attributes)
+    return attributes
+
+
+def _severity_number(levelno: int) -> SeverityNumber:
+    """The OpenTelemetry severity number for a `logging` level.
+
+    Args:
+        levelno: The record's numeric level.
+
+    Returns:
+        The base severity of the highest standard level at or below `levelno`, or TRACE below DEBUG.
+    """
+    from opentelemetry.logs import SeverityNumber  # noqa: PLC0415
+
+    for floor, severity in _SEVERITY_FLOORS:
+        if levelno >= floor:
+            return SeverityNumber(severity)
+    return SeverityNumber(_TRACE_SEVERITY)
+
+
+def _record_attributes(record: logging.LogRecord) -> dict[str, str | bool | int | float]:
+    """The log record attributes: where it was logged from, plus its scalar `extra` fields.
+
+    Args:
+        record: The standard library record.
+
+    Returns:
+        Code location and thread attributes, then every scalar `extra` field by its own name.
+    """
+    attributes: dict[str, str | bool | int | float] = {
+        "code.file.path": record.pathname,
+        "code.function.name": record.funcName,
+        "code.line.number": record.lineno,
+    }
+    if record.threadName:
+        attributes["thread.name"] = record.threadName
+    if record.thread is not None:
+        attributes["thread.id"] = record.thread
+    for name, value in vars(record).items():
+        if name in _STANDARD_RECORD_FIELDS or name.startswith("_"):
+            continue
+        if isinstance(value, str | bool | int | float):
+            attributes[name] = value
+    return attributes
+
+
+class OtlpLoggingHandler(logging.Handler):
+    """Bridges standard library log records into an OpenTelemetry `LoggerProvider`.
+
+    Each record is emitted through a logger named for the record's own logger, so the
+    instrumentation scope is the module that logged. The active span's context is attached
+    by the SDK. Records from `opentelemetry.*` loggers are dropped, because the exporter logs
+    its own failures there and exporting those would feed back into the exporter.
+    """
+
+    def __init__(self, provider: LoggerProvider, level: int = logging.NOTSET) -> None:
+        """Bridge records at or above `level` into `provider`.
+
+        Args:
+            provider: The SDK logger provider that owns the export pipeline.
+            level: The lowest level this handler passes on.
+        """
+        super().__init__(level)
+        self._provider = provider
+
+    @staticmethod
+    def _is_own_record(record: logging.LogRecord) -> bool:
+        """Whether the record came from OpenTelemetry itself.
+
+        Args:
+            record: The record to check.
+
+        Returns:
+            Whether its logger is `opentelemetry` or under it.
+        """
+        return record.name == _OTEL_LOGGER_PREFIX or record.name.startswith(f"{_OTEL_LOGGER_PREFIX}.")
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Emit one record as an OpenTelemetry log record.
+
+        Args:
+            record: The standard library record.
+        """
+        if self._is_own_record(record):
+            return
+        try:
+            exception = record.exc_info[1] if record.exc_info else None
+            self._provider.get_logger(record.name).emit(
+                timestamp=int(record.created * 1_000_000_000),
+                observed_timestamp=time.time_ns(),
+                severity_number=_severity_number(record.levelno),
+                severity_text=record.levelname,
+                body=record.getMessage(),
+                attributes=_record_attributes(record),
+                exception=exception,
+            )
+        except Exception:
+            self.handleError(record)
+
+
+def _build_log_exporter(endpoint: str, timeout_millis: int, api_key: str | None) -> LogRecordExporter | None:
+    """The plain OTLP/HTTP log exporter for a collector, gzip compressed, or `None` without one installed.
+
+    Args:
+        endpoint: The collector's logs URL, such as `https://ingest.example/v1/logs`.
+        timeout_millis: The deadline on one export.
+        api_key: Bearer key for the collector, if any.
+
+    Returns:
+        The exporter, or `None` when `opentelemetry-exporter-otlp-proto-http` 1.46 or later is
+        not installed.
+    """
+    try:
+        from opentelemetry.exporter.otlp.proto.http import Compression  # noqa: PLC0415
+        from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter  # noqa: PLC0415
+    except ImportError:
+        _log.warning(
+            "OTLP log export needs opentelemetry-exporter-otlp-proto-http 1.46 or later; logs are not exported.",
+        )
+        return None
+    exporter = OTLPLogExporter(
+        endpoint=endpoint,
+        timeout=_export_timeout_seconds(timeout_millis),
+        headers=_plain_export_headers(api_key),
+        compression=Compression.Gzip,
+    )
+    _log_export_response_bodies(exporter)
+    _guard_export_timeouts(exporter)
+    return exporter
+
+
+def configure_log_export(
+    service_name: str,
+    *,
+    environment: str | None = None,
+    endpoint: str | None = None,
+    resource_attributes: dict[str, str] | None = None,
+    level: int = logging.INFO,
+    export_timeout_millis: int = _DEFAULT_FLUSH_TIMEOUT_MILLIS,
+    api_key: str | None = None,
+    secret_resolver: SecretResolver | None = None,
+    exporter: LogRecordExporter | None = None,
+    force: bool = False,
+) -> bool:
+    """Export the root logger's records over OTLP/HTTP. Returns whether it was set up.
+
+    Opt-in: with neither `endpoint`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` nor `exporter` given,
+    nothing is installed. Installs a `LoggerProvider` with a `BatchLogRecordProcessor` and adds
+    an `OtlpLoggingHandler` to the root logger, leaving every existing handler in place. Safe
+    without the `otel` extra, when OpenTelemetry is disabled, and more than once; each returns
+    `False`.
+
+    Args:
+        service_name: `service.name` on every record.
+        environment: `deployment.environment.name`, and the superseded `deployment.environment`.
+        endpoint: OTLP logs endpoint. Defaults to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`.
+        resource_attributes: extra resource attributes, applied last so they win.
+        level: the lowest level exported.
+        export_timeout_millis: deadline on one exporter call.
+        api_key: bearer key for the collector.
+        secret_resolver: resolves `WEBBPULSE_OTLP_API_KEY` when `api_key` is not given.
+            `None` reads the environment.
+        exporter: the exporter to use instead of building the OTLP one.
+        force: replace a pipeline an earlier call installed.
+
+    Returns:
+        Whether a logger provider was installed by this call.
+    """
+    global _LOGGER_PROVIDER, _LOG_HANDLER
+    if _LOGGER_PROVIDER is not None and not force:
+        return False
+    if not is_tracing_enabled():
+        _log.debug("OpenTelemetry disabled by environment; skipping log export.")
+        return False
+    resolved_endpoint = (endpoint or os.environ.get(LOGS_ENDPOINT_ENV, "")).strip()
+    if exporter is None and not resolved_endpoint:
+        _log.debug("Log export not configured: %s is unset.", LOGS_ENDPOINT_ENV)
+        return False
+
+    try:
+        from opentelemetry.sdk.logs import LoggerProvider  # noqa: PLC0415
+        from opentelemetry.sdk.logs.export import BatchLogRecordProcessor  # noqa: PLC0415
+        from opentelemetry.sdk.resources import Resource  # noqa: PLC0415
+    except ImportError:
+        _log.warning("OTLP log export needs opentelemetry-sdk 1.46 or later; logs are not exported.")
+        return False
+
+    key: str | None = None
+    if exporter is None:
+        key = _resolve_api_key(api_key, secret_resolver)
+        exporter = _build_log_exporter(resolved_endpoint, export_timeout_millis, key)
+        if exporter is None:
+            return False
+
+    shutdown_log_export()
+    provider = LoggerProvider(
+        resource=Resource.create(_resource_attributes(service_name, environment, resource_attributes)),
+        shutdown_on_exit=False,
+    )
+    provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
+    handler = OtlpLoggingHandler(provider, level)
+    logging.getLogger().addHandler(handler)
+    _LOGGER_PROVIDER = provider
+    _LOG_HANDLER = handler
+    _register_shutdown_atexit()
+    _log.info(
+        "OpenTelemetry log export configured.",
+        extra={
+            "otlp_logs_endpoint": resolved_endpoint or None,
+            "otel_service_name": service_name,
+            "otlp_authenticated": key is not None,
+        },
+    )
+    return True
+
+
+def flush_logs(timeout_millis: int = 30000) -> bool:
+    """Export the log records batched so far. Returns whether a flush happened.
+
+    A no-op until `configure_log_export` installs a pipeline. On Lambda it has to run before
+    the execution environment is frozen, which `TelemetryFlushMiddleware` does per request.
+
+    Args:
+        timeout_millis: Ceiling on the flush.
+
+    Returns:
+        Whether a pipeline was installed and its flush completed.
+    """
+    provider = _LOGGER_PROVIDER
+    if provider is None:
+        return False
+    return provider.force_flush(timeout_millis)
+
+
+def shutdown_log_export(timeout_millis: int | None = None) -> None:
+    """Detach the logging bridge, then flush and shut the logger provider down.
+
+    Safe to call when nothing is installed and more than once.
+
+    Args:
+        timeout_millis: Ceiling on the final flush. `None` keeps the SDK's own deadline.
+    """
+    global _LOGGER_PROVIDER, _LOG_HANDLER
+    handler, provider = _LOG_HANDLER, _LOGGER_PROVIDER
+    _LOG_HANDLER = None
+    _LOGGER_PROVIDER = None
+    if handler is not None:
+        logging.getLogger().removeHandler(handler)
+    if provider is None:
+        return
+    if timeout_millis is None:
+        provider.shutdown()
+    else:
+        provider.force_flush(timeout_millis)
+        provider.shutdown(timeout_millis)
 
 
 def _parentless_aws_call_sampler() -> Sampler:
@@ -1583,8 +1975,8 @@ def _register_shutdown_atexit() -> None:
         return
 
     def run() -> None:
-        """Shut tracing down unless the app already did."""
-        if _PROCESSOR is None and not _CONFIGURED:
+        """Shut tracing and log export down unless the app already did."""
+        if _PROCESSOR is None and not _CONFIGURED and _LOGGER_PROVIDER is None:
             return
         note_shutdown_signal("atexit")
         try:
@@ -1592,6 +1984,13 @@ def _register_shutdown_atexit() -> None:
         except Exception as error:  # pragma: no cover
             _log.warning(
                 "Shutting tracing down at interpreter exit failed.",
+                extra={"exporter_error": str(error)},
+            )
+        try:
+            shutdown_log_export()
+        except Exception as error:  # pragma: no cover
+            _log.warning(
+                "Shutting log export down at interpreter exit failed.",
                 extra={"exporter_error": str(error)},
             )
 
@@ -1640,8 +2039,8 @@ class TelemetryFlushMiddleware:
 
     Under the Lambda Web Adapter uvicorn is long-lived and the sandbox can freeze between
     invocations, so telemetry is flushed at the end of each request rather than on `SIGTERM`.
-    `flush_tracing` and then `flush_metrics` run once the inner app returns, each guarded so a
-    telemetry failure never reaches the response.
+    `flush_tracing`, `flush_metrics` and then `flush_logs` run once the inner app returns, each
+    guarded so a telemetry failure never reaches the response.
 
     The final `http.response.body` message is held back until that flush has run, or until its
     budget runs out, whichever is first. Under the Lambda Web Adapter that message ends the
@@ -1681,7 +2080,7 @@ class TelemetryFlushMiddleware:
         self.enabled = _running_on_lambda() if enabled is None else enabled
 
     def _flush(self) -> None:
-        """Flush buffered spans and metrics, never letting a telemetry failure reach the response."""
+        """Flush buffered spans, metrics and log records, never letting a telemetry failure reach the response."""
         try:
             flush_tracing(self._timeout_millis)
         except Exception:
@@ -1694,6 +2093,13 @@ class TelemetryFlushMiddleware:
         except Exception:
             _log.warning(
                 "Flushing metrics at the end of the request failed; this request's metrics may be lost.",
+                exc_info=True,
+            )
+        try:
+            flush_logs(self._timeout_millis)
+        except Exception:
+            _log.warning(
+                "Flushing logs at the end of the request failed; this request's log records may be lost.",
                 exc_info=True,
             )
 
@@ -1755,7 +2161,7 @@ def install_telemetry_flush(
     timeout_millis: int | None = None,
     enabled: bool | None = None,
 ) -> None:
-    """Flush spans and metrics after every response, outside every other middleware.
+    """Flush spans, metrics and log records after every response, outside every other middleware.
 
     `instrument_fastapi` already does this on Lambda when tracing is enabled. Call this for
     an app that is not instrumented that way, such as one exporting only metrics. Safe to call
@@ -1918,12 +2324,19 @@ async def _shutdown_tracing_async(timeout_millis: int) -> None:
     import asyncio  # noqa: PLC0415
 
     def run() -> None:
-        """Shut tracing down, swallowing whatever the exporter does on the way out."""
+        """Shut tracing and log export down, swallowing whatever the exporters do on the way out."""
         try:
             shutdown_tracing(timeout_millis)
         except Exception as error:
             _log.warning(
                 "Shutting tracing down at container shutdown failed; the last traces are lost.",
+                extra={"exporter_error": str(error)},
+            )
+        try:
+            shutdown_log_export(timeout_millis)
+        except Exception as error:
+            _log.warning(
+                "Shutting log export down at container shutdown failed; the last log records are lost.",
                 extra={"exporter_error": str(error)},
             )
 
