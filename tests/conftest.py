@@ -10,6 +10,7 @@ that default removes it.
 from __future__ import annotations
 
 import os
+import signal
 import tempfile
 from typing import TYPE_CHECKING
 
@@ -31,6 +32,23 @@ os.environ.setdefault("IDENTITY_ENVIRONMENT", "local")
 def _primary_keys_only(primary_keys_only: list[CheckedKey]) -> list[CheckedKey]:
     """Refuse any key that is not exactly its table's primary key, as DynamoDB does."""
     return primary_keys_only
+
+
+@pytest.fixture(autouse=True)
+def _signal_handlers_restored() -> Iterator[None]:
+    """Put back the handlers of the signals that end a process, whatever a test installed.
+
+    `configure_tracing` leaves a SIGTERM hook in place that ends the process when no other
+    handler was installed, so a later test that signals itself would take its worker down.
+
+    Yields:
+        Nothing, while the test runs.
+    """
+    before = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    yield
+    for number, handler in before.items():
+        if signal.getsignal(number) is not handler:
+            signal.signal(number, handler)
 
 
 @pytest.fixture
