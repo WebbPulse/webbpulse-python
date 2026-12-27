@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.246.0
+
+### Security
+
+- A failed browser case's Playwright trace is scrubbed by where credentials sit, not only by the values the suite knew (PLAT-991). The new `webbpulse.e2e.trace_scrub.scrub_trace` replaces the `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` headers, gate-style headers such as `X-Origin-Verify`, every cookie value, local and session storage values, the value of a password input in a snapshot, and any token, secret or password field in a JSON or form body at any depth, whatever its case. A value found that way is then replaced everywhere else it appears, alongside the typed passwords and gate cookies as before and the context's own cookie values, read at teardown.
+- The scrub fails closed. A trace entry that does not parse as its name promises, or a secret still present after the scrub, raises `TraceScrubError`, and the `context` fixture then keeps no trace at all: it writes a `<case>-trace-dropped.txt` note naming the entry, never its content, and prints the same line in the failed case's report. A scrubbed trace still opens in Playwright's trace viewer.
+- Under `GITHUB_ACTIONS=true` the suite registers each credential it creates with the runner through `::add-mask::` at the moment it exists (PLAT-1011): the minted admin token, the ephemeral user's password, and each session's access token, refresh token and refresh cookies, also after a refresh. The command is written past pytest's capture, so it reaches the runner from a passing case and from every xdist worker.
+
+### Added
+
+- `webbpulse.e2e.register_trace_secret(page, secret)` scrubs a value a case types itself, such as a new password, from its trace. It raises `TypeError` for a page the plugin's `context` fixture did not make.
+- `webbpulse.e2e.masking.mask_in_runner_log(*values)` masks other values a product suite creates.
+
 ## 0.245.0
 
 ### Security

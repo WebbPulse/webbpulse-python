@@ -31,6 +31,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
+from .masking import mask_in_runner_log
+
 __all__ = [
     "BODY_EXCERPT_LIMIT",
     "CREATE_PATH",
@@ -381,6 +383,7 @@ def attempt_ephemeral_user(
     Neither the generated password nor the admin token reaches the raised message.
     """
     secret = password if password is not None else generate_password()
+    mask_in_runner_log(secret)
     email = ephemeral_email(run_id)
     body: dict[str, Any] = {"email": email, "password": secret, "attributes": dict(attributes or {})}
     if not verified:
