@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.222.0
+
+### Changed
+
+- The development lock takes the minor-patch dependency group: boto3 and botocore 1.44.23, fastapi 0.168.0, uvicorn 0.57.0, playwright 1.66.0, hypothesis 6.173.3 and ruff 0.17.7. Only `uv.lock` changes; the published package's dependency ranges are unchanged.
+
 ## 0.221.0
 
 ### Changed
