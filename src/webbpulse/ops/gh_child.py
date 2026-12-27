@@ -456,8 +456,9 @@ def run_foreground(args: list[str], env: Mapping[str, str], /) -> int:
     """Run a program to completion on this process's own standard streams.
 
     A Ctrl-C reaches the program directly from the terminal, so it gets
-    `INTERRUPT_GRACE_SECONDS` to stop in its own way before it is told to. No other descriptor
-    is passed on, so nothing the program leaves running can keep a call slot.
+    `INTERRUPT_GRACE_SECONDS` to stop in its own way before it is told to. One that comes while
+    the program is still being started stops it at once. No other descriptor is passed on, so
+    nothing the program leaves running can keep a call slot.
 
     Args:
         args: Its full argv, program name first.
@@ -468,7 +469,8 @@ def run_foreground(args: list[str], env: Mapping[str, str], /) -> int:
 
     Raises:
         OSError: It could not be started.
-        KeyboardInterrupt: A second Ctrl-C came during the grace period; the program was stopped first.
+        KeyboardInterrupt: A Ctrl-C came while the program was being started, or a second one during
+            the grace period; the program was stopped first.
         SystemExit: This process was told to stop; the program was stopped first.
     """
     return run_child(lambda: subprocess.Popen(args, env=dict(env)), _wait_foreground)

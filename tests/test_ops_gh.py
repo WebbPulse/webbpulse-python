@@ -1992,18 +1992,49 @@ def test_a_stop_during_a_token_refresh_stops_the_watch(run: Wrapper, clock: Cloc
     assert spawn.children[0].terminated
 
 
-def test_a_stop_during_the_ctrl_c_grace_period_stops_the_program(tmp_path: Path) -> None:
+def test_a_stop_during_the_ctrl_c_grace_period_stops_the_program(monkeypatch: MonkeyPatch) -> None:
     """A program that ignores Ctrl-C is not left running by a SIGTERM that follows it."""
-    pid = os.getpid()
-    child = tmp_path / "pid"
-    body = f'echo $$ > "{child}"; trap "" INT; kill -INT {pid}; sleep 0.3; kill -TERM {pid}; exec sleep 8'
+    started: list[subprocess.Popen[bytes]] = []
+    signals = [signal.SIGINT, signal.SIGTERM]
+
+    class SignalledWhileWaiting(subprocess.Popen[bytes]):
+        """A child whose parent is interrupted in its first wait and told to stop in its second."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            """Start the child and keep a reference to it.
+
+            Args:
+                *args: As for `subprocess.Popen`.
+                **kwargs: As for `subprocess.Popen`.
+            """
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+        def wait(self, timeout: float | None = None) -> int:
+            """Signal this process while any signal is left, then wait.
+
+            Args:
+                timeout: The most seconds to wait.
+
+            Returns:
+                The child's return code.
+            """
+            if signals:
+                signal.raise_signal(signals.pop(0))
+            return super().wait(timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", SignalledWhileWaiting)
 
     with stop_signals(), pytest.raises(SystemExit) as stopped:
-        run_foreground(["/bin/sh", "-c", body], {"PATH": "/usr/bin:/bin"})
+        run_foreground(["/bin/sleep", "8"], {})
+    [child] = started
+    left_running = child.returncode is None
+    child.kill()
+    child.wait()
 
+    assert signals == []
     assert stopped.value.code == 128 + signal.SIGTERM
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(child.read_text(encoding="utf-8")), 0)
+    assert not left_running
 
 
 def test_a_stopped_wrapper_stops_gh_and_retires_the_token(
