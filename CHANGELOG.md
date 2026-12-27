@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.242.0
+
+### Security
+
+- A failing deployed e2e run no longer prints live credentials into the CI log or `e2e-results.xml` (PLAT-994).
+  - Unless `E2E_ENVIRONMENT` is `local`, the `webbpulse.e2e` plugin reports failures with `--tb=short` and turns off `--showlocals` and `--full-trace`, so no argument or local value is printed. An explicit `--tb=long` becomes `short` too; `line`, `native` and `no` are kept. A product that set `tbstyle` and `showlocals` in its own `pytest_configure` for this can drop that.
+  - The repr of `E2EClient` leaves out `gate_headers`, which held the `x-origin-verify` value, and `token_source`. Also left out: `Fill.value`, `Tenant.requester`, `SeededResource.markers`, `IsolationSeeding.bodies`, `ProbeResult.leaked`, `ApiCall.url` and `PageBudgetHarness.environ`.
+
 ## 0.240.0
 
 ### Security
