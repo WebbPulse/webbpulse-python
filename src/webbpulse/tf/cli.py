@@ -29,7 +29,9 @@ from the host's discovery document, and must be https on the host or a subdomain
 `--api-url` or `WP_TF_API_URL` names an https origin.
 The access gate value comes from `WP_TF_GATE`, else from the gate's SSM parameter
 `/<prefix>/access-gate/origin-verify` when AWS credentials can read it, with the prefix
-from `--gate-prefix`, `WP_TF_GATE_PREFIX` or the known host. Only `apply` and `confirm`
+from `--gate-prefix`, `WP_TF_GATE_PREFIX` or the known host. A known host's gate is read with
+its own AWS profile when the environment names no profile or keys and that profile is
+configured, and a failed read names the profile that can do it. Only `apply` and `confirm`
 apply, and `apply` asks first unless `--auto-approve` is given. No command reads state, and
 no token, gate value or sensitive variable value is ever printed.
 

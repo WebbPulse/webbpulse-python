@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -18,13 +19,14 @@ from pytest import MonkeyPatch
 from webbpulse.tf import cli
 from webbpulse.tf import client as tf_client
 from webbpulse.tf.client import GATE_HEADER
-from webbpulse.tf.gate import GateError, gate_parameter_name, resolve_gate
+from webbpulse.tf.gate import GateError, gate_parameter_name, gate_profile, resolve_gate
 
 STAGING = "staging.terraform.webbpulse.com"
 PROD = "terraform.webbpulse.com"
 STAGING_PARAMETER = "/webbpulse-terraform-stg/access-gate/origin-verify"
 VALUE = "gate-unit-test-value"
 REGION = "us-west-2"
+STAGING_PROFILE = "WebbPulse-Terraform-Staging/AgentToolkit"
 
 
 def _strip_aws(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
@@ -113,8 +115,88 @@ def test_missing_parameter_warns_for_a_host_default(aws: Any) -> None:
     assert resolve_gate(PROD, {}, warn=warnings.append) == ""
     assert warnings == [
         "could not read the access gate value from SSM "
-        "/webbpulse-terraform-prod/access-gate/origin-verify: ParameterNotFound"
+        "/webbpulse-terraform-prod/access-gate/origin-verify: ParameterNotFound "
+        "(the parameter is in the account AWS profile WebbPulse-Terraform-Production/AgentToolkit reaches; "
+        "run with AWS_PROFILE=WebbPulse-Terraform-Production/AgentToolkit)"
     ]
+
+
+def _configure_profile(tmp_path: Path, profile: str) -> None:
+    """Write `profile` with static fake keys into the config and credentials files `_strip_aws` points at."""
+    (tmp_path / "config").write_text(f"[profile {profile}]\nregion = {REGION}\n")
+    (tmp_path / "credentials").write_text(
+        f"[{profile}]\naws_access_key_id = profile-testing\naws_secret_access_key = profile-testing\n"
+    )
+
+
+@pytest.fixture
+def profile_only(monkeypatch: MonkeyPatch, tmp_path: Path) -> Iterator[Any]:
+    """No ambient AWS credentials, only the staging gate profile configured; yields the SSM client."""
+    _strip_aws(monkeypatch, tmp_path)
+    _configure_profile(tmp_path, STAGING_PROFILE)
+    with mock_aws():
+        ambient = {
+            name: os.environ.pop(name) for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY") if name in os.environ
+        }
+        ssm = boto3.Session(profile_name=STAGING_PROFILE).client("ssm", region_name=REGION)
+        ssm.put_parameter(Name=STAGING_PARAMETER, Value=VALUE, Type="SecureString")
+        try:
+            yield ssm
+        finally:
+            os.environ.update(ambient)
+
+
+def test_host_profile_reads_the_gate_when_none_is_set(profile_only: Any) -> None:
+    """With no AWS profile or keys in the environment, the host's configured profile reads the gate."""
+    assert boto3.session.Session().get_credentials() is None
+    assert resolve_gate(STAGING, {}) == VALUE
+
+
+def test_an_explicit_profile_is_never_overridden(profile_only: Any, monkeypatch: MonkeyPatch) -> None:
+    """An `AWS_PROFILE` the caller set is used as is, so a wrong one fails and names the right one."""
+    monkeypatch.setenv("AWS_PROFILE", "elsewhere")
+    warnings: list[str] = []
+    assert resolve_gate(STAGING, {"AWS_PROFILE": "elsewhere"}, warn=warnings.append) == ""
+    assert len(warnings) == 1
+    assert f"run with AWS_PROFILE={STAGING_PROFILE}" in warnings[0]
+
+
+def test_a_failed_read_with_the_host_profile_says_so(profile_only: Any) -> None:
+    """A read through the host profile that fails names that profile and how to sign in to it."""
+    profile_only.delete_parameter(Name=STAGING_PARAMETER)
+    warnings: list[str] = []
+    assert resolve_gate(STAGING, {}, warn=warnings.append) == ""
+    assert warnings == [
+        f"could not read the access gate value from SSM {STAGING_PARAMETER}: ParameterNotFound "
+        f"(read with AWS profile {STAGING_PROFILE}; sign in to it with `aws sso login --profile {STAGING_PROFILE}`)"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("host", "environ", "configured", "expected"),
+    [
+        (STAGING, {}, [STAGING_PROFILE], STAGING_PROFILE),
+        (PROD, {}, ["WebbPulse-Terraform-Production/AgentToolkit"], "WebbPulse-Terraform-Production/AgentToolkit"),
+        (STAGING, {}, ["default"], None),
+        (STAGING, {"AWS_PROFILE": "mine"}, [STAGING_PROFILE], None),
+        (STAGING, {"AWS_DEFAULT_PROFILE": "mine"}, [STAGING_PROFILE], None),
+        (STAGING, {"AWS_ACCESS_KEY_ID": "keys"}, [STAGING_PROFILE], None),
+        (STAGING, {"AWS_PROFILE": " "}, [STAGING_PROFILE], STAGING_PROFILE),
+        ("terraform.example.test", {}, [STAGING_PROFILE], None),
+    ],
+)
+def test_gate_profile_picks_only_when_the_caller_chose_nothing(
+    host: str, environ: Mapping[str, str], configured: list[str], expected: str | None
+) -> None:
+    """The host's profile is picked only when it is configured and the environment chose no credentials."""
+    assert gate_profile(host, environ, lambda: configured) == expected
+
+
+def test_an_unknown_host_names_no_profile(aws: Any) -> None:
+    """A failed read for a host with no known profile carries no profile hint."""
+    with pytest.raises(GateError) as raised:
+        resolve_gate("terraform.example.test", {"WP_TF_GATE_PREFIX": "absent"})
+    assert str(raised.value).endswith(": ParameterNotFound")
 
 
 def test_missing_parameter_refuses_an_explicit_prefix(aws: Any) -> None:
