@@ -591,6 +591,56 @@ class TestBareUrlTokens:
         )
 
 
+MFA_TICKET = "synthetic-mfa-ticket-value-1"
+MINTED_KEY = "wptf_synthetic0123456789abcdef"
+
+
+class TestChallengeTicketsAndMintedKeys:
+    """A second-factor ticket and a minted API key in a JSON body are replaced by their field name."""
+
+    @pytest.mark.parametrize("name", ["mfa_ticket", "mfaTicket", "MFA-Ticket", "pending_mfa_ticket"])
+    def test_an_mfa_ticket_field_is_a_credential(self, name: str) -> None:
+        """The login challenge's ticket is matched in any case and with any separators."""
+        assert is_credential_key(name)
+
+    def test_a_ticket_and_a_minted_key_are_scrubbed_and_ordinary_keys_kept(self, tmp_path: pathlib.Path) -> None:
+        """Bodies lose the ticket and the key; an issue key and a sort key stay readable."""
+        challenge = json.dumps({"mfa_required": True, "mfa_ticket": MFA_TICKET}).encode()
+        created = json.dumps(
+            {"id": "key-1", "key": MINTED_KEY, "issue": {"key": "PLAT-1028"}, "sort": {"key": "created_at"}}
+        )
+        events = jsonl({"type": "log", "message": f"ticket {MFA_TICKET} key {MINTED_KEY}"})
+        network = {
+            "snapshot": {
+                "request": {"url": "https://api.example.invalid/auth/login"},
+                "response": {"content": {"mimeType": "application/json", "_sha1": RESPONSE_BODY}},
+            }
+        }
+        inline = {
+            "snapshot": {
+                "request": {"url": "https://api.example.invalid/api-keys"},
+                "response": {"content": {"mimeType": "application/json", "text": created}},
+            }
+        }
+        source = write_trace(
+            tmp_path / "raw.zip",
+            {"trace.trace": events, "trace.network": jsonl(network, inline), f"resources/{RESPONSE_BODY}": challenge},
+        )
+        found = scrub_trace(source, tmp_path / "out.zip")
+        out = read_trace(tmp_path / "out.zip")
+        for raw in out.values():
+            assert MFA_TICKET.encode() not in raw
+            assert MINTED_KEY.encode() not in raw
+        assert {MFA_TICKET, MINTED_KEY} <= found
+        body = json.loads(json.loads(out["trace.network"].splitlines()[1])["snapshot"]["response"]["content"]["text"])
+        assert body == {
+            "id": "key-1",
+            "key": SCRUB_MARKER,
+            "issue": {"key": "PLAT-1028"},
+            "sort": {"key": "created_at"},
+        }
+
+
 class TestNonJsonBodies:
     """Bodies that are neither JSON nor a form still lose every known and found value."""
 

@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from .client import READ_ONLY_SIGNED_IN_MARKER, SAFE_METHODS
+from .ephemeral import created_passwords
 from .gate import GateCookies
 from .identity import DEFAULT_LOGIN_PATH, DEFAULT_REFRESH_PATH
 from .journeys import Journey, LoginForm, RouteSpec
@@ -577,7 +578,8 @@ def _secrets_to_redact(
 
     Args:
         instance: The browser context, carrying the passwords `sign_in` typed into it.
-        config: The pytest config, carrying the passwords of users this run created.
+        config: The pytest config, carrying the passwords of users this run created. Users
+            a case created itself are added from `created_passwords`.
         e2e_env: The parsed `E2EEnvironment`, for the durable user's password.
         gate_cookies: The gate session on the context, or None where there is no web gate.
 
@@ -585,7 +587,7 @@ def _secrets_to_redact(
         The non-empty secrets. Empty only when the run knows no password and has no web gate.
     """
     typed: set[str] = getattr(instance, TYPED_PASSWORDS_ATTRIBUTE, set())
-    created = config.stash.get(RUN_PASSWORDS_KEY, set())
+    created = {*config.stash.get(RUN_PASSWORDS_KEY, set()), *created_passwords()}
     gate = () if gate_cookies is None else (gate_cookies.policy, gate_cookies.signature, gate_cookies.key_pair_id)
     return frozenset(secret for secret in {e2e_env.user_password, *typed, *created, *gate} if secret)
 

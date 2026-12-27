@@ -24,6 +24,7 @@ from webbpulse.e2e.ephemeral import (
     EphemeralUser,
     attempt_ephemeral_user,
     create_ephemeral_user,
+    created_passwords,
     delete_ephemeral_user,
     describe_delete_failure,
     describe_error_body,
@@ -101,6 +102,26 @@ class FakeClient:
         if self._raises is not None:
             raise self._raises
         return self._responses.pop(0)
+
+
+class TestCreatedPasswords:
+    """Every password sent to the create route is known to the trace scrub, however the user was made."""
+
+    def test_a_direct_call_records_its_password(self) -> None:
+        """A user a case creates itself has its given password recorded."""
+        given = "synthetic-Direct-Password-7!"
+        client = FakeClient([FakeResponse(201, {"user_id": "user-1"})])
+        user = create_ephemeral_user(client, run_id=RUN_ID, admin_token=ADMIN_TOKEN, password=given)
+        assert user is not None
+        assert given in created_passwords()
+
+    def test_a_generated_password_is_recorded_even_when_creation_fails(self) -> None:
+        """The password left the process with the request, so it is recorded whatever the answer."""
+        client = FakeClient([FakeResponse(500, {"detail": "boom"})])
+        with pytest.raises(RuntimeError):
+            attempt_ephemeral_user(client, run_id=RUN_ID, admin_token=ADMIN_TOKEN)
+        sent = client.calls[0]["json"]["password"]
+        assert sent in created_passwords()
 
 
 class TestGeneratePassword:

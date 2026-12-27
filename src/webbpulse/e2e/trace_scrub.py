@@ -14,9 +14,9 @@ a credential, whatever the value is:
   context's cookie calls and a storage state;
 - every `localStorage` and `sessionStorage` value in a storage state;
 - every JSON field whose key names a credential, such as `access_token`, `refreshToken`,
-  `id_token`, `token`, `password` or `client_secret`, matched case-insensitively at any
-  depth, in the trace events, in inline bodies and in the JSON or form bodies saved as
-  resources;
+  `id_token`, `token`, `password`, `client_secret` or `mfa_ticket`, matched
+  case-insensitively at any depth, and a `key` field whose value looks like a minted key,
+  in the trace events, in inline bodies and in the JSON or form bodies saved as resources;
 - the value of a password input in a DOM snapshot;
 - the value of every URL query or fragment parameter that names a credential, such as
   `token`, `access_token`, `code` (and `state` beside it), `password`, `signature`, `sig`,
@@ -104,7 +104,9 @@ _CREDENTIAL_KEYS: Final = frozenset(
 _COOKIE_ATTRIBUTES: Final = frozenset(
     {"domain", "path", "expires", "maxage", "samesite", "priority", "partitioned", "secure", "httponly"}
 )
-_CREDENTIAL_SUFFIXES: Final = ("token", "secret", "password", "passwd", "apikey", "cookie")
+_CREDENTIAL_SUFFIXES: Final = ("token", "secret", "password", "passwd", "apikey", "cookie", "mfaticket")
+_KEY_FIELD: Final = "key"
+_MIN_MINTED_KEY_LENGTH: Final = 16
 _STORAGE_KEYS: Final = frozenset({"localstorage", "sessionstorage"})
 _SNAPSHOT_VALUE_KEYS: Final = ("value", "__playwright_value_")
 _JSON_LINES_SUFFIXES: Final = (".trace", ".network")
@@ -171,7 +173,8 @@ def is_credential_key(name: str) -> bool:
 
     Returns:
         True for a credential name such as `password`, `token` or `client_secret`, and any
-        name ending in token, secret, password, apikey or cookie.
+        name ending in token, secret, password, apikey, cookie or mfaticket, such as
+        `mfa_ticket`.
     """
     key = _normalised(name)
     return key in _CREDENTIAL_KEYS or key.endswith(_CREDENTIAL_SUFFIXES)
@@ -194,6 +197,19 @@ def is_credential_query_param(name: str, *, beside_code: bool = False) -> bool:
     if beside_code and key == _PAIRED_WITH_CODE:
         return True
     return key in _QUERY_CREDENTIAL_KEYS or is_credential_key(name)
+
+
+def _looks_like_minted_key(value: JsonValue) -> bool:
+    """Whether a `key` field's value is shaped like a minted API key rather than a name or an issue key.
+
+    A minted key is at least `_MIN_MINTED_KEY_LENGTH` characters with no whitespace and both
+    letters and digits, so `PLAT-1028`, `created_at` or `theme` stay readable.
+    """
+    if not isinstance(value, str) or len(value) < _MIN_MINTED_KEY_LENGTH:
+        return False
+    if any(char.isspace() for char in value):
+        return False
+    return any(char.isalpha() for char in value) and any(char.isdigit() for char in value)
 
 
 def is_credential_header(name: str) -> bool:
@@ -419,7 +435,7 @@ class _Scrubber:
             return {name: self._scrub_header(name, item) for name, item in value.items()}
         if lowered == _QUERY_STRING_KEY and isinstance(value, list):
             return self._scrub_query_string(value)
-        if is_credential_key(key):
+        if is_credential_key(key) or (lowered == _KEY_FIELD and _looks_like_minted_key(value)):
             return self.redact(value)
         return self.walk(value)
 
