@@ -7,6 +7,7 @@ reaches a real account and no `gh` ever starts.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -48,7 +50,13 @@ from webbpulse.ops.gh import (
     supervise,
     watches,
 )
-from webbpulse.ops.gh_child import ACTIVE_VARIABLE, CONFIG_DIR_VARIABLE, PINNED_PROGRAMS
+from webbpulse.ops.gh_child import (
+    ACTIVE_VARIABLE,
+    CONFIG_DIR_VARIABLE,
+    PINNED_PROGRAMS,
+    RETIRED_SECONDS,
+    RETIRED_TOKEN,
+)
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
     DEFAULT_PROFILE,
@@ -1590,8 +1598,8 @@ def test_a_floor_at_or_below_the_install_runs_gh(run: Wrapper, execute: Exec, fl
     assert len(execute.calls) == 1
 
 
-def test_the_token_file_is_private_and_gone_once_gh_exits(run: Wrapper, execute: Exec) -> None:
-    """While `gh` runs only its owner can read the token's file; afterwards nothing is left."""
+def test_the_token_file_is_private_and_retired_once_gh_exits(run: Wrapper, execute: Exec) -> None:
+    """While `gh` runs only its owner can read the token's file; afterwards it holds no real token."""
     _store_secret()
     seen: list[tuple[int, int]] = []
 
@@ -1611,7 +1619,7 @@ def test_the_token_file_is_private_and_gone_once_gh_exits(run: Wrapper, execute:
 
     assert seen == [(0o700, 0o600)]
     [(_, _, env)] = execute.calls
-    assert not Path(env[CONFIG_DIR_VARIABLE]).exists()
+    _assert_retired(Path(env[CONFIG_DIR_VARIABLE]))
 
 
 def test_the_callers_gh_settings_apply_but_its_login_does_not(run: Wrapper, execute: Exec, tmp_path: Path) -> None:
@@ -1637,10 +1645,10 @@ def test_the_callers_gh_settings_apply_but_its_login_does_not(run: Wrapper, exec
     assert "gho_own.er" not in texts[1]
 
 
-def test_a_directory_left_by_a_killed_wrapper_is_removed_once_it_is_old(
+def test_a_killed_wrappers_token_is_retired_and_its_directory_deleted_a_day_later(
     run: Wrapper, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Only an old directory whose process is gone goes; a live or a fresh one stays."""
+    """Only an old directory whose process is gone is touched, and its token goes before it does."""
     _store_secret()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     gone = subprocess.Popen(["true"])
@@ -1651,14 +1659,25 @@ def test_a_directory_left_by_a_killed_wrapper_is_removed_once_it_is_old(
     )
     for directory in (abandoned, fresh, live):
         directory.mkdir()
+        (directory / "hosts.yml").write_text("real", encoding="utf-8")
     for directory in (abandoned, live):
         os.utime(directory, (1, 1))
 
     run("pr", "merge", "5")
 
+    _assert_retired(abandoned)
+    assert (fresh / "hosts.yml").read_text(encoding="utf-8") == "real"
+    assert (live / "hosts.yml").read_text(encoding="utf-8") == "real"
+
+    hour_ago = time.time() - 3600
+    os.utime(abandoned, (hour_ago, hour_ago))
+    run("pr", "merge", "5")
+    _assert_retired(abandoned)
+
+    day_ago = time.time() - RETIRED_SECONDS
+    os.utime(abandoned, (day_ago, day_ago))
+    run("pr", "merge", "5")
     assert not abandoned.exists()
-    assert fresh.exists()
-    assert live.exists()
 
 
 @pytest.mark.parametrize(
@@ -1769,6 +1788,44 @@ def _real_run(run: Wrapper, script: Path, body: str, *argv: str) -> int:
     )
 
 
+def _assert_retired(directory: Path) -> None:
+    """Check that `gh` would still find a sign-in in a directory, and that it is the dummy.
+
+    Args:
+        directory: The configuration directory a wrapper made.
+    """
+    text = (directory / "hosts.yml").read_text(encoding="utf-8")
+    assert text.count(f'oauth_token: "{RETIRED_TOKEN}"') == 2
+    assert TOKEN_PREFIX not in text
+
+
+@pytest.mark.parametrize("stop", ["exit 0", f"kill -TERM {os.getpid()}; exec sleep 30"])
+def test_a_process_that_outlives_gh_reads_the_retired_token(
+    run: Wrapper, monkeypatch: MonkeyPatch, tmp_path: Path, stop: str
+) -> None:
+    """A `git` still running after `gh` never finds `hosts.yml` missing, which would use the operator's login."""
+    _store_secret()
+    private, go, answer = tmp_path / "private", tmp_path / "go", tmp_path / "answer"
+    private.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private))
+    survivor = (
+        f'(trap "" TERM HUP INT; until [ -e "{go}" ]; do sleep 0.05; done;'
+        f' cat "$GH_CONFIG_DIR/hosts.yml" > "{answer}.part"; mv "{answer}.part" "{answer}")'
+        " >/dev/null 2>&1 </dev/null &"
+    )
+
+    with contextlib.suppress(SystemExit):
+        _real_run(run, tmp_path / "gh", f"{survivor}\n{stop}", "pr", "merge", "5")
+    go.touch()
+    deadline = time.monotonic() + 10
+    while not answer.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    text = answer.read_text(encoding="utf-8")
+    assert RETIRED_TOKEN in text
+    assert TOKEN_PREFIX not in text
+
+
 def test_a_real_childs_environment_holds_no_token(run: Wrapper, tmp_path: Path) -> None:
     """What the operating system gives the child is the evidence: no value in it is the token."""
     _store_secret()
@@ -1785,10 +1842,10 @@ def test_a_real_childs_environment_holds_no_token(run: Wrapper, tmp_path: Path) 
     assert f"{TOKEN_PREFIX}1" in hosts.read_text(encoding="utf-8")
 
 
-def test_a_stopped_wrapper_stops_gh_and_removes_the_token(
+def test_a_stopped_wrapper_stops_gh_and_retires_the_token(
     run: Wrapper, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
-    """SIGTERM ends `gh`, clears the private directory, and leaves the usual exit code."""
+    """SIGTERM ends `gh`, retires the token, and leaves the usual exit code."""
     _store_secret()
     private = tmp_path / "private"
     private.mkdir()
@@ -1798,5 +1855,6 @@ def test_a_stopped_wrapper_stops_gh_and_removes_the_token(
         _real_run(run, tmp_path / "gh", f"kill -TERM {os.getpid()}; exec sleep 30", "pr", "merge", "5")
 
     assert stopped.value.code == 128 + signal.SIGTERM
-    assert list(private.iterdir()) == []
+    [directory] = private.iterdir()
+    _assert_retired(directory)
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL

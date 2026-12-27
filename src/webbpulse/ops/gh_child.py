@@ -10,13 +10,16 @@ Three things live here, each used by `webbpulse.ops.gh`:
   legitimate is git running `webbpulse-gh auth git-credential` as its credential helper from
   inside `gh`, which is let through once and never twice.
 - `credentials`, which hands the token to `gh` in a `hosts.yml` of mode 0600, inside a
-  configuration directory of mode 0700 made for that one call and removed after it. A process's
-  environment can be read by other tools of the same user, `ps -E` among them, and is easily
-  copied into a log; the directory's path says nothing. A directory left behind by a wrapper
-  that was killed outright is removed by a later call, once its process is gone and it is
-  `ABANDONED_SECONDS` old.
+  configuration directory of mode 0700 made for that one call. A process's environment can be
+  read by other tools of the same user, `ps -E` among them, and is easily copied into a log; the
+  directory's path says nothing. After the call the token in that file is replaced with
+  `RETIRED_TOKEN`, which GitHub refuses. The file is not deleted then, because a `git` that
+  outlives `gh` may still ask `gh` for a credential, and a `gh` that finds no `hosts.yml` signs in
+  with the operator's own login from the OS keyring. A later call deletes the directory once it
+  is `RETIRED_SECONDS` old, and retires the token of a wrapper that was killed outright once its
+  process is gone and the directory is `ABANDONED_SECONDS` old.
 - `run_foreground` and `stop_signals`, which let the wrapper stay `gh`'s parent, so it can
-  remove that directory and give its slot back, while signals still end both.
+  retire that token and give its slot back, while signals still end both.
 """
 
 from __future__ import annotations
@@ -43,6 +46,8 @@ __all__ = [
     "CONFIG_DIR_VARIABLE",
     "INTERRUPT_GRACE_SECONDS",
     "PINNED_PROGRAMS",
+    "RETIRED_SECONDS",
+    "RETIRED_TOKEN",
     "SIGNAL_EXIT_BASE",
     "STRIPPED_VARIABLES",
     "credentials",
@@ -67,6 +72,10 @@ HOST: Final = "github.com"
 APP_USER: Final = "x-access-token"
 FILE_MODE: Final = 0o600
 ABANDONED_SECONDS: Final = 600
+RETIRED_SECONDS: Final = 24 * 60 * 60
+RETIRED_TOKEN: Final = "retired-by-webbpulse-gh"
+RETIRED_MODE: Final = 0o400
+HOSTS_FILE: Final = "hosts.yml"
 INTERRUPT_GRACE_SECONDS: Final = 5
 SIGNAL_EXIT_BASE: Final = 128
 CONFIG_VERSION_PATTERN: Final = re.compile(r"""^version:\s*["']?1["']?\s*$""", re.MULTILINE)
@@ -189,8 +198,65 @@ def _running(pid: int) -> bool:
     return True
 
 
-def _remove_abandoned(parent: Path) -> None:
-    """Remove the configuration directories of wrappers that were killed before they could.
+def _hosts(token: str) -> str:
+    """The `hosts.yml` that signs `gh` in to GitHub with one token.
+
+    Args:
+        token: The token.
+
+    Returns:
+        The file's text.
+    """
+    secret = json.dumps(token)
+    return (
+        f"{HOST}:\n"
+        f"    oauth_token: {secret}\n"
+        f"    user: {APP_USER}\n"
+        f"    users:\n"
+        f"        {APP_USER}:\n"
+        f"            oauth_token: {secret}\n"
+    )
+
+
+def _retire(directory: Path) -> None:
+    """Replace the token in a configuration directory with `RETIRED_TOKEN`, in one step.
+
+    A reader sees the old file or the new one, never none, since `gh` without the file falls back
+    to the operator's own login. When the replacement cannot be written the old file stays: it is
+    private and its token expires within the hour, so that is safer than deleting it.
+
+    Args:
+        directory: The configuration directory.
+    """
+    with contextlib.suppress(OSError):
+        descriptor, name = tempfile.mkstemp(dir=directory)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(_hosts(RETIRED_TOKEN))
+            os.chmod(name, RETIRED_MODE)
+            os.replace(name, directory / HOSTS_FILE)
+        except OSError:
+            os.unlink(name)
+            raise
+
+
+def _retired(directory: Path) -> bool:
+    """Whether a configuration directory's token has been retired.
+
+    Args:
+        directory: The configuration directory.
+
+    Returns:
+        True when its `hosts.yml` has `RETIRED_MODE`, which only `_retire` gives it.
+    """
+    try:
+        return stat.S_IMODE((directory / HOSTS_FILE).lstat().st_mode) == RETIRED_MODE
+    except OSError:
+        return False
+
+
+def _sweep(parent: Path) -> None:
+    """Retire tokens that killed wrappers left behind, and delete directories retired long ago.
 
     Args:
         parent: The directory they are made in.
@@ -208,7 +274,12 @@ def _remove_abandoned(parent: Path) -> None:
         except OSError:
             continue
         ours = stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
-        if ours and time.time() - info.st_mtime >= ABANDONED_SECONDS and not _running(int(found.group(1))):
+        age = time.time() - info.st_mtime
+        if not ours or age < ABANDONED_SECONDS or _running(int(found.group(1))):
+            continue
+        if not _retired(entry):
+            _retire(entry)
+        elif age >= RETIRED_SECONDS:
             shutil.rmtree(entry, ignore_errors=True)
 
 
@@ -224,33 +295,25 @@ def credentials(environ: Mapping[str, str], token: str, args: Sequence[str]) -> 
     Yields:
         The child's environment: `environ` without `STRIPPED_VARIABLES`, with `PINNED_PROGRAMS`
         and `ACTIVE_VARIABLE` set, and with `GH_CONFIG_DIR` naming the directory that holds the
-        token. It never holds the token itself.
+        token. It never holds the token itself. The directory outlives the call with its token
+        retired.
 
     Raises:
         OSError: The directory or a file in it cannot be created.
     """
     parent = Path(tempfile.gettempdir())
-    _remove_abandoned(parent)
+    _sweep(parent)
     directory = Path(tempfile.mkdtemp(prefix=f"{WRAPPER}-{os.getpid()}-", dir=parent))
     try:
-        secret = json.dumps(token)
         _write_private(directory / "config.yml", _user_config(environ))
-        _write_private(
-            directory / "hosts.yml",
-            f"{HOST}:\n"
-            f"    oauth_token: {secret}\n"
-            f"    user: {APP_USER}\n"
-            f"    users:\n"
-            f"        {APP_USER}:\n"
-            f"            oauth_token: {secret}\n",
-        )
+        _write_private(directory / HOSTS_FILE, _hosts(token))
         child = {name: value for name, value in environ.items() if name not in STRIPPED_VARIABLES}
         child.update(PINNED_PROGRAMS)
         child[ACTIVE_VARIABLE] = ACTIVE_CREDENTIAL if _is_credential_helper(args) else ACTIVE_CALL
         child[CONFIG_DIR_VARIABLE] = str(directory)
         yield child
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        _retire(directory)
 
 
 def exit_code(returncode: int) -> int:
