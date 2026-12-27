@@ -12,6 +12,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The trace scrub no longer misses a token that a URL carries bare, with no `name=` in front of it (PLAT-1030). A fragment or query piece without `=`, such as the token in `/invites#<token>` or `/join?<token>`, is replaced by the encoded marker and the `#` or `?` is kept. Name-shaped pieces stay, such as an in-page anchor like `#comment-3` or a flag like `?debug`. A path segment that follows a token route, such as `invite`, `invites`, `join`, `reset-password`, `verify-email`, `confirm`, `activate`, `magic-link`, `unsubscribe` or `token`, is replaced too unless it is shaped like a name, so `/invites/accept/<token>` keeps `accept`. Hash routes such as `#/magic-link/<token>` are read the same way. Relative paths inside free text, such as a console message, are now scrubbed alongside absolute URLs. As with every value the scrub finds, the token is then replaced wherever else it appears in the trace and is returned among the found values.
 - The trace scrub replaces a second-factor login ticket such as `mfa_ticket` by its field name, and a JSON `key` field whose value looks like a minted API key: at least 16 characters with no whitespace and both letters and digits, so an issue key such as `PLAT-1028` stays (PLAT-1028). The `context` fixture now also knows the password of every ephemeral user the process created, including one a case made by calling `create_ephemeral_user` or `attempt_ephemeral_user` itself, through the new `webbpulse.e2e.ephemeral.created_passwords()`.
 
+## 0.247.0
+
+### Changed
+
+- `webbpulse-gh` shows the fix when it refuses a flag before the command, or between `auth` and its subcommand (PLAT-1008): `put flags after the subcommand, e.g. webbpulse-gh pr list -R O/R`.
+
 ## 0.246.0
 
 ### Security
