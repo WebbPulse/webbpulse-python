@@ -37,7 +37,11 @@ that did not set `WEBBPULSE_AGENT_ID`) names the calling session, or when the
 pull request was authored by the Agent App and no author was recorded. Two agents in one session
 may therefore approve each other's pull requests. Request changes and comment are allowed from
 any agent. The approval is pinned to the head commit that was checked, so a later push cannot
-ride on it.
+ride on it; `--commit SHA` makes an approval refuse unless that is the head.
+
+A closed pull request may be approved only when it was merged into `staging`, so the security
+reviewer can approve a merged workflow change at its exact head for the release gate
+(PLAT-747). A pull request closed without merging, or merged into any other base, is refused.
 
 The gate prevents mistakes; it is not a security boundary. An agent can name any agent id, and
 any process running as the same user can edit the ledger or read the Reviewer App's key
@@ -117,6 +121,8 @@ UNKNOWN_SESSION: Final = (
     "the approving session is unknown (CLAUDE_CODE_SESSION_ID is unset), so separation of duties cannot be shown"
 )
 MISSING_AGENT_ID: Final = "no --agent-id names the approving agent, so separation of duties cannot be shown"
+MERGED_APPROVAL_BASE: Final = "staging"
+COMMIT_PATTERN: Final = re.compile(r"^[0-9a-f]{40}$")
 BODY_LIMIT: Final = 60_000
 TIMEOUT_SECONDS: Final = 30.0
 
@@ -176,10 +182,43 @@ class PullRequestFacts:
     head_repo: str
     head_branch: str
     head_sha: str
+    merged: bool = False
+    base_ref: str = ""
+
+
+def _state_refusal(facts: PullRequestFacts) -> str | None:
+    """Why the pull request's state rules out an approval, or None when it allows one.
+
+    An open pull request may be approved. A closed one may be approved only when it was merged
+    into `staging`, so the security reviewer can approve a merged workflow change at its exact
+    head for the release gate (PLAT-747); the review is always pinned to that head.
+
+    Args:
+        facts: The pull request as GitHub described it.
+
+    Returns:
+        A reason naming the failed condition, or None.
+    """
+    if facts.state == "open":
+        return None
+    if facts.state != "closed":
+        return f"the pull request is {facts.state}, not open"
+    if not facts.merged:
+        return "the pull request is closed without being merged, and only an open or merged one may be approved"
+    if facts.base_ref != MERGED_APPROVAL_BASE:
+        return (
+            f"the pull request was merged into {facts.base_ref or 'an unknown base'}, "
+            f"and a merged pull request may be approved only when its base is {MERGED_APPROVAL_BASE}"
+        )
+    return None
 
 
 def approval_refusal(
-    facts: PullRequestFacts, session: str | None, agent: str | None, recorded: frozenset[Author]
+    facts: PullRequestFacts,
+    session: str | None,
+    agent: str | None,
+    recorded: frozenset[Author],
+    commit: str | None = None,
 ) -> str | None:
     """Why this agent must not approve the pull request, or None when it may.
 
@@ -191,9 +230,11 @@ def approval_refusal(
         session: The approving session's id, or None when it is unknown.
         agent: The approving agent's id, or None when it was not given.
         recorded: Every author the ledger holds for the pull request's head branch.
+        commit: The head commit the caller expects to approve, or None to take GitHub's.
 
     Returns:
-        A reason when the agent or session is unknown, the pull request is not open, the agent
+        A reason when the agent or session is unknown, the pull request is neither open nor
+        merged into `staging`, the expected commit is not the pull request's head, the agent
         (or, for a line without an agent id, the session) opened or pushed the branch, or the
         Agent App authored it with nobody recorded; otherwise None.
     """
@@ -201,8 +242,11 @@ def approval_refusal(
         return MISSING_AGENT_ID
     if session is None:
         return UNKNOWN_SESSION
-    if facts.state != "open":
-        return f"the pull request is {facts.state}, not open"
+    state = _state_refusal(facts)
+    if state is not None:
+        return state
+    if commit is not None and commit != facts.head_sha:
+        return f"--commit {commit} is not the pull request's head {facts.head_sha}"
     if any(author.agent == agent for author in recorded):
         return "this agent opened or pushed the pull request's branch, and may not approve its own work"
     if any(author.agent is None and author.session == session for author in recorded):
@@ -285,6 +329,24 @@ def _number(value: str) -> int:
     return int(value)
 
 
+def _commit(value: str) -> str:
+    """Validate a `--commit` argument.
+
+    Args:
+        value: The raw argument.
+
+    Returns:
+        The commit sha.
+
+    Raises:
+        argparse.ArgumentTypeError: It is not a full 40-character lowercase hex sha.
+    """
+    if not COMMIT_PATTERN.fullmatch(value):
+        msg = "must be a full 40-character lowercase hex commit sha"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
 def _body(value: str) -> str:
     """Validate a review body.
 
@@ -318,6 +380,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", "-R", required=True, type=_repository, help="the repository, as owner/name")
     parser.add_argument("--agent-id", default="", help="the reviewing agent's id; required")
     parser.add_argument("--body", "-b", required=True, type=_body, help="the review text")
+    parser.add_argument(
+        "--commit", type=_commit, default=None, help="the head commit to approve; refused unless it is the head"
+    )
     event = parser.add_mutually_exclusive_group(required=True)
     event.add_argument("--approve", dest="event", action="store_const", const="APPROVE")
     event.add_argument("--request-changes", dest="event", action="store_const", const="REQUEST_CHANGES")
@@ -484,7 +549,7 @@ def _facts(data: object) -> PullRequestFacts:
         ReviewRefused: A field the gate needs is missing.
     """
     if isinstance(data, dict):
-        user, head = data.get("user"), data.get("head")
+        user, head, base = data.get("user"), data.get("head"), data.get("base")
         repo = head.get("repo") if isinstance(head, dict) else None
         values = (
             data.get("state"),
@@ -501,7 +566,11 @@ def _facts(data: object) -> PullRequestFacts:
             and isinstance(head_branch, str)
             and isinstance(head_sha, str)
         ):
-            return PullRequestFacts(state, author, head_repo, head_branch, head_sha)
+            merged = data.get("merged") is True
+            base_ref = base.get("ref") if isinstance(base, dict) else None
+            return PullRequestFacts(
+                state, author, head_repo, head_branch, head_sha, merged, base_ref if isinstance(base_ref, str) else ""
+            )
     msg = "GitHub's answer for the pull request lacks its state, author or head"
     raise ReviewRefused(msg)
 
@@ -517,6 +586,7 @@ def submit_review(
     ledger: AuthorshipLedger | None,
     token: str,
     transport: httpx.BaseTransport | None,
+    commit: str | None = None,
 ) -> str:
     """Check the pull request and submit the review on its head commit.
 
@@ -530,6 +600,7 @@ def submit_review(
         ledger: The authorship ledger, or None when there is none to read.
         token: The Reviewer App installation token.
         transport: The transport under the allowlist, for tests.
+        commit: The head commit the caller expects, or None to take GitHub's.
 
     Returns:
         A one-line summary of the submitted review, without the token.
@@ -557,7 +628,7 @@ def submit_review(
         facts = _facts(_json(response))
         if event == "APPROVE":
             recorded = ledger.authors(facts.head_repo, facts.head_branch) if ledger is not None else frozenset()
-            reason = approval_refusal(facts, session, agent_id, recorded)
+            reason = approval_refusal(facts, session, agent_id, recorded, commit)
             if reason is not None:
                 msg = f"refusing to approve {repo}#{number}: {reason}"
                 raise ReviewRefused(msg)
@@ -723,6 +794,7 @@ def main(
             ledger=ledger or AuthorshipLedger.from_environment(env),
             token=token,
             transport=transport,
+            commit=args.commit,
         )
     except ReviewRefused as exc:
         print(f"{PROG}: {exc}", file=err)
