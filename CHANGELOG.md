@@ -15,6 +15,22 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `sign_aws_identity` builds the headers on the caller's side.
   - A bad proof raises `WorkloadIdentityRejected` with a `reason` that is safe to log. An STS or issuer outage raises `WorkloadIdentityUnavailable`.
 
+## 0.234.0
+
+### Fixed
+
+- `wp-tf plan` now works on a workspace bound to a repository, which every product workspace is (TF-368). It uploads its configuration version as `speculative`, so the plane lets only a plan use it, instead of an applyable upload the plane refuses with `422 CONFIG_VERSION_VCS_WORKSPACE`. This needs a control plane that reads `speculative` on `POST /api/v1/workspaces/{id}/config-versions` (WebbPulse-Terraform, TF-368); an older plane ignores the field and refuses as before. `ControlPlane.upload_config` takes `speculative`, false by default.
+
+### Changed
+
+- `wp-tf apply` on a workspace bound to a repository is refused before the configuration is bundled or uploaded, naming the repository and pointing at `wp-tf plan`, because the plane applies only what that repository's tracked branch holds.
+
+## 0.233.0
+
+### Changed
+
+- `webbpulse-gh` shares GitHub's rate limits across every process on a machine (PLAT-916): a file-lock cap of `WEBBPULSE_GH_MAX_CONCURRENCY` (default 4) concurrent `gh` calls; read-only commands wait out a secondary limit or exhausted quota and retry, naming which limit it was; `pr checks --watch` and `run watch <id>` are polled by the wrapper and wait out rate limits (exit `74` only after two hours of nothing else), and one process watches each pull request or run while others follow its result.
+
 ## 0.232.0
 
 ### Changed

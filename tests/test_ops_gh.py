@@ -33,10 +33,7 @@ import webbpulse.ops.gh_token as gh_token
 from webbpulse._version import __version__
 from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh import (
-    CHECKS_GRACE_SECONDS,
-    CHECKS_POLL_SECONDS,
     EXIT_INTERRUPTED,
-    EXIT_NO_CHECKS,
     EXIT_TOKEN_EXPIRED,
     PINNED_PROGRAMS,
     PROFILE_VARIABLE,
@@ -573,17 +570,18 @@ def _cache(keyring: FakeKeyring, token: str, expires_at: float) -> None:
     keyring.set_password(KEYRING_SERVICE, "WebbPulse", json.dumps({"token": token, "expires_at": expires_at}))
 
 
-def test_execs_gh_with_the_args_and_the_token_in_the_environment(run: Wrapper, execute: Exec) -> None:
+def test_execs_gh_with_the_args_and_the_token_in_the_environment(run: Wrapper, execute: Exec, tmp_path: Path) -> None:
     """Success replaces the process with the resolved `gh`, every argument passed through."""
     _store_secret()
+    home = str(tmp_path)
 
-    result = run("pr", "checks", "123", environ={"PATH": "/opt/bin", "HOME": "/home/agent"})
+    result = run("pr", "merge", "123", "--squash", environ={"PATH": "/opt/bin", "HOME": home})
 
     assert result == Result(code=EXIT_OK, stderr="")
     [(file, argv, env)] = execute.calls
     assert file == GH_PATH
-    assert argv == [GH_PATH, "pr", "checks", "123"]
-    assert env == {"PATH": "/opt/bin", "HOME": "/home/agent", **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert argv == [GH_PATH, "pr", "merge", "123", "--squash"]
+    assert env == {"PATH": "/opt/bin", "HOME": home, **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
 
 
 def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) -> None:
@@ -596,7 +594,9 @@ def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) 
     assert argv == [GH_PATH, "pr", "--help", "--profile", "x", "--no-cache"]
 
 
-def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: Wrapper, execute: Exec) -> None:
+def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(
+    run: Wrapper, execute: Exec, tmp_path: Path
+) -> None:
     """Every token variable `gh` reads is replaced by the App's `GH_TOKEN`; `PATH` and the rest pass through."""
     _store_secret()
     parent = {
@@ -604,7 +604,7 @@ def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: 
         "GITHUB_TOKEN": "ghp_us.er-1",
         "GH_ENTERPRISE_TOKEN": "ghp_ent.er-2",
         "GITHUB_ENTERPRISE_TOKEN": "ghp_gh.es-4",
-        "HOME": "/home/agent",
+        "HOME": str(tmp_path),
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "GH_HOST": "github.com",
         "GH_REPO": "WebbPulse/webbpulse-python",
@@ -614,7 +614,7 @@ def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(run: 
     snapshot = dict(parent)
     passthrough = {name: value for name, value in parent.items() if "TOKEN" not in name}
 
-    run("api", "user", environ=parent)
+    run("api", "-X", "PATCH", "user", environ=parent)
 
     [(_, _, env)] = execute.calls
     assert env == {**passthrough, **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
@@ -1119,13 +1119,13 @@ def test_a_watch_runs_as_a_child_with_the_token_in_its_environment(
     """A watch is started as a child instead of exec'd, waiting until the token's refresh point."""
     _store_secret()
 
-    result = run("pr", "checks", "12", "--watch", environ={"HOME": "/home/agent"})
+    result = run("run", "watch", environ={"PATH": "/opt/bin"})
 
     assert result == Result(code=EXIT_OK, stderr="")
     assert execute.calls == []
     [(argv, env)] = spawn.calls
-    assert argv == [GH_PATH, "pr", "checks", "12", "--watch"]
-    assert env == {"HOME": "/home/agent", **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert argv == [GH_PATH, "run", "watch"]
+    assert env == {"PATH": "/opt/bin", **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
     assert spawn.children[0].timeouts == [3600 - REFRESH_MARGIN_SECONDS]
     assert clock.now == NOW
 
@@ -1136,7 +1136,7 @@ def test_a_watch_exit_code_is_the_exit_code(run: Wrapper, spawn: Spawn, returnco
     _store_secret()
     spawn.scripts = [[returncode]]
 
-    assert run("run", "watch", "123", "--exit-status").code == expected
+    assert run("run", "watch", "--exit-status").code == expected
 
 
 def test_a_watch_restarts_on_a_fresh_token_before_the_old_one_expires(
@@ -1146,7 +1146,7 @@ def test_a_watch_restarts_on_a_fresh_token_before_the_old_one_expires(
     _store_secret()
     spawn.scripts = [["running"], [0]]
 
-    result = run("pr", "checks", "12", "--watch", "--interval", "120")
+    result = run("run", "watch", "--interval", "120")
 
     assert result.code == EXIT_OK
     assert "refreshed the App token" in result.stderr
@@ -1155,7 +1155,7 @@ def test_a_watch_restarts_on_a_fresh_token_before_the_old_one_expires(
     assert first.terminated
     assert not second.terminated
     [(first_argv, first_env), (second_argv, second_env)] = spawn.calls
-    assert first_argv == second_argv == [GH_PATH, "pr", "checks", "12", "--watch", "--interval", "120"]
+    assert first_argv == second_argv == [GH_PATH, "run", "watch", "--interval", "120"]
     assert first_env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
     assert second_env["GH_TOKEN"] == f"{TOKEN_PREFIX}2"
     assert second.timeouts == [3600 - REFRESH_MARGIN_SECONDS]
@@ -1167,7 +1167,7 @@ def test_a_watch_outlives_several_token_lifetimes(run: Wrapper, github: GitHub, 
     _store_secret()
     spawn.scripts = [["running"], ["running"], ["running"], [0]]
 
-    result = run("run", "watch", "123")
+    result = run("run", "watch")
 
     assert result.code == EXIT_OK
     assert github.minted == 4
@@ -1183,7 +1183,7 @@ def test_a_watch_started_on_a_cached_token_refreshes_at_its_remaining_life(
     _cache(keyring, f"{TOKEN_PREFIX}cached", NOW + CACHE_MARGIN_SECONDS + 1)
     spawn.scripts = [["running"], [0]]
 
-    run("pr", "checks", "12", "--watch")
+    run("run", "watch")
 
     assert spawn.children[0].timeouts == [CACHE_MARGIN_SECONDS + 1 - REFRESH_MARGIN_SECONDS]
     assert github.minted == 1
@@ -1196,7 +1196,7 @@ def test_a_failed_refresh_leaves_the_watch_on_its_token_and_retries(run: Wrapper
     spawn.scripts = [["running", "running", 0]]
     github.mint_limit = 1
 
-    result = run("pr", "checks", "12", "--watch")
+    result = run("run", "watch")
 
     assert result.code == EXIT_OK
     assert result.stderr.count("could not refresh the App token") == 1
@@ -1214,7 +1214,7 @@ def test_a_retried_refresh_that_succeeds_restarts_the_watch(run: Wrapper, github
     spawn.scripts = [["running", "running"], [0]]
     github.refused = frozenset({2})
 
-    result = run("pr", "checks", "12", "--watch", "--interval", "120")
+    result = run("run", "watch", "--interval", "120")
 
     assert result.code == EXIT_OK
     assert "could not refresh the App token" in result.stderr
@@ -1230,7 +1230,7 @@ def test_a_watch_that_died_on_its_expired_token_restarts_on_a_fresh_one(
     _store_secret()
     spawn.scripts = [["slept"], [0]]
 
-    result = run("pr", "checks", "12", "--watch", "--interval", "120")
+    result = run("run", "watch", "--interval", "120")
 
     assert result.code == EXIT_OK
     assert "stopped after its App token expired; restarting it on a fresh token" in result.stderr
@@ -1247,7 +1247,7 @@ def test_a_watch_whose_refreshes_all_failed_restarts_once_a_token_can_be_had(
     spawn.scripts = [["running", GH_FAILURE], [0]]
     github.refused = frozenset({2})
 
-    result = run("run", "watch", "123")
+    result = run("run", "watch")
 
     assert result.code == EXIT_OK
     assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
@@ -1261,7 +1261,7 @@ def test_an_expired_token_that_cannot_be_replaced_exits_with_its_own_code(
     spawn.scripts = [["slept"]]
     github.mint_limit = 1
 
-    result = run("pr", "checks", "12", "--watch")
+    result = run("run", "watch")
 
     assert result.code == EXIT_TOKEN_EXPIRED
     assert EXIT_TOKEN_EXPIRED not in {EXIT_OK, GH_FAILURE, 2, 4, 8}
@@ -1279,7 +1279,7 @@ def test_a_failure_before_the_refresh_point_is_not_retried(run: Wrapper, github:
     _store_secret()
     spawn.scripts = [[GH_FAILURE]]
 
-    result = run("pr", "checks", "12", "--watch")
+    result = run("run", "watch")
 
     assert result == Result(code=GH_FAILURE, stderr="")
     assert github.minted == 1
@@ -1391,7 +1391,7 @@ def test_the_token_never_appears_in_output_or_argv_across_a_refresh(
     spawn.scripts = [["running"], ["running", 0]]
     github.mint_limit = 2
 
-    result = run("pr", "checks", "12", "--watch")
+    result = run("run", "watch")
 
     captured = capsys.readouterr()
     texts = [result.stderr, captured.out, captured.err]
@@ -1426,135 +1426,23 @@ def test_a_watch_runs_a_real_child_by_default(run: Wrapper) -> None:
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (["pr", "checks", "12", "--watch"], ["pr", "checks", "12", "--json", "name"]),
+        (["pr", "checks", "12", "--watch"], ["pr", "checks", "12", "--json", "name,bucket"]),
         (
             ["pr", "checks", "-R", "WebbPulse/x", "12", "--watch", "--interval", "120", "--fail-fast"],
-            ["pr", "checks", "-R", "WebbPulse/x", "12", "--json", "name"],
+            ["pr", "checks", "-R", "WebbPulse/x", "12", "--json", "name,bucket"],
         ),
         (
             ["pr", "checks", "--watch=true", "--interval=30", "--required"],
-            ["pr", "checks", "--required", "--json", "name"],
+            ["pr", "checks", "--required", "--json", "name,bucket"],
         ),
-        (["pr", "checks", "12", "--watch", "-i", "30"], ["pr", "checks", "12", "--json", "name"]),
-        (["pr", "checks", "12", "--watch", "-i30"], ["pr", "checks", "12", "--json", "name"]),
-        (["pr", "checks", "--watch", "--", "12"], ["pr", "checks", "--json", "name", "--", "12"]),
+        (["pr", "checks", "12", "--watch", "-i", "30"], ["pr", "checks", "12", "--json", "name,bucket"]),
+        (["pr", "checks", "12", "--watch", "-i30"], ["pr", "checks", "12", "--json", "name,bucket"]),
+        (["pr", "checks", "--watch", "--", "12"], ["pr", "checks", "--json", "name,bucket", "--", "12"]),
     ],
 )
 def test_a_checks_listing_drops_the_watch_flags_and_asks_for_json(argv: list[str], expected: list[str]) -> None:
     """The listing names the same pull request and filters, once, as JSON."""
     assert checks_listing(argv) == expected
-
-
-def test_a_checks_watch_with_checks_starts_at_once(run: Wrapper, spawn: Spawn) -> None:
-    """A pull request that already reports checks is listed once and watched without waiting."""
-    _store_secret()
-    run.sleep = Sleep(clock=run.clock)
-
-    result = run("pr", "checks", "12", "--watch", "--interval", "120")
-
-    assert result == Result(code=EXIT_OK, stderr="")
-    [(argv, env)] = run.probe.calls
-    assert argv == [GH_PATH, "pr", "checks", "12", "--json", "name"]
-    assert env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
-    assert run.sleep.calls == []
-    assert [argv for argv, _ in spawn.calls] == [[GH_PATH, "pr", "checks", "12", "--watch", "--interval", "120"]]
-
-
-@pytest.mark.parametrize(
-    ("none_yet", "interval", "polls"),
-    [
-        ((1, "", NO_CHECKS_STDERR), [], CHECKS_POLL_SECONDS),
-        ((0, "", NO_CHECKS_STDERR), ["--interval", "150"], 150),
-        ((0, NONE_LISTED, ""), ["-i", "30"], 30),
-    ],
-)
-def test_a_just_opened_pull_request_is_watched_once_its_checks_register(
-    run: Wrapper, spawn: Spawn, none_yet: tuple[int, str, str], interval: list[str], polls: int
-) -> None:
-    """With no checks yet the wrapper looks again every interval, then starts the watch (PLAT-562)."""
-    _store_secret()
-    run.probe.outputs = [none_yet, none_yet]
-    run.sleep = Sleep(clock=run.clock)
-
-    result = run("pr", "checks", "12", "--watch", *interval)
-
-    assert result.code == EXIT_OK
-    assert "no checks reported yet" in result.stderr
-    assert run.sleep.calls == [polls, polls]
-    assert len(run.probe.calls) == 3
-    assert len(spawn.calls) == 1
-
-
-def test_a_pull_request_whose_checks_never_register_fails_without_watching(run: Wrapper, spawn: Spawn) -> None:
-    """No checks within the grace period is a distinct failure, never a finished watch."""
-    _store_secret()
-    run.probe.outputs = [(1, "", NO_CHECKS_STDERR)] * 10
-    run.sleep = Sleep(clock=run.clock)
-
-    result = run("pr", "checks", "12", "--watch")
-
-    assert result.code == EXIT_NO_CHECKS
-    assert f"no checks registered on the pull request within {CHECKS_GRACE_SECONDS}s" in result.stderr
-    assert "This is not a passing result" in result.stderr
-    assert sum(run.sleep.calls) == CHECKS_GRACE_SECONDS
-    assert max(run.sleep.calls) <= CHECKS_POLL_SECONDS
-    assert spawn.calls == []
-
-
-def test_a_listing_that_fails_otherwise_leaves_the_error_to_the_watch(run: Wrapper, spawn: Spawn) -> None:
-    """A listing error other than no checks starts the watch at once, which reports it itself."""
-    _store_secret()
-    run.probe.outputs = [(1, "", 'no pull requests found for branch "x"\n')]
-    run.sleep = Sleep(clock=run.clock)
-
-    result = run("pr", "checks", "--watch")
-
-    assert result == Result(code=EXIT_OK, stderr="")
-    assert run.sleep.calls == []
-    assert len(spawn.calls) == 1
-
-
-def test_an_interrupt_while_waiting_for_checks_stops_without_watching(run: Wrapper, spawn: Spawn) -> None:
-    """Ctrl-C during the grace period exits as an interrupted shell command would."""
-    _store_secret()
-    run.probe.outputs = [(1, "", NO_CHECKS_STDERR)]
-    run.sleep = Sleep(clock=run.clock, interrupt=True)
-
-    result = run("pr", "checks", "12", "--watch")
-
-    assert result.code == EXIT_INTERRUPTED
-    assert spawn.calls == []
-
-
-@pytest.mark.parametrize("argv", [["run", "watch"], ["pr", "checks", "12"], ["pr", "view", "12"]])
-def test_only_a_checks_watch_lists_checks_first(run: Wrapper, argv: list[str]) -> None:
-    """Other watches and one-shot commands start without a checks listing."""
-    _store_secret()
-
-    run(*argv)
-
-    assert run.probe.calls == []
-
-
-def test_a_checks_watch_lists_with_a_real_child_by_default(run: Wrapper) -> None:
-    """Without a probe fake the listing runs a real program, and output that is not a listing starts the watch."""
-    _store_secret()
-    echo = shutil.which("echo")
-    assert echo is not None
-
-    result = main(
-        ["pr", "checks", "12", "--watch"],
-        environ={},
-        stderr=(err := io.StringIO()),
-        http=httpx.Client(transport=httpx.MockTransport(run.github.handler)),
-        keyring_backend=run.keyring,
-        clock=run.clock,
-        execute=run.execute,
-        which=lambda _cmd: echo,
-    )
-
-    assert result == EXIT_OK
-    assert err.getvalue() == ""
 
 
 def _floor_above_installed() -> str:

@@ -216,16 +216,28 @@ class ControlPlane:
                 return item
         raise ApiError(404, f"no workspace named '{reference}'", "WORKSPACE_NOT_FOUND")
 
-    def upload_config(self, workspace_id: str, tarball: bytes) -> str:
+    def upload_config(self, workspace_id: str, tarball: bytes, *, speculative: bool = False) -> str:
         """Create a config version, PUT the tarball to its presigned URL and return its id.
 
         The presigned request signs every header it hands back, `Content-Length` included,
         so the declared size is the tarball's exact length and the headers go back as given.
+
+        Args:
+            workspace_id: The workspace the version belongs to.
+            tarball: The gzipped configuration.
+            speculative: Mark the version as one only a plan may use, which a workspace
+                bound to a repository also takes.
+
+        Returns:
+            The new config version's id.
+
+        Raises:
+            ApiError: The plane refused the version or the upload.
         """
         created = self._request(
             "POST",
             f"/workspaces/{workspace_id}/config-versions",
-            json={"size_bytes": len(tarball)},
+            json={"size_bytes": len(tarball), "speculative": speculative},
         )
         response = self._uploads.put(str(created["upload_url"]), content=tarball, headers=dict(created["headers"]))
         if response.status_code not in (200, 204):

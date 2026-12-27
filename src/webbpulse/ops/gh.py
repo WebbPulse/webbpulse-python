@@ -28,30 +28,51 @@ token in its environment. `auth git-credential` still passes through, because gi
 its credential helper. `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to harmless programs
 so a pager, editor or browser setting cannot run a command that prints the environment.
 
-An installation token lives one hour from when GitHub mints it, and the keyring cache hands out
-one with as little as `CACHE_MARGIN_SECONDS` left, while `gh` reads `GH_TOKEN` once at start and
-has no hook to ask for a new one (PLAT-512). So the watch commands, `pr checks --watch` and
-`run watch`, are not exec'd: the wrapper runs them as a child with the same environment, and
-`REFRESH_MARGIN_SECONDS` before the token expires it obtains a fresh token, stops the child and
-starts the same command again with the new token in its environment. A watch only reads, so
-running it again is safe; every other command, mutations included, is exec'd once and never
-re-run. When the refresh fails the child keeps running on its current token and the wrapper
-tries again every `REFRESH_RETRY_SECONDS`; it never falls back to another credential.
+Every agent on a machine calls GitHub as the same App, so the wrapper keeps all of them under
+GitHub's secondary limits together (PLAT-916, see `webbpulse.ops.gh_limits`). Each `gh` call it
+starts holds one of `WEBBPULSE_GH_MAX_CONCURRENCY` (default 4) machine-wide slots while it runs;
+an exec'd command passes its slot to `gh`, which holds it until it exits. `auth`, `help`,
+`version`, `completion` and bare flags take no slot, since git runs `auth git-credential` from
+inside other `gh` commands. A read-only one-shot command (see `retry_safe`) whose output is not a
+terminal runs as a child instead of being exec'd, so that when GitHub refuses it with a rate
+limit the wrapper waits as told, plus jitter, and runs it again, at most `ONESHOT_RETRIES` times
+and never for longer than `ONESHOT_MAX_WAIT_SECONDS` at a time; it then prints the last
+attempt's output and exits with its code. A command that could change something is exec'd once
+and never re-run. The slots, the retries and the watch sharing below need the shared state
+directory; with no `WEBBPULSE_GH_STATE_DIR`, `XDG_CACHE_HOME` or `HOME` they are all off.
 
-A watch child that exits unsuccessfully once its token is inside the refresh margin most likely
-died on a 401 for that token (the machine slept past the refresh point, or every refresh
-failed), so the wrapper starts it once more on a fresh token (PLAT-625). When no fresh token can
-be had it says the App token expired and exits `EXIT_TOKEN_EXPIRED`, which no `gh` command
-answers, so the caller can tell it from failed checks. Otherwise the child's exit code is the
-exit code.
+The watch commands, `pr checks --watch` and `run watch <id>`, are not handed to `gh`, whose own
+watches poll every few seconds and die on the first refusal. The wrapper polls instead, with a
+one-shot `gh pr checks --json name,bucket` or `gh run view --json status,conclusion` every
+`--interval` seconds (`WATCH_POLL_SECONDS` when none is given, never less than
+`WATCH_POLL_FLOOR_SECONDS`), and when nothing is pending, or a check failed under
+`--fail-fast`, it runs `gh pr checks` or `gh run view` (with `--exit-status` when the watch had
+it) once and prints that, exiting with its code. A rate-limited poll, judged only by `gh`'s
+own error lines and never by standard output, does not end a watch: the wrapper prints one line
+naming the limit, so it cannot be mistaken for failed checks or an
+exhausted hourly quota, waits as told, and keeps going. Only
+`WATCH_LIMIT_MAX_SECONDS` of nothing but rate limits, longer than the hourly quota takes to reset,
+ends it, with `EXIT_RATE_LIMITED`. Before each poll inside
+`REFRESH_MARGIN_SECONDS` of the token's expiry it obtains a fresh token; when that fails the
+watch keeps its current token, and once that token has expired with no replacement it exits
+`EXIT_TOKEN_EXPIRED`, which no `gh` command answers, so the caller can tell it from failed checks.
 
-`gh pr checks --watch` on a pull request whose checks have not registered yet, such as one
-opened seconds earlier, says "no checks reported" and stops at once, which a caller can read
-as a finished watch (PLAT-562). So before it starts that watch the wrapper asks `gh pr checks
---json name` for the same pull request, and while none are reported it asks again every
-`--interval` seconds (`CHECKS_POLL_SECONDS` when none is given) for up to
-`CHECKS_GRACE_SECONDS`. When none register in that time it says so and exits `EXIT_NO_CHECKS`,
-which no `gh` command answers, without starting the watch.
+Only one process watches a target, named by its repository (`--repo`, `GH_REPO`, a pull
+request URL, or the `origin` remote) and the rest of the command. Every other process watching
+it prints one line and follows the leader's status file instead of the API, then prints the
+leader's result and exits with its code; when the leader stops without a result, such as on
+Ctrl-C, a follower takes over the watch.
+
+A pull request whose checks have not registered yet, such as one opened seconds earlier, lists
+no checks (PLAT-562). While none are listed the watch looks again every interval for up to
+`CHECKS_GRACE_SECONDS`; when none register in that time it says so and exits `EXIT_NO_CHECKS`,
+which no `gh` command answers.
+
+`run watch` without a run id lets `gh` pick a run interactively, so it alone still runs `gh`'s
+own watch as a child (PLAT-512): `REFRESH_MARGIN_SECONDS` before the token expires the wrapper
+obtains a fresh one, stops the child and starts it again on the new token, retrying a failed
+refresh every `REFRESH_RETRY_SECONDS`, and restarts a child that failed once its token was
+stale (PLAT-625).
 
 `webbpulse-gh stack ...` never reaches `gh`: `stack` is not a `gh` built-in, so `refusal` still
 refuses it and every route to the `gh stack` extension, and the wrapper instead runs its own
@@ -73,14 +94,19 @@ older than the floor, or a floor that is not a version, is refused with `EXIT_FA
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import IO, TYPE_CHECKING, Final, Protocol
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Final, Literal, Protocol
 
 import httpx
 
@@ -92,6 +118,18 @@ from webbpulse.ops.gh_authorship import (
     authorship_refusal,
     record_authorship,
     run_git,
+)
+from webbpulse.ops.gh_limits import (
+    DEFAULT_CONCURRENCY,
+    CallSlots,
+    RateLimit,
+    WatchBoard,
+    WatchResult,
+    backoff_seconds,
+    concurrency,
+    rate_limit,
+    response_headers,
+    state_directory,
 )
 from webbpulse.ops.gh_stack import STACK_COMMAND, StackRunner
 from webbpulse.ops.gh_stack import run as run_stack
@@ -118,8 +156,12 @@ __all__ = [
     "CHECKS_POLL_SECONDS",
     "EXIT_INTERRUPTED",
     "EXIT_NO_CHECKS",
+    "EXIT_RATE_LIMITED",
     "EXIT_TOKEN_EXPIRED",
+    "FOLLOW_POLL_SECONDS",
     "GH_EXECUTABLE",
+    "ONESHOT_MAX_WAIT_SECONDS",
+    "ONESHOT_RETRIES",
     "ORGANIZATION_VARIABLE",
     "PINNED_PROGRAMS",
     "PROFILE_VARIABLE",
@@ -130,18 +172,24 @@ __all__ = [
     "SECRET_ID_VARIABLE",
     "STRIPPED_VARIABLES",
     "VERSION_FLAG",
+    "WATCH_LIMIT_MAX_SECONDS",
+    "WATCH_POLL_FLOOR_SECONDS",
+    "WATCH_POLL_SECONDS",
     "Child",
     "Executor",
     "PathFinder",
     "Prober",
     "Spawner",
-    "await_checks",
+    "WatchPlan",
     "checks_listing",
     "child_environment",
     "main",
     "refusal",
     "require_usable_token",
+    "retry_safe",
     "supervise",
+    "watch_key",
+    "watch_plan",
     "watches",
     "watches_checks",
 ]
@@ -222,7 +270,39 @@ SHORT_INTERVAL_FLAG: Final = "-i"
 CHECKS_GRACE_SECONDS: Final = 300
 CHECKS_POLL_SECONDS: Final = 120
 EXIT_NO_CHECKS: Final = 69
+EXIT_RATE_LIMITED: Final = 74
+WATCH_LIMIT_MAX_SECONDS: Final = 7200
 NO_CHECKS_MESSAGE: Final = "no checks reported"
+WATCH_POLL_SECONDS: Final = CHECKS_POLL_SECONDS
+WATCH_POLL_FLOOR_SECONDS: Final = 30
+FOLLOW_POLL_SECONDS: Final = 5
+ONESHOT_RETRIES: Final = 3
+ONESHOT_MAX_WAIT_SECONDS: Final = 120
+EXIT_STATUS_FLAG: Final = "--exit-status"
+REPO_FLAG: Final = "--repo"
+SHORT_REPO_FLAG: Final = "-R"
+CHECKS_VALUED_FLAGS: Final = frozenset({"-R", "--repo", "-i", "--interval", "--json", "-q", "--jq", "-t", "--template"})
+RUN_WATCH_VALUED_FLAGS: Final = frozenset({"-R", "--repo", "-i", "--interval"})
+SLOTLESS_COMMANDS: Final = frozenset({"auth", "help", "version", "completion"})
+READ_ONLY_SUBCOMMANDS: Final[Mapping[str, frozenset[str]]] = {
+    "pr": frozenset({"view", "list", "checks", "diff", "status"}),
+    "issue": frozenset({"view", "list", "status"}),
+    "run": frozenset({"view", "list"}),
+    "repo": frozenset({"view", "list"}),
+    "release": frozenset({"view", "list"}),
+    "workflow": frozenset({"view", "list"}),
+    "label": frozenset({"list"}),
+    "cache": frozenset({"list"}),
+    "variable": frozenset({"list", "get"}),
+    "secret": frozenset({"list"}),
+    "ruleset": frozenset({"view", "list", "check"}),
+}
+READ_ONLY_COMMANDS: Final = frozenset({"search", "status"})
+API_METHOD_FLAGS: Final = frozenset({"-X", "--method"})
+API_FIELD_FLAGS: Final = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
+FAILED_BUCKETS: Final = frozenset({"fail", "cancel"})
+PULL_URL_PATTERN: Final = re.compile(r"^https?://[^/]+/([^/]+/[^/]+)/pull/\d+")
+REMOTE_PATTERN: Final = re.compile(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$")
 
 
 class Executor(Protocol):
@@ -327,6 +407,9 @@ class Prober(Protocol):
 def _capture(args: list[str], env: Mapping[str, str], /) -> subprocess.CompletedProcess[str]:
     """Run `args` with `env` through `subprocess.run`, capturing its output as text.
 
+    Output that is not UTF-8 is kept byte for byte as surrogate escapes, so `_emit` can write
+    it back unchanged.
+
     Args:
         args: Its full argv, program name first.
         env: Its whole environment.
@@ -334,7 +417,9 @@ def _capture(args: list[str], env: Mapping[str, str], /) -> subprocess.Completed
     Returns:
         Its return code and its captured standard output and error.
     """
-    return subprocess.run(args, env=dict(env), capture_output=True, text=True, check=False)
+    return subprocess.run(
+        args, env=dict(env), capture_output=True, encoding="utf-8", errors="surrogateescape", check=False
+    )
 
 
 def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]) -> str:
@@ -517,11 +602,23 @@ def checks_listing(args: Sequence[str]) -> list[str]:
         args: The arguments for `gh pr checks --watch`.
 
     Returns:
-        `args` without `--watch`, `--fail-fast` and the interval, with `--json name` added
-        before any `--`.
+        `args` without `--watch`, `--fail-fast` and the interval, with `--json name,bucket`
+        added before any `--`.
     """
     words = _before_end(args)
     rest = list(args)[len(words) :]
+    return [*_unwatched(words), "--json", "name,bucket", *rest]
+
+
+def _unwatched(words: Sequence[str]) -> list[str]:
+    """`gh pr checks` arguments without the flags that make it a watch.
+
+    Args:
+        words: The arguments before any `--`.
+
+    Returns:
+        `words` without `--watch`, `--fail-fast` and the interval, in any of their forms.
+    """
     kept: list[str] = []
     skip = False
     for word in words:
@@ -534,7 +631,7 @@ def checks_listing(args: Sequence[str]) -> list[str]:
             or word.startswith((f"{WATCH_FLAG}=", f"{FAIL_FAST_FLAG}=", f"{INTERVAL_FLAG}=", SHORT_INTERVAL_FLAG))
         ):
             kept.append(word)
-    return [*kept, "--json", "name", *rest]
+    return kept
 
 
 def _no_checks_yet(result: subprocess.CompletedProcess[str]) -> bool:
@@ -556,58 +653,590 @@ def _no_checks_yet(result: subprocess.CompletedProcess[str]) -> bool:
     return listed == []
 
 
-def await_checks(
-    command: list[str],
-    environ: Mapping[str, str],
-    token: InstallationToken,
-    *,
-    probe: Prober,
-    clock: Callable[[], float],
-    sleep: Callable[[float], None],
-    stderr: IO[str],
-) -> int | None:
-    """Wait, for at most `CHECKS_GRACE_SECONDS`, until a pull request reports at least one check.
+def _flag_value(words: Sequence[str], long: str, short: str) -> tuple[str | None, list[str]]:
+    """Find a flag's value in any of the forms `gh` accepts.
 
     Args:
-        command: The full `gh pr checks --watch` argv, program first.
-        environ: The parent environment the listing's is built from.
-        token: The usable token to list the checks with.
-        probe: Runs the checks listing and captures its output.
-        clock: The epoch-seconds clock the grace period is measured on.
-        sleep: Waits a number of seconds between listings.
+        words: The arguments before any `--`.
+        long: The long flag, such as `--repo`.
+        short: The short flag, such as `-R`.
+
+    Returns:
+        The last value given, or None, and the argument words that gave it, so a command
+        can carry them over unchanged.
+    """
+    value: str | None = None
+    given: list[str] = []
+    for index, word in enumerate(words):
+        following = words[index + 1] if index + 1 < len(words) else None
+        if word in {long, short} and following is not None:
+            value, given = following, [word, following]
+        elif word.startswith(f"{long}="):
+            value, given = word.removeprefix(f"{long}="), [word]
+        elif word.startswith(short) and not word.startswith("--") and len(word) > len(short):
+            value, given = word.removeprefix(short).removeprefix("="), [word]
+    return value, given
+
+
+def _positionals(words: Sequence[str], valued: frozenset[str]) -> list[str]:
+    """The command words and operands, skipping flags and the values of flags that take one.
+
+    Args:
+        words: The arguments before any `--`.
+        valued: The flags whose value is the next argument.
+
+    Returns:
+        The arguments that are neither flags nor flag values, in order.
+    """
+    found: list[str] = []
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+        elif word.startswith("-"):
+            skip = word in valued
+        else:
+            found.append(word)
+    return found
+
+
+def _set(words: Sequence[str], flag: str) -> bool:
+    """Whether a boolean flag is on.
+
+    Args:
+        words: The arguments before any `--`.
+        flag: The long flag.
+
+    Returns:
+        True for `flag` or `flag=<anything but false>`.
+    """
+    return any(word == flag or (word.startswith(f"{flag}=") and word != f"{flag}=false") for word in words)
+
+
+@dataclass(frozen=True)
+class WatchPlan:
+    """How the wrapper watches a target itself: what it polls, and what it runs once it is done."""
+
+    kind: Literal["checks", "run"]
+    poll: list[str]
+    final: list[str]
+    interval: int
+    fail_fast: bool
+    selector: str | None
+    repo: str | None
+    identity: list[str]
+
+
+def watch_plan(args: Sequence[str]) -> WatchPlan | None:
+    """The polling plan for a watch command the wrapper runs itself.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        A plan for `pr checks --watch` and for `run watch <run id>`; None for every other
+        command, `run watch` without a run id included.
+    """
+    words = _before_end(args)
+    rest = list(args)[len(words) :]
+    interval = max(_poll_seconds(args), WATCH_POLL_FLOOR_SECONDS)
+    repo, repo_words = _flag_value(words, REPO_FLAG, SHORT_REPO_FLAG)
+    if watches_checks(args):
+        kept = _unwatched(words)
+        operands = [*_positionals(words, CHECKS_VALUED_FLAGS)[2:], *rest[1:]]
+        return WatchPlan(
+            kind="checks",
+            poll=checks_listing(args),
+            final=[*kept, *rest],
+            interval=interval,
+            fail_fast=_set(words, FAIL_FAST_FLAG),
+            selector=operands[0] if operands else None,
+            repo=repo,
+            identity=[word for word in [*kept, *rest] if word not in repo_words],
+        )
+    commands = _positionals(words, RUN_WATCH_VALUED_FLAGS)
+    if commands[:2] != ["run", "watch"]:
+        return None
+    operands = [*commands[2:], *rest[1:]]
+    run_id = operands[0] if operands else None
+    if run_id is None or not run_id.isdigit():
+        return None
+    exit_status = [EXIT_STATUS_FLAG] if _set(words, EXIT_STATUS_FLAG) else []
+    return WatchPlan(
+        kind="run",
+        poll=["run", "view", run_id, *repo_words, "--json", "status,conclusion"],
+        final=["run", "view", run_id, *repo_words, *exit_status],
+        interval=interval,
+        fail_fast=False,
+        selector=run_id,
+        repo=repo,
+        identity=["run", "view", run_id, *exit_status],
+    )
+
+
+def watch_key(plan: WatchPlan, environ: Mapping[str, str], *, git: GitRunner) -> str | None:
+    """What names a watch's target, so two processes watching the same thing share one watch.
+
+    Args:
+        plan: The watch.
+        environ: The environment, for `GH_REPO` and for running `git`.
+        git: Runs `git` to read the `origin` remote.
+
+    Returns:
+        The repository, lowercased, and the watch's command without its repository flag; None
+        when the watch names no pull request or run, or no repository can be found, so it is
+        not shared.
+    """
+    if plan.selector is None:
+        return None
+    repo = plan.repo
+    pull = PULL_URL_PATTERN.match(plan.selector)
+    if repo is None and pull is not None:
+        repo = pull.group(1)
+    if repo is None:
+        repo = environ.get("GH_REPO", "").strip() or None
+    if repo is None:
+        try:
+            remote = git(["remote", "get-url", "origin"], environ)
+        except OSError:
+            return None
+        found = REMOTE_PATTERN.search(remote.stdout.strip()) if remote.returncode == 0 else None
+        repo = found.group(1) if found else None
+    if repo is None:
+        return None
+    return json.dumps([repo.lower(), plan.kind, plan.fail_fast, *plan.identity])
+
+
+def _api_reads(words: Sequence[str]) -> bool:
+    """Whether a `gh api` call is a GET, which is safe to send again.
+
+    Args:
+        words: The `gh api` arguments before any `--`.
+
+    Returns:
+        True when the method is GET, given or implied; `gh api` turns a call with fields or
+        an input file into a POST unless the method says otherwise.
+    """
+    method, _ = _flag_value(words, "--method", "-X")
+    if method is not None:
+        return method.upper() == "GET"
+    return not any(
+        word in API_FIELD_FLAGS
+        or word.startswith(("--field=", "--raw-field=", "--input="))
+        or (word[:2] in {"-f", "-F"} and len(word) > 2)
+        for word in words
+    )
+
+
+def _includes_headers(args: Sequence[str]) -> bool:
+    """Whether a command is a `gh api` call that prints the response headers.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        True for `gh api` with `-i` or `--include`.
+    """
+    words = _before_end(args)
+    commands = [word for word in words if not word.startswith("-")]
+    return commands[:1] == ["api"] and ("-i" in words or _set(words, "--include"))
+
+
+def retry_safe(args: Sequence[str]) -> bool:
+    """Whether a one-shot command only reads, so sending it again after a rate limit is safe.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        True for the `view`, `list`, `status`, `diff` and `checks` subcommands in
+        `READ_ONLY_SUBCOMMANDS`, for `search` and `status`, and for a `gh api` GET; False for
+        everything else, watches included.
+    """
+    if watches(args):
+        return False
+    words = _before_end(args)
+    commands = [word for word in words if not word.startswith("-")]
+    if not commands:
+        return False
+    if commands[0] in READ_ONLY_COMMANDS:
+        return True
+    if commands[0] == "api":
+        return _api_reads(words)
+    allowed = READ_ONLY_SUBCOMMANDS.get(commands[0])
+    return allowed is not None and len(commands) > 1 and commands[1] in allowed
+
+
+def _takes_slot(args: Sequence[str]) -> bool:
+    """Whether a command may call the GitHub API, so it must hold a call slot.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        False for bare flags and for `SLOTLESS_COMMANDS`, `auth git-credential` among them,
+        which git runs from inside other `gh` commands that already hold a slot.
+    """
+    commands = [word for word in _before_end(args) if not word.startswith("-")]
+    return bool(commands) and commands[0] not in SLOTLESS_COMMANDS
+
+
+def _emit(stream: IO[str], text: str) -> None:
+    """Write captured output back, byte for byte when the stream has a binary buffer.
+
+    Args:
+        stream: Standard output or error.
+        text: What a child printed, with any non-UTF-8 bytes kept as surrogate escapes.
+    """
+    if not text:
+        return
+    if isinstance(stream, io.TextIOWrapper):
+        stream.flush()
+        stream.buffer.write(text.encode("utf-8", "surrogateescape"))
+        stream.buffer.flush()
+        return
+    stream.write(text)
+
+
+@dataclass(frozen=True)
+class _Calls:
+    """Runs one-shot `gh` calls, each holding a machine-wide call slot."""
+
+    gh: str
+    environ: Mapping[str, str]
+    probe: Prober
+    slots: CallSlots
+
+    def attempt(
+        self, args: Sequence[str], token: InstallationToken
+    ) -> tuple[subprocess.CompletedProcess[str], RateLimit | None]:
+        """Run `gh` once with `args` and tell whether GitHub rate-limited it.
+
+        Args:
+            args: The arguments for `gh`.
+            token: The usable token to run it with.
+
+        Returns:
+            The finished call, and the limit that refused it or None.
+        """
+        with self.slots.held():
+            result = self.probe([self.gh, *args], child_environment(self.environ, token.token))
+        headers = response_headers(result.stdout) if _includes_headers(args) else ""
+        return result, rate_limit(result.returncode, result.stderr, headers=headers)
+
+
+@dataclass(frozen=True)
+class _Waits:
+    """The clock, sleep and jitter a polling loop runs on."""
+
+    clock: Callable[[], float]
+    sleep: Callable[[float], None]
+    jitter: Callable[[], float]
+
+
+def _run_read_only(
+    calls: _Calls, args: Sequence[str], token: InstallationToken, waits: _Waits, *, stdout: IO[str], stderr: IO[str]
+) -> int:
+    """Run a read-only one-shot command, trying again a few times when GitHub rate-limits it.
+
+    Args:
+        calls: Runs `gh`.
+        args: The arguments for `gh`.
+        token: The usable token.
+        waits: The clock, sleep and jitter.
+        stdout: Where the last attempt's output goes.
+        stderr: Where its errors and the wrapper's diagnostics go.
+
+    Returns:
+        The last attempt's exit code, or `EXIT_INTERRUPTED` when a wait is interrupted.
+    """
+    attempt = 0
+    while True:
+        result, limit = calls.attempt(args, token)
+        if limit is None:
+            break
+        wait = backoff_seconds(limit, attempt, now=waits.clock(), random=waits.jitter)
+        if attempt >= ONESHOT_RETRIES or wait > ONESHOT_MAX_WAIT_SECONDS:
+            _emit(stdout, result.stdout)
+            _emit(stderr, result.stderr)
+            print(
+                f"{PROG}: {limit.describe()}; gave up after {attempt + 1} tries. The command itself did not fail:"
+                f" run it again later",
+                file=stderr,
+            )
+            return _exit_code(result.returncode)
+        if attempt == 0:
+            print(
+                f"{PROG}: {limit.describe()}; trying again in {wait:.0f}s, up to {ONESHOT_RETRIES} times",
+                file=stderr,
+            )
+        attempt += 1
+        try:
+            waits.sleep(wait)
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
+    _emit(stdout, result.stdout)
+    _emit(stderr, result.stderr)
+    return _exit_code(result.returncode)
+
+
+def _poll_state(
+    plan: WatchPlan, result: subprocess.CompletedProcess[str]
+) -> Literal["none", "pending", "done", "error"]:
+    """Read one poll's answer.
+
+    Args:
+        plan: The watch.
+        result: The finished poll, which was not rate-limited.
+
+    Returns:
+        "none" for a pull request with no checks yet, "error" for any other failed poll,
+        "pending" while something is still running (and, under `--fail-fast`, nothing has
+        failed), otherwise "done". An answer that is not the expected JSON is "done", so the
+        final command reports whatever is wrong.
+    """
+    if plan.kind == "checks" and _no_checks_yet(result):
+        return "none"
+    if result.returncode != 0:
+        return "error"
+    try:
+        listed: object = json.loads(result.stdout)
+    except ValueError:
+        return "done"
+    if plan.kind == "run":
+        return "pending" if isinstance(listed, dict) and listed.get("status") != "completed" else "done"
+    if not isinstance(listed, list):
+        return "done"
+    buckets = {item.get("bucket") for item in listed if isinstance(item, dict)}
+    if "pending" in buckets and not (plan.fail_fast and buckets & FAILED_BUCKETS):
+        return "pending"
+    return "done"
+
+
+def _no_checks_result() -> WatchResult:
+    """The result of a watch on a pull request whose checks never registered.
+
+    Returns:
+        `EXIT_NO_CHECKS` with the message that says it is not a passing result.
+    """
+    return WatchResult(
+        exit_code=EXIT_NO_CHECKS,
+        stdout="",
+        stderr=(
+            f"{PROG}: no checks registered on the pull request within {CHECKS_GRACE_SECONDS}s, so there is"
+            f" nothing to watch. This is not a passing result: confirm its workflows run on this branch\n"
+        ),
+    )
+
+
+def _limited_result(limit: RateLimit, result: subprocess.CompletedProcess[str]) -> WatchResult:
+    """The result of a watch that GitHub rate-limited for longer than any limit should last.
+
+    Args:
+        limit: The limit that refused the last look.
+        result: The last look.
+
+    Returns:
+        `EXIT_RATE_LIMITED` with `gh`'s own output and a message that the target's state is
+        unknown.
+    """
+    return WatchResult(
+        exit_code=EXIT_RATE_LIMITED,
+        stdout=result.stdout,
+        stderr=(
+            f"{result.stderr}{PROG}: {limit.describe()}, on every look for {WATCH_LIMIT_MAX_SECONDS // 60}"
+            f" minutes, so the watch stops. The target's state is unknown: this is neither a pass nor a"
+            f" check failure\n"
+        ),
+    )
+
+
+def _watch_api(
+    plan: WatchPlan,
+    calls: _Calls,
+    token: InstallationToken,
+    waits: _Waits,
+    *,
+    refresh: Callable[[], InstallationToken],
+    stderr: IO[str],
+) -> WatchResult | int:
+    """Poll GitHub until the watched target is done, then run its final command once.
+
+    Args:
+        plan: The watch.
+        calls: Runs `gh`.
+        token: The usable token to start with.
+        waits: The clock, sleep and jitter.
+        refresh: Obtains a new usable token.
         stderr: Where diagnostics go.
 
     Returns:
-        None once a check is reported, or when the listing fails for another reason and the
-        watch should report it; `EXIT_NO_CHECKS` when none registered in the grace period; or
-        `EXIT_INTERRUPTED` when the wrapper is interrupted while it waits.
+        The final command's result, a failed poll's result, the no-checks result, or
+        `EXIT_RATE_LIMITED` with `gh`'s own output once every look for
+        `WATCH_LIMIT_MAX_SECONDS` was rate-limited, all of which followers repeat;
+        or `EXIT_TOKEN_EXPIRED` or `EXIT_INTERRUPTED`, which they do not.
     """
-    program, args = command[0], command[1:]
-    listing = [program, *checks_listing(args)]
-    poll = _poll_seconds(args)
-    deadline = clock() + CHECKS_GRACE_SECONDS
+    current = token
+    deadline = waits.clock() + CHECKS_GRACE_SECONDS
+    finishing = False
+    streak = 0
+    limited_since = 0.0
     announced = False
-    while _no_checks_yet(probe(listing, child_environment(environ, token.token))):
-        remaining = deadline - clock()
-        if remaining <= 0:
-            print(
-                f"{PROG}: no checks registered on the pull request within {CHECKS_GRACE_SECONDS}s, so there is"
-                f" nothing to watch. This is not a passing result: confirm its workflows run on this branch",
-                file=stderr,
-            )
-            return EXIT_NO_CHECKS
-        if not announced:
-            print(
-                f"{PROG}: no checks reported yet; waiting up to {CHECKS_GRACE_SECONDS}s for them to register,"
-                f" looking every {poll}s",
-                file=stderr,
-            )
-            announced = True
+    refresh_reported = False
+    while True:
+        if _stale(current, waits.clock):
+            try:
+                current = _renewed(refresh, waits.clock)
+                refresh_reported = False
+            except TokenMintError as exc:
+                if current.expires_at is not None and current.expires_at <= waits.clock():
+                    print(
+                        f"{PROG}: the watch's App token expired, and no fresh token could be had: {exc}. This is not"
+                        f" a check failure, and the GitHub CLI's advice to log in does not apply: rerun {PROG} once"
+                        f" a token can be minted",
+                        file=stderr,
+                    )
+                    return EXIT_TOKEN_EXPIRED
+                if not refresh_reported:
+                    print(
+                        f"{PROG}: could not refresh the App token: {exc}; the watch keeps its current one and"
+                        f" tries again before each look",
+                        file=stderr,
+                    )
+                    refresh_reported = True
+        result, limit = calls.attempt(plan.final if finishing else plan.poll, current)
+        if limit is not None:
+            wait = backoff_seconds(limit, streak, now=waits.clock(), random=waits.jitter)
+            if streak == 0:
+                limited_since = waits.clock()
+            remaining = limited_since + WATCH_LIMIT_MAX_SECONDS - waits.clock()
+            if remaining <= 0:
+                return _limited_result(limit, result)
+            wait = min(wait, remaining)
+            if streak == 0:
+                print(
+                    f"{PROG}: {limit.describe()}; the watch keeps waiting and looks again in {wait:.0f}s."
+                    f" This is not a check failure",
+                    file=stderr,
+                )
+            streak += 1
+        else:
+            streak = 0
+            if finishing:
+                return WatchResult(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+            state = _poll_state(plan, result)
+            if state == "error":
+                return WatchResult(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+            if state == "done":
+                finishing = True
+                continue
+            wait = plan.interval
+            if state == "none":
+                remaining = deadline - waits.clock()
+                if remaining <= 0:
+                    return _no_checks_result()
+                if not announced:
+                    print(
+                        f"{PROG}: no checks reported yet; waiting up to {CHECKS_GRACE_SECONDS}s for them to register,"
+                        f" looking every {plan.interval}s",
+                        file=stderr,
+                    )
+                    announced = True
+                wait = min(plan.interval, remaining)
         try:
-            sleep(min(poll, remaining))
+            waits.sleep(wait)
         except KeyboardInterrupt:
             return EXIT_INTERRUPTED
-    return None
+
+
+def _follow(board: WatchBoard, waits: _Waits, *, label: str, stderr: IO[str]) -> WatchResult | int | None:
+    """Wait on another process's watch of the same target, reading its status file, not the API.
+
+    Args:
+        board: The target's lock and status file, led by another process.
+        waits: The clock and sleep.
+        label: The target, for the one line this prints.
+        stderr: Where that line goes.
+
+    Returns:
+        The leader's result once it records one; `EXIT_INTERRUPTED` when interrupted; None once
+        this process has taken over the lead from a leader that stopped without a result.
+    """
+    started = waits.clock()
+    seen = board.status()
+    session = seen.session if seen is not None and seen.result is None else None
+    leader = f" (pid {seen.pid})" if seen is not None else ""
+    print(
+        f"{PROG}: another {PROG}{leader} is already watching {label}; following its result instead of calling GitHub",
+        file=stderr,
+    )
+    while True:
+        try:
+            waits.sleep(FOLLOW_POLL_SECONDS)
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
+        current = board.status()
+        if current is not None and current.result is None and session is None:
+            session = current.session
+        if (
+            current is not None
+            and current.result is not None
+            and (current.session == session or (current.finished_at or 0.0) >= started)
+        ):
+            return current.result
+        if board.lead():
+            print(f"{PROG}: the watch it followed stopped without a result; watching GitHub itself", file=stderr)
+            return None
+
+
+def _watch(
+    plan: WatchPlan,
+    calls: _Calls,
+    token: InstallationToken,
+    waits: _Waits,
+    *,
+    refresh: Callable[[], InstallationToken],
+    board: WatchBoard | None,
+    stdout: IO[str],
+    stderr: IO[str],
+) -> int:
+    """Watch a pull request's checks or a run, as the target's one watcher or a follower of it.
+
+    Args:
+        plan: The watch.
+        calls: Runs `gh`.
+        token: The usable token to start with.
+        waits: The clock, sleep and jitter.
+        refresh: Obtains a new usable token.
+        board: The target's lock and status file, or None when the watch is not shared.
+        stdout: Where the result's output goes.
+        stderr: Where its errors and the wrapper's diagnostics go.
+
+    Returns:
+        The final command's exit code; a failed poll's; `EXIT_NO_CHECKS`; `EXIT_TOKEN_EXPIRED`;
+        or `EXIT_INTERRUPTED`. A follower answers its leader's.
+    """
+    leads = board is not None and board.lead()
+    if board is not None and not leads and board.usable():
+        label = f"run {plan.selector}" if plan.kind == "run" else f"the checks of {plan.selector}"
+        followed = _follow(board, waits, label=label, stderr=stderr)
+        if isinstance(followed, WatchResult):
+            _emit(stdout, followed.stdout)
+            _emit(stderr, followed.stderr)
+            return _exit_code(followed.exit_code)
+        if followed is not None:
+            return followed
+        leads = True
+    outcome = _watch_api(plan, calls, token, waits, refresh=refresh, stderr=stderr)
+    if isinstance(outcome, int):
+        if board is not None and leads:
+            board.release()
+        return outcome
+    if board is not None and leads:
+        board.finish(outcome)
+    _emit(stdout, outcome.stdout)
+    _emit(stderr, outcome.stderr)
+    return _exit_code(outcome.exit_code)
 
 
 def _refresh_deadline(token: InstallationToken) -> float | None:
@@ -781,12 +1410,15 @@ def main(
     sleep: Callable[[float], None] = time.sleep,
     git: GitRunner = run_git,
     ledger: AuthorshipLedger | None = None,
+    jitter: Callable[[], float] = random.random,
 ) -> int:
     """Obtain the App token and replace this process with `gh`, or fail without starting it.
 
-    A watch command (see `watches`) runs under `supervise` instead, so it outlives one token,
-    after `await_checks` gives a `pr checks --watch` time for its checks to register, and
-    `stack ...` runs the wrapper's own `stack` command without starting `gh`. `--webbpulse-version`
+    A watch command with a target (see `watch_plan`) is polled by the wrapper itself, `run
+    watch` without a run id runs under `supervise`, a read-only one-shot command (see
+    `retry_safe`) runs as a child that is retried after a rate limit when the shared limits
+    are on and its output is not a terminal, and `stack ...` runs the wrapper's own `stack`
+    command without starting `gh`. `--webbpulse-version`
     alone prints the installed `webbpulse` version and does neither. Every
     other path is refused before a token is obtained when `version_refusal` objects.
 
@@ -804,14 +1436,17 @@ def main(
         stack: Runs a `stack` command, for tests.
         probe: Lists a pull request's checks before its watch starts, for tests.
         sleep: Waits between those listings, for tests.
-        git: Runs `git` to find the branch a `pr create` or push is for, for tests.
+        git: Runs `git` to find the branch a `pr create` or push is for, and a watch's
+            repository, for tests.
         ledger: The authorship ledger to record in, defaulting to the one `environ` points at.
+        jitter: A uniform draw in [0, 1) that spreads out rate-limit waits and slot polling,
+            for tests.
 
     Returns:
         `EXIT_OK` for `--webbpulse-version`;
         `EXIT_FAILURE` when `gh` was not started; the `stack` command's exit code for `stack`;
         `EXIT_NO_CHECKS` when a `pr checks --watch` found no checks to watch;
-        the watch's exit code for a watch command;
+        the watch's exit code for a watch command; the command's for a retried read-only one;
         otherwise `EXIT_OK` only when `execute` returns, which `os.execvpe` never does.
     """
     args = list(sys.argv[1:] if argv is None else argv)
@@ -822,6 +1457,12 @@ def main(
         return EXIT_OK
     stacked = args[:1] == [STACK_COMMAND]
     reason = version_refusal(env) or (None if stacked else refusal(args) or authorship_refusal(args, env))
+    slots_size = DEFAULT_CONCURRENCY
+    if reason is None and not stacked:
+        try:
+            slots_size = concurrency(env)
+        except ValueError as exc:
+            reason = str(exc)
     if reason is not None:
         print(f"{PROG}: {reason}; not running {GH_EXECUTABLE}", file=err)
         return EXIT_FAILURE
@@ -872,17 +1513,32 @@ def main(
     except TokenMintError as exc:
         print(f"{PROG}: {exc}; not running {GH_EXECUTABLE}", file=err)
         return EXIT_FAILURE
+    out: IO[str] = stdout if stdout is not None else sys.stdout
+    shared: Path | None = state_directory(env)
+    waits = _Waits(clock=clock, sleep=sleep, jitter=jitter)
+    slots = CallSlots(shared, slots_size, clock=clock, sleep=sleep, random=jitter, stderr=err, prog=PROG)
+    calls = _Calls(gh=gh, environ=env, probe=probe, slots=slots)
+    plan = watch_plan(args)
     try:
-        if watches_checks(args):
-            waited = await_checks([gh, *args], env, token, probe=probe, clock=clock, sleep=sleep, stderr=err)
-            if waited is not None:
-                return waited
+        if plan is not None:
+            key = watch_key(plan, env, git=git) if shared is not None else None
+            board = WatchBoard(shared, key, clock=clock) if shared is not None and key is not None else None
+            return _watch(plan, calls, token, waits, refresh=mint, board=board, stdout=out, stderr=err)
         if watches(args):
             return supervise([gh, *args], env, token, refresh=mint, spawn=spawn, clock=clock, stderr=err)
         warning = record_authorship(args, env, git=git, ledger=ledger, clock=clock)
         if warning is not None:
             print(f"{PROG}: {warning}", file=err)
-        execute(gh, [gh, *args], child_environment(env, token.token))
+        if shared is not None and retry_safe(args) and not out.isatty():
+            return _run_read_only(calls, args, token, waits, stdout=out, stderr=err)
+        slot = slots.acquire() if _takes_slot(args) else None
+        try:
+            if slot is not None:
+                slot.keep_across_exec()
+            execute(gh, [gh, *args], child_environment(env, token.token))
+        finally:
+            if slot is not None:
+                slot.release()
     except OSError as exc:
         print(f"{PROG}: could not start {GH_EXECUTABLE}: {exc.strerror}", file=err)
         return EXIT_FAILURE
