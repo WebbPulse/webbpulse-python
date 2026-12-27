@@ -138,6 +138,7 @@ def make_settings(**overrides: Any) -> IdentitySettings:
         "audience": AUDIENCE,
         "signing_key_arns": [KEY_A],
         "email_verification_required": False,
+        "email_request_min_seconds": 0.0,
         "frontend_base_url": FRONTEND,
         "email_from": "no-reply@example.com",
         "product_name": "Example",

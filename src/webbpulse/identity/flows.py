@@ -64,6 +64,8 @@ if TYPE_CHECKING:  # pragma: no cover
 
 __all__ = [
     "E2E_USER_ATTRIBUTE",
+    "EMAIL_SEND_FAILED_METRIC",
+    "EMAIL_UNAVAILABLE_MESSAGE",
     "EPHEMERAL_VIA",
     "INVALID_CREDENTIALS_MESSAGE",
     "PASSWORD_CREDENTIAL_TYPE",
@@ -82,6 +84,7 @@ INVALID_CREDENTIALS_MESSAGE: Final = "Invalid email or password."
 
 PASSWORD_CREDENTIAL_TYPE: Final = "password"
 
+EMAIL_SEND_FAILED_METRIC: Final = "IdentityEmailSendFailed"
 EMAIL_UNAVAILABLE_MESSAGE: Final = "Email could not be sent right now. Try again in a few minutes."
 """The 503 body for a send that failed on a path that reports one.
 
@@ -1116,9 +1119,27 @@ class IdentityFlows:
         """Send a verification link to an address, on demand. Always succeeds.
 
         Returns `None` on every path, so an unknown address, an already verified one and one
-        that gets a link are the same outcome from outside.
+        that gets a link are the same outcome from outside, including while the provider is
+        refusing mail: a failed send is logged and counted, never reported to the caller.
+        Every path also takes at least `settings.email_request_min_seconds`, so the time a
+        send takes does not mark the address that needed one.
+
+        Args:
+            email: The address to send a verification link to.
+            ip: The caller's address, for the log.
+
+        Raises:
+            LoginRejected: `EMAIL_NOT_CONFIGURED` when this service sends no email.
         """
         self._require_email()
+        started = time.monotonic()
+        try:
+            self._request_verification(email, ip=ip)
+        finally:
+            self._hold_until_floor(started)
+
+    def _request_verification(self, email: str, *, ip: str) -> None:
+        """Send a verification link if the address has an unverified account."""
         normalised = _normalise_email(email)
         if not normalised:
             return
@@ -1135,7 +1156,17 @@ class IdentityFlows:
                 extra={"event": "email.verification_requested", "found": True, "ip": ip},
             )
             return
-        self._send_verification(_user_id(user), normalised, best_effort=False)
+        self._send_verification(_user_id(user), normalised, best_effort=True)
+
+    def _hold_until_floor(self, started: float) -> None:
+        """Sleep out what is left of `settings.email_request_min_seconds` since `started`.
+
+        Args:
+            started: The `time.monotonic()` reading taken when the request began.
+        """
+        remaining = self._settings.email_request_min_seconds - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
 
     def confirm_verification(self, token: str, *, ip: str = "") -> str:
         """Consume a verification link and mark the address verified. Returns the user id.
@@ -1163,10 +1194,28 @@ class IdentityFlows:
     def request_password_reset(self, email: str, *, ip: str = "") -> None:
         """Send a reset link. Always succeeds, whatever the address is.
 
-        Returns `None` on every path, so no caller can branch on whether the address exists.
+        Returns `None` on every path, so no caller can branch on whether the address exists,
+        including while the provider is refusing mail: a failed send is logged and counted,
+        never reported to the caller. Every path takes at least
+        `settings.email_request_min_seconds`, so a send's latency does not mark an account.
         A link is issued whether or not the address is verified.
+
+        Args:
+            email: The address to send a reset link to.
+            ip: The caller's address, for the log.
+
+        Raises:
+            LoginRejected: `EMAIL_NOT_CONFIGURED` when this service sends no email.
         """
         self._require_email()
+        started = time.monotonic()
+        try:
+            self._request_password_reset(email, ip=ip)
+        finally:
+            self._hold_until_floor(started)
+
+    def _request_password_reset(self, email: str, *, ip: str) -> None:
+        """Send a reset link if the address has an account."""
         normalised = _normalise_email(email)
         if not normalised:
             return
@@ -1183,16 +1232,16 @@ class IdentityFlows:
         from webbpulse.identity.email import render_password_reset  # noqa: PLC0415
         from webbpulse.identity.verification import describe_expiry  # noqa: PLC0415
 
-        self._send(
+        if self._send(
             render_password_reset(
                 self._settings,
                 to=normalised,
                 link=issued.url,
                 expiry=describe_expiry(links.ttl_for("reset_password")),
             ),
-            best_effort=False,
-        )
-        links.log_mailed(issued)
+            best_effort=True,
+        ):
+            links.log_mailed(issued)
 
     def confirm_password_reset(
         self,
@@ -2066,11 +2115,12 @@ class IdentityFlows:
         """Send one rendered message, returning whether the provider accepted it.
 
         `best_effort` separates the paths that tolerate a send failure from the paths that
-        report one: a deliberate resend must not answer 200 having sent nothing. A
-        best-effort failure is logged and the flow continues; a reported one becomes a 503
-        carrying `EMAIL_UNAVAILABLE`, which is the honest status for a provider that is down
-        and is retryable, where the 500 this used to surface says the service is broken and
-        invites no retry.
+        report one. A best-effort failure is logged and the flow continues; a reported one
+        becomes a 503 carrying `EMAIL_UNAVAILABLE`, which is the honest, retryable status for
+        a provider that is down. A flow reports only where every branch sends, so the 503
+        cannot tell one address from another: the anonymous resend and reset flows skip the
+        send for an unknown address and so stay best effort. Either way the failure is
+        counted as `IdentityEmailSendFailed`, so an outage alerts even when nobody sees it.
 
         The refusal is built from nothing but the failure. Its message, `error_code` and
         status are fixed strings, so the body is identical whichever address was asked for
@@ -2094,6 +2144,7 @@ class IdentityFlows:
         try:
             self._email.send(message)
         except EmailSendFailed as exc:
+            self._count_send_failure(purpose)
             if not best_effort:
                 _log.warning(
                     "Could not send an identity email; the flow refused.",
@@ -2113,6 +2164,28 @@ class IdentityFlows:
             )
             return False
         return True
+
+    def _count_send_failure(self, purpose: str) -> None:
+        """Emit one `IdentityEmailSendFailed` count, logging and swallowing any failure.
+
+        Args:
+            purpose: The message's `purpose` tag, the metric's one dimension.
+        """
+        from webbpulse.email_cap import EMAIL_METRICS_NAMESPACE  # noqa: PLC0415
+        from webbpulse.metrics import emit, metrics_enabled_from_env  # noqa: PLC0415
+
+        try:
+            emit(
+                namespace=EMAIL_METRICS_NAMESPACE,
+                metrics={EMAIL_SEND_FAILED_METRIC: 1},
+                dimensions={"Purpose": purpose},
+                enabled=metrics_enabled_from_env(self._settings.environment),
+            )
+        except Exception as exc:
+            _log.warning(
+                "Failed to emit the identity email failure metric.",
+                extra={"metric": EMAIL_SEND_FAILED_METRIC, "error_type": type(exc).__name__},
+            )
 
     def _send_verification(self, user_id: str, email: str, *, best_effort: bool) -> None:
         """Issue a verification link and mail it, when email is configured.

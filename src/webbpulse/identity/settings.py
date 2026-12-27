@@ -178,6 +178,16 @@ class IdentitySettings(BaseSettings):
             "registration refuses a session until the link is opened."
         ),
     )
+    email_request_min_seconds: float = Field(
+        default=1.0,
+        ge=0,
+        description=(
+            "The least time the anonymous resend-verification and password-reset requests "
+            "take, in seconds. Only the branches for a real account send mail, so without a "
+            "floor the provider's latency would tell a caller which addresses have accounts. "
+            "Set it above the sender's usual latency; 0 turns it off."
+        ),
+    )
     totp_enabled: bool = True
     passkeys_enabled: bool = True
     passkeys_passwordless: bool = True
