@@ -15,9 +15,9 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import logging
 import os
 import time
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -74,6 +74,7 @@ __all__ = [
     "KeyType",
     "Page",
     "PageCall",
+    "PrefixedTableNameWarning",
     "ProjectionType",
     "ProvisionedCapacity",
     "ReadOnlyTable",
@@ -233,8 +234,6 @@ class TransactionCanceled(DynamoError):
 
 TABLE_PREFIX_ENV: Final = "DYNAMODB_TABLE_PREFIX"
 
-_logger: Final = logging.getLogger(__name__)
-
 DEFAULT_PAGE_SIZE: Final = 100
 
 BATCH_GET_LIMIT: Final = 100
@@ -378,7 +377,7 @@ def table_name(logical_name: str, prefix: str | None = None) -> str:
 
     An empty prefix returns the logical name unchanged, which is what local development
     and moto want. A logical name that already starts with `<prefix>-` is still prefixed,
-    and a warning is logged once, because it is usually a physical name passed by mistake.
+    and a `PrefixedTableNameWarning` is raised once, because it is usually a physical name passed by mistake.
 
     Args:
         logical_name: The table name without the environment prefix.
@@ -395,26 +394,33 @@ def table_name(logical_name: str, prefix: str | None = None) -> str:
     return f"{resolved}-{logical_name}"
 
 
+class PrefixedTableNameWarning(UserWarning):
+    """A logical table name already starts with the environment prefix it is about to take.
+
+    Usually a physical table name passed where a logical one belongs while
+    `DYNAMODB_TABLE_PREFIX` is set, which otherwise surfaces only as a DynamoDB AccessDenied
+    on a doubled name. A test suite that runs with `filterwarnings = error` fails on it.
+    """
+
+
 @lru_cache(maxsize=256)
 def _warn_already_prefixed(prefix: str, logical_name: str) -> None:
-    """Log, once per process for each pair, that a logical name already carries the prefix.
+    """Warn, once per process for each pair, that a logical name already carries the prefix.
 
     The name still resolves to `<prefix>-<logical>`: a logical name may legitimately begin
-    with the prefix, so the resolver never guesses. The warning names the likely mistake, a
-    physical table name passed where a logical one belongs while `DYNAMODB_TABLE_PREFIX` is
-    set, which otherwise surfaces only as a DynamoDB AccessDenied on a doubled name.
+    with the prefix, so the resolver never guesses.
 
     Args:
         prefix: The environment prefix being applied.
         logical_name: The logical name that already starts with `<prefix>-`.
     """
-    _logger.warning(
-        "DynamoDB table name %r already starts with the prefix %r, so it resolves to %r. "
-        'If %r is the physical name, pass its logical name or prefix="" instead.',
-        logical_name,
-        prefix,
-        f"{prefix}-{logical_name}",
-        logical_name,
+    doubled = f"{prefix}-{logical_name}"
+    warnings.warn(
+        f"DynamoDB table name {logical_name!r} already starts with the prefix {prefix!r}, "
+        f"so it resolves to {doubled!r}. If {logical_name!r} is the physical "
+        'name, pass its logical name or prefix="" instead.',
+        PrefixedTableNameWarning,
+        stacklevel=2,
     )
 
 
