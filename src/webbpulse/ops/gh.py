@@ -277,6 +277,7 @@ BUILTIN_COMMANDS: Final = frozenset(
 )
 HELP_FLAGS: Final = frozenset({"--help", "-h"})
 BARE_FLAGS: Final = HELP_FLAGS | {"--version"}
+FLAG_PLACEMENT_HINT: Final = "put flags after the subcommand, e.g. webbpulse-gh pr list -R O/R"
 AUTH_SUBCOMMANDS: Final = frozenset({"git-credential", "setup-git", "status"})
 VERSION_FLAG: Final = "--webbpulse-version"
 SHOW_TOKEN_FLAG: Final = "--show-token"
@@ -534,7 +535,7 @@ def refusal(args: Sequence[str]) -> str | None:
     command = words[0]
     if command.startswith("-"):
         return (
-            "refusing gh with a flag before the command: put the command first;"
+            f"refusing gh with a flag before the command: {FLAG_PLACEMENT_HINT};"
             " only --help and --version may stand alone"
         )
     if command in REFUSED_COMMANDS:
@@ -548,7 +549,7 @@ def refusal(args: Sequence[str]) -> str | None:
         return None
     subcommand = rest[0]
     if subcommand.startswith("-"):
-        return "refusing gh auth with a flag before the subcommand: put the subcommand first"
+        return f"refusing gh auth with a flag before the subcommand: {FLAG_PLACEMENT_HINT}"
     if subcommand == "token":
         return "refusing gh auth token: it prints the App token"
     if subcommand not in AUTH_SUBCOMMANDS:

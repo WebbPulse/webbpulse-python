@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.247.0
+
+### Changed
+
+- `webbpulse-gh` shows the fix when it refuses a flag before the command, or between `auth` and its subcommand (PLAT-1008): `put flags after the subcommand, e.g. webbpulse-gh pr list -R O/R`.
+
 ## 0.245.0
 
 ### Security

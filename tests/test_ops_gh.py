@@ -1110,6 +1110,18 @@ def test_no_flag_placement_gets_an_auth_command_past_the_refusal(
     assert github.minted == 0
 
 
+@pytest.mark.parametrize("argv", [("-R", "o/r", "pr", "list"), ("auth", "--hostname", "github.com", "status")])
+def test_a_misplaced_flag_is_refused_with_an_example(run: Wrapper, execute: Exec, argv: tuple[str, ...]) -> None:
+    """The refusal shows a corrected command, before the command and before the `auth` subcommand (PLAT-1008)."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result.code == EXIT_FAILURE
+    assert "put flags after the subcommand, e.g. webbpulse-gh pr list -R O/R" in result.stderr
+    assert execute.calls == []
+
+
 @pytest.mark.parametrize("argv", [["auth"], ["auth", "--help"], ["auth", "-h"]])
 def test_refusal_allows_the_auth_help(argv: list[str]) -> None:
     """`auth` alone or with one help flag only prints its usage."""
@@ -1118,13 +1130,13 @@ def test_refusal_allows_the_auth_help(argv: list[str]) -> None:
 
 @pytest.mark.parametrize("argv", [("-R", "o/r", "pr", "list"), ("--repo=o/r", "pr", "list"), ("--help", "pr")])
 def test_any_command_after_a_flag_is_refused(run: Wrapper, execute: Exec, argv: tuple[str, ...]) -> None:
-    """A harmless command is refused too, and the message says to put the command first."""
+    """A harmless command is refused too, and the message shows where the flag goes."""
     _store_secret()
 
     result = run(*argv)
 
     assert result.code == EXIT_FAILURE
-    assert "put the command first" in result.stderr
+    assert "put flags after the subcommand" in result.stderr
     assert execute.calls == []
 
 
@@ -1159,7 +1171,7 @@ def test_refusal_allows_bare_help_and_version(argv: list[str]) -> None:
         (("auth", "switch"), "refusing gh auth switch"),
         (("t",), "not a gh built-in command"),
         (("x", "pr", "list"), "not a gh built-in command"),
-        (("--repo", "o/r", "printenv"), "put the command first"),
+        (("--repo", "o/r", "printenv"), "put flags after the subcommand"),
     ],
 )
 def test_aliases_extensions_and_unknown_commands_are_refused_before_minting(
