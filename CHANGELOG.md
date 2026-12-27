@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.237.0
+
+### Security
+
+- Secrets in request URLs no longer reach spans or logs (PLAT-956, part 2). The FastAPI instrumentation only redacted four signature parameters, so a `token`, `code`, `state` or `key` in a query string was exported on every sampled server span.
+  - `instrument_fastapi` installs `redact_server_span` as the server request hook. The span is named `<method> <route template>`, or the bare method when no route matched, and `http.route` holds the template. `url.path`, `http.target`, `url.query`, `url.full` and `http.url` keep the raw path and query with token-like path segments and query values replaced. URLs quoted in the span's `exception` events and error status description are redacted too. A FastAPI app mounted under an instrumented one no longer starts a second server span through FastAPI's own tracing, which carried the raw URL, and `mount_all` turns that tracing off on the parent.
+  - The request log's `http_path` and the `path` on every error-handler log line are the route template, or the raw path with token-like segments replaced when no route matched. `JsonFormatter` and `OtlpLoggingHandler` redact every absolute URL in a message, an exception and a string `extra` value.
+  - The marker is `[redacted]` everywhere, the same `REDACTED` `webbpulse.logging` already used.
+
+### Added
+
+- `webbpulse.url_redaction`: `redact_url`, `redact_query`, `redact_path`, `redact_route` and `redact_urls_in_text`. A query value is redacted when its name is on the deny-list (`token`, `access_token`, `id_token`, `code`, `state`, `signature`, `sig`, `key`, `secret`, `password`, `session`, `ticket`, `sentry_key` and others, any name starting `X-Amz-` or `X-Goog-`, and any containing `token`, `secret`, `password` or `signature`) or when it holds a run that looks like a token: 16 or more token characters with a letter and a digit and high entropy. Pairs may be separated by `&` or `;`. A value that is itself a URL, such as a `return_to` or `redirect_uri`, is decoded, redacted recursively and re-encoded.
+
 ## 0.236.0
 
 ### Fixed

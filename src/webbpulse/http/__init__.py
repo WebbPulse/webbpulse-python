@@ -67,6 +67,7 @@ from webbpulse.http.retry import (
 )
 from webbpulse.log_context import current_context, request_id_var, set_request_id, set_user_id, user_id_var
 from webbpulse.messages import DEFAULT_MESSAGE, STATUS_MESSAGES
+from webbpulse.url_redaction import redact_path
 
 if TYPE_CHECKING:  # pragma: no cover
     from starlette.routing import Router
@@ -686,18 +687,28 @@ class DomainHeaderMiddleware:
 
 
 def _route_path(scope: Mapping[str, Any]) -> str | None:
-    """The matched route template, falling back to the raw path.
+    """The matched route template, falling back to the raw path with its secrets replaced.
 
     The template is preferred so an id in the path does not give every request its own
-    distinct value, which would make the lines impossible to aggregate.
+    distinct value, which would make the lines impossible to aggregate, and so a token in
+    the path is never logged. With no matched route, such as a 404, the raw path is kept but
+    every segment that looks like a token goes through `webbpulse.url_redaction.redact_path`.
+    The root path is redacted the same way, since under a mount such as `/s/{token}` it is
+    the concrete path rather than a template. The query string is never part of the result.
+
+    Args:
+        scope: The ASGI scope of the request.
+
+    Returns:
+        The route template, the redacted raw path, or `None` when the scope has neither.
     """
     route = scope.get("route")
     template = getattr(route, "path", None)
     if isinstance(template, str) and template:
         root = scope.get("root_path") or ""
-        return f"{root}{template}" if isinstance(root, str) else template
+        return f"{redact_path(root)}{template}" if isinstance(root, str) else template
     path = scope.get("path")
-    return path if isinstance(path, str) else None
+    return redact_path(path) if isinstance(path, str) else None
 
 
 def _scope_user_id(scope: Mapping[str, Any]) -> str | None:
@@ -925,7 +936,7 @@ class ExceptionGroupMiddleware:
                 "first non-cancellation leaf and recording the rest here.",
                 extra={
                     "request_id": rid,
-                    "path": request.url.path,
+                    "path": _route_path(request.scope),
                     "method": request.method,
                     "leaf_count": len(leaves),
                     "reported_leaf": type(leaf).__name__,
@@ -938,7 +949,7 @@ class ExceptionGroupMiddleware:
                 "An exception group reached the server after the response had already "
                 "started, so no error body can be sent.",
                 exc_info=leaf,
-                extra={"request_id": rid, "path": request.url.path, "method": request.method},
+                extra={"request_id": rid, "path": _route_path(request.scope), "method": request.method},
             )
             raise leaf from group
 
@@ -955,7 +966,7 @@ class ExceptionGroupMiddleware:
             except Exception:
                 self._logger.exception(
                     "The registered handler for an unwrapped group leaf itself failed.",
-                    extra={"request_id": request_id(request), "path": request.url.path},
+                    extra={"request_id": request_id(request), "path": _route_path(request.scope)},
                 )
             else:
                 if rendered is not None:
@@ -964,7 +975,7 @@ class ExceptionGroupMiddleware:
         self._logger.error(
             "Unhandled exception group serving the request.",
             exc_info=leaf,
-            extra={"request_id": request_id(request), "path": request.url.path, "method": request.method},
+            extra={"request_id": request_id(request), "path": _route_path(request.scope), "method": request.method},
         )
         return JSONResponse(status_code=500, content=error_body(500, _INTERNAL_ERROR_MESSAGE, request))
 
@@ -1459,7 +1470,7 @@ def register_error_handlers(
             detail = _ROUTING_DETAILS[detail]
 
         if exc.status_code >= 500:
-            _log.error(detail, extra={"status": exc.status_code, "path": request.url.path})
+            _log.error(detail, extra={"status": exc.status_code, "path": _route_path(request.scope)})
             detail = "Internal server error."
             override_details = None
             override_extra = {}
@@ -1528,7 +1539,7 @@ def register_error_handlers(
         """Render any unhandled exception as a generic 500, with the detail left in the log."""
         _log.exception(
             "Unhandled exception serving the request.",
-            extra={"path": request.url.path, "method": request.method},
+            extra={"path": _route_path(request.scope), "method": request.method},
         )
         return JSONResponse(
             status_code=500,
@@ -1669,7 +1680,7 @@ def _install_exception_map(
         async def _handler(request: Request, exc: BaseException) -> JSONResponse:
             """Log the mapped exception and return its envelope."""
             log_extra = {
-                "path": request.url.path,
+                "path": _route_path(request.scope),
                 "method": request.method,
                 "request_id": request_id(request),
                 "exception_type": type(exc).__name__,
@@ -1751,7 +1762,7 @@ def install_dynamodb_handlers(
         error = exc.response.get("Error", {})
         aws_code = error.get("Code", "")
         log_extra = {
-            "path": request.url.path,
+            "path": _route_path(request.scope),
             "method": request.method,
             "request_id": request_id(request),
             "aws_error_code": aws_code,
@@ -1900,7 +1911,7 @@ def install_dynamodb_error_handlers(
     def _log_extra(request: Request, exc: BaseException) -> dict[str, Any]:
         """The log fields every branch records, none of which reach the response body."""
         return {
-            "path": request.url.path,
+            "path": _route_path(request.scope),
             "method": request.method,
             "request_id": request_id(request),
             "exception_type": type(exc).__name__,
@@ -2133,7 +2144,10 @@ def mount_all(
 
     Each mount path must be the prefix API Gateway routes to that domain's function. A
     mounted app keeps its own middleware and handlers; the parent adds its own `/health`.
+    The parent's own FastAPI tracing is off unless `telemetry` is passed, since its span
+    would carry the raw URL beside the mounted app's redacted one.
     """
+    fastapi_kwargs.setdefault("telemetry", {"tracing": False})
     parent = FastAPI(title=title, version=version, **fastapi_kwargs)
     parent.include_router(health_router(service=service_name, version=version))
     register_error_handlers(parent)

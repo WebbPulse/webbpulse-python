@@ -32,6 +32,7 @@ from webbpulse.identity.scim.service import (
     ScimService,
     etag_matches,
 )
+from webbpulse.url_redaction import redact_path
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import APIRouter
@@ -218,7 +219,7 @@ def build_scim_router(
         except ScimError as exc:
             return _error(exc)
         except Exception:
-            _log.exception("SCIM request failed.", extra={"event": "scim.error", "path": request.url.path})
+            _log.exception("SCIM request failed.", extra={"event": "scim.error", "path": redact_path(request.url.path)})
             return _error(ScimError(500, "The request could not be completed."))
 
     def projected(request: Request, resource: dict[str, Any], resource_type: ScimResourceType) -> dict[str, Any]:
