@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,8 +20,10 @@ import pytest
 import webbpulse.ops.gh as gh_module
 from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh import (
+    EXIT_CALL_TIMEOUT,
     EXIT_NO_CHECKS,
     EXIT_RATE_LIMITED,
+    EXIT_SLOTS_BUSY,
     EXIT_TOKEN_EXPIRED,
     WATCH_LIMIT_MAX_SECONDS,
     main,
@@ -29,9 +33,12 @@ from webbpulse.ops.gh import (
 )
 from webbpulse.ops.gh_limits import (
     CONCURRENCY_VARIABLE,
+    SLOT_WAIT_SECONDS,
     STATE_DIR_VARIABLE,
+    WATCH_YIELD_SECONDS,
     CallSlots,
     RateLimit,
+    SlotTimeoutError,
     WatchBoard,
     WatchResult,
     backoff_seconds,
@@ -40,6 +47,8 @@ from webbpulse.ops.gh_limits import (
     state_directory,
 )
 from webbpulse.ops.gh_token import EXIT_FAILURE, EXIT_OK, TokenMintError
+
+pytestmark = pytest.mark.usefixtures("private_temp")
 
 NOW = 1_800_000_000.0
 GH = "/opt/bin/gh"
@@ -86,6 +95,21 @@ class Sleep:
             self.hook(len(self.calls))
 
 
+def _signed_in(env: Mapping[str, str]) -> str:
+    """The token a child would sign in with, read as `gh` reads it.
+
+    Args:
+        env: The child's environment.
+
+    Returns:
+        The token in its private configuration directory.
+    """
+    hosts = Path(env["GH_CONFIG_DIR"], "hosts.yml").read_text(encoding="utf-8")
+    found = re.search(r'oauth_token: "(.*)"', hosts)
+    assert found is not None
+    return found.group(1)
+
+
 @dataclass
 class Gh:
     """A scripted `gh` run as a captured child: answers in order, then the last one forever."""
@@ -106,7 +130,7 @@ class Gh:
             The next answer's return code, stdout and stderr.
         """
         self.calls.append(list(args[1:]))
-        self.tokens.append(env.get("GH_TOKEN", ""))
+        self.tokens.append(_signed_in(env))
         if self.during is not None:
             self.during()
         code, out, err = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
@@ -115,26 +139,25 @@ class Gh:
 
 @dataclass
 class Exec:
-    """A recorded `os.execvpe` that returns, running an optional hook while it is "running"."""
+    """A recorded foreground run of `gh`, with an optional hook while it is "running"."""
 
     calls: list[list[str]] = field(default_factory=list)
     during: Callable[[], None] | None = None
 
-    def __call__(self, file: str, args: Sequence[str], env: Mapping[str, str], /) -> object:
-        """Record one exec.
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> int:
+        """Record one run.
 
         Args:
-            file: The program.
             args: Its argv.
             env: Its environment.
 
         Returns:
-            None.
+            Success.
         """
         self.calls.append(list(args[1:]))
         if self.during is not None:
             self.during()
-        return None
+        return EXIT_OK
 
 
 @dataclass
@@ -271,9 +294,26 @@ def _slots(run: Harness, size: int = 1) -> CallSlots:
         The slots, on a clock of their own so their waits leave the harness's untouched.
     """
     clock = Clock()
-    return CallSlots(
-        run.state, size, clock=clock, sleep=Sleep(clock=clock), random=lambda: 0.0, stderr=io.StringIO(), prog="t"
-    )
+    return CallSlots(run.state, size, clock=clock, sleep=Sleep(clock=clock), random=lambda: 0.0)
+
+
+def _free(run: Harness, size: int = 1) -> bool:
+    """Whether another process could take a slot at once.
+
+    Args:
+        run: The harness.
+        size: How many slots there are.
+
+    Returns:
+        False when it would have had to wait.
+    """
+    try:
+        slot = _slots(run, size).acquire()
+    except SlotTimeoutError:
+        return False
+    assert slot is not None
+    slot.release()
+    return True
 
 
 def _board(run: Harness, *argv: str) -> WatchBoard:
@@ -415,40 +455,175 @@ def test_an_invalid_cap_is_refused_before_minting(run: Harness, value: str) -> N
     assert run.execute.calls == []
 
 
-def test_an_execd_command_holds_a_call_slot_until_gh_exits(run: Harness) -> None:
-    """While the exec'd `gh` runs, the only slot is taken; once it returns, the slot is free."""
+def test_a_command_holds_a_call_slot_until_gh_exits(run: Harness) -> None:
+    """While `gh` runs, the only slot is taken; once it returns, the slot is free."""
     seen: list[bool] = []
+    run.execute.during = lambda: seen.append(_free(run))
 
-    def other_process() -> None:
-        """Try for the slot as a second process would."""
-        slot = _slots(run).acquire()
-        seen.append(slot is not None)
-        if slot is not None:
-            slot.release()
-
-    run.execute.during = other_process
     result = run("pr", "merge", "5", "--squash", environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
 
     assert result.code == EXIT_OK
     assert seen == [False]
-    slot = _slots(run).acquire()
-    assert slot is not None
-    slot.release()
+    assert _free(run)
 
 
-def test_a_full_machine_waits_for_a_slot_then_goes_ahead_with_a_warning(run: Harness) -> None:
-    """With every slot busy the call waits, bounded, then runs anyway and says why."""
+@pytest.mark.parametrize("argv", [("pr", "merge", "5"), ("pr", "view", "5")])
+def test_a_full_machine_fails_the_call_and_names_the_holders(run: Harness, argv: tuple[str, ...]) -> None:
+    """With every slot busy the call waits, bounded, then fails with the holders' PIDs and never runs."""
     held = _slots(run).acquire()
     assert held is not None
     try:
-        result = run("pr", "merge", "5", environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
+        result = run(*argv, environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
     finally:
         held.release()
 
+    assert result.code == EXIT_SLOTS_BUSY
+    assert run.execute.calls == []
+    assert run.gh.calls == []
+    assert f"held by PIDs {os.getpid()} " in result.err
+    assert "gh was not run" in result.err
+    assert SLOT_WAIT_SECONDS <= sum(run.sleep.calls) < SLOT_WAIT_SECONDS + 1
+
+
+def test_watch_polls_leave_slots_for_one_off_calls(run: Harness) -> None:
+    """Of four slots watches may hold two; a one-off call still runs at once."""
+    watches = [_slots(run, 4).acquire(watch=True) for _ in range(2)]
+    with pytest.raises(SlotTimeoutError):
+        _slots(run, 4).acquire(watch=True)
+
+    result = run("pr", "merge", "5")
+
     assert result.code == EXIT_OK
-    assert run.execute.calls == [["pr", "merge", "5"]]
-    assert "stayed busy" in result.err
-    assert sum(run.sleep.calls) >= 600
+    assert run.sleep.calls == []
+    for slot in watches:
+        assert slot is not None
+        slot.release()
+
+
+def test_a_freed_slot_goes_to_a_waiting_one_off_call_before_a_watch(run: Harness) -> None:
+    """While a one-off call waits, a watch's poll passes the free slot up for a bounded time."""
+    held = _slots(run).acquire()
+    assert held is not None
+    watch_waits: list[float] = []
+
+    def freed(wait: int) -> None:
+        """Free the slot, then let a watch try for it while the one-off call is still waiting.
+
+        Args:
+            wait: Which of the one-off call's waits just ended.
+        """
+        if wait != 1:
+            return
+        held.release()
+        clock = Clock()
+        slot = CallSlots(run.state, 1, clock=clock, sleep=Sleep(clock=clock), random=lambda: 0.0).acquire(watch=True)
+        watch_waits.append(clock.now - NOW)
+        assert slot is not None
+        slot.release()
+
+    run.sleep.hook = freed
+    result = run("pr", "merge", "5", environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
+
+    assert result.code == EXIT_OK
+    assert watch_waits == [WATCH_YIELD_SECONDS]
+
+
+def test_a_watch_holds_no_slot_between_polls(run: Harness) -> None:
+    """The slot is taken for each poll and free for the whole wait between them."""
+    polling: list[bool] = []
+    waiting: list[bool] = []
+    run.gh.answers = [(0, PENDING, ""), (0, PENDING, ""), (0, PASSED, ""), (0, "ok\n", "")]
+    run.gh.during = lambda: polling.append(_free(run))
+    run.sleep.hook = lambda _: waiting.append(_free(run))
+
+    result = run("pr", "checks", "12", "--watch", "-R", REPO, environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
+
+    assert result.code == EXIT_OK
+    assert polling == [False] * 4
+    assert waiting == [True, True]
+
+
+def test_a_watch_that_finds_every_slot_busy_looks_again(run: Harness) -> None:
+    """A poll that times out waiting is not a failed check: the watch carries on at its interval."""
+    held = _slots(run).acquire()
+    assert held is not None
+
+    def free_later(_: int) -> None:
+        """Free the slot once the first poll has given up.
+
+        Args:
+            _: Which wait just ended.
+        """
+        if run.sleep.calls[-1] == 300:
+            held.release()
+
+    run.sleep.hook = free_later
+    run.gh.answers = [(0, PASSED, ""), (0, "ok\n", "")]
+
+    result = run(
+        "pr",
+        "checks",
+        "12",
+        "--watch",
+        "--interval",
+        "300",
+        "-R",
+        REPO,
+        environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}),
+    )
+
+    assert result.code == EXIT_OK
+    assert result.out == "ok\n"
+    assert "not a check failure" in result.err
+
+
+def test_shared_state_other_users_can_write_is_not_used(run: Harness) -> None:
+    """A state directory open to others is reported and left alone; the call still runs."""
+    run.state.mkdir()
+    run.state.chmod(0o777)
+
+    result = run("pr", "view", "1")
+
+    assert result.code == EXIT_OK
+    assert "can be written by other users" in result.err
+    assert run.execute.calls == [["pr", "view", "1"]]
+    assert list(run.state.iterdir()) == []
+
+
+def test_a_linked_state_directory_is_not_used(run: Harness, tmp_path: Path) -> None:
+    """A link in place of the state directory is reported and not followed."""
+    (tmp_path / "elsewhere").mkdir()
+    run.state.symlink_to(tmp_path / "elsewhere")
+
+    result = run("pr", "merge", "1")
+
+    assert result.code == EXIT_OK
+    assert "is a link" in result.err
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+def test_a_hung_gh_is_stopped_and_gives_its_slot_back(run: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A captured call has a time limit, answers its own exit code, and frees the slot."""
+    monkeypatch.setattr(gh_module, "CALL_TIMEOUT_SECONDS", 0.2)
+    script = run.state.parent / "gh"
+    script.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    script.chmod(0o700)
+    monkeypatch.setattr(gh_module, "obtain_token", run.tokens)
+
+    code = main(
+        ["pr", "view", "1"],
+        environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}),
+        stdout=io.StringIO(),
+        stderr=(err := io.StringIO()),
+        clock=run.clock,
+        which=lambda _: str(script),
+        sleep=run.sleep,
+        git=_no_git,
+    )
+
+    assert code == EXIT_CALL_TIMEOUT
+    assert "not a check failure" in err.getvalue()
+    assert _free(run)
 
 
 def test_help_and_credential_requests_take_no_slot(run: Harness) -> None:
@@ -464,8 +639,8 @@ def test_help_and_credential_requests_take_no_slot(run: Harness) -> None:
     assert run.sleep.calls == []
 
 
-def test_without_a_home_the_limits_are_off_and_gh_is_execd(run: Harness) -> None:
-    """With nowhere to keep shared state, every command is exec'd exactly as before."""
+def test_without_a_home_the_limits_are_off_and_gh_still_runs(run: Harness) -> None:
+    """With nowhere to keep shared state, every command runs directly."""
     result = run("pr", "view", "1", environ={})
 
     assert result.code == EXIT_OK
@@ -521,7 +696,7 @@ def test_a_read_still_limited_after_its_retries_says_which_limit_and_gives_up(ru
 
 
 def test_a_write_is_never_retried(run: Harness) -> None:
-    """A mutation is exec'd once, so a rate limit can never make it happen twice."""
+    """A mutation runs once, so a rate limit can never make it happen twice."""
     result = run("pr", "comment", "1", "--body", "x")
 
     assert result.code == EXIT_OK
@@ -582,9 +757,21 @@ def test_a_run_watch_polls_the_run_and_ends_on_its_exit_status(run: Harness) -> 
     result = run("run", "watch", "123", "--exit-status", "-R", REPO, "--interval", "300")
 
     assert result.code == 1
-    assert run.gh.calls[0] == ["run", "view", "123", "-R", REPO, "--json", "status,conclusion"]
+    assert run.gh.calls[0] == ["run", "view", "123", "-R", REPO, "--json", "status,conclusion,workflowName,url"]
     assert run.gh.calls[-1] == ["run", "view", "123", "-R", REPO, "--exit-status"]
     assert result.out == "X build failed\n"
+
+
+def test_a_run_that_passed_ends_the_watch_without_another_call(run: Harness) -> None:
+    """The last poll already says a run passed, so the slow `run view` is not made."""
+    url = f"https://github.com/{REPO}/actions/runs/123"
+    done = json.dumps({"status": "completed", "conclusion": "success", "workflowName": "CI", "url": url})
+    run.gh.answers = [(0, done, "")]
+
+    result = run("run", "watch", "123", "--exit-status", "-R", REPO)
+
+    assert result == Result(code=EXIT_OK, out=f"Run CI (123) completed with 'success' {url}\n", err="")
+    assert len(run.gh.calls) == 1
 
 
 def test_a_pull_request_whose_checks_never_register_is_not_a_pass(run: Harness) -> None:
@@ -669,12 +856,12 @@ def test_a_finished_watch_is_not_reused_by_a_later_one(run: Harness) -> None:
     earlier = _board(run, *argv)
     assert earlier.lead()
     earlier.finish(WatchResult(exit_code=1, stdout="", stderr=""))
-    run.gh.answers = [(0, '{"status":"completed","conclusion":"success"}', ""), (0, "ok\n", "")]
+    run.gh.answers = [(0, '{"status":"completed","conclusion":"success"}', "")]
 
     result = run(*argv)
 
     assert result.code == EXIT_OK
-    assert len(run.gh.calls) == 2
+    assert len(run.gh.calls) == 1
 
 
 def test_watches_of_different_targets_do_not_share(run: Harness) -> None:

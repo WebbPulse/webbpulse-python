@@ -5,6 +5,27 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.245.0
+
+### Security
+
+- `webbpulse-gh` no longer puts the App token in `gh`'s environment, where `ps -E` shows it to any process of the same user (PLAT-992). `gh` reads it from a `hosts.yml` of mode `0600` in a private `GH_CONFIG_DIR` made for that one call. After the call, also when a signal stops the wrapper, that file holds a dummy token, so a `git` that outlives `gh` is refused instead of falling back to the operator's own login; the directory is deleted a day later. The caller's `config.yml` still applies.
+- `webbpulse-gh` refuses `config`.
+- The shared state directory is used only when it is a real directory that belongs to this user and that nobody else can write, and its files are never opened through a link.
+
+### Fixed
+
+- `webbpulse-gh` can no longer run itself (PLAT-992). A `gh` on `PATH` that is `webbpulse-gh`, or a script that runs it, is refused before a token is obtained, and a wrapper started from inside `gh` stops at once, except when git asks for a credential. Such a loop had held every call slot on a machine.
+- A one-off call no longer queues behind watches: watch polls may use only half of the slots and stand back while a one-off call waits.
+- `run watch <id>` ends without `gh run view` when the run passed. That command asks for every job's annotations one job at a time and held a slot throughout. It prints one line with the run's URL instead.
+- A captured `gh` call that hangs is stopped after five minutes with exit `124`, so it cannot keep a slot.
+
+### Changed
+
+- A call that finds every slot busy for two minutes exits `71`, names the PIDs that hold them and does not run `gh`. It used to go ahead without a slot after ten minutes. A watch says so and looks again at its next interval.
+- `webbpulse-gh` stays `gh`'s parent instead of being replaced by it. The slot is no longer passed on, so a process `gh` leaves running cannot keep it.
+- `webbpulse.ops.gh.main` takes an `execute` of the shape `(args, env) -> int`, and `child_environment` is gone; `webbpulse.ops.gh_child.credentials` replaces it.
+
 ## 0.244.0
 
 ### Security

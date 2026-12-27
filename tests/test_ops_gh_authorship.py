@@ -36,6 +36,8 @@ from webbpulse.ops.gh_authorship import (
 )
 from webbpulse.ops.gh_token import EXIT_FAILURE
 
+pytestmark = pytest.mark.usefixtures("private_temp")
+
 NOW = 1_800_000_000.0
 SESSION = "11111111-2222-3333-4444-555555555555"
 AGENT = "a0b70143a44fb77c3"
@@ -391,22 +393,21 @@ def test_authorship_action_ignores_words_after_the_end_of_options() -> None:
 
 
 def test_webbpulse_gh_records_a_push_before_it_runs_gh(ledger: AuthorshipLedger) -> None:
-    """The wrapper writes the record on its way to exec `gh auth git-credential get`."""
+    """The wrapper writes the record on its way to running `gh auth git-credential get`."""
     executed: list[list[str]] = []
 
-    def execute(file: str, args: list[str], env: Mapping[str, str], /) -> object:
-        """Record the exec.
+    def execute(args: list[str], env: Mapping[str, str], /) -> int:
+        """Record the run.
 
         Args:
-            file: The program.
             args: Its argv.
             env: Its environment.
 
         Returns:
-            None.
+            Success.
         """
         executed.append(args)
-        return None
+        return 0
 
     def obtain(**_: object) -> InstallationToken:
         """A usable token.

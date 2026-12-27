@@ -7,9 +7,11 @@ quota still has thousands of requests left. This module holds the three pieces `
 uses to stay under those limits:
 
 - `CallSlots`, a file-lock semaphore of `WEBBPULSE_GH_MAX_CONCURRENCY` slots (default
-  `DEFAULT_CONCURRENCY`) that every `gh` call the wrapper makes or execs holds while it runs. A
+  `DEFAULT_CONCURRENCY`) that the wrapper holds for every `gh` call it makes while it runs. A
   slot is an exclusive `flock` on one of the files `slot-0.lock` and up, so the kernel frees it
-  when its holder exits, however it exits.
+  when its holder exits, however it exits. The file names its holder's PID, and a call that
+  waits `SLOT_WAIT_SECONDS` fails with `SlotTimeoutError`, which lists them (PLAT-992). Watch
+  polls may take only half of the slots, and stand back while a one-off call is waiting.
 - `rate_limit` and `backoff_seconds`, which tell a rate-limit failure from any other failure in
   what `gh` printed, say which limit it was, and say how long to wait: `retry-after` when it is
   shown, the quota's reset for an exhausted hourly quota, otherwise a doubling wait, each with
@@ -19,7 +21,8 @@ uses to stay under those limits:
   than the API, then exits with the same code and output.
 
 The files live in `$WEBBPULSE_GH_STATE_DIR`, else `$XDG_CACHE_HOME/webbpulse/gh`, else
-`$HOME/.cache/webbpulse/gh`. With none of those set, or on a platform without `fcntl`, there is
+`$HOME/.cache/webbpulse/gh`, and are used only when `untrusted_directory` finds that directory
+private to this user. With none of those set, or on a platform without `fcntl`, there is
 nothing to share and every limit here is off.
 """
 
@@ -30,12 +33,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Final, Literal
+from typing import Final, Literal
 
 __all__ = [
     "CONCURRENCY_VARIABLE",
@@ -47,10 +51,12 @@ __all__ = [
     "SLOT_POLL_SECONDS",
     "SLOT_WAIT_SECONDS",
     "STATE_DIR_VARIABLE",
+    "WATCH_YIELD_SECONDS",
     "CallSlots",
     "LimitKind",
     "RateLimit",
     "Slot",
+    "SlotTimeoutError",
     "WatchBoard",
     "WatchResult",
     "WatchStatus",
@@ -59,6 +65,8 @@ __all__ = [
     "rate_limit",
     "response_headers",
     "state_directory",
+    "untrusted_directory",
+    "watch_share",
 ]
 
 STATE_DIR_VARIABLE: Final = "WEBBPULSE_GH_STATE_DIR"
@@ -68,13 +76,18 @@ XDG_CACHE_VARIABLE: Final = "XDG_CACHE_HOME"
 STATE_SUBDIRECTORY: Final = Path("webbpulse/gh")
 HOME_CACHE: Final = Path(".cache")
 SLOT_POLL_SECONDS: Final = 0.25
-SLOT_WAIT_SECONDS: Final = 600
+SLOT_WAIT_SECONDS: Final = 120
+WATCH_YIELD_SECONDS: Final = 60
 SECONDARY_BACKOFF_SECONDS: Final = 60
 PRIMARY_BACKOFF_SECONDS: Final = 300
 MAX_BACKOFF_SECONDS: Final = 900
 JITTER_FRACTION: Final = 0.2
 DIRECTORY_MODE: Final = 0o700
 FILE_MODE: Final = 0o600
+OTHERS_WRITE: Final = 0o022
+WAITING_FILE: Final = "waiting.lock"
+PID_BYTES: Final = 32
+NO_FOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
 
 LimitKind = Literal["secondary", "primary"]
 """Which GitHub limit refused a request: a secondary (concurrency or per-minute) limit, or the hourly quota."""
@@ -117,6 +130,48 @@ def state_directory(environ: Mapping[str, str]) -> Path | None:
     return Path(home) / HOME_CACHE / STATE_SUBDIRECTORY if home else None
 
 
+def untrusted_directory(directory: Path) -> str | None:
+    """Why another user could tamper with the shared state, or None when the directory is private.
+
+    Args:
+        directory: The shared state directory, created when it does not exist.
+
+    Returns:
+        The reason when it is not a real directory, is not owned by this user, or is writable by
+        its group or by others; None when it is safe, or cannot be created, which turns the
+        shared limits off on its own.
+    """
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=DIRECTORY_MODE)
+    except FileExistsError:
+        return f"{directory} is not a directory"
+    except OSError:
+        return None
+    try:
+        info = directory.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return f"{directory} is a link, not a directory"
+    if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        return f"{directory} belongs to another user"
+    if info.st_mode & OTHERS_WRITE:
+        return f"{directory} can be written by other users"
+    return None
+
+
+def watch_share(size: int) -> int:
+    """How many of the call slots watch polls may use, leaving the rest to one-off calls.
+
+    Args:
+        size: How many slots there are.
+
+    Returns:
+        Half of them, rounded down, and at least one.
+    """
+    return max(1, size // 2)
+
+
 def concurrency(environ: Mapping[str, str]) -> int:
     """How many `gh` calls may be in flight at once across the machine.
 
@@ -138,48 +193,56 @@ def concurrency(environ: Mapping[str, str]) -> int:
     return int(value)
 
 
-def _exclusive(path: Path) -> int | None:
-    """Open `path` and take an exclusive lock on it without waiting.
+def _lock(path: Path, *, shared: bool = False) -> int | None:
+    """Open `path` and lock it without waiting.
 
     Args:
         path: The lock file, created when it does not exist.
+        shared: Take a lock that other shared holders may hold too, instead of an exclusive one.
 
     Returns:
-        The open descriptor holding the lock, or None when another holder has it or the
+        The open descriptor holding the lock, or None when another holder is in the way or the
         platform has no `fcntl`.
+
+    Raises:
+        OSError: The file cannot be opened, or is a symbolic link.
     """
     try:
         import fcntl  # noqa: PLC0415
     except ImportError:
         return None
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, FILE_MODE)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | NO_FOLLOW, FILE_MODE)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(descriptor, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(descriptor)
         return None
     return descriptor
 
 
+class SlotTimeoutError(RuntimeError):
+    """No call slot came free in time, so the call was not made."""
+
+
 class Slot:
     """One held place in the machine-wide `gh` call limit."""
 
     def __init__(self, descriptor: int) -> None:
-        """Wrap the descriptor that holds the slot's lock.
+        """Wrap the descriptor that holds the slot's lock, and put this process's PID in its file.
 
         Args:
             descriptor: An open descriptor with an exclusive `flock` on the slot's file.
         """
         self._descriptor: int | None = descriptor
-
-    def keep_across_exec(self) -> None:
-        """Let the slot pass to the program this process execs, which then holds it until it exits."""
-        if self._descriptor is not None:
-            os.set_inheritable(self._descriptor, True)
+        with contextlib.suppress(OSError):
+            os.ftruncate(descriptor, 0)
+            os.pwrite(descriptor, f"{os.getpid()}\n".encode(), 0)
 
     def release(self) -> None:
         """Give the slot back; closing the descriptor drops its lock."""
         if self._descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.ftruncate(self._descriptor, 0)
             os.close(self._descriptor)
             self._descriptor = None
 
@@ -195,8 +258,6 @@ class CallSlots:
         clock: Callable[[], float],
         sleep: Callable[[float], None],
         random: Callable[[], float],
-        stderr: IO[str],
-        prog: str,
     ) -> None:
         """Set up the semaphore without touching the filesystem.
 
@@ -206,75 +267,144 @@ class CallSlots:
             clock: The epoch-seconds clock the wait for a slot is measured on.
             sleep: Waits between attempts to take a slot.
             random: A uniform draw in [0, 1), which spreads the waiting processes out.
-            stderr: Where a give-up warning goes.
-            prog: The program name the warning starts with.
         """
         self._directory = directory
         self._size = size
         self._clock = clock
         self._sleep = sleep
         self._random = random
-        self._stderr = stderr
-        self._prog = prog
 
-    def _try_once(self, directory: Path) -> Slot | None:
-        """Take any free slot, starting the scan at a random one.
+    def _try_once(self, directory: Path, *, watch: bool) -> Slot | None:
+        """Take any free slot this kind of call may use, starting the scan at a random one.
+
+        Args:
+            directory: The existing state directory.
+            watch: Whether the call is a watch's poll, which may use only the first
+                `watch_share` slots; a one-off call tries the others first.
+
+        Returns:
+            The slot, or None when every one it may use is held.
+        """
+        share = watch_share(self._size)
+        shared, reserved = range(share), range(share, self._size)
+        for group in (shared,) if watch else (reserved, shared):
+            start = int(self._random() * len(group))
+            for offset in range(len(group)):
+                descriptor = _lock(directory / f"slot-{group[(start + offset) % len(group)]}.lock")
+                if descriptor is not None:
+                    return Slot(descriptor)
+        return None
+
+    def _one_off_waits(self, directory: Path) -> bool:
+        """Whether a one-off call is waiting for a slot.
 
         Args:
             directory: The existing state directory.
 
         Returns:
-            The slot, or None when every slot is held.
+            True while any one-off call holds its shared lock on the waiting file.
         """
-        start = int(self._random() * self._size) % self._size
-        for offset in range(self._size):
-            descriptor = _exclusive(directory / f"slot-{(start + offset) % self._size}.lock")
-            if descriptor is not None:
-                return Slot(descriptor)
-        return None
+        descriptor = _lock(directory / WAITING_FILE)
+        if descriptor is None:
+            return True
+        os.close(descriptor)
+        return False
 
-    def acquire(self) -> Slot | None:
-        """Wait, for at most `SLOT_WAIT_SECONDS`, for a free slot and take it.
+    def holders(self) -> list[int]:
+        """The processes that hold the slots, as each wrote it in its slot's file.
 
         Returns:
-            The held slot; None when there is no limit, the directory cannot be used, or no
-            slot came free in time, in which case the call goes ahead without one and a warning
-            says so, since a wedged holder must never stop every agent.
+            Their PIDs in ascending order, without any holder that recorded none.
+        """
+        if self._directory is None:
+            return []
+        found: set[int] = set()
+        for index in range(self._size):
+            try:
+                descriptor = os.open(self._directory / f"slot-{index}.lock", os.O_RDONLY | NO_FOLLOW)
+            except OSError:
+                continue
+            try:
+                text = os.read(descriptor, PID_BYTES).decode("ascii", "replace").strip()
+            except OSError:
+                continue
+            finally:
+                os.close(descriptor)
+            if text.isdigit():
+                found.add(int(text))
+        return sorted(found)
+
+    def _timed_out(self) -> SlotTimeoutError:
+        """The error for a wait that ran out.
+
+        Returns:
+            The error, naming the PIDs that hold the slots.
+        """
+        pids = self.holders()
+        named = ", ".join(str(pid) for pid in pids)
+        held = (
+            f"held by PIDs {named} (see ps -o pid,etime,command -p {','.join(str(pid) for pid in pids)})"
+            if pids
+            else "held by processes that recorded no PID"
+        )
+        return SlotTimeoutError(
+            f"no GitHub call slot came free in {SLOT_WAIT_SECONDS}s: the {self._size} slots in {self._directory}"
+            f" are {held}"
+        )
+
+    def acquire(self, *, watch: bool = False) -> Slot | None:
+        """Wait, for at most `SLOT_WAIT_SECONDS`, for a free slot and take it.
+
+        A waiting one-off call says so with a shared lock on the waiting file, and a watch's
+        poll takes no slot while one does, for its first `WATCH_YIELD_SECONDS`.
+
+        Args:
+            watch: Whether the call is a watch's poll.
+
+        Returns:
+            The held slot; None when there is no limit or the directory cannot be used.
 
         Raises:
+            SlotTimeoutError: No slot came free in time.
             KeyboardInterrupt: The wait was interrupted.
         """
         if self._directory is None or not _has_fcntl():
             return None
+        waiting: int | None = None
         try:
             self._directory.mkdir(parents=True, exist_ok=True, mode=DIRECTORY_MODE)
+            started = self._clock()
+            while True:
+                waited = self._clock() - started
+                if not (watch and waited < WATCH_YIELD_SECONDS and self._one_off_waits(self._directory)):
+                    slot = self._try_once(self._directory, watch=watch)
+                    if slot is not None:
+                        return slot
+                if waited >= SLOT_WAIT_SECONDS:
+                    raise self._timed_out()
+                if not watch and waiting is None:
+                    waiting = _lock(self._directory / WAITING_FILE, shared=True)
+                self._sleep(SLOT_POLL_SECONDS * (1 + self._random()))
         except OSError:
             return None
-        deadline = self._clock() + SLOT_WAIT_SECONDS
-        while True:
-            try:
-                slot = self._try_once(self._directory)
-            except OSError:
-                return None
-            if slot is not None:
-                return slot
-            if self._clock() >= deadline:
-                print(
-                    f"{self._prog}: every one of the {self._size} GitHub call slots in {self._directory} stayed busy"
-                    f" for {SLOT_WAIT_SECONDS}s; going ahead without one",
-                    file=self._stderr,
-                )
-                return None
-            self._sleep(SLOT_POLL_SECONDS * (1 + self._random()))
+        finally:
+            if waiting is not None:
+                os.close(waiting)
 
     @contextlib.contextmanager
-    def held(self) -> Iterator[None]:
+    def held(self, *, watch: bool = False) -> Iterator[None]:
         """Hold a slot for the length of a `with` block.
 
+        Args:
+            watch: Whether the call is a watch's poll.
+
         Yields:
-            Nothing, while the slot (or no slot, when `acquire` gave none) is held.
+            Nothing, while the slot (or no slot, when there is no limit) is held.
+
+        Raises:
+            SlotTimeoutError: No slot came free in time.
         """
-        slot = self.acquire()
+        slot = self.acquire(watch=watch)
         try:
             yield
         finally:
@@ -499,7 +629,7 @@ class WatchBoard:
         """
         try:
             self._directory.mkdir(parents=True, exist_ok=True, mode=DIRECTORY_MODE)
-            descriptor = _exclusive(self._lock)
+            descriptor = _lock(self._lock)
         except OSError:
             return False
         if descriptor is None:
@@ -529,8 +659,10 @@ class WatchBoard:
             The status, or None when there is none or it cannot be read.
         """
         try:
-            return WatchStatus.from_json(self._status.read_text(encoding="utf-8"))
-        except OSError:
+            descriptor = os.open(self._status, os.O_RDONLY | NO_FOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8") as handle:
+                return WatchStatus.from_json(handle.read())
+        except (OSError, ValueError):
             return None
 
     def finish(self, result: WatchResult) -> None:
@@ -563,7 +695,7 @@ class WatchBoard:
         """
         partial = self._status.with_suffix(f".{self._session}.tmp")
         try:
-            descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
+            descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | NO_FOLLOW, FILE_MODE)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 handle.write(status.to_json())
             partial.replace(self._status)

@@ -1,19 +1,25 @@
 """Tests for the fail-closed `webbpulse-gh` wrapper in `webbpulse.ops.gh`.
 
-Secrets Manager is moto, GitHub is an `httpx.MockTransport`, and `exec` and `PATH` lookup are
+Secrets Manager is moto, GitHub is an `httpx.MockTransport`, and running `gh` and `PATH` lookup are
 recorded fakes, and a watch's child process is a scripted fake on the fake clock; nothing
 reaches a real account and no `gh` ever starts.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import types
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +41,6 @@ from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh import (
     EXIT_INTERRUPTED,
     EXIT_TOKEN_EXPIRED,
-    PINNED_PROGRAMS,
     PROFILE_VARIABLE,
     REFRESH_MARGIN_SECONDS,
     REFRESH_RETRY_SECONDS,
@@ -44,6 +49,13 @@ from webbpulse.ops.gh import (
     refusal,
     supervise,
     watches,
+)
+from webbpulse.ops.gh_child import (
+    ACTIVE_VARIABLE,
+    CONFIG_DIR_VARIABLE,
+    PINNED_PROGRAMS,
+    RETIRED_SECONDS,
+    RETIRED_TOKEN,
 )
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
@@ -56,6 +68,8 @@ from webbpulse.ops.gh_token import (
     MIN_VERSION_VARIABLE,
     TokenMintError,
 )
+
+pytestmark = pytest.mark.usefixtures("private_temp")
 
 NOW = 1_800_000_000.0
 APP_ID = "424242"
@@ -204,25 +218,45 @@ class GitHub:
         return httpx.Response(404, json={"message": "Not Found"})
 
 
+def _signed_in(env: Mapping[str, str]) -> str:
+    """The token a child would sign in with, read as `gh` reads it.
+
+    Args:
+        env: The child's environment.
+
+    Returns:
+        The token in its private configuration directory.
+    """
+    hosts = Path(env["GH_CONFIG_DIR"], "hosts.yml").read_text(encoding="utf-8")
+    found = re.search(r'oauth_token: "(.*)"', hosts)
+    assert found is not None
+    return found.group(1)
+
+
 @dataclass
 class Exec:
-    """A recorded stand-in for `os.execvpe` that returns instead of replacing the process."""
+    """A recorded stand-in for running `gh` in the foreground, with an optional hook while it runs."""
 
+    code: int = EXIT_OK
     calls: list[tuple[str, list[str], dict[str, str]]] = field(default_factory=list)
+    tokens: list[str] = field(default_factory=list)
+    during: Callable[[Mapping[str, str]], None] | None = None
 
-    def __call__(self, file: str, args: Sequence[str], env: Mapping[str, str], /) -> object:
-        """Record one exec.
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> int:
+        """Record one run.
 
         Args:
-            file: The program to run.
             args: Its argv.
             env: Its environment.
 
         Returns:
-            None.
+            The scripted exit code.
         """
-        self.calls.append((file, list(args), dict(env)))
-        return None
+        self.calls.append((args[0], list(args), dict(env)))
+        self.tokens.append(_signed_in(env))
+        if self.during is not None:
+            self.during(env)
+        return self.code
 
 
 @dataclass
@@ -307,6 +341,7 @@ class Spawn:
     scripts: list[list[Step]] = field(default_factory=lambda: [[0]])
     calls: list[tuple[list[str], dict[str, str]]] = field(default_factory=list)
     children: list[FakeChild] = field(default_factory=list)
+    tokens: list[str] = field(default_factory=list)
 
     def __call__(self, args: list[str], env: Mapping[str, str], /) -> FakeChild:
         """Start the next scripted child.
@@ -319,6 +354,7 @@ class Spawn:
             The scripted child.
         """
         self.calls.append((list(args), dict(env)))
+        self.tokens.append(_signed_in(env))
         child = FakeChild(clock=self.clock, script=self.scripts.pop(0))
         self.children.append(child)
         return child
@@ -570,8 +606,22 @@ def _cache(keyring: FakeKeyring, token: str, expires_at: float) -> None:
     keyring.set_password(KEYRING_SERVICE, "WebbPulse", json.dumps({"token": token, "expires_at": expires_at}))
 
 
-def test_execs_gh_with_the_args_and_the_token_in_the_environment(run: Wrapper, execute: Exec, tmp_path: Path) -> None:
-    """Success replaces the process with the resolved `gh`, every argument passed through."""
+def _without_config_dir(env: Mapping[str, str]) -> dict[str, str]:
+    """A child's environment apart from the path of its private configuration directory.
+
+    Args:
+        env: The child's environment.
+
+    Returns:
+        A copy without `GH_CONFIG_DIR`, which must have been there.
+    """
+    rest = dict(env)
+    assert rest.pop(CONFIG_DIR_VARIABLE)
+    return rest
+
+
+def test_runs_gh_with_the_args_signed_in_as_the_app(run: Wrapper, execute: Exec, tmp_path: Path) -> None:
+    """Success runs the resolved `gh` on the App token, every argument passed through."""
     _store_secret()
     home = str(tmp_path)
 
@@ -581,7 +631,8 @@ def test_execs_gh_with_the_args_and_the_token_in_the_environment(run: Wrapper, e
     [(file, argv, env)] = execute.calls
     assert file == GH_PATH
     assert argv == [GH_PATH, "pr", "merge", "123", "--squash"]
-    assert env == {"PATH": "/opt/bin", "HOME": home, **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert _without_config_dir(env) == {"PATH": "/opt/bin", "HOME": home, **PINNED_PROGRAMS, ACTIVE_VARIABLE: "call"}
+    assert execute.tokens == [f"{TOKEN_PREFIX}1"]
 
 
 def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) -> None:
@@ -594,10 +645,8 @@ def test_flags_that_look_like_its_own_pass_through(run: Wrapper, execute: Exec) 
     assert argv == [GH_PATH, "pr", "--help", "--profile", "x", "--no-cache"]
 
 
-def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(
-    run: Wrapper, execute: Exec, tmp_path: Path
-) -> None:
-    """Every token variable `gh` reads is replaced by the App's `GH_TOKEN`; `PATH` and the rest pass through."""
+def test_every_ambient_gh_credential_is_dropped(run: Wrapper, execute: Exec, tmp_path: Path) -> None:
+    """Every token variable `gh` reads is removed; `PATH` and the rest pass through."""
     _store_secret()
     parent = {
         "GH_TOKEN": "ghp_st.ale-3",
@@ -617,22 +666,24 @@ def test_every_ambient_gh_credential_is_dropped_and_only_the_app_token_set(
     run("api", "-X", "PATCH", "user", environ=parent)
 
     [(_, _, env)] = execute.calls
-    assert env == {**passthrough, **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert _without_config_dir(env) == {**passthrough, **PINNED_PROGRAMS, ACTIVE_VARIABLE: "call"}
+    assert execute.tokens == [f"{TOKEN_PREFIX}1"]
     assert env["PATH"] == "/usr/local/bin:/usr/bin:/bin"
     assert parent == snapshot
 
 
-def test_the_token_never_appears_in_output_or_argv(
+def test_the_token_never_appears_in_output_argv_or_environment(
     run: Wrapper, execute: Exec, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The token travels only in the child environment."""
+    """The token travels only in a file, where nothing that lists processes can show it."""
     _store_secret()
 
     result = run("auth", "status")
 
-    [(file, argv, _)] = execute.calls
+    [(file, argv, env)] = execute.calls
     captured = capsys.readouterr()
-    for text in (result.stderr, captured.out, captured.err, file, *argv):
+    assert execute.tokens == [f"{TOKEN_PREFIX}1"]
+    for text in (result.stderr, captured.out, captured.err, file, *argv, *env, *env.values()):
         assert TOKEN_PREFIX not in text
 
 
@@ -646,8 +697,7 @@ def test_a_cached_token_is_reused_without_aws_or_github(
 
     assert result.code == EXIT_OK
     assert github.minted == 0
-    [(_, _, env)] = execute.calls
-    assert env["GH_TOKEN"] == "ghs_cached.k-Y9"
+    assert execute.tokens == ["ghs_cached.k-Y9"]
 
 
 def test_a_minted_token_is_cached_for_the_next_call(run: Wrapper, github: GitHub, execute: Exec) -> None:
@@ -658,7 +708,7 @@ def test_a_minted_token_is_cached_for_the_next_call(run: Wrapper, github: GitHub
     run("pr", "list")
 
     assert github.minted == 1
-    assert [env["GH_TOKEN"] for _, _, env in execute.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}1"]
+    assert execute.tokens == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}1"]
 
 
 def test_gh_missing_from_path_fails_before_minting(run: Wrapper, which: Which, github: GitHub, execute: Exec) -> None:
@@ -769,19 +819,17 @@ def test_a_broken_keyring_still_mints_and_execs(run: Wrapper, execute: Exec) -> 
     result = run("pr", "list", keyring_backend=BrokenKeyring())
 
     assert result.code == EXIT_OK
-    [(_, _, env)] = execute.calls
-    assert env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+    assert execute.tokens == [f"{TOKEN_PREFIX}1"]
 
 
 def test_an_exec_failure_is_reported(run: Wrapper) -> None:
     """An OS error starting `gh` is a failure, not a crash."""
     _store_secret()
 
-    def refuse(file: str, args: Sequence[str], env: Mapping[str, str], /) -> object:
+    def refuse(args: list[str], env: Mapping[str, str], /) -> int:
         """Fail to start the program.
 
         Args:
-            file: The program to run.
             args: Its argv.
             env: Its environment.
 
@@ -892,8 +940,7 @@ def test_an_unimportable_configured_keyring_still_mints_and_caches_in_the_keycha
     result = run("pr", "list", default_keyring=True)
 
     assert result == Result(code=EXIT_OK, stderr="")
-    [(_, _, env)] = execute.calls
-    assert env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+    assert execute.tokens == [f"{TOKEN_PREFIX}1"]
     [keychain] = pinned_keychain.instances
     assert json.loads(keychain.entries[(KEYRING_SERVICE, "WebbPulse")])["token"] == f"{TOKEN_PREFIX}1"
 
@@ -1105,6 +1152,11 @@ def test_refusal_allows_bare_help_and_version(argv: list[str]) -> None:
         (("extension", "exec", "x"), "refusing gh extension"),
         (("ext", "list"), "refusing gh ext"),
         (("copilot",), "refusing gh copilot"),
+        (("config", "set", "git_protocol", "ssh"), "refusing gh config"),
+        (("auth", "login", "--with-token"), "refusing gh auth login"),
+        (("auth", "logout"), "refusing gh auth logout"),
+        (("auth", "refresh"), "refusing gh auth refresh"),
+        (("auth", "switch"), "refusing gh auth switch"),
         (("t",), "not a gh built-in command"),
         (("x", "pr", "list"), "not a gh built-in command"),
         (("--repo", "o/r", "printenv"), "put the command first"),
@@ -1180,10 +1232,10 @@ def test_other_commands_are_not_watches(argv: list[str]) -> None:
     assert not watches(argv)
 
 
-def test_a_watch_runs_as_a_child_with_the_token_in_its_environment(
+def test_a_watch_without_a_run_id_runs_ghs_own_signed_in_as_the_app(
     run: Wrapper, execute: Exec, spawn: Spawn, clock: Clock
 ) -> None:
-    """A watch is started as a child instead of exec'd, waiting until the token's refresh point."""
+    """The interactive watch is a child the wrapper can restart, waiting until the token's refresh point."""
     _store_secret()
 
     result = run("run", "watch", environ={"PATH": "/opt/bin"})
@@ -1192,7 +1244,8 @@ def test_a_watch_runs_as_a_child_with_the_token_in_its_environment(
     assert execute.calls == []
     [(argv, env)] = spawn.calls
     assert argv == [GH_PATH, "run", "watch"]
-    assert env == {"PATH": "/opt/bin", **PINNED_PROGRAMS, "GH_TOKEN": f"{TOKEN_PREFIX}1"}
+    assert _without_config_dir(env) == {"PATH": "/opt/bin", **PINNED_PROGRAMS, ACTIVE_VARIABLE: "call"}
+    assert spawn.tokens == [f"{TOKEN_PREFIX}1"]
     assert spawn.children[0].timeouts == [3600 - REFRESH_MARGIN_SECONDS]
     assert clock.now == NOW
 
@@ -1221,10 +1274,9 @@ def test_a_watch_restarts_on_a_fresh_token_before_the_old_one_expires(
     first, second = spawn.children
     assert first.terminated
     assert not second.terminated
-    [(first_argv, first_env), (second_argv, second_env)] = spawn.calls
+    [(first_argv, _), (second_argv, _)] = spawn.calls
     assert first_argv == second_argv == [GH_PATH, "run", "watch", "--interval", "120"]
-    assert first_env["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
-    assert second_env["GH_TOKEN"] == f"{TOKEN_PREFIX}2"
+    assert spawn.tokens == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
     assert second.timeouts == [3600 - REFRESH_MARGIN_SECONDS]
     assert clock.now == NOW + 3600 - REFRESH_MARGIN_SECONDS
 
@@ -1238,7 +1290,7 @@ def test_a_watch_outlives_several_token_lifetimes(run: Wrapper, github: GitHub, 
 
     assert result.code == EXIT_OK
     assert github.minted == 4
-    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}{n}" for n in range(1, 5)]
+    assert spawn.tokens == [f"{TOKEN_PREFIX}{n}" for n in range(1, 5)]
     assert clock.now == NOW + 3 * (3600 - REFRESH_MARGIN_SECONDS)
 
 
@@ -1254,7 +1306,7 @@ def test_a_watch_started_on_a_cached_token_refreshes_at_its_remaining_life(
 
     assert spawn.children[0].timeouts == [CACHE_MARGIN_SECONDS + 1 - REFRESH_MARGIN_SECONDS]
     assert github.minted == 1
-    assert spawn.calls[1][1]["GH_TOKEN"] == f"{TOKEN_PREFIX}1"
+    assert spawn.tokens[1] == f"{TOKEN_PREFIX}1"
 
 
 def test_a_failed_refresh_leaves_the_watch_on_its_token_and_retries(run: Wrapper, github: GitHub, spawn: Spawn) -> None:
@@ -1287,7 +1339,7 @@ def test_a_retried_refresh_that_succeeds_restarts_the_watch(run: Wrapper, github
     assert "could not refresh the App token" in result.stderr
     assert "refreshed the App token" in result.stderr
     assert spawn.children[0].terminated
-    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
+    assert spawn.tokens == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
 
 
 def test_a_watch_that_died_on_its_expired_token_restarts_on_a_fresh_one(
@@ -1302,7 +1354,7 @@ def test_a_watch_that_died_on_its_expired_token_restarts_on_a_fresh_one(
     assert result.code == EXIT_OK
     assert "stopped after its App token expired; restarting it on a fresh token" in result.stderr
     assert github.minted == 2
-    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
+    assert spawn.tokens == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
     assert clock.now == NOW + SLEPT_SECONDS
 
 
@@ -1317,7 +1369,7 @@ def test_a_watch_whose_refreshes_all_failed_restarts_once_a_token_can_be_had(
     result = run("run", "watch")
 
     assert result.code == EXIT_OK
-    assert [env["GH_TOKEN"] for _, env in spawn.calls] == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
+    assert spawn.tokens == [f"{TOKEN_PREFIX}1", f"{TOKEN_PREFIX}2"]
 
 
 def test_an_expired_token_that_cannot_be_replaced_exits_with_its_own_code(
@@ -1613,3 +1665,267 @@ def test_a_floor_at_or_below_the_install_runs_gh(run: Wrapper, execute: Exec, fl
 
     assert result == Result(code=EXIT_OK, stderr="")
     assert len(execute.calls) == 1
+
+
+def test_the_token_file_is_private_and_retired_once_gh_exits(run: Wrapper, execute: Exec) -> None:
+    """While `gh` runs only its owner can read the token's file; afterwards it holds no real token."""
+    _store_secret()
+    seen: list[tuple[int, int]] = []
+
+    def look(env: Mapping[str, str]) -> None:
+        """Record the modes of the directory and the file.
+
+        Args:
+            env: The child's environment.
+        """
+        directory = Path(env[CONFIG_DIR_VARIABLE])
+        seen.append((directory.stat().st_mode & 0o777, (directory / "hosts.yml").stat().st_mode & 0o777))
+
+    execute.during = look
+    execute.code = 4
+
+    assert run("pr", "merge", "5").code == 4
+
+    assert seen == [(0o700, 0o600)]
+    [(_, _, env)] = execute.calls
+    _assert_retired(Path(env[CONFIG_DIR_VARIABLE]))
+
+
+def test_the_callers_gh_settings_apply_but_its_login_does_not(run: Wrapper, execute: Exec, tmp_path: Path) -> None:
+    """`config.yml` is copied from the caller's configuration, and `hosts.yml` never is."""
+    _store_secret()
+    (tmp_path / "config.yml").write_text('version: "1"\ngit_protocol: ssh\n', encoding="utf-8")
+    (tmp_path / "hosts.yml").write_text('github.com:\n    oauth_token: "gho_own.er"\n', encoding="utf-8")
+    texts: list[str] = []
+
+    def look(env: Mapping[str, str]) -> None:
+        """Keep what the child would read.
+
+        Args:
+            env: The child's environment.
+        """
+        directory = Path(env[CONFIG_DIR_VARIABLE])
+        texts.extend((directory / name).read_text(encoding="utf-8") for name in ("config.yml", "hosts.yml"))
+
+    execute.during = look
+    run("pr", "merge", "5", environ={CONFIG_DIR_VARIABLE: str(tmp_path)})
+
+    assert texts[0] == 'version: "1"\ngit_protocol: ssh\n'
+    assert "gho_own.er" not in texts[1]
+
+
+def test_a_killed_wrappers_token_is_retired_and_its_directory_deleted_a_day_later(
+    run: Wrapper, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only an old directory whose process is gone is touched, and its token goes before it does."""
+    _store_secret()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    abandoned, fresh, live = (
+        tmp_path / f"webbpulse-gh-{pid}-{name}"
+        for pid, name in ((gone.pid, "old"), (gone.pid, "new"), (os.getpid(), "live"))
+    )
+    for directory in (abandoned, fresh, live):
+        directory.mkdir()
+        (directory / "hosts.yml").write_text("real", encoding="utf-8")
+    for directory in (abandoned, live):
+        os.utime(directory, (1, 1))
+
+    run("pr", "merge", "5")
+
+    _assert_retired(abandoned)
+    assert (fresh / "hosts.yml").read_text(encoding="utf-8") == "real"
+    assert (live / "hosts.yml").read_text(encoding="utf-8") == "real"
+
+    hour_ago = time.time() - 3600
+    os.utime(abandoned, (hour_ago, hour_ago))
+    run("pr", "merge", "5")
+    _assert_retired(abandoned)
+
+    day_ago = time.time() - RETIRED_SECONDS
+    os.utime(abandoned, (day_ago, day_ago))
+    run("pr", "merge", "5")
+    assert not abandoned.exists()
+
+
+@pytest.mark.parametrize(
+    "argv", [("pr", "list"), ("pr", "merge", "5"), ("run", "watch", "9"), ("run", "watch"), ("stack", "list")]
+)
+def test_a_wrapper_started_from_inside_gh_stops_before_minting(
+    run: Wrapper, github: GitHub, execute: Exec, argv: tuple[str, ...]
+) -> None:
+    """The marker the wrapper gives `gh` stops any `webbpulse-gh` that `gh` starts."""
+    _store_secret()
+    run("pr", "merge", "5")
+    [(_, _, child)] = execute.calls
+
+    result = run(*argv, environ=child)
+
+    assert result.code == EXIT_FAILURE
+    assert "started from inside a gh" in result.stderr
+    assert github.minted == 1
+    assert len(execute.calls) == 1
+    assert run.probe.calls == []
+    assert run.spawn.calls == []
+
+
+def test_git_may_ask_for_a_credential_from_inside_gh_once(run: Wrapper, execute: Exec) -> None:
+    """`gh` runs git, which runs `webbpulse-gh auth git-credential`; that one may not start another."""
+    _store_secret()
+    run("pr", "create", "--fill")
+    outer = execute.calls[0][2]
+
+    assert run("auth", "git-credential", "get", environ=outer) == Result(code=EXIT_OK, stderr="")
+
+    nested = execute.calls[1][2]
+    assert run("auth", "git-credential", "get", environ=nested).code == EXIT_FAILURE
+    assert run("pr", "list", environ=nested).code == EXIT_FAILURE
+    assert len(execute.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "script",
+    ['#!/bin/sh\nexec webbpulse-gh "$@"\n', "#!/usr/bin/env python3\nfrom webbpulse.ops.gh import main\nmain()\n"],
+)
+def test_a_gh_that_is_a_script_running_the_wrapper_is_refused(
+    run: Wrapper, which: Which, github: GitHub, execute: Exec, tmp_path: Path, script: str
+) -> None:
+    """A shim named `gh` that runs `webbpulse-gh` is never run, and no token is minted for it."""
+    _store_secret()
+    shim = tmp_path / "gh"
+    shim.write_text(script, encoding="utf-8")
+    which.found = str(shim)
+
+    result = run("pr", "merge", "5")
+
+    assert result.code == EXIT_FAILURE
+    assert f"{shim} runs webbpulse-gh itself" in result.stderr
+    assert github.minted == 0
+    assert execute.calls == []
+
+
+def test_a_gh_that_links_to_the_wrapper_is_refused(
+    run: Wrapper, which: Which, github: GitHub, execute: Exec, tmp_path: Path
+) -> None:
+    """A link named `gh` is judged by what it leads to."""
+    _store_secret()
+    (tmp_path / "webbpulse-gh").write_bytes(b"\x7fELF")
+    link = tmp_path / "gh"
+    link.symlink_to(tmp_path / "webbpulse-gh")
+    which.found = str(link)
+
+    assert run("pr", "merge", "5").code == EXIT_FAILURE
+    assert github.minted == 0
+    assert execute.calls == []
+
+
+def test_another_script_named_gh_still_runs(run: Wrapper, which: Which, execute: Exec, tmp_path: Path) -> None:
+    """A version manager's shim for the real `gh` is not the wrapper."""
+    _store_secret()
+    shim = tmp_path / "gh"
+    shim.write_text('#!/bin/sh\nexec mise x -- gh "$@"\n', encoding="utf-8")
+    which.found = str(shim)
+
+    assert run("pr", "merge", "5").code == EXIT_OK
+    assert len(execute.calls) == 1
+
+
+def _real_run(run: Wrapper, script: Path, body: str, *argv: str) -> int:
+    """Run the wrapper on a real program in place of `gh`.
+
+    Args:
+        run: The wrapper runner, for its GitHub, keyring and clock.
+        script: Where to write the program.
+        body: Its shell commands.
+        *argv: The arguments for `gh`.
+
+    Returns:
+        The exit code.
+    """
+    script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    script.chmod(0o700)
+    return main(
+        list(argv),
+        environ={"PATH": "/usr/bin:/bin"},
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        http=httpx.Client(transport=httpx.MockTransport(run.github.handler)),
+        keyring_backend=run.keyring,
+        clock=run.clock,
+        which=lambda _cmd: str(script),
+    )
+
+
+def _assert_retired(directory: Path) -> None:
+    """Check that `gh` would still find a sign-in in a directory, and that it is the dummy.
+
+    Args:
+        directory: The configuration directory a wrapper made.
+    """
+    text = (directory / "hosts.yml").read_text(encoding="utf-8")
+    assert text.count(f'oauth_token: "{RETIRED_TOKEN}"') == 2
+    assert TOKEN_PREFIX not in text
+
+
+@pytest.mark.parametrize(
+    "stop", ["exit 0", f"kill -TERM {os.getpid()}; exec sleep 30"], ids=["gh exits", "wrapper stopped"]
+)
+def test_a_process_that_outlives_gh_reads_the_retired_token(
+    run: Wrapper, monkeypatch: MonkeyPatch, tmp_path: Path, stop: str
+) -> None:
+    """A `git` still running after `gh` never finds `hosts.yml` missing, which would use the operator's login."""
+    _store_secret()
+    private, go, answer = tmp_path / "private", tmp_path / "go", tmp_path / "answer"
+    private.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private))
+    survivor = (
+        f'(trap "" TERM HUP INT; until [ -e "{go}" ]; do sleep 0.05; done;'
+        f' cat "$GH_CONFIG_DIR/hosts.yml" > "{answer}.part"; mv "{answer}.part" "{answer}")'
+        " >/dev/null 2>&1 </dev/null &"
+    )
+
+    with contextlib.suppress(SystemExit):
+        _real_run(run, tmp_path / "gh", f"{survivor}\n{stop}", "pr", "merge", "5")
+    go.touch()
+    deadline = time.monotonic() + 10
+    while not answer.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    text = answer.read_text(encoding="utf-8")
+    assert RETIRED_TOKEN in text
+    assert TOKEN_PREFIX not in text
+
+
+def test_a_real_childs_environment_holds_no_token(run: Wrapper, tmp_path: Path) -> None:
+    """What the operating system gives the child is the evidence: no value in it is the token."""
+    _store_secret()
+    dump, hosts = tmp_path / "env", tmp_path / "hosts"
+
+    code = _real_run(
+        run, tmp_path / "gh", f'env > "{dump}"; cat "$GH_CONFIG_DIR/hosts.yml" > "{hosts}"; exit 3', "pr", "merge", "5"
+    )
+
+    assert code == 3
+    environment = dump.read_text(encoding="utf-8")
+    assert "GH_CONFIG_DIR=" in environment
+    assert TOKEN_PREFIX not in environment
+    assert f"{TOKEN_PREFIX}1" in hosts.read_text(encoding="utf-8")
+
+
+def test_a_stopped_wrapper_stops_gh_and_retires_the_token(
+    run: Wrapper, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """SIGTERM ends `gh`, retires the token, and leaves the usual exit code."""
+    _store_secret()
+    private = tmp_path / "private"
+    private.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private))
+
+    with pytest.raises(SystemExit) as stopped:
+        _real_run(run, tmp_path / "gh", f"kill -TERM {os.getpid()}; exec sleep 30", "pr", "merge", "5")
+
+    assert stopped.value.code == 128 + signal.SIGTERM
+    [directory] = private.iterdir()
+    _assert_retired(directory)
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
