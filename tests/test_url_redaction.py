@@ -24,7 +24,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from webbpulse import otel
-from webbpulse.http import create_app
+from webbpulse.http import create_app, mount_all
 from webbpulse.logging import JsonFormatter
 from webbpulse.otel import OtlpLoggingHandler, instrument_fastapi, redact_server_span
 from webbpulse.url_redaction import (
@@ -32,6 +32,7 @@ from webbpulse.url_redaction import (
     looks_like_secret,
     redact_path,
     redact_query,
+    redact_route,
     redact_url,
     redact_urls_in_text,
 )
@@ -390,3 +391,76 @@ def test_a_mount_path_parameter_is_redacted_in_the_request_log(caplog: pytest.Lo
 
     paths = [getattr(record, "http_path", None) for record in caplog.records if record.getMessage() == "request"]
     assert paths == [f"/s/{REDACTED}/view"]
+
+
+def _mountable(*, fail: bool) -> FastAPI:
+    """A plain FastAPI sub-application, with FastAPI's own tracing left at its default.
+
+    Args:
+        fail: Whether its one route raises instead of answering.
+
+    Returns:
+        The sub-application, serving `/view`.
+    """
+    sub = FastAPI()
+
+    @sub.get("/view")
+    def view() -> dict[str, bool]:
+        """Return a trivial payload, or fail."""
+        if fail:
+            msg = "view failed"
+            raise RuntimeError(msg)
+        return {"ok": True}
+
+    return sub
+
+
+@pytest.mark.parametrize(("fail", "status"), [(False, 200), (True, 500)])
+def test_a_mounted_fastapi_app_exports_no_raw_url(exporter: InMemorySpanExporter, fail: bool, status: int) -> None:
+    """A sub-application under an instrumented app adds no second server span of its own."""
+    app = create_app(service_name="probe", version="1.0.0", instrument=False)
+    app.mount("/s/{token}", _mountable(fail=fail))
+    instrument_fastapi(app, excluded_urls="", flush_per_request=False, flush_on_shutdown=False)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.get(f"/s/{FAKE_TOKEN}/view", params={"t": FAKE_TOKEN, "page": "2"}).status_code == status
+
+    assert len(_server_spans(exporter)) == 1
+    exported = "\n".join(_span_text(span) for span in exporter.get_finished_spans())
+    assert not _leaks(exported)
+    assert "page=2" in exported
+
+
+def test_mount_all_adds_no_raw_server_span_of_its_own(exporter: InMemorySpanExporter) -> None:
+    """The parent leaves tracing to the mounted apps, so only their redacted span is exported."""
+    app = mount_all({"/probe": _app()})
+    with TestClient(app) as client:
+        assert client.get(f"/probe/runs/{FAKE_TOKEN}/log", params={"t": FAKE_TOKEN}).status_code == 200
+
+    assert len(_server_spans(exporter)) == 1
+    assert not _leaks("\n".join(_span_text(span) for span in exporter.get_finished_spans()))
+
+
+def test_a_long_parameter_name_stays_in_the_route_template(exporter: InMemorySpanExporter) -> None:
+    """A placeholder that reads like a token is kept in `http.route` and the span name."""
+    app = create_app(service_name="probe", version="1.0.0", instrument=False)
+
+    @app.get("/v2/{oauth2_credential_id}")
+    def credential(oauth2_credential_id: str) -> dict[str, int]:
+        """Answer with the id's length only."""
+        return {"length": len(oauth2_credential_id)}
+
+    instrument_fastapi(app, excluded_urls="", flush_per_request=False, flush_on_shutdown=False)
+    with TestClient(app) as client:
+        assert client.get(f"/v2/{FAKE_TOKEN}").status_code == 200
+
+    (span,) = _server_spans(exporter)
+    assert span.name == "GET /v2/{oauth2_credential_id}"
+    assert (span.attributes or {})["http.route"] == "/v2/{oauth2_credential_id}"
+    assert not _leaks(_span_text(span))
+
+
+def test_redact_route_still_redacts_literal_segments() -> None:
+    """Only the placeholder itself is exempt, not a token elsewhere in the template."""
+    assert redact_route("/files/{oauth2_credential_path:path}") == "/files/{oauth2_credential_path:path}"
+    assert redact_route(f"/s/{FAKE_TOKEN}/{{oauth2_credential_id}}") == f"/s/{REDACTED}/{{oauth2_credential_id}}"
+    assert redact_route(f"/s/{{id}}-{FAKE_TOKEN}") == f"/s/{REDACTED}"

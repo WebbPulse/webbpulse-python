@@ -2144,7 +2144,10 @@ def mount_all(
 
     Each mount path must be the prefix API Gateway routes to that domain's function. A
     mounted app keeps its own middleware and handlers; the parent adds its own `/health`.
+    The parent's own FastAPI tracing is off unless `telemetry` is passed, since its span
+    would carry the raw URL beside the mounted app's redacted one.
     """
+    fastapi_kwargs.setdefault("telemetry", {"tracing": False})
     parent = FastAPI(title=title, version=version, **fastapi_kwargs)
     parent.include_router(health_router(service=service_name, version=version))
     register_error_handlers(parent)

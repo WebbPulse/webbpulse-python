@@ -119,12 +119,12 @@ import time
 import traceback
 import warnings
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import urlsplit
 
-from webbpulse.url_redaction import redact_path, redact_query, redact_url, redact_urls_in_text
+from webbpulse.url_redaction import redact_path, redact_query, redact_route, redact_url, redact_urls_in_text
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -2310,6 +2310,7 @@ _URL_PATH: Final = "url.path"
 _URL_QUERY: Final = "url.query"
 _HTTP_URL: Final = "http.url"
 _HTTP_TARGET: Final = "http.target"
+_FASTAPI_TELEMETRY: Final = "fastapi.telemetry"
 _HTTP_ROUTE: Final = "http.route"
 _KNOWN_METHODS: Final[frozenset[str]] = frozenset(
     {"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"},
@@ -2377,7 +2378,7 @@ def _redact_span_errors(span: TraceSpan) -> None:
     span.set_status = redacting_set_status  # type: ignore[method-assign]
 
 
-def redact_server_span(span: TraceSpan, scope: Mapping[str, Any]) -> None:
+def redact_server_span(span: TraceSpan, scope: MutableMapping[str, Any]) -> None:
     """Rewrite a server span's URL attributes and name so no secret in the URL is exported.
 
     `instrument_fastapi` installs this as the FastAPI instrumentation's server request hook,
@@ -2398,10 +2399,15 @@ def redact_server_span(span: TraceSpan, scope: Mapping[str, Any]) -> None:
     instrumentation chose is preserved. The span's later `exception` events and error status
     description have every absolute URL in them redacted too.
 
+    The scope is also marked so that a FastAPI application mounted under this one does not
+    start a second server span through FastAPI's own tracing, which would carry the raw
+    URL. That happens for an unsampled request as well.
+
     Args:
         span: The server span the instrumentation just started.
-        scope: The ASGI scope of the request.
+        scope: The ASGI scope of the request, which gains a `fastapi.telemetry` entry.
     """
+    scope.setdefault(_FASTAPI_TELEMETRY, None)
     if not span.is_recording():
         return
     _redact_span_errors(span)
@@ -2412,7 +2418,7 @@ def redact_server_span(span: TraceSpan, scope: Mapping[str, Any]) -> None:
     target = f"{path}?{query}" if query else path
 
     route_value = present.get(_HTTP_ROUTE)
-    route = redact_path(route_value) if isinstance(route_value, str) and route_value else None
+    route = redact_route(route_value) if isinstance(route_value, str) and route_value else None
     if route is not None:
         span.set_attribute(_HTTP_ROUTE, route)
     raw_method = _scope_text(scope, "method").strip().upper()

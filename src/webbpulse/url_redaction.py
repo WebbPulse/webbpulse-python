@@ -34,6 +34,7 @@ __all__ = [
     "looks_like_secret",
     "redact_path",
     "redact_query",
+    "redact_route",
     "redact_url",
     "redact_urls_in_text",
 ]
@@ -87,6 +88,7 @@ _PAIR_SEPARATOR: Final = re.compile(r"([&;])")
 _LETTER: Final = re.compile(r"[A-Za-z]")
 _DIGIT: Final = re.compile(r"[0-9]")
 _ABSOLUTE_URL: Final = re.compile(r"""https?://[^\s'"<>`]+""", re.IGNORECASE)
+_PLACEHOLDER: Final = re.compile(r"\{[A-Za-z_]\w*(?::\w+)?\}")
 _NESTED_SAFE: Final = "[]"
 
 
@@ -183,6 +185,26 @@ def redact_path(path: str) -> str:
     """
     segments = path.split("/")
     return "/".join(REDACTED if looks_like_secret(unquote(segment)) else segment for segment in segments)
+
+
+def redact_route(route: str) -> str:
+    """Redact a route template, leaving its `{name}` placeholders alone.
+
+    A parameter name such as `oauth2_credential_id` can read like a token, and replacing it
+    would lose the template. Text outside a placeholder is still checked, since a route can
+    carry the raw path when the framework has no template for the match.
+
+    Args:
+        route: A route template, such as `/runs/{run_id}/log`.
+
+    Returns:
+        The template with every segment whose literal text looks like a secret replaced by
+        `REDACTED`.
+    """
+    return "/".join(
+        REDACTED if looks_like_secret(unquote(_PLACEHOLDER.sub(" ", segment))) else segment
+        for segment in route.split("/")
+    )
 
 
 def _redact_pair(part: str, depth: int) -> str:
