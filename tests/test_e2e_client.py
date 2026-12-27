@@ -7,6 +7,7 @@ a suite that banks a 429 as a pass reports the limiter's health as the route's.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 import httpx
@@ -296,6 +297,13 @@ class TestGateHeaderAndRequestIds:
         )
         client.get("/api/parts")
         assert client.records[-1].request_id == "gw-1"
+
+    def test_a_record_carries_its_wall_clock_send_time(self) -> None:
+        """The send time the run-wide sweep opens its window at is the epoch time of the call."""
+        before = int(time.time() * 1000)
+        client = client_for(responder([200], {"apigw-requestid": "gw-1"}), Clock())
+        client.get("/api/parts")
+        assert before <= client.records[-1].sent_at_ms <= int(time.time() * 1000)
 
     def test_the_application_request_id_is_the_fallback(self) -> None:
         """Without a gateway id, the middleware's own id is recorded."""

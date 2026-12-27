@@ -225,6 +225,10 @@ class RequestRecord:
     routes the deployment serves, and a template never carries a query, so a recorded
     `?limit=10` would match nothing and be reported as a request to a route that is not
     served rather than as coverage of the one it reached.
+
+    `sent_at_ms` is the wall-clock time in epoch milliseconds the request was first sent,
+    or 0 when unknown. The run-wide access log sweep opens its scan window at the earliest
+    one, so it reads the whole run rather than only its last two minutes.
     """
 
     method: str
@@ -232,6 +236,7 @@ class RequestRecord:
     status: int
     request_id: str
     throttled: int = 0
+    sent_at_ms: int = 0
 
 
 def recorded_path(path: str) -> str:
@@ -421,6 +426,7 @@ class E2EClient:
             msg = "Pass either json= or data=, not both: a request carries one body."
             raise ValueError(msg)
         self._refuse_unsafe(method, path)
+        sent_at_ms = int(time.time() * 1000)
         token = self._bearer()
         response, throttled = self._send(method, path, json, data, headers, params, send_gate_header, retry_on_429)
 
@@ -445,6 +451,7 @@ class E2EClient:
                 status=response.status_code,
                 request_id=request_id_of(response),
                 throttled=throttled,
+                sent_at_ms=sent_at_ms,
             )
         )
         return response

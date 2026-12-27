@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.227.0
+
+### Fixed
+
+- The run-wide access log sweep now reads the whole run rather than its last two minutes (PLAT-874). Under xdist the controller built a fresh `AccessLogLookup` that never opened a window, so its scan covered only the default 120 s lookback. Every older request id then got its own paced filtered read: about 1,900 reads and 18 minutes in a Standupless staging run. The 5xx, route-key and integration-error checks also judged only the last two minutes of traffic. `RequestRecord` now carries `sent_at_ms`, the wall-clock send time, and worker files carry it to the controller as `RecordedRequest.sent_at_ms`. `AccessLogLookup.correlate` takes `since_ms`, and both the `access_log_health` fixture and the controller pass `runwide.earliest_sent_at_ms(...)`, so one window scan covers the run. Ids the scan still misses are read in OR'd filter batches of up to 1,024 pattern characters, at most `MAX_FALLBACK_READS` (8) of them, instead of one paced read per id. A worker file written without `sent_at_ms` reads as 0, which keeps the old window.
+
 ## 0.226.0
 
 ### Added

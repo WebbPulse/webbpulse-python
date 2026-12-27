@@ -8,6 +8,7 @@ budget and reports a miss as a miss rather than as a routing failure.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -18,6 +19,9 @@ from moto import mock_aws
 
 from webbpulse.e2e import runwide
 from webbpulse.e2e.access_log import (
+    FILTER_PATTERN_MAX_CHARS,
+    LOOKBACK_MILLISECONDS,
+    MAX_FALLBACK_READS,
     WINDOW_MARGIN_MILLISECONDS,
     AccessLogLookup,
     logs_client,
@@ -28,6 +32,12 @@ from webbpulse.e2e.client import RequestRecord
 
 REGION = "us-west-2"
 LOG_GROUP = "/aws/apigateway/example-staging-api"
+
+
+def pattern_ids(kwargs: dict[str, Any]) -> set[str] | None:
+    """The request ids a `filterPattern` names, or None for an unfiltered read."""
+    pattern = str(kwargs.get("filterPattern", ""))
+    return set(re.findall(r'"([^"]+)"', pattern)) if pattern else None
 
 
 def line(**overrides: Any) -> str:
@@ -645,12 +655,12 @@ class DelayedLogs:
         self.calls.append(kwargs)
         if self.delivered_at is None or self.clock.now < self.delivered_at:
             return {"events": []}
-        pattern = str(kwargs.get("filterPattern", "")).strip('"')
+        wanted = pattern_ids(kwargs)
         return {
             "events": [
                 {"message": line(requestId=request_id), "timestamp": 1_000}
                 for request_id in self.request_ids
-                if not pattern or pattern == request_id
+                if wanted is None or request_id in wanted
             ]
         }
 
@@ -718,12 +728,12 @@ class ThrottlingLogs:
         self.calls.append(kwargs)
         if len(self.calls) <= self.throttles:
             raise self.error
-        pattern = str(kwargs.get("filterPattern", "")).strip('"')
+        wanted = pattern_ids(kwargs)
         return {
             "events": [
                 {"message": line(requestId=request_id), "timestamp": 1_000}
                 for request_id in self.request_ids
-                if not pattern or pattern == request_id
+                if wanted is None or request_id in wanted
             ]
         }
 
@@ -802,14 +812,104 @@ class TestThrottling:
         assert entry is not None
         assert sleeps.pauses == [1.0, 2.0]
 
-    def test_per_id_reads_of_one_sweep_are_paced(self) -> None:
-        """Ids the scan did not cache are read one at a time with a pause between reads."""
+    def test_ids_the_scan_missed_are_read_in_one_batch(self) -> None:
+        """Ids the scan did not cache share one OR'd filtered read rather than one read each."""
         client = FakeLogs([{"events": [{"message": line(requestId="req-1")}]}, {"events": []}])
         sleeps = Sleeps()
         lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps, read_pace_seconds=0.5)
         lookup.correlate(["req-1", "req-2", "req-3", "req-4"])
-        assert sleeps.pauses == [0.5, 0.5]
-        assert [call.get("filterPattern") for call in client.calls[1:]] == ['"req-2"', '"req-3"', '"req-4"']
+        assert sleeps.pauses == []
+        assert [call.get("filterPattern") for call in client.calls[1:]] == ['?"req-2" ?"req-3" ?"req-4"']
+
+    def test_a_single_missed_id_is_a_plain_quoted_term(self) -> None:
+        """One missing id is filtered exactly as `read_one` filters it."""
+        client = FakeLogs([{"events": [{"message": line(requestId="req-1")}]}, {"events": []}])
+        AccessLogLookup(client, LOG_GROUP, sleeper=Sleeps()).correlate(["req-1", "req-2"])
+        assert client.calls[1]["filterPattern"] == '"req-2"'
+
+
+class WindowedLogs:
+    """A CloudWatch Logs stand-in holding timestamped events, served only from `startTime` on."""
+
+    def __init__(self, events: dict[str, int]) -> None:
+        """Hold one event per request id, at its epoch-millisecond timestamp."""
+        self.events = events
+        self.calls: list[dict[str, Any]] = []
+
+    def filter_log_events(self, **kwargs: Any) -> dict[str, Any]:
+        """The events at or after `startTime`, narrowed to the filter pattern when one is set."""
+        self.calls.append(kwargs)
+        wanted = pattern_ids(kwargs)
+        return {
+            "events": [
+                {"message": line(requestId=request_id), "timestamp": timestamp}
+                for request_id, timestamp in self.events.items()
+                if timestamp >= int(kwargs["startTime"]) and (wanted is None or request_id in wanted)
+            ]
+        }
+
+
+NOW_MS = 1_800_000_000_000
+
+
+class TestCorrelateCoversTheWholeRun:
+    """The run-wide sweep reads from the run's first request, not the last two minutes."""
+
+    def test_entries_older_than_the_lookback_still_correlate(self) -> None:
+        """A 20 minute run is matched whole when the sweep is told when its first request went out."""
+        first_sent = NOW_MS - 20 * 60_000
+        client = WindowedLogs({"old": first_sent + 500, "middle": NOW_MS - 5 * 60_000, "recent": NOW_MS - 30_000})
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=Sleeps(), now_ms=lambda: NOW_MS)
+        entries = lookup.correlate(["old", "middle", "recent"], since_ms=first_sent)
+        assert [entry.request_id for entry in entries] == ["old", "middle", "recent"]
+        assert len(client.calls) == 1
+        assert client.calls[0]["startTime"] == first_sent - WINDOW_MARGIN_MILLISECONDS
+
+    def test_the_controller_path_opens_the_window_from_the_worker_files(self, tmp_path: Any) -> None:
+        """Send times written by two workers reach the controller's sweep and widen its window."""
+        directory = runwide.run_directory("run-1", base=str(tmp_path))
+        early = NOW_MS - 15 * 60_000
+        runwide.write_worker_records(
+            directory, "gw0", [RequestRecord(method="GET", path="/a", status=200, request_id="a", sent_at_ms=early)]
+        )
+        runwide.write_worker_records(
+            directory,
+            "gw1",
+            [RequestRecord(method="GET", path="/b", status=200, request_id="b", sent_at_ms=NOW_MS - 10_000)],
+        )
+        requests = runwide.read_worker_records(directory)
+        client = WindowedLogs({"a": early + 200, "b": NOW_MS - 9_000})
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=Sleeps(), now_ms=lambda: NOW_MS)
+        entries = lookup.correlate(
+            (request.request_id for request in requests), since_ms=runwide.earliest_sent_at_ms(requests)
+        )
+        assert {entry.request_id for entry in entries} == {"a", "b"}
+
+    def test_without_a_send_time_the_lookback_still_applies(self) -> None:
+        """No send time keeps the old window, so a single lookup outside a run is unchanged."""
+        client = WindowedLogs({"recent": NOW_MS - 1_000})
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=Sleeps(), now_ms=lambda: NOW_MS)
+        lookup.correlate(["recent"])
+        assert client.calls[0]["startTime"] == NOW_MS - LOOKBACK_MILLISECONDS
+
+    def test_the_fallback_reads_are_bounded_however_many_ids_miss(self) -> None:
+        """Two thousand ids missing from the scan cost at most the capped batches, never one read each."""
+        missing = [f"req-{index:05d}-abcdefghij" for index in range(2_000)]
+        client = WindowedLogs({"seen": NOW_MS - 1_000})
+        sleeps = Sleeps()
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=sleeps, now_ms=lambda: NOW_MS)
+        entries = lookup.correlate(["seen", *missing], since_ms=NOW_MS - 60_000)
+        assert [entry.request_id for entry in entries] == ["seen"]
+        assert len(client.calls) == 1 + MAX_FALLBACK_READS
+        assert sleeps.pauses == [0.25] * (MAX_FALLBACK_READS - 1)
+        assert all(len(str(call["filterPattern"])) <= FILTER_PATTERN_MAX_CHARS for call in client.calls[1:])
+
+    def test_a_batch_finds_every_id_it_names(self) -> None:
+        """Ids delivered only to the filtered read are all correlated by their shared batch."""
+        client = FakeLogs([{"events": []}, {"events": [{"message": line(requestId=f"r{i}")} for i in range(3)]}])
+        lookup = AccessLogLookup(client, LOG_GROUP, sleeper=Sleeps(), wait_seconds=0.0)
+        entries = lookup.correlate(["r0", "r1", "r2"])
+        assert [entry.request_id for entry in entries] == ["r0", "r1", "r2"]
 
 
 class TestLogsClient:

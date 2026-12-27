@@ -18,7 +18,8 @@ one CloudWatch read rather than one each.
 FilterLogEvents has a low per-account request quota that every concurrent run in the
 account shares, so a throttled read is expected rather than exceptional. The client is built
 with adaptive retries, every read backs off on a throttle within a bounded budget before it
-gives up, and the per-id reads of one sweep are paced rather than fired back to back.
+gives up, and the fallback reads of one sweep are batched, capped and paced rather than
+fired once per id.
 """
 
 from __future__ import annotations
@@ -58,6 +59,8 @@ DEFAULT_THROTTLE_RETRIES = 6
 DEFAULT_THROTTLE_BACKOFF_SECONDS = 1.0
 THROTTLE_BACKOFF_CAP_SECONDS = 20.0
 DEFAULT_READ_PACE_SECONDS = 0.25
+FILTER_PATTERN_MAX_CHARS = 1024
+MAX_FALLBACK_READS = 8
 THROTTLING_ERROR_CODES = frozenset(
     {"ThrottlingException", "Throttling", "TooManyRequestsException", "RequestLimitExceeded"}
 )
@@ -213,6 +216,31 @@ def parse_entry(message: str) -> AccessLogEntry | None:
     )
 
 
+def _filter_batches(request_ids: Sequence[str]) -> list[str]:
+    """Filter patterns that each match any of a run of `request_ids`, within the pattern limit.
+
+    A single id is its quoted term alone; several are OR'd as `?"a" ?"b"`, packed until the
+    next term would pass `FILTER_PATTERN_MAX_CHARS`.
+
+    Args:
+        request_ids: The ids to match.
+
+    Returns:
+        One pattern per batch, in the ids' order.
+    """
+    batches: list[list[str]] = []
+    length = 0
+    for request_id in request_ids:
+        term = f'?"{request_id}"'
+        if batches and length + 1 + len(term) <= FILTER_PATTERN_MAX_CHARS:
+            batches[-1].append(term)
+            length += 1 + len(term)
+        else:
+            batches.append([term])
+            length = len(term)
+    return [batch[0][1:] if len(batch) == 1 else " ".join(batch) for batch in batches]
+
+
 class AccessLogLookup:
     """Finds access log entries by request id, with a bounded wait for delivery."""
 
@@ -239,8 +267,8 @@ class AccessLogLookup:
 
         `throttle_retries` is how many times one read is retried after CloudWatch throttles
         it, sleeping `throttle_backoff_seconds` doubled on each retry and capped at
-        `THROTTLE_BACKOFF_CAP_SECONDS`. `read_pace_seconds` is the pause between two per-id
-        reads of one sweep, so a run of them stays under the shared request quota.
+        `THROTTLE_BACKOFF_CAP_SECONDS`. `read_pace_seconds` is the pause between two batched
+        fallback reads of one sweep, so a run of them stays under the shared request quota.
         """
         self._client = client
         self._throttle_retries = throttle_retries
@@ -421,7 +449,7 @@ class AccessLogLookup:
                 return None
             self._sleep(min(self._poll_seconds, remaining))
 
-    def correlate(self, request_ids: Iterable[str]) -> tuple[AccessLogEntry, ...]:
+    def correlate(self, request_ids: Iterable[str], *, since_ms: int | None = None) -> tuple[AccessLogEntry, ...]:
         """The entries for `request_ids`, from one window scan and a bounded wait when it finds none.
 
         The run-wide sweep's lookup. One forced scan serves every id that has already been
@@ -435,27 +463,50 @@ class AccessLogLookup:
         entries and does not hold while it carries none of them. A run whose entries never land
         still comes back empty once the budget is spent, and the caller fails on that.
 
-        An id the scans did not cache gets the per-id filtered read, as before, with
-        `read_pace_seconds` between one such read and the next.
+        `since_ms` is the earliest request's send time in epoch milliseconds. It opens the
+        window there before the first scan, so a caller that never probed through this lookup,
+        such as the xdist controller, still reads the whole run rather than the default
+        lookback's last two minutes.
+
+        Ids the scans did not cache are read in batches, each one `FilterLogEvents` call whose
+        pattern ORs as many ids as fit in `FILTER_PATTERN_MAX_CHARS`, with `read_pace_seconds`
+        between batches. At most `MAX_FALLBACK_READS` batches are read; ids past the cap stay
+        uncorrelated, so a sweep never costs one paced read per request.
+
+        Args:
+            request_ids: The run's request ids; empty ones are ignored.
+            since_ms: The earliest request's send time, or None to keep the current window.
+
+        Returns:
+            The entries found, in the order of `request_ids`.
         """
         ids = [request_id for request_id in request_ids if request_id]
         if not ids:
             return ()
+        if since_ms is not None:
+            self.open_window(since_ms)
         self.scan_window(force=True)
         if not any(request_id in self._cache for request_id in ids):
             self._await_any(ids)
-        entries: list[AccessLogEntry] = []
-        paced = False
-        for request_id in ids:
-            entry = self._cache.get(request_id)
-            if entry is None:
-                if paced:
-                    self._sleep(self._read_pace_seconds)
-                paced = True
-                entry = self.read_one(request_id)
-            if entry is not None:
-                entries.append(entry)
-        return tuple(entries)
+        self._read_batches([request_id for request_id in dict.fromkeys(ids) if request_id not in self._cache])
+        return tuple(entry for entry in (self._cache.get(request_id) for request_id in ids) if entry is not None)
+
+    def _read_batches(self, missing: Sequence[str]) -> None:
+        """Read `missing` ids in OR'd filter batches, capped at `MAX_FALLBACK_READS` and paced.
+
+        Args:
+            missing: The ids no scan has cached, without duplicates.
+        """
+        for index, pattern in enumerate(_filter_batches(missing)[:MAX_FALLBACK_READS]):
+            if index:
+                self._sleep(self._read_pace_seconds)
+            request = {
+                "logGroupName": self._log_group,
+                "startTime": self._window_start(),
+                "filterPattern": pattern,
+                "limit": SCAN_PAGE_LIMIT,
+            }
+            self._absorb(iter_all(self._log_pages(request), reason="completeness-check"))
 
     def _await_any(self, request_ids: Sequence[str]) -> None:
         """Rescan the window every poll interval until one of `request_ids` is cached or the budget ends."""
