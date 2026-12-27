@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.239.0
+
+### Security
+
+- Resend verification and password reset answer the same status and body for every address, even while the provider refuses mail (PLAT-973). They used to answer 503 `EMAIL_UNAVAILABLE` only for an address with an account, unverified in the resend case, which told an anonymous caller which addresses have accounts. A failed send is now logged as `email.send_failed` and counted as `IdentityEmailSendFailed` in the `WebbPulse/Email` namespace, with a `Purpose` dimension, so an outage still alerts.
+- Both requests take at least `IdentitySettings.email_request_min_seconds`, 1 second by default, on every branch. Only a real account's branch sends mail, so otherwise the provider's latency would identify the account. Set it to 0 to turn it off.
+
+### Added
+
+- `EMAIL_SEND_FAILED_METRIC`, the name of the identity send-failure count. Every failed identity send emits it, best effort or not.
+
 ## 0.238.0
 
 ### Fixed

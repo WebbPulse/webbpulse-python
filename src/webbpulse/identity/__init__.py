@@ -208,6 +208,7 @@ if TYPE_CHECKING:  # pragma: no cover
     )
     from webbpulse.identity.flows import (
         E2E_USER_ATTRIBUTE,
+        EMAIL_SEND_FAILED_METRIC,
         EMAIL_UNAVAILABLE_MESSAGE,
         INVALID_CREDENTIALS_MESSAGE,
         PASSWORD_CREDENTIAL_TYPE,
@@ -863,6 +864,7 @@ _EXPORTS: Final[dict[str, tuple[str, ...]]] = {
     ),
     "flows": (
         "E2E_USER_ATTRIBUTE",
+        "EMAIL_SEND_FAILED_METRIC",
         "EMAIL_UNAVAILABLE_MESSAGE",
         "INVALID_CREDENTIALS_MESSAGE",
         "PASSWORD_CREDENTIAL_TYPE",
@@ -1407,6 +1409,7 @@ __all__ = [
     "EMAIL_INDEX",
     "EMAIL_NOT_VERIFIED",
     "EMAIL_NOT_VERIFIED_DETAIL",
+    "EMAIL_SEND_FAILED_METRIC",
     "EMAIL_UNAVAILABLE_MESSAGE",
     "EMAIL_VERIFIED_CLAIM",
     "EVENTS_PATH_ENV",

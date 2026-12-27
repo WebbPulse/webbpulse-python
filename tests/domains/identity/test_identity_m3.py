@@ -6,6 +6,8 @@ the SES v2 sender against both hand fakes and moto.
 
 from __future__ import annotations
 
+import json
+import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
@@ -18,6 +20,7 @@ from webbpulse.email_layout import DEFAULT_ACCENT, EmailPalette, EmailTheme
 from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
     CONFIRMATION_FAILED_MESSAGE,
+    EMAIL_SEND_FAILED_METRIC,
     EMAIL_UNAVAILABLE_MESSAGE,
     RESET_CONFIRM_PATH,
     RESET_EMAIL_LIMIT,
@@ -161,6 +164,7 @@ def make_settings(**overrides: Any) -> IdentitySettings:
         "audience": AUDIENCE,
         "signing_key_arns": [KEY_A],
         "email_verification_required": False,
+        "email_request_min_seconds": 0.0,
         "frontend_base_url": FRONTEND,
         "email_from": "no-reply@example.com",
         "product_name": "Example",
@@ -1448,62 +1452,6 @@ def failing_client(
         yield test_client
 
 
-def test_a_reset_send_failure_is_a_503_rather_than_a_500(
-    failing_flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
-) -> None:
-    """`request_password_reset` maps `EmailSendFailed` to a 503 the caller can retry."""
-    seed_account(hooks, stores)
-
-    with pytest.raises(LoginRejected) as caught:
-        failing_flows.request_password_reset(EMAIL)
-
-    assert caught.value.status_code == 503
-    assert caught.value.error_code == "EMAIL_UNAVAILABLE"
-
-
-def test_a_verification_resend_failure_is_the_same_503(
-    failing_flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
-) -> None:
-    """The deliberate resend reports the same refusal, since it also sends non best effort."""
-    seed_account(hooks, stores)
-
-    with pytest.raises(LoginRejected) as caught:
-        failing_flows.request_verification(EMAIL)
-
-    assert caught.value.status_code == 503
-    assert caught.value.error_code == "EMAIL_UNAVAILABLE"
-
-
-def test_the_send_failure_refusal_names_neither_the_address_nor_the_provider(
-    failing_flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
-) -> None:
-    """The message is a fixed string, so it leaks no address and no provider reason."""
-    seed_account(hooks, stores)
-
-    with pytest.raises(LoginRejected) as caught:
-        failing_flows.request_password_reset(EMAIL)
-
-    assert caught.value.message == EMAIL_UNAVAILABLE_MESSAGE
-    assert EMAIL not in caught.value.message
-    assert "RecordingEmailSender" not in caught.value.message
-
-
-def test_the_send_failure_refusal_is_the_same_for_every_address(
-    failing_flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
-) -> None:
-    """Two accounts give the same message, code and status, so nothing distinguishes them."""
-    seed_account(hooks, stores)
-    seed_account(hooks, stores, email="second@example.com", user_id="user-5150")
-
-    refusals = []
-    for address in (EMAIL, "second@example.com"):
-        with pytest.raises(LoginRejected) as caught:
-            failing_flows.request_password_reset(address)
-        refusals.append((caught.value.message, caught.value.error_code, caught.value.status_code))
-
-    assert refusals[0] == refusals[1]
-
-
 def test_registration_still_tolerates_a_send_failure(failing_flows: IdentityFlows, hooks: FakeHooks) -> None:
     """Sending stays best effort where it already was: a failed welcome mail still registers."""
     assert failing_flows.register(email=EMAIL, password=PASSWORD) is not None
@@ -1525,51 +1473,6 @@ def test_a_password_change_still_tolerates_a_send_failure(
     )
 
     assert failing_flows.login(email=EMAIL, password=NEW_PASSWORD).access_token
-
-
-def test_the_reset_route_renders_the_503_in_the_platform_envelope(
-    failing_client: TestClient, hooks: FakeHooks, stores: IdentityStores
-) -> None:
-    """The route answers 503 with `EMAIL_UNAVAILABLE` in the shared error envelope."""
-    seed_account(hooks, stores)
-
-    response = failing_client.post(f"{prefix()}{RESET_REQUEST_PATH}", json={"email": EMAIL})
-
-    assert response.status_code == 503
-    body = response.json()
-    assert body["error_code"] == "EMAIL_UNAVAILABLE"
-    assert body["success"] is False
-    assert body["message"] == EMAIL_UNAVAILABLE_MESSAGE
-
-
-def test_an_unknown_address_still_answers_200_while_the_mailer_is_down(
-    failing_client: TestClient, hooks: FakeHooks, stores: IdentityStores
-) -> None:
-    """An address with no account never reaches a send, so it answers exactly as it always does.
-
-    The 503 says the mail provider is down, which is true of every account at once and is not
-    a fact about one address. What must not vary is the body of a given outcome, and the 503
-    body is fixed, so neither response carries the address or anything derived from it.
-    """
-    response = failing_client.post(f"{prefix()}{RESET_REQUEST_PATH}", json={"email": OTHER_EMAIL})
-
-    assert response.status_code == 200
-    assert response.json()["detail"] == RESET_REQUESTED_MESSAGE
-
-
-def test_the_503_body_is_identical_for_two_different_accounts(
-    failing_client: TestClient, hooks: FakeHooks, stores: IdentityStores
-) -> None:
-    """Byte-identical bodies for two accounts, bar the per-request id the envelope carries."""
-    seed_account(hooks, stores)
-    seed_account(hooks, stores, email="second@example.com", user_id="user-5150")
-
-    first = failing_client.post(f"{prefix()}{RESET_REQUEST_PATH}", json={"email": EMAIL}).json()
-    second = failing_client.post(f"{prefix()}{RESET_REQUEST_PATH}", json={"email": "second@example.com"}).json()
-
-    first.pop("request_id", None)
-    second.pop("request_id", None)
-    assert first == second
 
 
 def registration_flows(
@@ -1895,7 +1798,7 @@ def test_a_failed_reset_send_logs_no_requested_event(
     """A reset whose mail failed is not recorded as a reset that went out."""
     seed_account(hooks, stores)
 
-    with caplog.at_level("INFO"), pytest.raises(LoginRejected):
+    with caplog.at_level("INFO"):
         failing_flows.request_password_reset(EMAIL)
 
     assert "password.reset_requested" not in _logged_events(caplog)
@@ -1911,3 +1814,117 @@ def test_a_sent_reset_logs_its_requested_event(
         flows.request_password_reset(EMAIL)
 
     assert "password.reset_requested" in _logged_events(caplog)
+
+
+VERIFIED_EMAIL = "verified@example.com"
+
+
+def _bodies_while_sending_fails(client: TestClient, path: str, addresses: tuple[str, ...]) -> list[tuple[int, Any]]:
+    """The status and body, minus the per-request id, that each address gets from `path`."""
+    answers: list[tuple[int, Any]] = []
+    for address in addresses:
+        response = client.post(f"{prefix()}{path}", json={"email": address})
+        body = response.json()
+        if isinstance(body, dict):
+            body.pop("request_id", None)
+        answers.append((response.status_code, body))
+    return answers
+
+
+def test_resend_verification_answers_every_address_alike_while_sending_fails(
+    failing_client: TestClient, hooks: FakeHooks, stores: IdentityStores, failing_sender: RecordingEmailSender
+) -> None:
+    """Unknown, unverified and verified addresses get one status and body during an outage."""
+    seed_account(hooks, stores)
+    seed_account(hooks, stores, email=VERIFIED_EMAIL, user_id="user-verified", email_verified=True)
+
+    answers = _bodies_while_sending_fails(failing_client, VERIFY_REQUEST_PATH, (OTHER_EMAIL, EMAIL, VERIFIED_EMAIL))
+
+    assert answers[0][0] == 200
+    assert answers[0] == answers[1] == answers[2]
+    assert failing_sender.sent == []
+
+
+def test_password_reset_answers_every_address_alike_while_sending_fails(
+    failing_client: TestClient, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """Unknown, unverified and verified addresses get one status and body during an outage."""
+    seed_account(hooks, stores)
+    seed_account(hooks, stores, email=VERIFIED_EMAIL, user_id="user-verified", email_verified=True)
+
+    answers = _bodies_while_sending_fails(failing_client, RESET_REQUEST_PATH, (OTHER_EMAIL, EMAIL, VERIFIED_EMAIL))
+
+    assert answers[0] == (200, {"sent": True, "detail": RESET_REQUESTED_MESSAGE})
+    assert answers[0] == answers[1] == answers[2]
+
+
+def test_a_failed_resend_is_logged_as_a_send_failure(
+    failing_flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The caller is not told, but the log still records the failed send and no sent event."""
+    seed_account(hooks, stores)
+
+    with caplog.at_level("INFO"):
+        failing_flows.request_verification(EMAIL)
+
+    events = _logged_events(caplog)
+    assert "email.send_failed" in events
+    assert "email.verification_sent" not in events
+
+
+def test_a_failed_send_is_counted_as_a_metric(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    failing_sender: RecordingEmailSender,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In a deployed environment a failed send writes an `IdentityEmailSendFailed` count."""
+    monkeypatch.delenv("TESTING", raising=False)
+    settings = make_settings(environment="production")
+    flows = IdentityFlows(
+        settings, hooks, stores, TokenService(settings, kms), attempts=attempts, email_sender=failing_sender
+    )
+    seed_account(hooks, stores)
+
+    flows.request_password_reset(EMAIL)
+
+    documents = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    counted = [document for document in documents if EMAIL_SEND_FAILED_METRIC in document]
+    assert len(counted) == 1
+    assert counted[0]["Purpose"] == "reset_password"
+    assert counted[0]["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "WebbPulse/Email"
+
+
+@pytest.mark.parametrize("address", [OTHER_EMAIL, EMAIL, VERIFIED_EMAIL])
+def test_every_resend_and_reset_takes_at_least_the_floor(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    sender: RecordingEmailSender,
+    address: str,
+) -> None:
+    """The unknown-address branch, which sends nothing, is held to the same minimum time."""
+    floor = 0.05
+    settings = make_settings(email_request_min_seconds=floor)
+    flows = IdentityFlows(settings, hooks, stores, TokenService(settings, kms), attempts=attempts, email_sender=sender)
+    seed_account(hooks, stores)
+    seed_account(hooks, stores, email=VERIFIED_EMAIL, user_id="user-verified", email_verified=True)
+
+    for request in (flows.request_verification, flows.request_password_reset):
+        started = time.monotonic()
+        request(address)
+        assert time.monotonic() - started >= floor
+
+
+def test_the_floor_defaults_to_one_second() -> None:
+    """A product that sets nothing gets the one second floor."""
+    assert (
+        IdentitySettings(
+            environment="test", issuer=ISSUER, audience=AUDIENCE, signing_key_arns=[KEY_A]
+        ).email_request_min_seconds
+        == 1.0
+    )
