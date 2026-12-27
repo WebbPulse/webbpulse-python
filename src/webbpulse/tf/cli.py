@@ -59,6 +59,7 @@ from typing import IO, TYPE_CHECKING, Any, NoReturn
 from .archive import ArchiveError, build_bundle
 from .credentials import CredentialsError, resolve_token
 from .gate import GateError, resolve_gate
+from .pending import pending_reason
 from .runs import (
     DEFAULT_INTERVAL_SECONDS,
     DEFAULT_LIMIT,
@@ -330,7 +331,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"print only the last N lines so far (default {DEFAULT_TAIL}, at most {MAX_TAIL}); with -f, then follow",
     )
 
-    status = commands.add_parser("status", help="print a run as JSON")
+    status = commands.add_parser(
+        "status", help="print a run as JSON, and for a pending run what it is waiting on to stderr"
+    )
     status.add_argument("run_id")
 
     runs = commands.add_parser(
@@ -1168,7 +1171,11 @@ def main(
             if args.command == "wait":
                 return _wait_command(args, plane, out, sleep, clock)
             if args.command == "status":
-                print(json.dumps(plane.get_run(args.run_id), indent=2, sort_keys=True), file=out)
+                run = plane.get_run(args.run_id)
+                print(json.dumps(run, indent=2, sort_keys=True), file=out)
+                reason = pending_reason(run, plane.get_run)
+                if reason is not None:
+                    print(reason, file=err)
                 return EXIT_OK
             for item in plane.list_workspaces():
                 row = (item.get("workspace_id", ""), item.get("name", ""), item.get("working_directory") or "")
