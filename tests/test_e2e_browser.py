@@ -26,6 +26,7 @@ from webbpulse.e2e.browser import (
     BrowserFailure,
     ConsoleErrors,
     FailedRequests,
+    _stop_tracing_redacted,
     artifact_name,
     browser_is_available,
     expected_browser_dirs,
@@ -37,6 +38,7 @@ from webbpulse.e2e.browser import (
     sign_in,
     sign_out,
 )
+from webbpulse.e2e.ephemeral import Credentials, EphemeralUser
 from webbpulse.e2e.journeys import LoginForm
 
 
@@ -46,6 +48,10 @@ class _Env:
     user_email = "e2e@example.invalid"
     user_password = "a-very-secret-password"
     browser_timeout_ms = 15000
+
+    def durable_credentials(self) -> Credentials:
+        """The durable user, as `E2EEnvironment.durable_credentials` answers it."""
+        return Credentials(email=self.user_email, password=self.user_password)
 
 
 pytest_plugins = ["pytester"]
@@ -863,6 +869,253 @@ class TestTraceRedaction:
         assert redact_zip(source, destination, "a-very-secret-password") == 0
         with zipfile.ZipFile(str(destination)) as reader:
             assert reader.read("trace.trace") == b"no secret here"
+
+    def test_several_secrets_are_scrubbed_longest_first(self, tmp_path: Path) -> None:
+        """A secret that contains another leaves no fragment, and an empty one is ignored."""
+        source = tmp_path / "raw.zip"
+        with zipfile.ZipFile(source, "w") as writer:
+            writer.writestr("trace.trace", "first-secret-extended first-secret other-secret")
+
+        assert redact_zip(source, tmp_path / "trace.zip", ["", "first-secret", "first-secret-extended", "other-secret"])
+        with zipfile.ZipFile(tmp_path / "trace.zip") as reader:
+            assert reader.read("trace.trace") == b" ".join([TRACE_REDACTION_MARKER] * 3)
+
+    def test_a_secret_json_escapes_is_scrubbed(self, tmp_path: Path) -> None:
+        """A quote or a backslash in the password does not hide it from the scrub."""
+        secret = 'quote"back\\slash-secret'
+        source = tmp_path / "raw.zip"
+        with zipfile.ZipFile(source, "w") as writer:
+            writer.writestr("trace.trace", json.dumps({"value": secret}))
+
+        assert redact_zip(source, tmp_path / "trace.zip", secret) == 1
+        with zipfile.ZipFile(tmp_path / "trace.zip") as reader:
+            assert json.loads(reader.read("trace.trace")) == {"value": TRACE_REDACTION_MARKER.decode()}
+
+
+class _StagedTracing:
+    """A context's tracing that writes a known trace and records where it was asked to."""
+
+    def __init__(self, entry: bytes) -> None:
+        self.entry = entry
+        self.written: list[Path] = []
+
+    @property
+    def tracing(self) -> _StagedTracing:
+        """Stand in for the browser context as well as its tracing."""
+        return self
+
+    def stop(self, path: str) -> None:
+        """Write the raw trace where the caller asked for it."""
+        self.written.append(Path(path))
+        with zipfile.ZipFile(path, "w") as writer:
+            writer.writestr("trace.trace", self.entry)
+
+
+class TestTraceIsAlwaysStaged:
+    """Playwright never writes a raw trace into the directory CI collects."""
+
+    @pytest.mark.parametrize(
+        ("secrets", "expected"),
+        [
+            pytest.param(frozenset[str](), b"typed a-very-secret-password", id="no-known-password"),
+            pytest.param(
+                frozenset({"a-very-secret-password"}), b"typed " + TRACE_REDACTION_MARKER, id="known-password"
+            ),
+        ],
+    )
+    def test_the_raw_trace_goes_to_a_temporary_file(
+        self, tmp_path: Path, secrets: frozenset[str], expected: bytes
+    ) -> None:
+        """With no known password the trace is copied through unchanged, by the same staged path."""
+        instance = _StagedTracing(b"typed a-very-secret-password")
+        destination = tmp_path / "artifacts" / "case-trace.zip"
+
+        _stop_tracing_redacted(instance, destination, secrets)
+
+        (raw,) = instance.written
+        assert not raw.is_relative_to(tmp_path)
+        assert not raw.exists()
+        with zipfile.ZipFile(destination) as reader:
+            assert reader.namelist() == ["trace.trace"]
+            assert reader.read("trace.trace") == expected
+
+
+EPHEMERAL_PASSWORD = "ephemeral-Secret-1"
+OTHER_PASSWORD = "other-Secret-2"
+DURABLE_PASSWORD = "durable-Secret-3"
+
+TRACE_CONFTEST = f"""
+import json
+import os
+import zipfile
+
+import pytest
+
+from webbpulse.e2e.journeys import LoginForm
+
+pytest_plugins = ["webbpulse.e2e"]
+{ENVIRONMENT}
+os.environ.update(
+    E2E_MINT_ENABLED="true",
+    E2E_KMS_KEY_ID="alias/example",
+    E2E_ISSUER="https://api.staging.example.invalid",
+    E2E_AUDIENCE="example",
+    E2E_USER_EMAIL="",
+    E2E_USER_PASSWORD=os.environ.get("TEST_DURABLE_PASSWORD", ""),
+    E2E_BROWSER_ARTIFACTS_DIR="artifacts",
+)
+
+
+class Tracing:
+    def __init__(self):
+        self.entries = []
+
+    def start(self, **_):
+        pass
+
+    def stop(self, path=None):
+        if path is not None:
+            with zipfile.ZipFile(path, "w") as writer:
+                writer.writestr("trace.trace", json.dumps(self.entries))
+
+
+class Page:
+    def __init__(self, context):
+        self.context = context
+
+    def goto(self, *_args, **_kwargs):
+        pass
+
+    click = close = wait_for_selector = on = goto
+
+    def fill(self, selector, value):
+        self.context.tracing.entries.append([selector, value])
+
+
+class Context:
+    def __init__(self):
+        self.tracing = Tracing()
+        self.pages = []
+
+    def new_page(self):
+        return Page(self)
+
+    def close(self):
+        pass
+
+
+class Browser:
+    def new_context(self, **_):
+        return Context()
+
+
+@pytest.fixture(scope="session")
+def browser():
+    return Browser()
+
+
+@pytest.fixture(scope="session")
+def anon():
+    return object()
+
+
+@pytest.fixture(scope="session")
+def admin_mint_token():
+    return "admin-token"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def e2e_hygiene():
+    pass
+
+
+@pytest.fixture(scope="session")
+def login_form():
+    return LoginForm(path="/login")
+"""
+
+
+class TestTraceKeepsNoTypedPassword:
+    """A failed case's trace holds no password, whichever user the case signed in as."""
+
+    @pytest.fixture(autouse=True)
+    def created(self, monkeypatch: pytest.MonkeyPatch) -> list[EphemeralUser]:
+        """Replace the create and delete calls, and return the users the inner run created."""
+        users: list[EphemeralUser] = []
+
+        def create(*_args: object, **_kwargs: object) -> EphemeralUser:
+            """Hand back a user with a known password, as the create route would."""
+            own = Credentials(email="e2e-1@e2e.invalid", password=EPHEMERAL_PASSWORD, user_id="u1", ephemeral=True)
+            users.append(EphemeralUser(credentials=own, user_id="u1"))
+            return users[-1]
+
+        def deleted(*_args: object, **_kwargs: object) -> str:
+            """Report a clean delete."""
+            return ""
+
+        monkeypatch.setattr(e2e, "attempt_ephemeral_user", create)
+        monkeypatch.setattr(e2e, "describe_delete_failure", deleted)
+        return users
+
+    def _trace(self, pytester: pytest.Pytester, case: str) -> bytes:
+        """Run one failing case against a fake browser and return its trace entry."""
+        pytester.makeconftest(TRACE_CONFTEST)
+        pytester.makepyfile(test_trace=case)
+        pytester.runpytest_inprocess("-p", "no:cacheprovider").assert_outcomes(failed=1)
+        (written,) = (pytester.path / "artifacts").glob("*-trace.zip")
+        with zipfile.ZipFile(written) as reader:
+            return reader.read("trace.trace")
+
+    @pytest.mark.parametrize(
+        ("case", "password"),
+        [
+            pytest.param("def test_it(signed_in_page):\n    assert False", EPHEMERAL_PASSWORD, id="signed-in-page"),
+            pytest.param(
+                "def test_it(page, ephemeral_user):\n"
+                "    page.fill('#password', ephemeral_user.credentials.password)\n"
+                "    assert False",
+                EPHEMERAL_PASSWORD,
+                id="typed-by-the-case",
+            ),
+            pytest.param(
+                "from webbpulse.e2e.browser import sign_in\n"
+                "from webbpulse.e2e.ephemeral import Credentials\n"
+                "def test_it(page, login_form, e2e_env):\n"
+                f"    sign_in(page, login_form, e2e_env, Credentials(email='o', password='{OTHER_PASSWORD}'))\n"
+                "    assert False",
+                OTHER_PASSWORD,
+                id="another-user",
+            ),
+        ],
+    )
+    def test_no_durable_password_is_configured(self, pytester: pytest.Pytester, case: str, password: str) -> None:
+        """With `E2E_USER_PASSWORD` empty the trace is still scrubbed of what was typed."""
+        trace = self._trace(pytester, case)
+        assert password.encode() not in trace
+        assert TRACE_REDACTION_MARKER in trace
+
+    def test_the_durable_password_is_still_scrubbed(
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both passwords go when a case types the durable one beside the ephemeral user's."""
+        monkeypatch.setenv("TEST_DURABLE_PASSWORD", DURABLE_PASSWORD)
+        case = (
+            "def test_it(signed_in_page, e2e_env):\n"
+            "    signed_in_page.fill('#password', e2e_env.user_password)\n"
+            "    assert False"
+        )
+        trace = self._trace(pytester, case)
+        assert DURABLE_PASSWORD.encode() not in trace
+        assert EPHEMERAL_PASSWORD.encode() not in trace
+        assert trace.count(TRACE_REDACTION_MARKER) == 2
+
+    def test_a_case_that_never_signs_in_creates_no_user(
+        self, pytester: pytest.Pytester, created: list[EphemeralUser]
+    ) -> None:
+        """Working out what to scrub does not bring an ephemeral user into being."""
+        trace = self._trace(pytester, "def test_it(page):\n    page.fill('#search', 'hello')\n    assert False")
+        assert b"hello" in trace
+        assert created == []
 
 
 class _RecordingPage:
