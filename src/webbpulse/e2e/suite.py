@@ -949,7 +949,7 @@ class TestIdentity:
             pytest.skip("this deployment does not offer the ephemeral user route, so there is no user to enrol")
 
         try:
-            session = login(anon, user.credentials.email, user.credentials.password)
+            session = login(anon, user.credentials.email, user.credentials.password, ephemeral=True)
 
             enrol = session.client.post(f"{IDENTITY_PREFIX}{TOTP_ENROL_PATH}", json={})
             assert enrol.status_code == 200, (
@@ -1025,7 +1025,7 @@ class TestIdentity:
         """
         if not e2e_env.signs_in:
             pytest.skip("this run does not sign in, so there is no session to log out")
-        session = login(anon, credentials.email, credentials.password)
+        session = login(anon, credentials.email, credentials.password, ephemeral=credentials.ephemeral)
         response = logout(session)
         assert response.status_code in (200, 204), f"logout answered {response.status_code}: {response.text[:200]}"
 

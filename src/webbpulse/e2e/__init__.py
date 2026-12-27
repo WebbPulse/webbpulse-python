@@ -995,9 +995,11 @@ def user_session(e2e_env: E2EEnvironment, anon: E2EClient, credentials: Credenti
     A read-only run that opted in with `E2E_READ_ONLY_SIGNED_IN` signs in instead, with a
     session whose client refuses every write. Collection has already skipped every case
     that requests this fixture without the `e2e_signed_in_read_only` marker.
+
+    A refused login fails at once and names the user, ephemeral or durable.
     """
     if e2e_env.signs_in:
-        return login(anon, credentials.email, credentials.password)
+        return login(anon, credentials.email, credentials.password, ephemeral=credentials.ephemeral)
     if not e2e_env.signs_in_read_only:
         pytest.skip(READ_ONLY_REASON)
     return login(anon, credentials.email, credentials.password, read_only=True)

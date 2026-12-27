@@ -1,4 +1,4 @@
-"""Sign the durable e2e user in through the real login route, and mint a token in staging.
+"""Sign the e2e user in through the real login route, and mint a token in staging.
 
 Two identities, for two different questions. The durable user logs in the way a person
 does, so it exercises the route, the limiter, the hooks and the cookie or header the
@@ -53,7 +53,10 @@ DEFAULT_ACCESS_TOKEN_TTL = 600.0
 
 
 class LoginFailed(RuntimeError):
-    """The durable e2e user could not sign in, so every authenticated test would be noise."""
+    """The run's e2e user could not sign in, so every authenticated test would be noise.
+
+    The message names the user: the durable one, or an ephemeral one by its address.
+    """
 
 
 class RefreshFailed(RuntimeError):
@@ -291,6 +294,31 @@ def _extract_token(payload: Any, *names: str) -> str:
     return ""
 
 
+def _login_refusal(login_path: str, status_code: int, user: str, *, ephemeral: bool) -> str:
+    """The message for a login that did not answer 200, naming the user and what to check.
+
+    Args:
+        login_path: The login route.
+        status_code: The status the route answered.
+        user: The user as the message names it.
+        ephemeral: Whether this run created the user.
+
+    Returns:
+        The message, which holds no password.
+    """
+    refusal = f"POST {login_path} answered {status_code} for {user}."
+    if not ephemeral:
+        return (
+            f"{refusal} Check E2E_USER_EMAIL and the environment secret E2E_USER_PASSWORD, and that "
+            "the account exists and is verified in this environment."
+        )
+    return (
+        f"{refusal} This run created that user, so the durable user's credentials are not involved. A 401 "
+        "straight after the create means the login did not find what the create had just written, which a "
+        "real new user can meet too: look for an eventually consistent read in the product's login path."
+    )
+
+
 def login(
     client: E2EClient,
     email: str,
@@ -301,8 +329,9 @@ def login(
     refresh_skew: float = DEFAULT_REFRESH_SKEW,
     access_token_ttl: float = DEFAULT_ACCESS_TOKEN_TTL,
     read_only: bool = False,
+    ephemeral: bool = False,
 ) -> IdentitySession:
-    """Sign the durable e2e user in through the real login route.
+    """Sign an e2e user in through the real login route, the durable one by default.
 
     Raises rather than returning a broken session: an authenticated suite running against a
     failed login produces a column of 401s that say nothing about the routes under test.
@@ -315,24 +344,40 @@ def login(
     With `read_only`, the session's `client` refuses every method but GET, HEAD and OPTIONS.
     The login POST goes through `client` and the refresh POST through the session's private
     `_auth_client`, so the token exchange is the only write the session ever sends.
+
+    `ephemeral` says this run has just created the user, and changes only how a failure names
+    it. No refusal is retried: a new user refused by the login route is a finding.
+
+    Args:
+        client: The client to sign in with.
+        email: The address to sign in as.
+        password: The password to sign in with.
+        login_path: The login route.
+        refresh_path: The route the session refreshes through.
+        refresh_skew: How many seconds before expiry the session refreshes.
+        access_token_ttl: The lifetime assumed for a token with no readable `exp`.
+        read_only: Whether the session's client refuses every write.
+        ephemeral: Whether this run has just created the user.
+
+    Returns:
+        The signed-in session.
+
+    Raises:
+        LoginFailed: The route refused the login, or answered 200 without a usable token.
     """
+    user = f"the ephemeral e2e user {email}" if ephemeral else "the durable e2e user"
     response = client.post(login_path, json={"email": email, "password": password})
     if response.status_code != 200:
-        msg = (
-            f"POST {login_path} answered {response.status_code} for the durable e2e user. "
-            "Check E2E_USER_EMAIL and the environment secret E2E_USER_PASSWORD, and that "
-            "the account exists and is verified in this environment."
-        )
-        raise LoginFailed(msg)
+        raise LoginFailed(_login_refusal(login_path, response.status_code, user, ephemeral=ephemeral))
     try:
         payload = response.json()
     except ValueError as error:
-        msg = f"POST {login_path} answered 200 with a body that is not JSON"
+        msg = f"POST {login_path} answered 200 for {user} with a body that is not JSON"
         raise LoginFailed(msg) from error
 
     access_token = _extract_token(payload, "access_token", "accessToken", "token")
     if not access_token:
-        msg = f"POST {login_path} answered 200 with no access token in the body"
+        msg = f"POST {login_path} answered 200 for {user} with no access token in the body"
         raise LoginFailed(msg)
 
     header, claims = decode_claims(access_token)
