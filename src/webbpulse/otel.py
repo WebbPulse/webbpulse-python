@@ -118,9 +118,12 @@ import threading
 import time
 import warnings
 from collections import deque
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import urlsplit
+
+from webbpulse.url_redaction import redact_path, redact_query, redact_url, redact_urls_in_text
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -135,6 +138,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from opentelemetry.sdk.trace.export import SpanExporter
     from opentelemetry.sdk.trace.sampling import Sampler, SamplingResult
     from opentelemetry.trace import Link, SpanKind
+    from opentelemetry.trace import Span as TraceSpan
     from opentelemetry.trace.span import TraceState
     from opentelemetry.util.types import Attributes
 
@@ -157,6 +161,7 @@ __all__ = [
     "instrument_fastapi",
     "is_tracing_enabled",
     "note_shutdown_signal",
+    "redact_server_span",
     "resolve_sample_ratio",
     "resolve_shutdown_flush_timeout",
     "shutdown_log_export",
@@ -1695,7 +1700,9 @@ def _record_attributes(record: logging.LogRecord) -> dict[str, str | bool | int 
     for name, value in vars(record).items():
         if name in _STANDARD_RECORD_FIELDS or name.startswith("_"):
             continue
-        if isinstance(value, str | bool | int | float):
+        if isinstance(value, str):
+            attributes[name] = redact_urls_in_text(value)
+        elif isinstance(value, bool | int | float):
             attributes[name] = value
     return attributes
 
@@ -1746,7 +1753,7 @@ class OtlpLoggingHandler(logging.Handler):
                 observed_timestamp=time.time_ns(),
                 severity_number=_severity_number(record.levelno),
                 severity_text=record.levelname,
-                body=record.getMessage(),
+                body=redact_urls_in_text(record.getMessage()),
                 attributes=_record_attributes(record),
                 exception=exception,
             )
@@ -2260,7 +2267,9 @@ def instrument_fastapi(
         )
 
     FastAPIInstrumentor.instrument_app(
-        app, excluded_urls=excluded_urls if excluded_urls is not None else "health,ready"
+        app,
+        excluded_urls=excluded_urls if excluded_urls is not None else "health,ready",
+        server_request_hook=redact_server_span,
     )
 
     should_flush = _running_on_lambda() if flush_per_request is None else flush_per_request
@@ -2270,6 +2279,133 @@ def instrument_fastapi(
 
     if flush_on_shutdown:
         _wrap_lifespan_with_shutdown_flush(app, resolve_shutdown_flush_timeout(shutdown_flush_timeout_millis))
+
+
+_URL_FULL: Final = "url.full"
+_URL_PATH: Final = "url.path"
+_URL_QUERY: Final = "url.query"
+_HTTP_URL: Final = "http.url"
+_HTTP_TARGET: Final = "http.target"
+_HTTP_ROUTE: Final = "http.route"
+_KNOWN_METHODS: Final[frozenset[str]] = frozenset(
+    {"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"},
+)
+
+
+def _scope_text(scope: Mapping[str, Any], key: str) -> str:
+    """One ASGI scope value as text, decoding bytes as UTF-8 and treating anything else as empty.
+
+    Args:
+        scope: The ASGI scope.
+        key: The scope key to read.
+
+    Returns:
+        The value as a string, or `""`.
+    """
+    value = scope.get(key)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else ""
+
+
+def _redacted_event_attributes(attributes: Attributes) -> Attributes:
+    """A span event's attributes with every absolute URL in a string value redacted.
+
+    Args:
+        attributes: The event attributes as the caller gave them.
+
+    Returns:
+        The same attributes, with string values through `redact_urls_in_text`.
+    """
+    if not attributes:
+        return attributes
+    return {key: redact_urls_in_text(value) if isinstance(value, str) else value for key, value in attributes.items()}
+
+
+def _redact_span_errors(span: TraceSpan) -> None:
+    """Make one span redact URLs in the exception events and status it records from now on.
+
+    The instrumentation records an escaping exception on the server span after the request
+    hook has run, as an `exception` event whose message and stack trace quote whatever the
+    exception said, and as an error status whose description does too. An HTTP client's
+    error names the URL it called, query and all. Wrapping this span's own `add_event` and
+    `set_status` catches both, since `record_exception` goes through `add_event`.
+
+    Args:
+        span: The span to wrap.
+    """
+    from opentelemetry.trace import Status  # noqa: PLC0415
+
+    add_event = span.add_event
+    set_status = span.set_status
+
+    def redacting_add_event(name: str, attributes: Attributes = None, timestamp: int | None = None) -> None:
+        """Add the event with its string attributes' URLs redacted."""
+        add_event(name, _redacted_event_attributes(attributes), timestamp)
+
+    def redacting_set_status(status: Any, description: str | None = None) -> None:
+        """Set the status with any URL in its description redacted."""
+        if isinstance(status, Status) and status.description:
+            status = Status(status.status_code, redact_urls_in_text(status.description))
+        set_status(status, redact_urls_in_text(description) if description else description)
+
+    span.add_event = redacting_add_event  # type: ignore[method-assign]
+    span.set_status = redacting_set_status  # type: ignore[method-assign]
+
+
+def redact_server_span(span: TraceSpan, scope: Mapping[str, Any]) -> None:
+    """Rewrite a server span's URL attributes and name so no secret in the URL is exported.
+
+    `instrument_fastapi` installs this as the FastAPI instrumentation's server request hook,
+    which runs right after the span starts with the raw URL on it. The upstream
+    instrumentation only redacts four signature parameters; this replaces every URL
+    attribute the span carries:
+
+    - `http.route` is kept as the route template, with any secret-looking segment replaced,
+      since the instrumentation falls back to the raw path for a host-routed match.
+    - The span name becomes `<method> <route>`, or the bare method when no route matched,
+      so a raw path never names a span.
+    - `url.path` and `http.target` keep the raw path and query with token-like path
+      segments and query values replaced, `url.query` the redacted query, and `url.full`
+      and `http.url` the redacted origin and path followed by that same redacted query,
+      rebuilt from the raw query string rather than the decoded one upstream wrote.
+
+    Only attributes already on the span are rewritten, so the semantic convention mode the
+    instrumentation chose is preserved. The span's later `exception` events and error status
+    description have every absolute URL in them redacted too.
+
+    Args:
+        span: The server span the instrumentation just started.
+        scope: The ASGI scope of the request.
+    """
+    if not span.is_recording():
+        return
+    _redact_span_errors(span)
+    existing = getattr(span, "attributes", None)
+    present: Mapping[str, Any] = existing if isinstance(existing, Mapping) else {}
+    path = redact_path(_scope_text(scope, "path"))
+    query = redact_query(_scope_text(scope, "query_string"))
+    target = f"{path}?{query}" if query else path
+
+    route_value = present.get(_HTTP_ROUTE)
+    route = redact_path(route_value) if isinstance(route_value, str) and route_value else None
+    if route is not None:
+        span.set_attribute(_HTTP_ROUTE, route)
+    raw_method = _scope_text(scope, "method").strip().upper()
+    method = raw_method if raw_method in _KNOWN_METHODS else "HTTP"
+    span.update_name(f"{method} {route}" if route is not None else method)
+
+    if _URL_PATH in present:
+        span.set_attribute(_URL_PATH, path)
+    if _URL_QUERY in present:
+        span.set_attribute(_URL_QUERY, query)
+    if _HTTP_TARGET in present:
+        span.set_attribute(_HTTP_TARGET, target)
+    for key in (_URL_FULL, _HTTP_URL):
+        value = present.get(key)
+        if isinstance(value, str):
+            base = redact_url(value.partition("?")[0])
+            span.set_attribute(key, f"{base}?{query}" if query else base)
 
 
 def _wrap_with_flush(app: FastAPI, timeout_millis: int) -> None:

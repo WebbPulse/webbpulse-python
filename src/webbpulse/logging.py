@@ -14,6 +14,8 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, TextIO
 
+from webbpulse.url_redaction import REDACTED, redact_urls_in_text
+
 __all__ = [
     "EXTRA_COLLISION_PREFIX",
     "MIN_REDACTABLE_LENGTH",
@@ -27,7 +29,6 @@ __all__ = [
     "get_logger",
 ]
 
-REDACTED: Final = "[redacted]"
 EXTRA_COLLISION_PREFIX: Final = "extra_"
 MIN_REDACTABLE_LENGTH: Final = 4
 
@@ -190,7 +191,10 @@ class JsonFormatter(logging.Formatter):
     """Render a `LogRecord` as one line of JSON.
 
     The keys match the ones Lambda uses for its own JSON format, including `errorType`,
-    `errorMessage` and `stackTrace` for an exception, so one query reads both.
+    `errorMessage` and `stackTrace` for an exception, so one query reads both. Every absolute
+    URL in the message, the exception and the string `extra` values passes through
+    `webbpulse.url_redaction.redact_url` first, so a token in a URL an error quotes is never
+    written.
     """
 
     def __init__(self, *, service: str | None = None, environment: str | None = None) -> None:
@@ -209,7 +213,7 @@ class JsonFormatter(logging.Formatter):
             .isoformat(timespec="milliseconds")
             .replace("+00:00", "Z"),
             "level": record.levelname,
-            "message": record.getMessage(),
+            "message": redact_urls_in_text(record.getMessage()),
             "logger": record.name,
         }
         payload.update(self._static)
@@ -220,14 +224,14 @@ class JsonFormatter(logging.Formatter):
             if exc_type is not None:
                 payload["errorType"] = exc_type.__name__
             if exc_value is not None:
-                payload["errorMessage"] = str(exc_value)
-            payload["stackTrace"] = self.formatException(record.exc_info).splitlines()
+                payload["errorMessage"] = redact_urls_in_text(str(exc_value))
+            payload["stackTrace"] = redact_urls_in_text(self.formatException(record.exc_info)).splitlines()
         if record.stack_info:
             payload["stackInfo"] = self.formatStack(record.stack_info).splitlines()
 
         for key, value in record.__dict__.items():
             if key not in _RESERVED and key not in payload and not key.startswith("_"):
-                payload[key] = value
+                payload[key] = redact_urls_in_text(value) if isinstance(value, str) else value
 
         for key, value in _request_context().items():
             payload.setdefault(key, value)

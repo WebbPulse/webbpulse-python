@@ -1,0 +1,309 @@
+"""Tests that no secret in a request URL reaches an exported span or an emitted log line.
+
+The end to end cases drive a real `create_app` application through the FastAPI
+instrumentation into an in-memory span exporter, and render every captured log record
+through `JsonFormatter`, which is what a deployed service writes. The fake token sits in the
+path, in the query and inside a nested `return_to` URL.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator, Mapping
+from typing import Any
+from urllib.parse import quote, quote_plus
+
+import pytest
+from fastapi import APIRouter
+from fastapi.testclient import TestClient
+from opentelemetry import trace
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from webbpulse import otel
+from webbpulse.http import create_app
+from webbpulse.logging import JsonFormatter
+from webbpulse.otel import instrument_fastapi, redact_server_span
+from webbpulse.url_redaction import (
+    REDACTED,
+    looks_like_secret,
+    redact_path,
+    redact_query,
+    redact_url,
+    redact_urls_in_text,
+)
+
+FAKE_TOKEN = "tok_FAKE123secret"
+NESTED_RETURN_TO = f"https://app.example.com/callback?token={FAKE_TOKEN}&tab=billing"
+
+
+def _leaks(text: str) -> bool:
+    """Whether `text` carries the fake token in any encoding a URL could give it.
+
+    Args:
+        text: Rendered span or log output.
+
+    Returns:
+        Whether the token, or a percent-encoded form of it, appears.
+    """
+    forms = {FAKE_TOKEN, quote(FAKE_TOKEN, safe=""), quote_plus(FAKE_TOKEN), "FAKE123secret"}
+    return any(form in text for form in forms)
+
+
+def _span_text(span: ReadableSpan) -> str:
+    """Everything a span would export as text: its name, attributes and event attributes.
+
+    Args:
+        span: A finished span.
+
+    Returns:
+        One string holding all of it.
+    """
+    parts = [span.name]
+    parts.extend(f"{key}={value!r}" for key, value in (span.attributes or {}).items())
+    for event in span.events:
+        parts.append(event.name)
+        parts.extend(f"{key}={value!r}" for key, value in (event.attributes or {}).items())
+    return "\n".join(parts)
+
+
+def _clear_global_tracer_provider() -> None:
+    """Reset the set-once global tracer provider so the next install takes effect."""
+    trace._TRACER_PROVIDER = None
+    trace._TRACER_PROVIDER_SET_ONCE._done = False
+
+
+@pytest.fixture
+def exporter() -> Iterator[InMemorySpanExporter]:
+    """Install a global SDK tracer provider that exports into memory, and remove it after.
+
+    Yields:
+        The exporter every finished span lands in.
+    """
+    otel._CONFIGURED = False
+    otel._PROCESSOR = None
+    _clear_global_tracer_provider()
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    trace.set_tracer_provider(provider)
+    yield memory
+    provider.shutdown()
+    otel._CONFIGURED = False
+    otel._PROCESSOR = None
+    _clear_global_tracer_provider()
+
+
+def _app() -> Any:
+    """A `create_app` service with a templated route and a route whose error quotes a URL.
+
+    Returns:
+        The instrumented application.
+    """
+    router = APIRouter()
+
+    @router.get("/runs/{run_id}/log")
+    def run_log(run_id: str) -> dict[str, str]:
+        """Answer with the run id's length only, so the body never echoes it."""
+        return {"length": str(len(run_id))}
+
+    @router.get("/fetch")
+    def fetch() -> dict[str, str]:
+        """Fail the way an HTTP client does, quoting the URL it called."""
+        msg = f"Client error '401 Unauthorized' for url 'https://api.example.com/v1/items?access_token={FAKE_TOKEN}'"
+        raise RuntimeError(msg)
+
+    app = create_app(domain_routers=[router], service_name="probe", version="1.0.0", instrument=False)
+    instrument_fastapi(app, excluded_urls="", flush_per_request=False, flush_on_shutdown=False)
+    return app
+
+
+def _requests(client: TestClient) -> None:
+    """Send the secret-bearing requests every end to end case shares.
+
+    Args:
+        client: The test client for `_app`.
+    """
+    query = {"token": FAKE_TOKEN, "page": "2", "sort": "created_at", "return_to": NESTED_RETURN_TO}
+    assert client.get(f"/runs/{FAKE_TOKEN}/log", params=query).status_code == 200
+    assert client.get(f"/missing/{FAKE_TOKEN}", params={"code": FAKE_TOKEN}).status_code == 404
+    assert client.get("/fetch", params={"redirect_uri": NESTED_RETURN_TO}).status_code == 500
+
+
+def _server_spans(exporter: InMemorySpanExporter) -> list[ReadableSpan]:
+    """The server spans the requests produced.
+
+    Args:
+        exporter: The in-memory exporter.
+
+    Returns:
+        Each finished span of kind `SERVER`.
+    """
+    return [span for span in exporter.get_finished_spans() if span.kind == trace.SpanKind.SERVER]
+
+
+def test_no_exported_span_carries_the_token(exporter: InMemorySpanExporter) -> None:
+    """The token in the path, the query and a nested `return_to` never reaches a span."""
+    with TestClient(_app(), raise_server_exceptions=False) as client:
+        _requests(client)
+
+    spans = exporter.get_finished_spans()
+    assert len(_server_spans(exporter)) == 3
+    leaked = [span.name for span in spans if _leaks(_span_text(span))]
+    assert leaked == []
+
+
+def test_the_server_span_is_named_for_the_route_template(exporter: InMemorySpanExporter) -> None:
+    """The matched route's template names the span and fills `http.route`."""
+    with TestClient(_app(), raise_server_exceptions=False) as client:
+        _requests(client)
+
+    first = _server_spans(exporter)[0]
+    assert first.name == "GET /runs/{run_id}/log"
+    assert (first.attributes or {}).get("http.route") == "/runs/{run_id}/log"
+
+
+def test_an_unmatched_path_names_the_span_by_method_alone(exporter: InMemorySpanExporter) -> None:
+    """A 404 has no route, so its span is named for the method and its raw path is redacted."""
+    with TestClient(_app(), raise_server_exceptions=False) as client:
+        _requests(client)
+
+    missing = _server_spans(exporter)[1]
+    assert missing.name == "GET"
+    assert (missing.attributes or {}).get("http.target") == f"/missing/{REDACTED}?code={REDACTED}"
+
+
+def test_a_non_secret_query_value_survives_on_the_span(exporter: InMemorySpanExporter) -> None:
+    """Ordinary parameters stay readable next to the redacted ones."""
+    with TestClient(_app(), raise_server_exceptions=False) as client:
+        _requests(client)
+
+    attributes: Mapping[str, Any] = _server_spans(exporter)[0].attributes or {}
+    target = str(attributes.get("http.target"))
+    url = str(attributes.get("http.url"))
+    for rendered in (target, url):
+        assert "page=2" in rendered
+        assert "sort=created_at" in rendered
+        assert f"token={REDACTED}" in rendered
+        assert "tab%3Dbilling" in rendered
+
+
+def test_no_emitted_log_line_carries_the_token(
+    exporter: InMemorySpanExporter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Rendered as a deployed service writes them, no log line holds the token."""
+    del exporter
+    with caplog.at_level(logging.DEBUG), TestClient(_app(), raise_server_exceptions=False) as client:
+        _requests(client)
+
+    formatter = JsonFormatter(service="probe")
+    lines = [formatter.format(record) for record in caplog.records]
+    assert any('"message":"request"' in line for line in lines)
+    assert any("Unhandled exception" in line for line in lines)
+    assert [line for line in lines if _leaks(line)] == []
+
+
+def test_the_request_log_records_the_template_or_the_redacted_path(caplog: pytest.LogCaptureFixture) -> None:
+    """The access log's path is the route template, or the raw path with its token replaced."""
+    with (
+        caplog.at_level(logging.INFO, logger="webbpulse.http"),
+        TestClient(_app(), raise_server_exceptions=False) as client,
+    ):
+        _requests(client)
+
+    paths = [getattr(record, "http_path", None) for record in caplog.records if record.getMessage() == "request"]
+    assert paths == ["/runs/{run_id}/log", f"/missing/{REDACTED}", "/fetch"]
+
+
+def test_redact_server_span_rewrites_the_stable_url_attributes() -> None:
+    """`url.full`, `url.path` and `url.query` are rewritten as well as the old names."""
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    raw_query = f"token={FAKE_TOKEN}&page=2&return_to={quote(NESTED_RETURN_TO, safe='')}"
+    span = provider.get_tracer("test").start_span(
+        f"GET /runs/{FAKE_TOKEN}",
+        attributes={
+            "url.full": f"https://api.example.com/runs/{FAKE_TOKEN}?token={FAKE_TOKEN}",
+            "url.path": f"/runs/{FAKE_TOKEN}",
+            "url.query": raw_query,
+            "http.route": "/runs/{run_id}",
+        },
+    )
+    scope = {"method": "GET", "path": f"/runs/{FAKE_TOKEN}", "query_string": raw_query.encode()}
+    redact_server_span(span, scope)
+    span.end()
+
+    finished = memory.get_finished_spans()[0]
+    attributes = finished.attributes or {}
+    assert not _leaks(_span_text(finished))
+    assert finished.name == "GET /runs/{run_id}"
+    assert attributes["url.path"] == f"/runs/{REDACTED}"
+    assert str(attributes["url.query"]).startswith(f"token={REDACTED}&page=2&return_to=")
+    assert attributes["url.full"] == f"https://api.example.com/runs/{REDACTED}?" + str(attributes["url.query"])
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["token", "access_token", "id_token", "code", "state", "signature", "sig", "key", "secret", "password", "session"],
+)
+def test_every_deny_listed_name_is_redacted(name: str) -> None:
+    """A deny-listed name loses its value whatever the value looks like."""
+    assert redact_query(f"{name}=short&page=2") == f"{name}={REDACTED}&page=2"
+
+
+def test_amazon_signed_url_parameters_are_redacted_by_prefix() -> None:
+    """Every `X-Amz-*` parameter of a presigned URL is redacted, in any case."""
+    query = "X-Amz-Credential=AKIDEXAMPLE&x-amz-date=20261227T000000Z&X-Amz-Signature=abc&inline=1"
+    assert redact_query(query) == (
+        f"X-Amz-Credential={REDACTED}&x-amz-date={REDACTED}&X-Amz-Signature={REDACTED}&inline=1"
+    )
+
+
+def test_a_high_entropy_value_is_redacted_whatever_its_name() -> None:
+    """A token under an innocent name is still caught by the entropy heuristic."""
+    assert redact_query(f"ref={FAKE_TOKEN}&q=hello+world") == f"ref={REDACTED}&q=hello+world"
+
+
+def test_ordinary_values_are_not_mistaken_for_secrets() -> None:
+    """Words, numbers, dates and short ids keep their values."""
+    for value in ("created_at", "42", "2026-12-27", "billing", "hello world", "abc123"):
+        assert not looks_like_secret(value), value
+
+
+def test_a_nested_url_is_redacted_and_re_encoded() -> None:
+    """A token inside an encoded `return_to` is redacted and the value re-encoded."""
+    query = f"return_to={quote(NESTED_RETURN_TO, safe='')}&page=2"
+    redacted = redact_query(query)
+    assert not _leaks(redacted)
+    assert redacted.endswith("&page=2")
+    assert redacted.startswith("return_to=https%3A%2F%2Fapp.example.com%2Fcallback%3Ftoken%3D[redacted]")
+    assert "tab%3Dbilling" in redacted
+
+
+def test_a_doubly_nested_url_is_redacted() -> None:
+    """A URL inside a URL inside a query is redacted at every level."""
+    inner = quote(NESTED_RETURN_TO, safe="")
+    outer = quote(f"https://idp.example.com/authorize?redirect_uri={inner}", safe="")
+    assert not _leaks(redact_query(f"next={outer}"))
+
+
+def test_redact_url_covers_userinfo_path_and_fragment() -> None:
+    """Credentials, path tokens and an implicit-grant fragment are all redacted."""
+    url = f"https://user:pw@example.com/a/{FAKE_TOKEN}/b?page=2#access_token={FAKE_TOKEN}&expires_in=3600"
+    assert redact_url(url) == (
+        f"https://{REDACTED}@example.com/a/{REDACTED}/b?page=2#access_token={REDACTED}&expires_in=3600"
+    )
+
+
+def test_redact_path_keeps_a_route_template() -> None:
+    """Template placeholders and plain segments are left alone."""
+    assert redact_path("/runs/{run_id}/log") == "/runs/{run_id}/log"
+
+
+def test_redact_urls_in_text_rewrites_only_the_urls() -> None:
+    """Text around a quoted URL is unchanged."""
+    text = f"failed for url 'https://x.example.com/p?token={FAKE_TOKEN}' after 3 tries"
+    assert redact_urls_in_text(text) == f"failed for url 'https://x.example.com/p?token={REDACTED}' after 3 tries"
