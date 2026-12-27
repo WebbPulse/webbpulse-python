@@ -25,9 +25,17 @@ GATE = "gate-unit-test-value"
 class FakePlane:
     """A control plane that plans one run through a scripted sequence of statuses and log pages."""
 
-    def __init__(self, statuses: list[str], changes: Mapping[str, int] | None = None, working_directory: str = ""):
-        """Script the statuses `GET /runs/{id}` returns in order and the final change counts."""
+    def __init__(
+        self,
+        statuses: list[str],
+        changes: Mapping[str, int] | None = None,
+        working_directory: str = "",
+        vcs_repo: str | None = None,
+    ):
+        """Script the run statuses in order, the final change counts and the workspace's repository."""
         self.statuses = statuses
+        self.vcs_repo = vcs_repo
+        self.config_version_body: dict[str, Any] = {}
         self.changes = dict(changes or {"add": 1, "change": 0, "destroy": 0})
         self.working_directory = working_directory
         self.requests: list[httpx.Request] = []
@@ -49,9 +57,15 @@ class FakePlane:
             self.uploaded = request.content
             return httpx.Response(200)
         if path == "/api/v1/workspaces":
-            item = {"workspace_id": WS_ID, "name": "demo", "working_directory": self.working_directory}
+            item = {
+                "workspace_id": WS_ID,
+                "name": "demo",
+                "working_directory": self.working_directory,
+                "vcs_repo": self.vcs_repo,
+            }
             return httpx.Response(200, json={"items": [item]})
         if path == f"/api/v1/workspaces/{WS_ID}/config-versions":
+            self.config_version_body = json.loads(request.content)
             return httpx.Response(
                 201,
                 json={
@@ -652,6 +666,43 @@ def test_an_unreadable_keyring_is_quiet(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 APPLY_STATUSES = ["planning", "awaiting_confirmation", "applying", "applied"]
+
+
+def test_plan_uploads_a_speculative_config_version(tmp_path: Path) -> None:
+    """`plan` marks its upload speculative, so the plane lets only a plan use it."""
+    plane = FakePlane(["planned_and_finished"])
+    code, _, _ = _run(plane, ["plan", str(_config(tmp_path)), "-w", "demo"])
+    assert code == 0
+    assert plane.config_version_body["speculative"] is True
+
+
+def test_plan_plans_a_workspace_bound_to_a_repository(tmp_path: Path) -> None:
+    """`plan` on a VCS workspace uploads a speculative version and runs a plan-only run."""
+    plane = FakePlane(["planned_and_finished"], vcs_repo="WebbPulse/demo")
+    code, _, _ = _run(plane, ["plan", str(_config(tmp_path)), "-w", "demo"])
+    assert code == 0
+    assert plane.config_version_body["speculative"] is True
+    assert plane.run_body["plan_only"] is True
+
+
+def test_apply_uploads_a_config_version_that_is_not_speculative(tmp_path: Path) -> None:
+    """`apply` uploads a version the plane may apply."""
+    plane = FakePlane(list(APPLY_STATUSES))
+    code, _, err = _run(plane, ["apply", str(_config(tmp_path)), "-w", "demo", "--auto-approve"])
+    assert code == 0, err
+    assert plane.config_version_body["speculative"] is False
+
+
+def test_apply_refuses_a_workspace_bound_to_a_repository_before_uploading(tmp_path: Path) -> None:
+    """`apply` on a VCS workspace fails fast, naming the repository, and uploads nothing."""
+    plane = FakePlane(["planned"], vcs_repo="WebbPulse/demo")
+    code, _, err = _run(plane, ["apply", str(_config(tmp_path)), "-w", "demo", "--auto-approve"])
+    assert code == 1
+    assert "WebbPulse/demo's tracked branch" in err
+    assert "wp-tf plan" in err
+    assert plane.config_version_body == {}
+    assert plane.uploaded == b""
+    assert plane.run_body == {}
 
 
 def test_apply_prompts_confirms_and_streams_the_apply(tmp_path: Path) -> None:

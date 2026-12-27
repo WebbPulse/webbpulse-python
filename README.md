@@ -465,7 +465,10 @@ path), `confirm`, `discard`, `status`, `logs`, `runs` and `wait` on VCS-triggere
 `plan -w WS DIR` for a speculative plan of a configuration that carries no `cloud {}` block.
 `wp-tf apply` is legacy: it keeps working but gets no new features.
 
-`plan` tars a directory, starts a run on a control plane workspace and streams the log. Install it with the `tf`
+`plan` tars a directory, starts a run on a control plane workspace and streams the log. It uploads the
+configuration as speculative, so only a plan can use it and a workspace bound to a repository takes it too;
+`apply` on such a workspace is refused before anything uploads, since the plane applies only its tracked branch.
+Install it with the `tf`
 extra (the CodeArtifact `uv tool install` command under the GitHub token CLI, or add the extra to a
 project).
 
