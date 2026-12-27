@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.224.0
+
+### Changed
+
+- The zizmor `template-injection` audit in the workflow-lint gate now fails CI on a finding (PLAT-786). 0.219.0 ran it report-only to calibrate, and it found nothing in this repository's workflows, so enforcing it changes no current result. A `${{ ... }}` expression expanded straight into a `run:` shell now blocks the PR instead of warning. The published package is unchanged.
+
 ## 0.223.0
 
 ### Changed

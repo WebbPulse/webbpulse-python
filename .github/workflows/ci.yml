@@ -38,6 +38,7 @@ jobs:
     uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
     with:
       zizmor-audits: template-injection
+      zizmor-enforce: true
 
   dependency-pins:
     name: Dependency pins
