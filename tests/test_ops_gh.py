@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 import boto3
 import httpx
@@ -56,6 +56,8 @@ from webbpulse.ops.gh_child import (
     PINNED_PROGRAMS,
     RETIRED_SECONDS,
     RETIRED_TOKEN,
+    run_foreground,
+    stop_signals,
 )
 from webbpulse.ops.gh_token import (
     CACHE_MARGIN_SECONDS,
@@ -1923,6 +1925,128 @@ def test_a_real_childs_environment_holds_no_token(run: Wrapper, tmp_path: Path) 
     assert "GH_CONFIG_DIR=" in environment
     assert TOKEN_PREFIX not in environment
     assert f"{TOKEN_PREFIX}1" in hosts.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+@pytest.mark.parametrize(
+    "argv",
+    [("pr", "merge", "5"), ("pr", "view", "5"), ("run", "watch")],
+    ids=["one-off call", "captured call", "supervised watch"],
+)
+def test_a_signal_while_gh_is_being_started_still_stops_it(
+    run: Wrapper, monkeypatch: MonkeyPatch, tmp_path: Path, argv: tuple[str, ...], number: signal.Signals
+) -> None:
+    """A signal that lands before the wrapper holds its child neither leaves `gh` running nor is lost."""
+    _store_secret()
+    private = tmp_path / "private"
+    private.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private))
+    started: list[subprocess.Popen[str]] = []
+
+    class SignalledWhileStarting(subprocess.Popen[str]):
+        """A child whose parent is signalled before its constructor returns."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            """Start the child, then signal this process.
+
+            Args:
+                *args: As for `subprocess.Popen`.
+                **kwargs: As for `subprocess.Popen`.
+            """
+            super().__init__(*args, **kwargs)
+            started.append(self)
+            os.kill(os.getpid(), number)
+
+    monkeypatch.setattr(subprocess, "Popen", SignalledWhileStarting)
+    handlers = [signal.getsignal(each) for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
+
+    try:
+        code: object = _real_run(run, tmp_path / "gh", "exec sleep 8", *argv)
+    except SystemExit as stopped:
+        code = stopped.code
+    running = [child for child in started if child.returncode is None]
+    for child in running:
+        child.kill()
+        child.wait()
+
+    assert len(started) == 1
+    assert running == []
+    assert started[0].returncode == -signal.SIGTERM
+    assert code == 128 + number
+    assert [signal.getsignal(each) for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)] == handlers
+    for directory in private.iterdir():
+        _assert_retired(directory)
+
+
+def test_a_stop_during_a_token_refresh_stops_the_watch(run: Wrapper, clock: Clock, spawn: Spawn) -> None:
+    """The child is still running while its next token is fetched, so a stop then ends it too."""
+    spawn.scripts = [["running"]]
+
+    def refresh() -> InstallationToken:
+        """Be told to stop while asking for a token.
+
+        Raises:
+            SystemExit: Always.
+        """
+        raise SystemExit(128 + signal.SIGTERM)
+
+    with pytest.raises(SystemExit):
+        supervise(
+            [GH_PATH, "run", "watch"],
+            {},
+            InstallationToken(token=f"{TOKEN_PREFIX}x", expires_at=clock.now + 3600),
+            refresh=refresh,
+            spawn=spawn,
+            clock=clock,
+            stderr=io.StringIO(),
+        )
+
+    assert spawn.children[0].terminated
+
+
+def test_a_stop_during_the_ctrl_c_grace_period_stops_the_program(monkeypatch: MonkeyPatch) -> None:
+    """A program that ignores Ctrl-C is not left running by a SIGTERM that follows it."""
+    started: list[subprocess.Popen[bytes]] = []
+    signals = [signal.SIGINT, signal.SIGTERM]
+
+    class SignalledWhileWaiting(subprocess.Popen[bytes]):
+        """A child whose parent is interrupted in its first wait and told to stop in its second."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            """Start the child and keep a reference to it.
+
+            Args:
+                *args: As for `subprocess.Popen`.
+                **kwargs: As for `subprocess.Popen`.
+            """
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+        def wait(self, timeout: float | None = None) -> int:
+            """Signal this process while any signal is left, then wait.
+
+            Args:
+                timeout: The most seconds to wait.
+
+            Returns:
+                The child's return code.
+            """
+            if signals:
+                signal.raise_signal(signals.pop(0))
+            return super().wait(timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", SignalledWhileWaiting)
+
+    with stop_signals(), pytest.raises(SystemExit) as stopped:
+        run_foreground(["/bin/sleep", "8"], {})
+    [child] = started
+    left_running = child.returncode is None
+    child.kill()
+    child.wait()
+
+    assert signals == []
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert not left_running
 
 
 def test_a_stopped_wrapper_stops_gh_and_retires_the_token(

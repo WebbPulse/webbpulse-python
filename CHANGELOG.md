@@ -11,6 +11,25 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `webbpulse-gh` shows the fix when it refuses a flag before the command, or between `auth` and its subcommand (PLAT-1008): `put flags after the subcommand, e.g. webbpulse-gh pr list -R O/R`.
 
+## 0.246.0
+
+### Security
+
+- A failed browser case's Playwright trace is scrubbed by where credentials sit, not only by the values the suite knew (PLAT-991). The new `webbpulse.e2e.trace_scrub.scrub_trace` replaces the `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` headers, gate-style headers such as `X-Origin-Verify`, every cookie value, local and session storage values, the value of a password input in a snapshot, and any token, secret or password field in a JSON or form body at any depth, whatever its case. Credential keys include the device grant's `device_code` and `user_code`, `jwt`, `credential`, `session_id`, `private_key`, `signature` and `otp`. Every URL in the trace loses the values of its credential query and fragment parameters, such as `token`, `access_token`, `code` and the `state` beside it, `password`, `signature`, `sig`, `key`, `X-Amz-Signature` and `X-Amz-Credential`: page and request URLs, `Referer`, a network entry's `queryString`, and `Location` and `Content-Location` headers even when relative. That covers magic-link, share, invite, reset and OAuth callback links and signed URLs, and the rest of each URL is kept exactly. A body inlined as base64 that is neither JSON nor a form, such as HTML, is decoded so the known and found values are replaced inside it too. A value found that way is then replaced everywhere else it appears, alongside the typed passwords and gate cookies as before and the context's own cookie values, read at teardown.
+- The scrub fails closed. A trace entry that does not parse as its name promises, or a secret still present after the scrub, raises `TraceScrubError`, and the `context` fixture then keeps no trace at all: it writes a `<case>-trace-dropped.txt` note naming the entry, never its content, and prints the same line in the failed case's report. A scrubbed trace still opens in Playwright's trace viewer.
+- Under `GITHUB_ACTIONS=true` the suite registers each credential it creates with the runner through `::add-mask::` at the moment it exists (PLAT-1011): the minted admin token, the ephemeral user's password, and each session's access token, refresh token and refresh cookies, also after a refresh and a step-up. The command is written past pytest's capture, so it reaches the runner from a passing case and from every xdist worker.
+
+### Added
+
+- `webbpulse.e2e.register_trace_secret(page, secret)` scrubs a value a case types itself, such as a new password, from its trace. It raises `TypeError` for a page the plugin's `context` fixture did not make.
+- `webbpulse.e2e.masking.mask_in_runner_log(*values)` masks other values a product suite creates.
+
+## 0.245.1
+
+### Fixed
+
+- `webbpulse-gh` no longer leaves `gh` running when it is told to stop just as it starts `gh`, or while a watch refreshes its token (PLAT-1017). A signal that arrives while `gh` is being started is now acted on once `gh` can be stopped. This holds for one-off calls, captured calls and watches alike, and for a second signal that comes while the wrapper gives `gh` time to act on a Ctrl-C.
+
 ## 0.245.0
 
 ### Security

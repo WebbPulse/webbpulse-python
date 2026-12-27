@@ -44,7 +44,7 @@ from webbpulse.config import rate_limits_apply
 
 from . import runwide
 from .access_log import AccessLogEntry, AccessLogLookup, logs_client
-from .browser import RUN_PASSWORDS_KEY
+from .browser import RUN_PASSWORDS_KEY, register_trace_secret
 from .client import DEFAULT_PER_MINUTE, READ_ONLY_SIGNED_IN_MARKER, E2EClient, ReadOnlyViolation, RequestRecord
 from .document import build_openapi_document, identity_document_environment
 from .ephemeral import (
@@ -82,6 +82,7 @@ from .journeys import (
     Record,
     RouteSpec,
 )
+from .masking import install_capture_manager
 from .reporting import withhold_frame_values
 from .xdist import SHARED_STATE_GROUP, GroupingPlugin, worker_id
 
@@ -128,6 +129,7 @@ __all__ = [
     "environment_for_collection",
     "identity_document_environment",
     "pytest_addhooks",
+    "register_trace_secret",
     "step_up",
     "suite_requests",
 ]
@@ -616,7 +618,11 @@ def pytest_configure(config: pytest.Config) -> None:
 
     Any run but a local one also reports failures without argument or local values, since a
     deployed environment's credentials are live and its CI log is public.
+
+    The capture manager is handed to `masking`, so a credential the suite creates is masked
+    in the GitHub Actions log at once rather than only when a captured case fails.
     """
+    install_capture_manager(config.pluginmanager.getplugin("capturemanager"))
     if not _local_from_environ():
         withhold_frame_values(config)
     if not config.pluginmanager.has_plugin(GROUPING_PLUGIN_NAME):
@@ -1452,6 +1458,16 @@ def _warn_on_leftovers(request: pytest.FixtureRequest, results: Sequence[Any], p
 CONTROLLER_VERDICTS_KEY: pytest.StashKey[runwide.RunWideVerdicts] = pytest.StashKey()
 
 RUN_WIDE_HEADER = "webbpulse e2e run-wide checks"
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Forget the capture manager, so a later mask outside this session writes directly.
+
+    Args:
+        config: The pytest config being torn down.
+    """
+    del config
+    install_capture_manager(None)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
