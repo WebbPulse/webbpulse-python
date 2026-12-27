@@ -514,9 +514,13 @@ wp-tf logout
   `/<prefix>/access-gate/origin-verify` from SSM. The prefix comes from `--gate-prefix`, then
   `WP_TF_GATE_PREFIX`, then the host: `webbpulse-terraform-prod` for `terraform.webbpulse.com`
   and `webbpulse-terraform-stg` for `staging.terraform.webbpulse.com`. The region is the AWS
-  profile's, else `us-west-2`. With no credentials it goes on without a gate. A host default
-  that cannot be read prints a warning naming the parameter, and a prefix named on purpose
-  that cannot be read fails the command.
+  profile's, else `us-west-2`. When the environment sets no `AWS_PROFILE`,
+  `AWS_DEFAULT_PROFILE` or `AWS_ACCESS_KEY_ID`, the read uses the host's own profile if it is
+  configured: `WebbPulse-Terraform-Production/AgentToolkit` for `terraform.webbpulse.com` and
+  `WebbPulse-Terraform-Staging/AgentToolkit` for `staging.terraform.webbpulse.com`. A profile
+  you set is never overridden. With no credentials it goes on without a gate. A host default
+  that cannot be read prints a warning naming the parameter and the profile that can read
+  it, and a prefix named on purpose that cannot be read fails the command.
 - **Working directory.** When a workspace has a working directory, run `wp-tf` from that
   directory. The upload is rooted that many levels up, as HCP Terraform does.
 - **What the upload skips.** go-slug's defaults always apply: `.git/` and `.terraform/` are

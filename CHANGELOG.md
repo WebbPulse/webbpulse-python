@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.229.0
+
+### Changed
+
+- `wp-tf` reads a known host's access gate with that host's AWS profile when the caller chose none (TF-322). With no `AWS_PROFILE`, `AWS_DEFAULT_PROFILE` or `AWS_ACCESS_KEY_ID` set and `WebbPulse-Terraform-Production/AgentToolkit` (for `terraform.webbpulse.com`) or `WebbPulse-Terraform-Staging/AgentToolkit` (for `staging.terraform.webbpulse.com`) configured, the SSM read uses it, so an agent shell whose default profile reaches another account no longer fails with `ParameterNotFound` and then a 403. A profile or keys the caller set are used as before. A gate read that fails now names the profile that can read it, or how to sign in to it when it was the one used. `webbpulse.tf.gate` adds `HOST_GATE_PROFILES` and `gate_profile`.
+
 ## 0.228.0
 
 ### Added
