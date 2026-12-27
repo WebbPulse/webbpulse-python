@@ -1008,10 +1008,77 @@ def test_other_commands_pass_through(run: Wrapper, execute: Exec, argv: tuple[st
     assert passed[1:] == list(argv)
 
 
-def test_refusal_ignores_words_after_the_end_of_options() -> None:
-    """Arguments after a command's `--` are operands, never `auth` subcommands or flags."""
-    assert refusal(["auth", "status", "--", "--show-token"]) is None
-    assert refusal(["auth", "token", "--"]) is not None
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("--hostname", "github.com", "auth", "token"),
+        ("--hostname=github.com", "auth", "token"),
+        ("--hostname", "pr", "--hostname=github.com", "auth", "token"),
+        ("-h", "github.com", "auth", "token"),
+        ("-R", "o/r", "auth", "token"),
+        ("-Ro/r", "auth", "token"),
+        ("--repo", "o/r", "auth", "status", "--show-token"),
+        ("--repo", "pr", "auth", "token"),
+        ("--show-token", "auth", "status"),
+        ("-t", "auth", "status"),
+        ("--help", "auth", "token"),
+        ("--", "auth", "token"),
+        ("auth", "--hostname", "github.com", "token"),
+        ("auth", "--hostname=github.com", "token"),
+        ("auth", "--hostname", "github.com", "token", "--secure-storage"),
+        ("auth", "--secure-storage", "token"),
+        ("auth", "--hostname", "status", "token"),
+        ("auth", "-R", "o/r", "token"),
+        ("auth", "--", "token"),
+        ("auth", "token", "--"),
+        ("auth", "token", "--secure-storage"),
+        ("auth", "--hostname", "github.com", "status", "--show-token"),
+        ("auth", "--show-token", "status"),
+        ("auth", "-t", "status"),
+        ("auth", "--hostname", "github.com", "login"),
+        ("auth", "--hostname", "github.com", "logout"),
+        ("auth", "login"),
+        ("auth", "logout"),
+        ("auth", "refresh"),
+        ("auth", "switch"),
+        ("auth", "a-later-subcommand"),
+        ("auth", "status", "--show-token", "--active"),
+        ("auth", "status", "--active", "--show-token"),
+        ("auth", "status", "--show-token=true"),
+        ("auth", "status", "--hostname", "--", "--show-token"),
+        ("auth", "status", "--hostname", "--", "-t"),
+    ],
+)
+def test_no_flag_placement_gets_an_auth_command_past_the_refusal(
+    run: Wrapper, github: GitHub, execute: Exec, argv: tuple[str, ...]
+) -> None:
+    """A flag anywhere never hides `auth token`, `--show-token` or a sign-in change (PLAT-997)."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result.code == EXIT_FAILURE
+    assert "refusing gh" in result.stderr
+    assert execute.calls == []
+    assert github.minted == 0
+
+
+@pytest.mark.parametrize("argv", [["auth"], ["auth", "--help"], ["auth", "-h"]])
+def test_refusal_allows_the_auth_help(argv: list[str]) -> None:
+    """`auth` alone or with one help flag only prints its usage."""
+    assert refusal(argv) is None
+
+
+@pytest.mark.parametrize("argv", [("-R", "o/r", "pr", "list"), ("--repo=o/r", "pr", "list"), ("--help", "pr")])
+def test_any_command_after_a_flag_is_refused(run: Wrapper, execute: Exec, argv: tuple[str, ...]) -> None:
+    """A harmless command is refused too, and the message says to put the command first."""
+    _store_secret()
+
+    result = run(*argv)
+
+    assert result.code == EXIT_FAILURE
+    assert "put the command first" in result.stderr
+    assert execute.calls == []
 
 
 @pytest.mark.parametrize(
@@ -1040,7 +1107,7 @@ def test_refusal_allows_bare_help_and_version(argv: list[str]) -> None:
         (("copilot",), "refusing gh copilot"),
         (("t",), "not a gh built-in command"),
         (("x", "pr", "list"), "not a gh built-in command"),
-        (("--repo", "o/r", "printenv"), "not a gh built-in command"),
+        (("--repo", "o/r", "printenv"), "put the command first"),
     ],
 )
 def test_aliases_extensions_and_unknown_commands_are_refused_before_minting(

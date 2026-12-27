@@ -349,9 +349,11 @@ unexpired token. Every argument goes to `gh`; settings come from `WEBBPULSE_GH_O
 as `GH_TOKEN` after `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
 `GITHUB_ENTERPRISE_TOKEN` are removed, and its exit code is the
 wrapper's. Any failure exits `1` without starting `gh`. Commands that could print the token are
-refused with exit `1` before any token is obtained (PLAT-463): `auth token`, `auth status
--t`/`--show-token`, `alias`, `extension`/`ext`, `copilot`, and any first word that is not a `gh`
-built-in, which would run a user alias or extension with the token in its environment.
+refused with exit `1` before any token is obtained (PLAT-463): every `auth` subcommand except
+`status`, `git-credential` and `setup-git`, `auth status -t`/`--show-token`, `alias`, `extension`/`ext`, `copilot`, and any first word that is not a `gh`
+built-in, which would run a user alias or extension with the token in its environment. A flag
+before the command is refused too, so write `webbpulse-gh pr list -R owner/repo`, not
+`webbpulse-gh -R owner/repo pr list`; only `--help`, `-h` and `--version` may stand alone.
 `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to `cat`, `false` and `echo`. `auth
 git-credential` still works as git's credential helper.
 
