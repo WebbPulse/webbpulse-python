@@ -19,7 +19,9 @@ import webbpulse.ops.gh as gh_module
 from webbpulse.integrations.github import InstallationToken
 from webbpulse.ops.gh import (
     EXIT_NO_CHECKS,
+    EXIT_RATE_LIMITED,
     EXIT_TOKEN_EXPIRED,
+    WATCH_LIMIT_MAX_SECONDS,
     main,
     retry_safe,
     watch_key,
@@ -292,19 +294,26 @@ def _board(run: Harness, *argv: str) -> WatchBoard:
 
 
 @pytest.mark.parametrize(
-    ("stderr", "kind"),
+    ("stderr", "headers", "kind"),
     [
-        (SECONDARY, "secondary"),
-        ("HTTP 403: You have triggered an abuse detection mechanism.\n", "secondary"),
-        ("HTTP 429: Too Many Requests\n", "secondary"),
-        ("HTTP 403: API rate limit exceeded for installation ID 77.\n", "primary"),
-        ("HTTP 403\nx-ratelimit-remaining: 0\nx-ratelimit-reset: 1800000600\n", "primary"),
-        ("HTTP 403\nRetry-After: 30\n", "secondary"),
+        (SECONDARY, "", "secondary"),
+        ("failed to get run: " + SECONDARY, "", "secondary"),
+        ("HTTP 403: You have triggered an abuse detection mechanism.\n", "", "secondary"),
+        ("HTTP 429: Too Many Requests (https://api.github.com/x)\n", "", "secondary"),
+        ("HTTP 429 (https://api.github.com/x)\n", "", "secondary"),
+        ("gh: You have exceeded a secondary rate limit. Please wait. (HTTP 403)\n", "", "secondary"),
+        ("GraphQL: was submitted too quickly (createPullRequest)\n", "", "secondary"),
+        ("HTTP 403: API rate limit exceeded for installation ID 77. (https://api.github.com/x)\n", "", "primary"),
+        ("gh: API rate limit exceeded for installation ID 77. (HTTP 403)\n", "", "primary"),
+        ("GraphQL: API rate limit already exceeded for installation ID 77.\n", "", "primary"),
+        ("", "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: 1800000600", "primary"),
+        ("", "HTTP/2.0 403 Forbidden\nRetry-After: 30", "secondary"),
+        ("", "HTTP/2.0 429 Too Many Requests", "secondary"),
     ],
 )
-def test_rate_limits_are_told_apart_from_each_other(stderr: str, kind: str) -> None:
+def test_rate_limits_are_told_apart_from_each_other(stderr: str, headers: str, kind: str) -> None:
     """A secondary limit and an exhausted hourly quota are each recognised as what they are."""
-    limit = rate_limit(1, "", stderr)
+    limit = rate_limit(1, stderr, headers=headers)
 
     assert limit is not None
     assert limit.kind == kind
@@ -312,12 +321,67 @@ def test_rate_limits_are_told_apart_from_each_other(stderr: str, kind: str) -> N
 
 
 @pytest.mark.parametrize(
-    ("code", "stderr"),
-    [(0, SECONDARY), (1, "HTTP 403: Resource not accessible by integration\n"), (1, "HTTP 404: Not Found\n")],
+    ("code", "stderr", "headers"),
+    [
+        (0, SECONDARY, ""),
+        (1, "HTTP 403: Resource not accessible by integration\n", ""),
+        (1, "HTTP 404: Not Found\n", ""),
+        (1, "check API rate limit exceeded failed\n", ""),
+        (1, "GraphQL: Could not resolve to a Ref with the name 'API rate limit exceeded'\n", ""),
+        (1, "gh: Not Found (HTTP 404)\n", "HTTP/2.0 404 Not Found\nX-Ratelimit-Remaining: 0"),
+    ],
 )
-def test_other_outcomes_are_not_rate_limits(code: int, stderr: str) -> None:
-    """Success and ordinary refusals are not mistaken for a rate limit."""
-    assert rate_limit(code, "", stderr) is None
+def test_other_outcomes_are_not_rate_limits(code: int, stderr: str, headers: str) -> None:
+    """Success, ordinary refusals and text that merely mentions a limit are not rate limits."""
+    assert rate_limit(code, stderr, headers=headers) is None
+
+
+def test_a_failed_check_named_after_a_rate_limit_still_ends_the_watch(run: Harness) -> None:
+    """Output a job controls cannot pass its failure off as a rate limit."""
+    listing = "API rate limit exceeded\tfail\nHTTP 429: secondary rate limit\tfail\nretry-after: 60\n"
+    run.gh.answers = [(0, '[{"name":"API rate limit exceeded","bucket":"fail"}]', ""), (1, listing, "")]
+
+    result = run("pr", "checks", "12", "--watch", "-R", REPO)
+
+    assert result == Result(code=1, out=listing, err="")
+    assert run.sleep.calls == []
+    assert len(run.gh.calls) == 2
+
+
+def test_a_failed_read_that_mentions_a_rate_limit_is_not_retried(run: Harness) -> None:
+    """A one-shot read reports the failure at once, with no claim that it was a limit."""
+    listing = "HTTP 403: API rate limit exceeded\tfail\n"
+    run.gh.answers = [(1, listing, "")]
+
+    result = run("pr", "checks", "12", "-R", REPO)
+
+    assert result == Result(code=1, out=listing, err="")
+    assert len(run.gh.calls) == 1
+
+
+def test_only_the_included_headers_of_an_api_read_are_consulted(run: Harness) -> None:
+    """`gh api -i` waits as the headers say; the same text in a response body is ignored."""
+    limited = "HTTP/2.0 403 Forbidden\r\nRetry-After: 7\r\n\r\n{}"
+    body = "HTTP/2.0 403 Forbidden\r\nX-Request-Id: 1\r\n\r\nretry-after: 7\n"
+    run.gh.answers = [(1, limited, "gh: Forbidden (HTTP 403)\n"), (1, body, "gh: Forbidden (HTTP 403)\n")]
+
+    result = run("api", "-i", "repos/o/r")
+
+    assert result.code == 1
+    assert run.sleep.calls == [7]
+    assert len(run.gh.calls) == 2
+
+
+def test_a_watch_limited_past_any_reset_stops_with_its_own_code(run: Harness) -> None:
+    """Two hours of nothing but rate limits ends the watch, with `gh`'s output and no verdict."""
+    run.gh.answers = [(1, "", SECONDARY)]
+
+    result = run("pr", "checks", "12", "--watch", "-R", REPO)
+
+    assert result.code == EXIT_RATE_LIMITED
+    assert SECONDARY in result.err
+    assert "state is unknown" in result.err
+    assert sum(run.sleep.calls) == WATCH_LIMIT_MAX_SECONDS
 
 
 def test_backoff_follows_retry_after_then_the_reset_then_doubles_within_a_cap() -> None:

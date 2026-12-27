@@ -9,7 +9,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `webbpulse-gh` shares GitHub's rate limits across every process on a machine (PLAT-916): a file-lock cap of `WEBBPULSE_GH_MAX_CONCURRENCY` (default 4) concurrent `gh` calls; read-only commands wait out a secondary limit or exhausted quota and retry, naming which limit it was; `pr checks --watch` and `run watch <id>` are polled by the wrapper, never exit on a rate limit, and one process watches each pull request or run while others follow its result.
+- `webbpulse-gh` shares GitHub's rate limits across every process on a machine (PLAT-916): a file-lock cap of `WEBBPULSE_GH_MAX_CONCURRENCY` (default 4) concurrent `gh` calls; read-only commands wait out a secondary limit or exhausted quota and retry, naming which limit it was; `pr checks --watch` and `run watch <id>` are polled by the wrapper and wait out rate limits (exit `74` only after two hours of nothing else), and one process watches each pull request or run while others follow its result.
 
 ## 0.232.0
 

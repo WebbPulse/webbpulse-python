@@ -47,9 +47,12 @@ one-shot `gh pr checks --json name,bucket` or `gh run view --json status,conclus
 `--interval` seconds (`WATCH_POLL_SECONDS` when none is given, never less than
 `WATCH_POLL_FLOOR_SECONDS`), and when nothing is pending, or a check failed under
 `--fail-fast`, it runs `gh pr checks` or `gh run view` (with `--exit-status` when the watch had
-it) once and prints that, exiting with its code. A rate-limited poll never ends a watch: the
-wrapper prints one line naming the limit, so it cannot be mistaken for failed checks or an
-exhausted hourly quota, waits as told, and keeps going. Before each poll inside
+it) once and prints that, exiting with its code. A rate-limited poll, judged only by `gh`'s
+own error lines and never by standard output, does not end a watch: the wrapper prints one line
+naming the limit, so it cannot be mistaken for failed checks or an
+exhausted hourly quota, waits as told, and keeps going. Only
+`WATCH_LIMIT_MAX_SECONDS` of nothing but rate limits, longer than the hourly quota takes to reset,
+ends it, with `EXIT_RATE_LIMITED`. Before each poll inside
 `REFRESH_MARGIN_SECONDS` of the token's expiry it obtains a fresh token; when that fails the
 watch keeps its current token, and once that token has expired with no replacement it exits
 `EXIT_TOKEN_EXPIRED`, which no `gh` command answers, so the caller can tell it from failed checks.
@@ -125,6 +128,7 @@ from webbpulse.ops.gh_limits import (
     backoff_seconds,
     concurrency,
     rate_limit,
+    response_headers,
     state_directory,
 )
 from webbpulse.ops.gh_stack import STACK_COMMAND, StackRunner
@@ -152,6 +156,7 @@ __all__ = [
     "CHECKS_POLL_SECONDS",
     "EXIT_INTERRUPTED",
     "EXIT_NO_CHECKS",
+    "EXIT_RATE_LIMITED",
     "EXIT_TOKEN_EXPIRED",
     "FOLLOW_POLL_SECONDS",
     "GH_EXECUTABLE",
@@ -167,6 +172,7 @@ __all__ = [
     "SECRET_ID_VARIABLE",
     "STRIPPED_VARIABLES",
     "VERSION_FLAG",
+    "WATCH_LIMIT_MAX_SECONDS",
     "WATCH_POLL_FLOOR_SECONDS",
     "WATCH_POLL_SECONDS",
     "Child",
@@ -264,6 +270,8 @@ SHORT_INTERVAL_FLAG: Final = "-i"
 CHECKS_GRACE_SECONDS: Final = 300
 CHECKS_POLL_SECONDS: Final = 120
 EXIT_NO_CHECKS: Final = 69
+EXIT_RATE_LIMITED: Final = 74
+WATCH_LIMIT_MAX_SECONDS: Final = 7200
 NO_CHECKS_MESSAGE: Final = "no checks reported"
 WATCH_POLL_SECONDS: Final = CHECKS_POLL_SECONDS
 WATCH_POLL_FLOOR_SECONDS: Final = 30
@@ -820,6 +828,20 @@ def _api_reads(words: Sequence[str]) -> bool:
     )
 
 
+def _includes_headers(args: Sequence[str]) -> bool:
+    """Whether a command is a `gh api` call that prints the response headers.
+
+    Args:
+        args: The arguments for `gh`.
+
+    Returns:
+        True for `gh api` with `-i` or `--include`.
+    """
+    words = _before_end(args)
+    commands = [word for word in words if not word.startswith("-")]
+    return commands[:1] == ["api"] and ("-i" in words or _set(words, "--include"))
+
+
 def retry_safe(args: Sequence[str]) -> bool:
     """Whether a one-shot command only reads, so sending it again after a rate limit is safe.
 
@@ -899,7 +921,8 @@ class _Calls:
         """
         with self.slots.held():
             result = self.probe([self.gh, *args], child_environment(self.environ, token.token))
-        return result, rate_limit(result.returncode, result.stdout, result.stderr)
+        headers = response_headers(result.stdout) if _includes_headers(args) else ""
+        return result, rate_limit(result.returncode, result.stderr, headers=headers)
 
 
 @dataclass(frozen=True)
@@ -1006,6 +1029,28 @@ def _no_checks_result() -> WatchResult:
     )
 
 
+def _limited_result(limit: RateLimit, result: subprocess.CompletedProcess[str]) -> WatchResult:
+    """The result of a watch that GitHub rate-limited for longer than any limit should last.
+
+    Args:
+        limit: The limit that refused the last look.
+        result: The last look.
+
+    Returns:
+        `EXIT_RATE_LIMITED` with `gh`'s own output and a message that the target's state is
+        unknown.
+    """
+    return WatchResult(
+        exit_code=EXIT_RATE_LIMITED,
+        stdout=result.stdout,
+        stderr=(
+            f"{result.stderr}{PROG}: {limit.describe()}, on every look for {WATCH_LIMIT_MAX_SECONDS // 60}"
+            f" minutes, so the watch stops. The target's state is unknown: this is neither a pass nor a"
+            f" check failure\n"
+        ),
+    )
+
+
 def _watch_api(
     plan: WatchPlan,
     calls: _Calls,
@@ -1026,13 +1071,16 @@ def _watch_api(
         stderr: Where diagnostics go.
 
     Returns:
-        The final command's result, a failed poll's result, or the no-checks result, all of
-        which followers repeat; or `EXIT_TOKEN_EXPIRED` or `EXIT_INTERRUPTED`, which they do not.
+        The final command's result, a failed poll's result, the no-checks result, or
+        `EXIT_RATE_LIMITED` with `gh`'s own output once every look for
+        `WATCH_LIMIT_MAX_SECONDS` was rate-limited, all of which followers repeat;
+        or `EXIT_TOKEN_EXPIRED` or `EXIT_INTERRUPTED`, which they do not.
     """
     current = token
     deadline = waits.clock() + CHECKS_GRACE_SECONDS
     finishing = False
     streak = 0
+    limited_since = 0.0
     announced = False
     refresh_reported = False
     while True:
@@ -1059,6 +1107,12 @@ def _watch_api(
         result, limit = calls.attempt(plan.final if finishing else plan.poll, current)
         if limit is not None:
             wait = backoff_seconds(limit, streak, now=waits.clock(), random=waits.jitter)
+            if streak == 0:
+                limited_since = waits.clock()
+            remaining = limited_since + WATCH_LIMIT_MAX_SECONDS - waits.clock()
+            if remaining <= 0:
+                return _limited_result(limit, result)
+            wait = min(wait, remaining)
             if streak == 0:
                 print(
                     f"{PROG}: {limit.describe()}; the watch keeps waiting and looks again in {wait:.0f}s."

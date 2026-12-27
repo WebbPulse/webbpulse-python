@@ -377,8 +377,9 @@ safeguards (PLAT-916), kept under `$WEBBPULSE_GH_STATE_DIR` (default
 - **Watches the wrapper drives itself.** `pr checks --watch` and `run watch <run id>` poll
   `gh ... --json` every `--interval` seconds (default 120, at least 30), refresh the one-hour
   App token between polls, and end by running `gh pr checks` or `gh run view [--exit-status]`
-  once, with its output and exit code. A rate limit never ends a watch: it prints one line and
-  keeps waiting. Only one process watches a given repository's pull request or run; a second
+  once, with its output and exit code. A rate limit prints one line and the watch keeps
+  waiting; only two hours of nothing but rate limits, longer than the hourly quota takes to
+  reset, ends it, with exit `74`. Only one process watches a given repository's pull request or run; a second
   one follows the first's status file instead of the API and exits with the same code, and
   takes over if the first stops without a result. `run watch` with no run id still runs as a
   child restarted on each fresh token (PLAT-512).

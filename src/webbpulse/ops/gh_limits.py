@@ -57,6 +57,7 @@ __all__ = [
     "backoff_seconds",
     "concurrency",
     "rate_limit",
+    "response_headers",
     "state_directory",
 ]
 
@@ -78,12 +79,19 @@ FILE_MODE: Final = 0o600
 LimitKind = Literal["secondary", "primary"]
 """Which GitHub limit refused a request: a secondary (concurrency or per-minute) limit, or the hourly quota."""
 
+ERROR_LINE_PATTERN: Final = re.compile(
+    r"^(?:[^:\n]+: )*?(?:HTTP (?P<status>403|429)\b(?:: )?(?P<rest>.*)"
+    r"|GraphQL: (?P<graphql>.*)"
+    r"|(?<=^gh: )(?P<api>.*) \(HTTP (?P<api_status>403|429)\))\s*$",
+    re.MULTILINE,
+)
 SECONDARY_PATTERN: Final = re.compile(
-    r"secondary rate limit|abuse detection|submitted too quickly|HTTP 429|\(HTTP 429\)|\b429 Too Many Requests",
+    r"You have exceeded a secondary rate limit|You have triggered an abuse detection mechanism"
+    r"|was submitted too quickly",
     re.IGNORECASE,
 )
-PRIMARY_PATTERN: Final = re.compile(r"API rate limit (?:already )?exceeded|rate limit exceeded", re.IGNORECASE)
-REFUSED_PATTERN: Final = re.compile(r"\b(?:403|429)\b")
+PRIMARY_PATTERN: Final = re.compile(r"API rate limit (?:already )?exceeded", re.IGNORECASE)
+REFUSED_STATUS_PATTERN: Final = re.compile(r"\AHTTP/[\d.]+ (403|429)\b")
 RETRY_AFTER_PATTERN: Final = re.compile(r"^retry-after:\s*(\d+)\s*$", re.IGNORECASE | re.MULTILINE)
 REMAINING_ZERO_PATTERN: Final = re.compile(r"^x-ratelimit-remaining:\s*0\s*$", re.IGNORECASE | re.MULTILINE)
 RESET_PATTERN: Final = re.compile(r"^x-ratelimit-reset:\s*(\d+)\s*$", re.IGNORECASE | re.MULTILINE)
@@ -313,32 +321,55 @@ class RateLimit:
         return f"rate-limited because the App's hourly REST quota is used up until {reset}"
 
 
-def rate_limit(returncode: int, stdout: str, stderr: str) -> RateLimit | None:
-    """Tell a rate-limit failure from any other in what a `gh` call printed.
+def response_headers(stdout: str) -> str:
+    """The first response's status line and headers in what `gh api --include` printed.
+
+    Args:
+        stdout: The call's standard output.
+
+    Returns:
+        Everything before the first blank line, so never the body; empty when the output does
+        not start with an HTTP status line.
+    """
+    text = stdout.replace("\r\n", "\n")
+    return text.split("\n\n", 1)[0] if text.startswith("HTTP/") else ""
+
+
+def rate_limit(returncode: int, stderr: str, *, headers: str = "") -> RateLimit | None:
+    """Tell a rate-limit failure from any other by how `gh` itself reports one.
+
+    Standard output is never read: it carries check names, annotations and other text that a
+    job or a third party chooses, which must not be able to pass a failure off as a limit.
 
     Args:
         returncode: The call's exit code; a successful call is never a rate limit.
-        stdout: What it printed on standard output, which holds the response headers with
-            `gh api --include`.
-        stderr: What it printed on standard error, where `gh` reports HTTP errors.
+        stderr: What it printed on standard error, where only `gh`'s own error lines count.
+        headers: The response headers from `gh api --include` (see `response_headers`).
 
     Returns:
-        A secondary limit for GitHub's secondary-limit and abuse messages, an HTTP 429, or a 403
-        with `retry-after`; the hourly quota for "API rate limit exceeded" or
-        `x-ratelimit-remaining: 0`; None for every other result.
+        A secondary limit for GitHub's secondary-limit and abuse messages, an HTTP 429, or a
+        403 with `retry-after`; the hourly quota for "API rate limit exceeded" or a refusal
+        with `x-ratelimit-remaining: 0`; None for every other result.
     """
     if returncode == 0:
         return None
-    text = f"{stdout}\n{stderr}"
-    retry = RETRY_AFTER_PATTERN.search(text)
-    reset = RESET_PATTERN.search(text)
+    refused = REFUSED_STATUS_PATTERN.match(headers)
+    retry = RETRY_AFTER_PATTERN.search(headers) if refused else None
+    reset = RESET_PATTERN.search(headers) if refused else None
     retry_after = float(retry.group(1)) if retry else None
     reset_at = float(reset.group(1)) if reset else None
-    if SECONDARY_PATTERN.search(text):
+    kinds: set[LimitKind] = set()
+    for line in ERROR_LINE_PATTERN.finditer(stderr):
+        message = line["rest"] or line["graphql"] or line["api"] or ""
+        if PRIMARY_PATTERN.match(message):
+            kinds.add("primary")
+        elif SECONDARY_PATTERN.match(message) or "429" in {line["status"], line["api_status"]}:
+            kinds.add("secondary")
+    if "secondary" in kinds:
         return RateLimit("secondary", retry_after=retry_after)
-    if PRIMARY_PATTERN.search(text) or REMAINING_ZERO_PATTERN.search(text):
+    if "primary" in kinds or (refused and REMAINING_ZERO_PATTERN.search(headers)):
         return RateLimit("primary", retry_after=retry_after, reset_at=reset_at)
-    if retry_after is not None and REFUSED_PATTERN.search(text):
+    if refused and (retry_after is not None or refused.group(1) == "429"):
         return RateLimit("secondary", retry_after=retry_after)
     return None
 
