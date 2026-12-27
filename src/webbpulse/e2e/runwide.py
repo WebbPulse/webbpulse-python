@@ -39,8 +39,10 @@ __all__ = [
     "WORKER_WARNINGS_SUFFIX",
     "RecordedRequest",
     "RunWideVerdicts",
+    "TimedRequestLike",
     "controller_verdicts",
     "describe_entries",
+    "earliest_sent_at_ms",
     "every_request_matched_a_declared_route",
     "every_served_route_was_exercised_or_is_allowlisted",
     "expected_unavailable_from_config",
@@ -90,17 +92,44 @@ class RequestLike(Protocol):
         ...
 
 
+class TimedRequestLike(RequestLike, Protocol):
+    """A `RequestLike` that also carries when it was sent."""
+
+    @property
+    def sent_at_ms(self) -> int:
+        """The wall-clock send time in epoch milliseconds, 0 when unknown."""
+        ...
+
+
 @dataclass(frozen=True)
 class RecordedRequest:
     """One request read back from a worker's file.
 
     A worker's `RequestRecord` carries more than the run-wide checks need, and the file is
-    the boundary between two processes, so only the three fields both checks read cross it.
+    the boundary between two processes, so only the fields the checks read cross it: the
+    three both checks match on, and the send time the access log sweep opens its window at.
     """
 
     method: str
     path: str
     request_id: str
+    sent_at_ms: int = 0
+
+
+def earliest_sent_at_ms(requests: Iterable[TimedRequestLike]) -> int | None:
+    """The earliest known send time among `requests`, or None when none carries one.
+
+    The access log sweep opens its scan window here, so a run longer than the lookup's
+    default lookback is still read whole rather than judged on its last two minutes.
+
+    Args:
+        requests: The run's recorded requests.
+
+    Returns:
+        The smallest positive `sent_at_ms`, or None when every one is 0.
+    """
+    known = [request.sent_at_ms for request in requests if request.sent_at_ms > 0]
+    return min(known) if known else None
 
 
 def run_directory(run_id: str, *, base: str | None = None) -> Path:
@@ -119,7 +148,7 @@ def run_directory(run_id: str, *, base: str | None = None) -> Path:
 def write_worker_records(
     directory: Path,
     worker: str,
-    requests: Iterable[RequestLike],
+    requests: Iterable[TimedRequestLike],
 ) -> Path:
     """Write one worker's requests to its own file, returning the path written.
 
@@ -130,7 +159,13 @@ def write_worker_records(
     """
     directory.mkdir(parents=True, exist_ok=True)
     payload = [
-        {"method": request.method, "path": request.path, "request_id": request.request_id} for request in requests
+        {
+            "method": request.method,
+            "path": request.path,
+            "request_id": request.request_id,
+            "sent_at_ms": request.sent_at_ms,
+        }
+        for request in requests
     ]
     target = directory / f"{worker}.json"
     staging = directory / f".{worker}.json.tmp"
@@ -170,7 +205,22 @@ def _records_in(path: Path) -> Iterator[RecordedRequest]:
             method=str(item.get("method", "")),
             path=str(item.get("path", "")),
             request_id=str(item.get("request_id", "")),
+            sent_at_ms=_epoch_ms(item.get("sent_at_ms")),
         )
+
+
+def _epoch_ms(value: object) -> int:
+    """A send time read back from a worker file, 0 when it is missing or not an integer.
+
+    Args:
+        value: The raw `sent_at_ms` value from the file.
+
+    Returns:
+        The value as a non-negative integer, or 0.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
 
 
 def write_worker_warnings(directory: Path, worker: str, warnings: Iterable[str]) -> Path | None:

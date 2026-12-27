@@ -1229,7 +1229,10 @@ def access_log_health(
             "E2E_ACCESS_LOG_GROUP is unset, so there is no access log to sweep. The sweep "
             "reads the gateway's own record of this run, which nothing else can substitute."
         )
-    return access_log.correlate(record.request_id for record in suite_requests)
+    return access_log.correlate(
+        (record.request_id for record in suite_requests),
+        since_ms=runwide.earliest_sent_at_ms(suite_requests),
+    )
 
 
 @pytest.fixture(scope="session")
@@ -1470,7 +1473,8 @@ def _controller_access_log(
     """This run's access log entries, or None and the reason the sweep was not made.
 
     Built the way the `access_log_health` fixture builds it, from one forced window scan
-    correlated by request id with the same bounded wait for delivery, and skipped on exactly
+    opened at the earliest request any worker recorded and correlated by request id with the
+    same bounded wait for delivery, and skipped on exactly
     the same condition: an unset `E2E_ACCESS_LOG_GROUP`, which is a local stack and anything
     else with no log to read.
     """
@@ -1483,7 +1487,11 @@ def _controller_access_log(
 
     session = boto3.session.Session(region_name=env.aws_region)
     lookup = AccessLogLookup(logs_client(session), env.access_log_group)
-    return lookup.correlate(request.request_id for request in requests), ""
+    entries = lookup.correlate(
+        (request.request_id for request in requests),
+        since_ms=runwide.earliest_sent_at_ms(requests),
+    )
+    return entries, ""
 
 
 def pytest_terminal_summary(terminalreporter: Any) -> None:

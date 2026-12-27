@@ -183,7 +183,43 @@ class TestTheWorkerFile:
         written = runwide.write_worker_records(directory, "gw0", [record(path="/api/a")])
         assert written.name == "gw0.json"
         payload = json.loads(written.read_text(encoding="utf-8"))
-        assert payload == [{"method": "GET", "path": "/api/a", "request_id": "req-1"}]
+        assert payload == [{"method": "GET", "path": "/api/a", "request_id": "req-1", "sent_at_ms": 0}]
+
+    def test_the_send_time_round_trips_through_the_file(self, tmp_path: Path) -> None:
+        """The controller reads back each request's send time, which opens the sweep's window."""
+        directory = runwide.run_directory("run-1", base=str(tmp_path))
+        timed = RequestRecord(method="GET", path="/api/a", status=200, request_id="req-1", sent_at_ms=1_700_000_000_000)
+        runwide.write_worker_records(directory, "gw0", [timed])
+        assert [request.sent_at_ms for request in runwide.read_worker_records(directory)] == [1_700_000_000_000]
+
+    @pytest.mark.parametrize("value", [None, "soon", True, -5, 1.5])
+    def test_a_missing_or_malformed_send_time_reads_as_unknown(self, tmp_path: Path, value: object) -> None:
+        """A file from an older worker, or a mangled one, reads as 0 rather than raising."""
+        directory = runwide.run_directory("run-1", base=str(tmp_path))
+        directory.mkdir(parents=True)
+        item: dict[str, object] = {"method": "GET", "path": "/api/a", "request_id": "req-1"}
+        if value is not None:
+            item["sent_at_ms"] = value
+        (directory / "gw0.json").write_text(json.dumps([item]), encoding="utf-8")
+        assert [request.sent_at_ms for request in runwide.read_worker_records(directory)] == [0]
+
+
+class TestEarliestSentAt:
+    """The sweep's window opens at the earliest request any worker recorded."""
+
+    def test_the_earliest_known_send_time_wins(self) -> None:
+        """Unknown send times are ignored and the smallest known one is returned."""
+        requests = [
+            runwide.RecordedRequest(method="GET", path="/a", request_id="1", sent_at_ms=5_000),
+            runwide.RecordedRequest(method="GET", path="/b", request_id="2", sent_at_ms=0),
+            runwide.RecordedRequest(method="GET", path="/c", request_id="3", sent_at_ms=3_000),
+        ]
+        assert runwide.earliest_sent_at_ms(requests) == 3_000
+
+    def test_no_known_send_time_is_none(self) -> None:
+        """A run whose records carry no send time leaves the window as it was."""
+        assert runwide.earliest_sent_at_ms([runwide.RecordedRequest(method="GET", path="/a", request_id="1")]) is None
+        assert runwide.earliest_sent_at_ms([]) is None
 
     def test_the_directory_is_keyed_on_the_run_id(self, tmp_path: Path) -> None:
         """Two runs on one host never read each other's records."""
