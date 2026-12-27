@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.228.0
+
+### Added
+
+- `webbpulse.billing.metering` can count per scope, enforce hourly, daily and monthly quotas, refuse with a 429 that names the scope and the reset, and report in larger units with the remainder carried forward (PLAT-884). This lets Spanwake move its ingest metering onto the shared meter.
+  - `UsageBatch.scope` and `UsageAggregator.add(..., scope=...)` count a finer counter under the org, such as a project, at `COUNT#<meter>@<scope>#<hour>`. Scoped counters are never billed and never fold into the org's totals; to count both, add both. Org counters keep their `COUNT#<meter>#<hour>` keys byte for byte.
+  - `DynamoUsageCounter.period_total(org_id, meter, period=..., at=..., scope=...)` reads the UTC hour, day or month with one query on the month's partition, cached like `total`. `hourly_totals(org_id, meter, start, end, scope=...)` returns each non-empty hour in a range. Both are on the `UsageCounter` protocol, so an implementation outside this package needs them before it is passed to the new paths. The default paths call only the methods they called before.
+  - `quota_status` and `require_quota` take `period` (default `month`), `scope` (default None) and `allowance`, an explicit hard cap such as a project's daily quota. `require_quota(..., refusal="rate_limited")` raises the new `QuotaWindowExceeded` (429, in `METERING_EXCEPTION_MAP`). It carries `scope`, `period`, `resets_at`, `retry_after_seconds` and `headers` (`Retry-After`). The default is still the 402 `QuotaExceeded` with an unchanged payload. `quota_period_bounds(period, moment)` gives a period's start and its reset.
+  - `Meter.report_divisor` (default 1, `sum` meters only). Above 1, `report_usage_handler` sends each hour's `floor(month_to_date_through_end / divisor) - floor(month_to_date_through_start / divisor)`, so a sub-unit remainder carries into the next hour. `reconcile_usage_handler` compares the day in the same units. The remainder left at the month's end is not billed.
+
 ## 0.227.0
 
 ### Fixed
