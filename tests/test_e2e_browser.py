@@ -37,6 +37,7 @@ from webbpulse.e2e.browser import (
     sign_in,
     sign_out,
 )
+from webbpulse.e2e.ephemeral import Credentials
 from webbpulse.e2e.journeys import LoginForm
 
 
@@ -46,6 +47,10 @@ class _Env:
     user_email = "e2e@example.invalid"
     user_password = "a-very-secret-password"
     browser_timeout_ms = 15000
+
+    def durable_credentials(self) -> Credentials:
+        """The durable user, as `E2EEnvironment.durable_credentials` answers it."""
+        return Credentials(email=self.user_email, password=self.user_password)
 
 
 pytest_plugins = ["pytester"]

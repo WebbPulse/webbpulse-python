@@ -228,6 +228,10 @@ class E2EEnvironment:
     no durable e2e user, so `user_email` and `user_password` are empty there and every case
     that would sign in, write or mutate is skipped with one reason.
 
+    `user_email` and `user_password` may also be empty when `mint_enabled` is true, because
+    the run can create its own ephemeral user. `durable_credentials` raises for whatever still
+    needs the durable user.
+
     `gate_ssm_parameter` is empty in a production with no gate. `legacy_route_names` is
     the list of strings that must not appear in the deployed bundle. The three
     `gate_signing_key_ssm_parameter`, `gate_key_pair_id` and `gate_cookie_domain` fields
@@ -360,12 +364,49 @@ class E2EEnvironment:
         """The name prefix every resource this run creates carries, so leftovers are findable."""
         return f"{E2E_PREFIX}{self.run_id}-"
 
+    def durable_credentials(self) -> Credentials:
+        """The durable e2e user's credentials, refused by name when either is unset.
+
+        A run that mints parses without them, so this is where a run that ends up needing the
+        durable user finds out, before any login is attempted.
+
+        Returns:
+            The credentials read from `E2E_USER_EMAIL` and `E2E_USER_PASSWORD`.
+
+        Raises:
+            MissingEnvironment: `E2E_USER_EMAIL` or `E2E_USER_PASSWORD` is unset or empty.
+        """
+        values = zip(_USER_REQUIRED, (self.user_email, self.user_password), strict=True)
+        missing = [name for name, value in values if not value.strip()]
+        if missing:
+            msg = (
+                "This run has no ephemeral user, so it needs the durable e2e user, but these "
+                f"environment variables are unset or empty: {', '.join(missing)}. Set them, or make "
+                "the ephemeral user available: E2E_MINT_ENABLED=true, a key this run may sign with "
+                "and a deployment that offers the ephemeral user route. When minting is on, the "
+                "warnings summary says why the ephemeral user was not created."
+            )
+            raise MissingEnvironment(msg)
+        return Credentials(email=self.user_email, password=self.user_password)
+
     @classmethod
     def from_environ(cls, environ: Mapping[str, str] | None = None) -> E2EEnvironment:
         """Build the environment from `E2E_*`, naming every missing variable at once.
 
         Every missing name is reported together rather than one per run, because a workflow
         that is wired wrong is usually wired wrong in more than one place.
+
+        The durable user's variables are required only on a run that signs in and cannot mint.
+
+        Args:
+            environ: The variables to read, `os.environ` when omitted.
+
+        Returns:
+            The parsed environment.
+
+        Raises:
+            MissingEnvironment: A required variable is unset or empty, or a set of variables
+                contradicts itself.
         """
         source = os.environ if environ is None else environ
         read_only = _truthy(source.get("E2E_READ_ONLY", ""))
@@ -377,11 +418,11 @@ class E2EEnvironment:
         required = tuple(name for name in _REQUIRED if name not in optional)
         missing = [name for name in required if not source.get(name, "").strip()]
         read_only_signed_in = read_only and _truthy(source.get(READ_ONLY_SIGNED_IN, ""))
-        if not read_only and not web_only:
-            missing.extend(name for name in _USER_REQUIRED if not source.get(name, "").strip())
-        elif read_only_signed_in:
-            _require_read_only_credentials(source)
         mint_enabled = _truthy(source.get("E2E_MINT_ENABLED", "")) and not is_local and not web_only
+        if read_only_signed_in:
+            _require_read_only_credentials(source)
+        elif not read_only and not web_only and not mint_enabled:
+            missing.extend(name for name in _USER_REQUIRED if not source.get(name, "").strip())
         if mint_enabled:
             missing.extend(name for name in _MINT_REQUIRED if not source.get(name, "").strip())
         if missing:
@@ -978,9 +1019,23 @@ def credentials(e2e_env: E2EEnvironment, ephemeral_user: EphemeralUser | None) -
     The single place that decides between the ephemeral user and the durable one, so every
     caller, the API login and the browser form alike, follows the same choice without
     knowing which it got.
+
+    Args:
+        e2e_env: The parsed environment.
+        ephemeral_user: This run's own user, or None where it has none.
+
+    Returns:
+        The ephemeral user's credentials, else the durable user's. Both fields may be empty
+        only on a run that signs in as nobody.
+
+    Raises:
+        MissingEnvironment: The run signs in, has no ephemeral user, and `E2E_USER_EMAIL` or
+            `E2E_USER_PASSWORD` is unset or empty.
     """
     if ephemeral_user is not None:
         return ephemeral_user.credentials
+    if e2e_env.signs_in or e2e_env.signs_in_read_only:
+        return e2e_env.durable_credentials()
     return Credentials(email=e2e_env.user_email, password=e2e_env.user_password)
 
 

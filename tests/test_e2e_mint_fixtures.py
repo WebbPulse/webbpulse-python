@@ -19,12 +19,15 @@ from _pytest.outcomes import Skipped
 from webbpulse.e2e import (
     DURABLE_FALLBACK_KEY,
     E2EEnvironment,
+    MissingEnvironment,
     admin_mint_token,
+    credentials,
     ephemeral_user,
     ephemeral_user_attributes,
     minted_subject,
     minted_token,
 )
+from webbpulse.e2e.ephemeral import Credentials, EphemeralUser
 from webbpulse.e2e.identity import IdentitySession, decode_claims
 
 DURABLE_SUBJECT = "2f6c1a7e-6b5f-4a1f-9a8e-0d2b3c4d5e6f"
@@ -481,6 +484,47 @@ class TestDurableFallbackWarning:
         assert next(generator) is not None
         generator.close()
         assert DURABLE_FALLBACK_KEY not in request.config.stash
+
+
+class TestCredentials:
+    """Tests for the fixture that chooses between the ephemeral user and the durable one."""
+
+    def choose(self, env: E2EEnvironment, user: EphemeralUser | None = None) -> Credentials:
+        """Call the `credentials` fixture function the way pytest would."""
+        return credentials.__wrapped__(env, user)  # type: ignore[attr-defined,no-any-return]
+
+    def test_the_ephemeral_user_needs_no_durable_one(self) -> None:
+        """A run with its own user never reads the durable credentials."""
+        own = Credentials(email="e2e-1@e2e.invalid", password="x", user_id="user-1", ephemeral=True)
+        env = environment(user_email="", user_password="")
+        assert self.choose(env, EphemeralUser(credentials=own, user_id="user-1")) is own
+
+    def test_a_configured_durable_user_is_still_the_fallback(self) -> None:
+        """A deployment with no ephemeral route keeps running as the durable user."""
+        chosen = self.choose(environment())
+        assert (chosen.email, chosen.password, chosen.ephemeral) == ("e2e@example.invalid", "unused", False)
+
+    @pytest.mark.parametrize(
+        ("blank", "named", "unnamed"),
+        [
+            ({"user_password": ""}, ("E2E_USER_PASSWORD",), ("E2E_USER_EMAIL",)),
+            ({"user_email": ""}, ("E2E_USER_EMAIL",), ("E2E_USER_PASSWORD",)),
+            ({"user_email": "", "user_password": ""}, ("E2E_USER_EMAIL", "E2E_USER_PASSWORD"), ()),
+        ],
+    )
+    def test_a_fallback_without_credentials_names_what_is_unset(
+        self, blank: dict[str, str], named: tuple[str, ...], unnamed: tuple[str, ...]
+    ) -> None:
+        """The refusal names exactly the unset variables, rather than a login failing with a 401."""
+        with pytest.raises(MissingEnvironment) as error:
+            self.choose(environment(**blank))
+        message = str(error.value)
+        assert all(name in message for name in named)
+        assert not any(name in message for name in unnamed)
+
+    def test_a_read_only_run_is_not_refused(self) -> None:
+        """A run that signs in as nobody has no credential to be missing."""
+        assert self.choose(environment(read_only=True, user_email="", user_password="")).email == ""
 
 
 class FailedDeleteResponse:

@@ -755,7 +755,8 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
 
     Signs in as whoever `credentials` names, which is this run's ephemeral user where one
     was created and the durable user otherwise. Falling back to the environment's own
-    fields keeps a caller that predates the ephemeral user working.
+    durable user keeps a caller that predates the ephemeral user working, and raises
+    `MissingEnvironment` before touching the page when that user is not configured.
 
     On a read-only run that signs in, this raises `BrowserFailure` before touching the page
     unless the page's context routes the API through `ReadOnlyRouteGuard`.
@@ -772,11 +773,10 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
     navigation down, so a caller is handed a page showing only the signed-in state.
     """
     _refuse_unguarded(page, env)
-    email = credentials.email if credentials is not None else env.user_email
-    password = credentials.password if credentials is not None else env.user_password
+    user = credentials if credentials is not None else env.durable_credentials()
     page.goto(form.path, wait_until="domcontentloaded")
-    page.fill(form.email, email)
-    page.fill(form.password, password)
+    page.fill(form.email, user.email)
+    page.fill(form.password, user.password)
     page.click(form.submit)
     try:
         page.wait_for_selector(form.signed_in_marker, state="visible", timeout=env.browser_timeout_ms)

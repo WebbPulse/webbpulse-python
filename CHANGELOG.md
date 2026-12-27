@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.240.0
+
+### Changed
+
+- `webbpulse.e2e` no longer requires `E2E_USER_EMAIL` and `E2E_USER_PASSWORD` when minting is enabled (PLAT-311), so a run that only uses its ephemeral user needs no durable-user secret or placeholder. With minting off, which includes every local run, a run that signs in still refuses at collection without them.
+- A minting run that ends up without an ephemeral user still falls back to the durable user when one is configured. When it is not, `credentials` and every fixture built on it raise `MissingEnvironment` naming the unset variable, before any login is attempted. `sign_in` in `webbpulse.e2e.browser` does the same when called without `credentials`.
+
+### Added
+
+- `E2EEnvironment.durable_credentials()` returns the durable user's `Credentials`, or raises `MissingEnvironment` naming what is unset.
+
 ## 0.239.0
 
 ### Security
