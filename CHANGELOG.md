@@ -5,11 +5,36 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.242.0
+## 0.221.0
 
 ### Changed
 
 - The `[tool.uv]` dependency cooldown now matches the org `.github` template exactly (PLAT-721). The dated `pytest-xdist = "2026-12-12T00:00:00Z"` cutoff in `exclude-newer-package`, which PLAT-697 added so pytest-xdist 3.9.0 could be locked inside the 7-day window, is gone now that 3.9.0 is older than the window. `uv.lock` drops the matching override and no package version changes. The published package is unchanged.
+
+## 0.220.0
+
+### Added
+
+- The cross-tenant isolation harness's `org_params` (on `check_app_isolation`, `probe`, `run_isolation` and the `isolation_org_params` fixture) also takes a mapping of path parameter name to `"id"` or `"slug"` (PLAT-810). A slug-valued tenant parameter under a name other than `org_slug`, such as `{"workspace_slug": "slug"}`, is now filled with the owner's slug and, in the intruder-org probe, the intruder's own slug, where before it was filled with the org id and could pass a check it should fail. A plain set of names keeps its behavior: `org_slug` gets the slug and every other name the org id. A mapping that gives any other kind is refused with `IsolationTableError`. `webbpulse.e2e.isolation` exports the `OrgParamKind` and `OrgParams` types.
+
+## 0.219.0
+
+### Changed
+
+- CI now runs the zizmor `template-injection` audit through the shared workflow-lint gate, report-only while it is calibrated (PLAT-786). The audit flags a `${{ ... }}` expression expanded straight into a `run:` shell, which on a public repository can let an attacker-controlled value run as code. It found nothing in this repository's workflows, which already pass every such value through `env:`. A later release makes a finding fail the gate.
+
+## 0.218.0
+
+### Added
+
+- `webbpulse.e2e.page_budget` times a fixed script in the unthrottled browser before every throttled navigation and writes it to each result line as `cpu_benchmark_ms`, with the throttling rate applied as `cpu_rate` (STUP-1184). On Standupless staging, page timings on one commit swung by up to 2x between CI jobs, and 86 to 95 percent of that followed one per-job factor shared by every page: the runner's CPU speed, not the backend. A fixed 4x on hosts of different speeds emulates different devices.
+- `page-budget.json` takes an optional `cpu_benchmark_target_ms`. When set, each navigation is throttled at the target over the benchmark it just measured, clamped to 1x through 16x, so every runner emulates the same device, as Lighthouse calibrates its CPU multiplier by benchmark. Without it the fixed 4x applies as before. `cpu_throttle_rate` and `measure_cpu_benchmark` are public, and the `page_budget_cpu_benchmark_target_ms` fixture reads the key.
+
+## 0.217.0
+
+### Fixed
+
+- The `SessionPayloadHooks.session_payload` docstring now says when the hook runs since PLAT-784: before the session is stored for a login, sign-up, MFA completion or desktop handoff, and after rotation on a refresh, where a failure revokes the session. It no longer claims the hook runs after the tokens are minted.
 
 ## 0.216.0
 

@@ -774,6 +774,12 @@ exports from its `runs` input, then from `runs` here, then defaults to 5:
 {"runs": 5, "pages": {"home": {"max_ready_ms": 4000, "max_lcp_ms": 3000, "max_requests": 32, "max_depth": 7}}}
 ```
 
+Under `slow4g` each navigation first times a fixed script in the unthrottled browser
+(`cpu_benchmark_ms`). With `"cpu_benchmark_target_ms"` in the file, the DevTools CPU throttling
+rate becomes the target over that benchmark, clamped to 1x through 16x, so a fast runner and a
+slow one emulate the same device; without it the fixed 4x applies. Set the target to four times
+the median benchmark the runner reports, so the timings stay comparable with a 4x baseline.
+
 Then record each page with a signed-in browser context:
 
 ```python
@@ -787,7 +793,7 @@ def test_home_page_load(page_budget: PageBudgetHarness, signed_in_context) -> No
 `record` measures the page `runs` times and checks each run as it lands: the row goes to the
 job summary with any overage named, and, when `PERF_RESULTS_PATH` is set, one JSON line per run
 goes to that file carrying `page`, `run`, `ready_ms`, `lcp_ms`, `inp_ms`, `request_count`,
-`waterfall_depth` and `network`. A timing that was not measured is null; `inp_ms` stays null
+`waterfall_depth` and `network`, plus `cpu_benchmark_ms` and `cpu_rate`. A timing that was not measured is null; `inp_ms` stays null
 until the harness drives interactions. The gate reads those names, so they do not change.
 `measure` and `check` do one run each when you need them apart.
 
