@@ -1046,8 +1046,12 @@ class DynamoCredentialStore(CredentialStore):
         self._repo = repository
 
     def get(self, user_id: str, credential_type: str) -> CredentialRecord | None:
-        """The credential, or `None`."""
-        item = self._repo.get({"user_id": user_id, "credential_type": credential_type})
+        """The credential, or `None`.
+
+        Read consistently, so a login straight after a registration or a password change
+        finds the credential just written.
+        """
+        item = self._repo.get({"user_id": user_id, "credential_type": credential_type}, consistent=True)
         if item is None:
             return None
         return _credential_from_item(item)

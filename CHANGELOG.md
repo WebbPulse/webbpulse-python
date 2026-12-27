@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.236.0
+
+### Fixed
+
+- `DynamoCredentialStore.get` reads consistently (PLAT-945), so a login straight after a registration or a password change cannot miss the credential just written or check the old one.
+- `LoginFailed` in `webbpulse.e2e` names the user it signed in as: the durable e2e user, or the ephemeral one by its address. It used to say "durable e2e user" for both and point at the wrong secret. A refused login is still never retried.
+
+### Added
+
+- `login` in `webbpulse.e2e.identity` takes `ephemeral`, false by default, which says the run has just created the user so a failure can name it.
+
 ## 0.235.0
 
 ### Added
