@@ -609,6 +609,16 @@ class _LocalApp(http.server.BaseHTTPRequestHandler):
         self._answer("application/json", LOGIN_RESPONSE, ("Set-Cookie", f"refresh={COOKIE}; Path=/; HttpOnly"))
 
 
+class _BurstServer(http.server.ThreadingHTTPServer):
+    """A loopback server whose listen queue holds every connection a page load opens at once.
+
+    The standard library queues five. The trace viewer opens about nine together, so on a busy
+    machine the kernel reset one, a viewer script never loaded and the viewer never started.
+    """
+
+    request_queue_size = 128
+
+
 @pytest.fixture
 def served(tmp_path: pathlib.Path) -> Iterator[tuple[str, str, pathlib.Path]]:
     """Serve the local app, and Playwright's trace viewer from a copy, on loopback ports."""
@@ -619,10 +629,8 @@ def served(tmp_path: pathlib.Path) -> Iterator[tuple[str, str, pathlib.Path]]:
         pytest.skip("this Playwright build ships no trace viewer bundle")
     root = tmp_path / "viewer"
     shutil.copytree(viewer, root)
-    app = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LocalApp)
-    files = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
-    )
+    app = _BurstServer(("127.0.0.1", 0), _LocalApp)
+    files = _BurstServer(("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root)))
     for server in (app, files):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
