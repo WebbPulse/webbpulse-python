@@ -18,8 +18,9 @@ Three things live here, each used by `webbpulse.ops.gh`:
   with the operator's own login from the OS keyring. A later call deletes the directory once it
   is `RETIRED_SECONDS` old, and retires the token of a wrapper that was killed outright once its
   process is gone and the directory is `ABANDONED_SECONDS` old.
-- `run_foreground` and `stop_signals`, which let the wrapper stay `gh`'s parent, so it can
-  retire that token and give its slot back, while signals still end both.
+- `run_child`, `run_foreground` and `stop_signals`, which let the wrapper stay `gh`'s parent, so
+  it can retire that token and give its slot back, while signals still end both, also one that
+  arrives while `gh` is being started (PLAT-1017).
 """
 
 from __future__ import annotations
@@ -35,10 +36,10 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import Final
+from typing import Final, Protocol
 
 __all__ = [
     "ABANDONED_SECONDS",
@@ -50,9 +51,11 @@ __all__ = [
     "RETIRED_TOKEN",
     "SIGNAL_EXIT_BASE",
     "STRIPPED_VARIABLES",
+    "Child",
     "credentials",
     "exit_code",
     "recursion_refusal",
+    "run_child",
     "run_foreground",
     "stop_signals",
     "wrapper_refusal",
@@ -328,12 +331,134 @@ def exit_code(returncode: int) -> int:
     return returncode if returncode >= 0 else SIGNAL_EXIT_BASE - returncode
 
 
+class Child(Protocol):
+    """A running program, the part of `subprocess.Popen` the supervisor uses."""
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Wait for the program to exit.
+
+        Args:
+            timeout: The most seconds to wait, or None to wait until it exits.
+
+        Returns:
+            Its return code, negative for the signal that ended it.
+
+        Raises:
+            subprocess.TimeoutExpired: It was still running after `timeout` seconds.
+        """
+        ...
+
+    def terminate(self) -> None:
+        """Ask the program to stop."""
+        ...
+
+
+class _HeldSignals:
+    """Signals that would unwind this process, put off while a child is being started."""
+
+    def __init__(self) -> None:
+        """Hold nothing yet."""
+        self._handlers: dict[int, Callable[[int, FrameType | None], object]] = {}
+        self._arrived: list[int] = []
+
+    def hold(self) -> None:
+        """Record SIGINT, SIGTERM and SIGHUP instead of handling them, until `release`.
+
+        A signal that is ignored or has its default action is left alone, and off the main
+        thread, where Python allows no handlers, nothing changes.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handler = signal.getsignal(number)
+            if callable(handler):
+                self._handlers[number] = handler
+                signal.signal(number, self._record)
+
+    def release(self) -> None:
+        """Put the handlers back, then deliver the first signal that arrived meanwhile.
+
+        Raises:
+            KeyboardInterrupt: SIGINT arrived and has Python's usual handler.
+            SystemExit: SIGTERM or SIGHUP arrived and `stop_signals` is in effect.
+        """
+        for number, handler in list(self._handlers.items()):
+            signal.signal(number, handler)
+            del self._handlers[number]
+        if self._arrived:
+            number = self._arrived[0]
+            self._arrived.clear()
+            signal.raise_signal(number)
+
+    def _record(self, number: int, _frame: FrameType | None) -> None:
+        """Note a signal for `release`.
+
+        Args:
+            number: The signal.
+            _frame: Where it arrived.
+        """
+        self._arrived.append(number)
+
+
+def run_child[C: Child, R](start: Callable[[], C], use: Callable[[C], R]) -> R:
+    """Start a child and use it, never leaving it running when this process is told to stop.
+
+    A signal that arrives while the child is being started waits until the child can be stopped.
+    Handling it at once would lose the only reference to a program that is already running.
+
+    Args:
+        start: Starts the child.
+        use: Sees the child through to its end.
+
+    Returns:
+        What `use` answers.
+
+    Raises:
+        OSError: The child could not be started.
+        KeyboardInterrupt: This process was interrupted; the child was stopped first.
+        SystemExit: This process was told to stop; the child was stopped first.
+    """
+    signals = _HeldSignals()
+    try:
+        signals.hold()
+        child = start()
+        try:
+            signals.release()
+            return use(child)
+        except (KeyboardInterrupt, SystemExit):
+            child.terminate()
+            child.wait()
+            raise
+    finally:
+        signals.release()
+
+
+def _wait_foreground(child: Child) -> int:
+    """Wait for a child that shares the terminal, giving it time to act on a Ctrl-C itself.
+
+    Args:
+        child: The running child.
+
+    Returns:
+        Its shell exit code.
+    """
+    try:
+        return exit_code(child.wait())
+    except KeyboardInterrupt:
+        try:
+            return exit_code(child.wait(INTERRUPT_GRACE_SECONDS))
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            return exit_code(child.wait())
+
+
 def run_foreground(args: list[str], env: Mapping[str, str], /) -> int:
     """Run a program to completion on this process's own standard streams.
 
     A Ctrl-C reaches the program directly from the terminal, so it gets
-    `INTERRUPT_GRACE_SECONDS` to stop in its own way before it is told to. No other descriptor
-    is passed on, so nothing the program leaves running can keep a call slot.
+    `INTERRUPT_GRACE_SECONDS` to stop in its own way before it is told to. One that comes while
+    the program is still being started stops it at once. No other descriptor is passed on, so
+    nothing the program leaves running can keep a call slot.
 
     Args:
         args: Its full argv, program name first.
@@ -344,21 +469,11 @@ def run_foreground(args: list[str], env: Mapping[str, str], /) -> int:
 
     Raises:
         OSError: It could not be started.
+        KeyboardInterrupt: A Ctrl-C came while the program was being started, or a second one during
+            the grace period; the program was stopped first.
         SystemExit: This process was told to stop; the program was stopped first.
     """
-    child = subprocess.Popen(args, env=dict(env))
-    try:
-        return exit_code(child.wait())
-    except KeyboardInterrupt:
-        try:
-            return exit_code(child.wait(INTERRUPT_GRACE_SECONDS))
-        except subprocess.TimeoutExpired:
-            child.terminate()
-            return exit_code(child.wait())
-    except SystemExit:
-        child.terminate()
-        child.wait()
-        raise
+    return run_child(lambda: subprocess.Popen(args, env=dict(env)), _wait_foreground)
 
 
 def _stop(number: int, _frame: FrameType | None) -> None:
