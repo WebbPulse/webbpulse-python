@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.225.0
+
+### Added
+
+- `webbpulse.http.deployed_commit()` is public (PLAT-858). It returns the deployed git commit sha that `GET /health` from `health_router` reports: a valid `DEPLOY_COMMIT_SHA` environment variable, otherwise a valid `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA` file, otherwise `None`. Services that keep their own `/health`, such as one with a DynamoDB check, can report the same `commit` field without copying the reader. `health_router` uses it unchanged.
+
 ## 0.224.0
 
 ### Changed

@@ -125,6 +125,7 @@ __all__ = [
     "create_app",
     "cursor_page",
     "decode_cursor",
+    "deployed_commit",
     "detailed_error_body",
     "encode_cursor",
     "error_body",
@@ -1082,8 +1083,14 @@ def _commit_from_task_root() -> str | None:
     return _valid_commit(contents.strip())
 
 
-def _deployed_commit() -> str | None:
-    """Resolve the deployed commit sha from the environment variable, then the package file.
+def deployed_commit() -> str | None:
+    """Resolve the deployed git commit sha, as `GET /health` from `health_router` reports it.
+
+    A service with its own `/health` route calls this to report the same `commit` field. The
+    `DEPLOY_COMMIT_SHA` environment variable wins when it is exactly 40 lowercase hex
+    characters, as container images set it; otherwise the `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`
+    file a Lambda zip carries is read, with surrounding whitespace stripped. Each call reads
+    both sources again, so cache the result where it is called per request.
 
     Returns:
         A valid `DEPLOY_COMMIT_SHA` environment variable, otherwise a valid
@@ -1133,7 +1140,7 @@ def health_router(
     """
     router = APIRouter(tags=["health"])
     static: dict[str, Any] = dict(checks or {})
-    commit = _deployed_commit()
+    commit = deployed_commit()
 
     if include_root:
 
