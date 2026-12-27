@@ -5,7 +5,7 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.244.0
+## 0.245.0
 
 ### Security
 
@@ -25,6 +25,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A call that finds every slot busy for two minutes exits `71`, names the PIDs that hold them and does not run `gh`. It used to go ahead without a slot after ten minutes. A watch says so and looks again at its next interval.
 - `webbpulse-gh` stays `gh`'s parent instead of being replaced by it. The slot is no longer passed on, so a process `gh` leaves running cannot keep it.
 - `webbpulse.ops.gh.main` takes an `execute` of the shape `(args, env) -> int`, and `child_environment` is gone; `webbpulse.ops.gh_child.credentials` replaces it.
+
+## 0.244.0
+
+### Security
+
+- A failed browser case's trace no longer holds the signed gate cookies (SEC-88). Playwright records the cookies with every request, so an uploaded trace could be used to pass the web gate until they expired. The `context` fixture now scrubs their policy, signature and key pair id along with the passwords.
 
 ## 0.243.0
 

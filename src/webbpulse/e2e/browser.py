@@ -533,7 +533,8 @@ def context(
     directory, named after the node id. On success the trace is discarded, because a
     passing run's traces are a hundred megabytes of nothing anyone reads. Every password the
     case could have typed is scrubbed from the trace: the durable user's, this run's
-    ephemeral user's, and any other `sign_in` was given.
+    ephemeral user's, and any other `sign_in` was given. So are the gate cookies' policy,
+    signature and key pair id, which Playwright records with every request's headers.
 
     A case marked `e2e_signed_in_read_only` on an opted-in read-only run gets a context
     that records no trace and saves no screenshot, because it holds a production session,
@@ -557,26 +558,30 @@ def context(
     finally:
         try:
             if not guarded:
-                secrets = _passwords_to_redact(instance, request.config, e2e_env)
+                secrets = _secrets_to_redact(instance, request.config, e2e_env, gate_cookies)
                 _finish_tracing(instance, request, browser_artifacts_dir, stem, secrets)
         finally:
             instance.close()
 
 
-def _passwords_to_redact(instance: Any, config: pytest.Config, e2e_env: Any) -> frozenset[str]:
-    """Every password that could be in one context's trace, without creating any user.
+def _secrets_to_redact(
+    instance: Any, config: pytest.Config, e2e_env: Any, gate_cookies: GateCookies | None
+) -> frozenset[str]:
+    """Every password and gate cookie that could be in one context's trace, without creating any user.
 
     Args:
         instance: The browser context, carrying the passwords `sign_in` typed into it.
         config: The pytest config, carrying the passwords of users this run created.
         e2e_env: The parsed `E2EEnvironment`, for the durable user's password.
+        gate_cookies: The gate session on the context, or None where there is no web gate.
 
     Returns:
-        The non-empty passwords. Empty only when the run knows no password at all.
+        The non-empty secrets. Empty only when the run knows no password and has no web gate.
     """
     typed: set[str] = getattr(instance, TYPED_PASSWORDS_ATTRIBUTE, set())
     created = config.stash.get(RUN_PASSWORDS_KEY, set())
-    return frozenset(password for password in {e2e_env.user_password, *typed, *created} if password)
+    gate = () if gate_cookies is None else (gate_cookies.policy, gate_cookies.signature, gate_cookies.key_pair_id)
+    return frozenset(secret for secret in {e2e_env.user_password, *typed, *created, *gate} if secret)
 
 
 def _note_typed_password(page: Any, password: str) -> None:
@@ -601,7 +606,7 @@ def _finish_tracing(
         request: The case's fixture request.
         directory: The artifacts directory.
         stem: The file name stem for this case.
-        secrets: The passwords to scrub from the trace.
+        secrets: The passwords and gate cookie values to scrub from the trace.
     """
     if _test_failed(request):
         _stop_tracing_redacted(instance, directory / f"{stem}-trace.zip", secrets)
@@ -611,7 +616,7 @@ def _finish_tracing(
 
 
 def _stop_tracing_redacted(instance: Any, destination: Any, secrets: Collection[str]) -> None:
-    """Stop tracing and write the trace out with every password replaced everywhere.
+    """Stop tracing and write the trace out with every secret replaced everywhere.
 
     Playwright records a `fill` step's parameters, and every other typing path it offers
     records the value just as verbatim, so there is no way to type a password that keeps it
@@ -622,7 +627,7 @@ def _stop_tracing_redacted(instance: Any, destination: Any, secrets: Collection[
     Args:
         instance: The browser context whose tracing is running.
         destination: Where the scrubbed trace is written.
-        secrets: The passwords to scrub.
+        secrets: The passwords and gate cookie values to scrub.
     """
     target = pathlib.Path(destination)
     with tempfile.TemporaryDirectory() as staging:
