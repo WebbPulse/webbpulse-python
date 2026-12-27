@@ -26,6 +26,7 @@ from webbpulse.e2e.browser import (
     BrowserFailure,
     ConsoleErrors,
     FailedRequests,
+    _stop_tracing_redacted,
     artifact_name,
     browser_is_available,
     expected_browser_dirs,
@@ -889,6 +890,54 @@ class TestTraceRedaction:
         assert redact_zip(source, tmp_path / "trace.zip", secret) == 1
         with zipfile.ZipFile(tmp_path / "trace.zip") as reader:
             assert json.loads(reader.read("trace.trace")) == {"value": TRACE_REDACTION_MARKER.decode()}
+
+
+class _StagedTracing:
+    """A context's tracing that writes a known trace and records where it was asked to."""
+
+    def __init__(self, entry: bytes) -> None:
+        self.entry = entry
+        self.written: list[Path] = []
+
+    @property
+    def tracing(self) -> _StagedTracing:
+        """Stand in for the browser context as well as its tracing."""
+        return self
+
+    def stop(self, path: str) -> None:
+        """Write the raw trace where the caller asked for it."""
+        self.written.append(Path(path))
+        with zipfile.ZipFile(path, "w") as writer:
+            writer.writestr("trace.trace", self.entry)
+
+
+class TestTraceIsAlwaysStaged:
+    """Playwright never writes a raw trace into the directory CI collects."""
+
+    @pytest.mark.parametrize(
+        ("secrets", "expected"),
+        [
+            pytest.param(frozenset[str](), b"typed a-very-secret-password", id="no-known-password"),
+            pytest.param(
+                frozenset({"a-very-secret-password"}), b"typed " + TRACE_REDACTION_MARKER, id="known-password"
+            ),
+        ],
+    )
+    def test_the_raw_trace_goes_to_a_temporary_file(
+        self, tmp_path: Path, secrets: frozenset[str], expected: bytes
+    ) -> None:
+        """With no known password the trace is copied through unchanged, by the same staged path."""
+        instance = _StagedTracing(b"typed a-very-secret-password")
+        destination = tmp_path / "artifacts" / "case-trace.zip"
+
+        _stop_tracing_redacted(instance, destination, secrets)
+
+        (raw,) = instance.written
+        assert not raw.is_relative_to(tmp_path)
+        assert not raw.exists()
+        with zipfile.ZipFile(destination) as reader:
+            assert reader.namelist() == ["trace.trace"]
+            assert reader.read("trace.trace") == expected
 
 
 EPHEMERAL_PASSWORD = "ephemeral-Secret-1"
