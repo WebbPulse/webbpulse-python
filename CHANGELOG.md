@@ -13,6 +13,22 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `webbpulse-gh auth` runs only `status`, `git-credential` and `setup-git`. `login`, `logout`, `refresh` and `switch`, which act on the operator's own sign-in, are now refused, as is any subcommand a later `gh` adds.
 - `auth status` is refused with `-t` or `--show-token` anywhere in its arguments, including after `--`.
 
+## 0.240.0
+
+### Security
+
+- A failed browser case's trace no longer holds the ephemeral e2e user's password (PLAT-985). Only the durable user's password was scrubbed, and with none configured the trace was written unscrubbed. The `context` fixture now scrubs the durable password, the ephemeral user's and any other password `sign_in` was given, as typed and as JSON escapes it.
+
+### Changed
+
+- `webbpulse.e2e` no longer requires `E2E_USER_EMAIL` and `E2E_USER_PASSWORD` when minting is enabled (PLAT-311), so a run that only uses its ephemeral user needs no durable-user secret or placeholder. With minting off, which includes every local run, a run that signs in still refuses at collection without them.
+- A minting run that ends up without an ephemeral user still falls back to the durable user when one is configured. When it is not, `credentials` and every fixture built on it raise `MissingEnvironment` naming the unset variable, before any login is attempted. `sign_in` in `webbpulse.e2e.browser` does the same when called without `credentials`.
+
+### Added
+
+- `redact_zip` takes several secrets as well as one.
+- `E2EEnvironment.durable_credentials()` returns the durable user's `Credentials`, or raises `MissingEnvironment` naming what is unset.
+
 ## 0.239.0
 
 ### Security
