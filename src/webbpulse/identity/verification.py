@@ -141,21 +141,34 @@ class LinkService:
                 attributes=dict(attributes or {}),
             )
         )
-        if mailed:
-            _log.info(
-                "Identity link issued.",
-                extra={
-                    "event": _ISSUED_EVENTS.get(purpose, "password.reset_requested"),
-                    "user_id": user_id,
-                    "purpose": purpose,
-                },
-            )
-        return IssuedLink(
+        issued = IssuedLink(
             token=token,
             url=self.link_for(purpose, token),
             purpose=purpose,
             user_id=user_id,
             expires_at=expires_at,
+        )
+        if mailed:
+            self.log_mailed(issued)
+        return issued
+
+    def log_mailed(self, issued: IssuedLink) -> None:
+        """Log the event that says a link's mail went out.
+
+        For a caller that issued the link with `mailed=False` and has since sent it, so the
+        event is written only once the provider accepted the message and never for a send
+        that failed.
+
+        Args:
+            issued: The link that was mailed.
+        """
+        _log.info(
+            "Identity link mailed.",
+            extra={
+                "event": _ISSUED_EVENTS.get(issued.purpose, "password.reset_requested"),
+                "user_id": issued.user_id,
+                "purpose": issued.purpose,
+            },
         )
 
     def ttl_for(self, purpose: IdentityTokenPurpose) -> timedelta:

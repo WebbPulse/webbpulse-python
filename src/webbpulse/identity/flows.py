@@ -342,6 +342,13 @@ class IdentityFlows:
         the same `EMAIL_VERIFICATION_REQUIRED` rejection a new one does, after the same
         password-hash work, so neither the answer nor its timing discloses the account.
 
+        In that same mode the one mail each path sends is the only way in, so a send failure
+        is reported instead of answered with "check your email": a new address gets its
+        account created and then the 503 `EMAIL_UNAVAILABLE` the resend flow gives, and a
+        taken address whose notice fails gets the identical 503. Both paths send one message
+        to the same address, so the answer still depends on the mail, not on the account.
+        Where a session is issued instead, the send stays best effort.
+
         `attributes` comes from an anonymous request, so only the keys named in
         `settings.registration_attributes` reach `create_user`, a value that is not a mapping
         is dropped whole, and `email_verified` is always the server's.
@@ -374,10 +381,11 @@ class IdentityFlows:
 
         from webbpulse.security import hash_password  # noqa: PLC0415
 
+        report_send_failure = self._refuses_unverified() and self.email_enabled
         existing = self._hooks.load_user_by_email(normalised_email)
         if existing is not None:
             hash_password(checked)
-            self._send_registration_notice(existing, normalised_email)
+            self._send_registration_notice(existing, normalised_email, best_effort=not report_send_failure)
             _log.info(
                 "Registration attempted for an address that already has an account.",
                 extra={
@@ -408,15 +416,19 @@ class IdentityFlows:
         )
         self._hooks.on_user_created(user, REGISTRATION_VIA)
 
-        self._send_verification(user_id, normalised_email, best_effort=True)
-
         _log.info(
             "Account registered.",
             extra={"event": "register.success", "user_id": user_id, "ip": ip},
         )
 
+        self._send_verification(user_id, normalised_email, best_effort=not report_send_failure)
+
         self._refuse_until_verified()
         return self._issue(user, ip=ip, user_agent=user_agent, extra={"user_id": user_id})
+
+    def _refuses_unverified(self) -> bool:
+        """Whether a registration must confirm its address before it gets a session."""
+        return self._settings.email_verification_required and not self._settings.unverified_sessions
 
     def _refuse_until_verified(self) -> None:
         """Refuse a session to a registration that must confirm its address first.
@@ -428,7 +440,7 @@ class IdentityFlows:
             LoginRejected: `EMAIL_VERIFICATION_REQUIRED` with status 403 when verification is
                 required and unverified sessions are off.
         """
-        if self._settings.email_verification_required and not self._settings.unverified_sessions:
+        if self._refuses_unverified():
             msg = "Check your email to confirm your address before signing in."
             raise LoginRejected(
                 msg,
@@ -1167,7 +1179,7 @@ class IdentityFlows:
             return
 
         links = self._require_links()
-        issued = links.issue(_user_id(user), "reset_password", attributes={"email": normalised})
+        issued = links.issue(_user_id(user), "reset_password", attributes={"email": normalised}, mailed=False)
         from webbpulse.identity.email import render_password_reset  # noqa: PLC0415
         from webbpulse.identity.verification import describe_expiry  # noqa: PLC0415
 
@@ -1180,6 +1192,7 @@ class IdentityFlows:
             ),
             best_effort=False,
         )
+        links.log_mailed(issued)
 
     def confirm_password_reset(
         self,
@@ -1894,6 +1907,7 @@ class IdentityFlows:
                 "family_id": family_id,
                 "email": _normalise_email(str(user.get("email", ""))),
             },
+            mailed=False,
         )
         from webbpulse.identity.email import render_email_change  # noqa: PLC0415
         from webbpulse.identity.verification import describe_expiry  # noqa: PLC0415
@@ -2048,8 +2062,8 @@ class IdentityFlows:
         assert self._links is not None
         return self._links
 
-    def _send(self, message: EmailMessage, *, best_effort: bool) -> None:
-        """Send one rendered message.
+    def _send(self, message: EmailMessage, *, best_effort: bool) -> bool:
+        """Send one rendered message, returning whether the provider accepted it.
 
         `best_effort` separates the paths that tolerate a send failure from the paths that
         report one: a deliberate resend must not answer 200 having sent nothing. A
@@ -2062,6 +2076,16 @@ class IdentityFlows:
         status are fixed strings, so the body is identical whichever address was asked for
         and a caller cannot read an account's existence out of a mail outage. The provider's
         own reason stays in the log.
+
+        Args:
+            message: The rendered message to send.
+            best_effort: Whether a failure is logged and tolerated rather than reported.
+
+        Returns:
+            `True` when the message was sent, `False` when a best-effort send failed.
+
+        Raises:
+            LoginRejected: `EMAIL_UNAVAILABLE` with status 503 when a reported send fails.
         """
         from webbpulse.identity.email import EmailSendFailed  # noqa: PLC0415
 
@@ -2087,23 +2111,31 @@ class IdentityFlows:
                     "purpose": purpose,
                 },
             )
+            return False
+        return True
 
     def _send_verification(self, user_id: str, email: str, *, best_effort: bool) -> None:
         """Issue a verification link and mail it, when email is configured.
 
         Silently does nothing when it is not, and only on the `best_effort` path, so a product
-        with no email sender still registers accounts.
+        with no email sender still registers accounts. `email.verification_sent` is logged
+        only after the provider accepts the message, so it never records a failed send.
+
+        Args:
+            user_id: The account the link confirms.
+            email: The address to confirm and mail.
+            best_effort: Whether a send failure is tolerated rather than reported as a 503.
         """
         if not self.email_enabled:
             if not best_effort:
                 self._require_email()
             return
         links = self._require_links()
-        issued = links.issue(user_id, "verify_email", attributes={"email": _normalise_email(email)})
+        issued = links.issue(user_id, "verify_email", attributes={"email": _normalise_email(email)}, mailed=False)
         from webbpulse.identity.email import render_verification  # noqa: PLC0415
         from webbpulse.identity.verification import describe_expiry  # noqa: PLC0415
 
-        self._send(
+        if self._send(
             render_verification(
                 self._settings,
                 to=email,
@@ -2111,13 +2143,20 @@ class IdentityFlows:
                 expiry=describe_expiry(links.ttl_for("verify_email")),
             ),
             best_effort=best_effort,
-        )
+        ):
+            links.log_mailed(issued)
 
-    def _send_registration_notice(self, user: Mapping[str, Any], email: str) -> None:
+    def _send_registration_notice(self, user: Mapping[str, Any], email: str, *, best_effort: bool) -> None:
         """Section 5.4's notice to an address somebody tried to register again.
 
-        Always best effort: a send failure must not turn the non-disclosure into a 500 that
-        discloses by its own existence.
+        `register` passes the same `best_effort` it gives a new address's verification send,
+        so a failure here answers with exactly the refusal, or the silence, a failure there
+        does, and the outcome never tells a taken address from a new one.
+
+        Args:
+            user: The account that already holds the address.
+            email: The address to notify.
+            best_effort: Whether a send failure is tolerated rather than reported as a 503.
         """
         if not self.email_enabled:
             return
@@ -2130,7 +2169,7 @@ class IdentityFlows:
                 to=email,
                 link=self._require_links().page_for("reset_password"),
             ),
-            best_effort=True,
+            best_effort=best_effort,
         )
 
     def _send_password_changed(self, user_id: str) -> None:

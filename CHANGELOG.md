@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.238.0
+
+### Fixed
+
+- `IdentityFlows.register` no longer tells a user to check their email when the verification mail failed (PLAT-965). Where registration requires a confirmed address and issues no session, a failed send now answers 503 `EMAIL_UNAVAILABLE`, the refusal resend verification, password reset and email change already give. The account is still created, so the user can confirm it through resend verification once mail works. A repeat sign-up for a taken address reports a failed notice with the identical 503, so the answer still never shows whether the address has an account. Where registering issues a session, the send stays best effort.
+- `email.verification_sent` and `password.reset_requested` are logged only after the provider accepts the mail, so neither records a send that failed. The email change flow no longer logs `email.change_requested` twice.
+
+### Added
+
+- `LinkService.log_mailed` logs a link's sent event, for a caller that issued it with `mailed=False` and has since sent it.
+
 ## 0.237.0
 
 ### Security
