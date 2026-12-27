@@ -209,7 +209,7 @@ class Tenant:
 
     org: Org
     owner_user_id: str
-    requester: Requester
+    requester: Requester = field(repr=False)
     markers: tuple[str, ...] = ()
 
 
@@ -226,7 +226,7 @@ class SeededResource:
     """
 
     path_params: Mapping[str, str] = field(default_factory=dict)
-    markers: tuple[str, ...] = ()
+    markers: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -241,7 +241,7 @@ class IsolationSeeding:
     """
 
     params: Mapping[str, str]
-    bodies: Mapping[tuple[str, str], JsonValue] = field(default_factory=dict)
+    bodies: Mapping[tuple[str, str], JsonValue] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -305,7 +305,7 @@ class ProbeResult:
     path: str
     path_org: PathOrg
     status: int
-    leaked: tuple[str, ...]
+    leaked: tuple[str, ...] = field(repr=False)
     owner_status: int | None = None
 
     @property

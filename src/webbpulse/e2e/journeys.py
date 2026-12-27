@@ -60,10 +60,13 @@ class Click:
 
 @dataclass(frozen=True)
 class Fill:
-    """Fill an input with a value, which may carry `{run_id}`."""
+    """Fill an input with a value, which may carry `{run_id}`.
+
+    The value stays out of `repr`, because a journey may type a password.
+    """
 
     locator: str
-    value: str
+    value: str = field(repr=False)
 
 
 @dataclass(frozen=True)
