@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.223.0
+
+### Changed
+
+- The development lock takes cryptography 51.0.1 (was 50.0.2). Only `uv.lock` changes; the published package still requires `cryptography>=43` where it requires it, so consumers resolve it as before.
+
 ## 0.222.0
 
 ### Changed
