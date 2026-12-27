@@ -35,6 +35,7 @@ from .client import READ_ONLY_SIGNED_IN_MARKER, SAFE_METHODS
 from .gate import GateCookies
 from .identity import DEFAULT_LOGIN_PATH, DEFAULT_REFRESH_PATH
 from .journeys import Journey, LoginForm, RouteSpec
+from .trace_scrub import TraceScrubError, scrub_trace
 
 __all__ = [
     "DEFAULT_ARTIFACTS_DIR",
@@ -52,10 +53,12 @@ __all__ = [
     "message_location_url",
     "playwright_browsers_root",
     "redact_zip",
+    "register_trace_secret",
     "resource_load_status",
 ]
 
 DEFAULT_ARTIFACTS_DIR = "e2e-browser-artifacts"
+DROPPED_TRACE_SUFFIX = "-trace-dropped.txt"
 ROOT_SELECTORS = ("#root", "#app", "main", "body")
 GUARD_STATUSES = (401, 403)
 SESSION_PROBE_PATH = "/api/auth/refresh"
@@ -533,8 +536,11 @@ def context(
     directory, named after the node id. On success the trace is discarded, because a
     passing run's traces are a hundred megabytes of nothing anyone reads. Every password the
     case could have typed is scrubbed from the trace: the durable user's, this run's
-    ephemeral user's, and any other `sign_in` was given. So are the gate cookies' policy,
-    signature and key pair id, which Playwright records with every request's headers.
+    ephemeral user's, any other `sign_in` was given, and any the case registered with
+    `register_trace_secret`. So are the gate cookies' policy, signature and key pair id, the
+    context's own cookie values, and every credential `scrub_trace` finds by its shape: the
+    credential headers, every cookie, and the token fields of every JSON body. A trace that
+    cannot be scrubbed with certainty is dropped, never written.
 
     A case marked `e2e_signed_in_read_only` on an opted-in read-only run gets a context
     that records no trace and saves no screenshot, because it holds a production session,
@@ -549,8 +555,8 @@ def context(
         guard = ReadOnlyRouteGuard.for_api(e2e_env.api_base_url)
         instance.route(guard.matches, guard)
         setattr(instance, GUARD_ATTRIBUTE, guard)
-    else:
-        setattr(instance, TYPED_PASSWORDS_ATTRIBUTE, set())
+    setattr(instance, TYPED_PASSWORDS_ATTRIBUTE, set())
+    if not guarded:
         instance.tracing.start(screenshots=True, snapshots=True, sources=False)
     stem = artifact_name(request.node.nodeid)
     try:
@@ -596,6 +602,35 @@ def _note_typed_password(page: Any, password: str) -> None:
         typed.add(password)
 
 
+def register_trace_secret(target: Any, secret: str) -> None:
+    """Have the `context` fixture scrub a value a case types or reads itself from its trace.
+
+    `sign_in` registers the password it types, but a case that signs up, changes a password
+    or types any other secret through `page.fill` holds a value the fixture cannot know.
+    Register it before typing it, and a failed case's trace is scrubbed of it wherever it
+    appears.
+
+    Args:
+        target: The Playwright page, or the browser context, from the `page` or `context`
+            fixture.
+        secret: The value to scrub. An empty one is ignored.
+
+    Raises:
+        TypeError: The page or context did not come from the plugin's `context` fixture, so
+            nothing would scrub its trace.
+    """
+    context = getattr(target, "context", target)
+    typed = getattr(context, TYPED_PASSWORDS_ATTRIBUTE, None)
+    if not isinstance(typed, set):
+        msg = (
+            "register_trace_secret needs a page or context from the webbpulse e2e plugin's "
+            "context fixture; this one is not traced by it, so nothing would scrub its trace."
+        )
+        raise TypeError(msg)
+    if secret:
+        typed.add(secret)
+
+
 def _finish_tracing(
     instance: Any, request: pytest.FixtureRequest, directory: Any, stem: str, secrets: Collection[str]
 ) -> None:
@@ -616,13 +651,21 @@ def _finish_tracing(
 
 
 def _stop_tracing_redacted(instance: Any, destination: Any, secrets: Collection[str]) -> None:
-    """Stop tracing and write the trace out with every secret replaced everywhere.
+    """Stop tracing and write the trace out scrubbed, or drop it when it cannot be.
 
     Playwright records a `fill` step's parameters, and every other typing path it offers
     records the value just as verbatim, so there is no way to type a password that keeps it
-    out of the recording. The trace is therefore written to a temporary file first, scrubbed,
-    and only then moved into the artifacts directory, so a secret never exists at the path
-    CI collects.
+    out of the recording; and a signed-in case's network log holds the session's tokens and
+    cookies. The trace is therefore written to a temporary file first, scrubbed by
+    `scrub_trace`, and only then moved into the artifacts directory, so a secret never exists
+    at the path CI collects.
+
+    The context's cookie values are read just before tracing stops and scrubbed as known
+    values too. Any failure on the way, reading the cookies or scrubbing, drops the trace:
+    a note naming the failure is written beside where it would have been, and the same line
+    goes to standard error, where the failed case's report shows it, but no trace is kept. It
+    is not a warning, because a suite that turns warnings into errors would then lose the
+    case's screenshots too.
 
     Args:
         instance: The browser context whose tracing is running.
@@ -632,8 +675,64 @@ def _stop_tracing_redacted(instance: Any, destination: Any, secrets: Collection[
     target = pathlib.Path(destination)
     with tempfile.TemporaryDirectory() as staging:
         raw = pathlib.Path(staging) / "trace.zip"
+        scrubbed = pathlib.Path(staging) / "scrubbed.zip"
+        failure: Exception | None = None
+        known = set(secrets)
+        try:
+            known.update(_cookie_values(instance))
+        except Exception as error:
+            failure = error
         instance.tracing.stop(path=str(raw))
-        redact_zip(raw, target, secrets)
+        if failure is None:
+            try:
+                scrub_trace(raw, scrubbed, frozenset(known))
+            except Exception as error:
+                failure = error
+        if failure is not None:
+            _note_dropped_trace(target, failure)
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(scrubbed, target)
+
+
+def _cookie_values(instance: Any) -> set[str]:
+    """Every cookie value the context holds, to scrub from its trace as a known value.
+
+    Raises:
+        TypeError: The context answered cookies in a shape that is not a list of mappings.
+    """
+    cookies = instance.cookies()
+    if not isinstance(cookies, list):
+        msg = "the browser context's cookies are not a list"
+        raise TypeError(msg)
+    values: set[str] = set()
+    for cookie in cookies:
+        if not isinstance(cookie, Mapping):
+            msg = "a browser context cookie is not a mapping"
+            raise TypeError(msg)
+        value = cookie.get("value")
+        if isinstance(value, str) and value:
+            values.add(value)
+    return values
+
+
+def _note_dropped_trace(target: pathlib.Path, failure: Exception) -> None:
+    """Say a trace was dropped, beside where it would have been, without any of its content.
+
+    Args:
+        target: The path the trace would have been written to.
+        failure: Why it was dropped. Only a `TraceScrubError` message is quoted, because it
+            names an entry and never a value; any other failure is named by its type alone.
+    """
+    reason = str(failure) if isinstance(failure, TraceScrubError) else type(failure).__name__
+    message = (
+        f"The Playwright trace for this case was dropped rather than kept unscrubbed: {reason}. "
+        "The screenshots are still saved."
+    )
+    note = target.with_name(target.name.removesuffix("-trace.zip") + DROPPED_TRACE_SUFFIX)
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(message + "\n")
+    sys.stderr.write(message + "\n")
 
 
 def _needles(secret: str | Collection[str]) -> list[bytes]:

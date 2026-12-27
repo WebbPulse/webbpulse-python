@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .client import E2EClient
+from .masking import mask_in_runner_log
 
 __all__ = [
     "DEFAULT_ACCESS_TOKEN_TTL",
@@ -245,12 +246,13 @@ class IdentitySession:
         old material and presenting it again would revoke the family.
         """
         cookies = dict(getattr(response, "cookies", {}) or {})
+        rotated = _extract_token(payload, "refresh_token", "refreshToken")
+        access_token = _extract_token(payload, "access_token", "accessToken", "token")
+        mask_in_runner_log(*cookies.values(), rotated, access_token)
         if cookies:
             self.refresh_cookies = {**self.refresh_cookies, **cookies}
-        rotated = _extract_token(payload, "refresh_token", "refreshToken")
         if rotated:
             self.refresh_token = rotated
-        access_token = _extract_token(payload, "access_token", "accessToken", "token")
         if not access_token:
             return ""
         header, claims = decode_claims(access_token)
@@ -376,6 +378,9 @@ def login(
         raise LoginFailed(msg) from error
 
     access_token = _extract_token(payload, "access_token", "accessToken", "token")
+    refresh_token = _extract_token(payload, "refresh_token", "refreshToken")
+    cookies = dict(response.cookies)
+    mask_in_runner_log(access_token, refresh_token, *cookies.values())
     if not access_token:
         msg = f"POST {login_path} answered 200 for {user} with no access token in the body"
         raise LoginFailed(msg)
@@ -388,8 +393,8 @@ def login(
         access_token=access_token,
         claims=claims,
         header=header,
-        refresh_token=_extract_token(payload, "refresh_token", "refreshToken"),
-        refresh_cookies=dict(response.cookies),
+        refresh_token=refresh_token,
+        refresh_cookies=cookies,
         user_id=str(claims.get("sub", "")),
         refresh_path=refresh_path,
         refresh_skew=refresh_skew,
@@ -490,6 +495,7 @@ def step_up(
         msg = f"POST {step_up_path} answered 200 with a body that is not JSON"
         raise StepUpFailed(msg) from error
     access_token = _extract_token(payload, "access_token", "accessToken", "token")
+    mask_in_runner_log(access_token)
     if not access_token:
         msg = f"POST {step_up_path} answered 200 with no access token in the body"
         raise StepUpFailed(msg)
@@ -541,7 +547,7 @@ def mint(
     from webbpulse.identity.tokens import KmsSigner, mint_test_token  # noqa: PLC0415
 
     signer = KmsSigner(kms_client, key_id)
-    return mint_test_token(
+    token = mint_test_token(
         signer,
         enabled=True,
         environment=environment,
@@ -552,3 +558,5 @@ def mint(
         extra_claims=extra_claims,
         now=now,
     )
+    mask_in_runner_log(token)
+    return token

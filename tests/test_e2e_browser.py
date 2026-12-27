@@ -21,6 +21,7 @@ from webbpulse import e2e
 from webbpulse.e2e import suite
 from webbpulse.e2e.browser import (
     DEFAULT_ARTIFACTS_DIR,
+    DROPPED_TRACE_SUFFIX,
     ROOT_SELECTORS,
     TRACE_REDACTION_MARKER,
     BrowserFailure,
@@ -34,6 +35,7 @@ from webbpulse.e2e.browser import (
     message_location_url,
     playwright_browsers_root,
     redact_zip,
+    register_trace_secret,
     resource_load_status,
     sign_in,
     sign_out,
@@ -905,6 +907,10 @@ class _StagedTracing:
         """Stand in for the browser context as well as its tracing."""
         return self
 
+    def cookies(self) -> list[dict[str, str]]:
+        """Answer an empty cookie jar, as a fresh context does."""
+        return []
+
     def stop(self, path: str) -> None:
         """Write the raw trace where the caller asked for it."""
         self.written.append(Path(path))
@@ -918,9 +924,11 @@ class TestTraceIsAlwaysStaged:
     @pytest.mark.parametrize(
         ("secrets", "expected"),
         [
-            pytest.param(frozenset[str](), b"typed a-very-secret-password", id="no-known-password"),
+            pytest.param(frozenset[str](), b'["typed a-very-secret-password"]\n', id="no-known-password"),
             pytest.param(
-                frozenset({"a-very-secret-password"}), b"typed " + TRACE_REDACTION_MARKER, id="known-password"
+                frozenset({"a-very-secret-password"}),
+                b'["typed ' + TRACE_REDACTION_MARKER + b'"]\n',
+                id="known-password",
             ),
         ],
     )
@@ -928,7 +936,7 @@ class TestTraceIsAlwaysStaged:
         self, tmp_path: Path, secrets: frozenset[str], expected: bytes
     ) -> None:
         """With no known password the trace is copied through unchanged, by the same staged path."""
-        instance = _StagedTracing(b"typed a-very-secret-password")
+        instance = _StagedTracing(b'["typed a-very-secret-password"]\n')
         destination = tmp_path / "artifacts" / "case-trace.zip"
 
         _stop_tracing_redacted(instance, destination, secrets)
@@ -1002,6 +1010,9 @@ class Context:
 
     def add_cookies(self, cookies):
         self.tracing.cookies.extend(cookies)
+
+    def cookies(self):
+        return list(self.tracing.cookies)
 
     def new_page(self):
         return Page(self)
@@ -1327,3 +1338,122 @@ class TestTraceKeepsNoGateCookie:
         assert GATE_POLICY not in network
         assert GATE_SIGNATURE not in network
         assert GATE_KEY_PAIR_ID not in network
+
+
+HAND_TYPED = "hand-typed-secret-value"
+COOKIE_JAR_VALUE = "synthetic-session-cookie-value"
+
+
+class TestRegisteredSecrets:
+    """A value a case types itself is scrubbed once the case registers it."""
+
+    def test_a_registered_secret_is_scrubbed(self, pytester: pytest.Pytester) -> None:
+        """The value the case typed is gone from the failed case's trace."""
+        pytester.makeconftest(TRACE_CONFTEST)
+        pytester.makepyfile(
+            test_typed=(
+                "from webbpulse.e2e import register_trace_secret\n\n"
+                "def test_it(page):\n"
+                f"    register_trace_secret(page, {HAND_TYPED!r})\n"
+                f"    page.fill('#new-password', {HAND_TYPED!r})\n"
+                "    assert False\n"
+            )
+        )
+        pytester.runpytest_inprocess("-p", "no:cacheprovider").assert_outcomes(failed=1)
+        (written,) = (pytester.path / "artifacts").glob("*-trace.zip")
+        with zipfile.ZipFile(written) as reader:
+            trace = reader.read("trace.trace")
+        assert HAND_TYPED.encode() not in trace
+        assert TRACE_REDACTION_MARKER in trace
+
+    def test_a_page_the_plugin_did_not_make_is_refused(self) -> None:
+        """Registering against an untraced page would protect nothing, so it raises."""
+
+        class Untraced:
+            """A context the plugin never saw."""
+
+        with pytest.raises(TypeError):
+            register_trace_secret(Untraced(), HAND_TYPED)
+
+
+class TestTraceFailsClosed:
+    """A trace the fixture cannot scrub is dropped, never kept as it was recorded."""
+
+    output: str = ""
+
+    def _run(self, pytester: pytest.Pytester, conftest: str, case: str) -> Path:
+        """Run one failing case against the fake browser and return its artifacts directory.
+
+        Warnings are errors in the inner run, as many product suites configure them, so a
+        dropped trace is shown to be reported without failing the teardown.
+        """
+        pytester.makeconftest(conftest)
+        pytester.makepyfile(test_case=case)
+        result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "-W", "error")
+        result.assert_outcomes(failed=1)
+        self.output = result.stdout.str()
+        return pytester.path / "artifacts"
+
+    def test_the_context_cookie_values_are_scrubbed(self, pytester: pytest.Pytester) -> None:
+        """A cookie the session set is replaced wherever the trace repeats its value."""
+        artifacts = self._run(
+            pytester,
+            TRACE_CONFTEST,
+            "def test_it(page):\n"
+            f"    page.context.add_cookies([{{'name': 'sid', 'value': {COOKIE_JAR_VALUE!r}}}])\n"
+            f"    page.fill('#echo', 'seen ' + {COOKIE_JAR_VALUE!r})\n"
+            "    assert False\n",
+        )
+        (written,) = artifacts.glob("*-trace.zip")
+        with zipfile.ZipFile(written) as reader:
+            assert all(COOKIE_JAR_VALUE.encode() not in reader.read(name) for name in reader.namelist())
+
+    def test_an_unparsable_trace_is_dropped_with_a_note(self, pytester: pytest.Pytester) -> None:
+        """No trace is written, and a note beside it says why without quoting the content."""
+        conftest = TRACE_CONFTEST.replace(
+            'writer.writestr("trace.trace", json.dumps(self.entries))',
+            'writer.writestr("trace.trace", "{" + json.dumps(self.entries))',
+        )
+        artifacts = self._run(
+            pytester, conftest, f"def test_it(page):\n    page.fill('#pw', {HAND_TYPED!r})\n    assert False\n"
+        )
+        assert list(artifacts.glob("*-trace.zip")) == []
+        (note,) = artifacts.glob(f"*{DROPPED_TRACE_SUFFIX}")
+        text = note.read_text()
+        assert "dropped" in text
+        assert "trace.trace" in text
+        assert HAND_TYPED not in text
+        assert "was dropped rather than kept unscrubbed" in self.output
+
+    def test_a_context_whose_cookies_cannot_be_read_drops_the_trace(self, pytester: pytest.Pytester) -> None:
+        """Failing to learn the cookie values is a failure to scrub, so nothing is kept."""
+        conftest = TRACE_CONFTEST.replace(
+            "    def cookies(self):\n        return list(self.tracing.cookies)\n",
+            "    def cookies(self):\n        raise RuntimeError('the browser went away')\n",
+        )
+        artifacts = self._run(pytester, conftest, "def test_it(page):\n    assert False\n")
+        assert list(artifacts.glob("*-trace.zip")) == []
+        (note,) = artifacts.glob(f"*{DROPPED_TRACE_SUFFIX}")
+        assert "RuntimeError" in note.read_text()
+        assert "went away" not in note.read_text()
+
+    def test_a_secret_that_survives_the_scrub_drops_the_trace(self, pytester: pytest.Pytester) -> None:
+        """The final check finds a registered value no replacement could reach, so nothing is kept."""
+        conftest = TRACE_CONFTEST.replace(
+            'writer.writestr("trace.trace", json.dumps(self.entries))',
+            'writer.writestr("trace.trace", json.dumps([*self.entries, 12345678]))',
+        )
+        artifacts = self._run(
+            pytester,
+            conftest,
+            "from webbpulse.e2e import register_trace_secret\n\n"
+            "def test_it(page):\n"
+            "    register_trace_secret(page, '12345678')\n"
+            "    assert False\n",
+        )
+        assert list(artifacts.glob("*-trace.zip")) == []
+        (note,) = artifacts.glob(f"*{DROPPED_TRACE_SUFFIX}")
+        text = note.read_text()
+        assert "still present" in text
+        assert "12345678" not in text
+        assert "was dropped rather than kept unscrubbed" in self.output
