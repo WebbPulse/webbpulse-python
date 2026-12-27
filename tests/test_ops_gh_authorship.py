@@ -391,22 +391,21 @@ def test_authorship_action_ignores_words_after_the_end_of_options() -> None:
 
 
 def test_webbpulse_gh_records_a_push_before_it_runs_gh(ledger: AuthorshipLedger) -> None:
-    """The wrapper writes the record on its way to exec `gh auth git-credential get`."""
+    """The wrapper writes the record on its way to running `gh auth git-credential get`."""
     executed: list[list[str]] = []
 
-    def execute(file: str, args: list[str], env: Mapping[str, str], /) -> object:
-        """Record the exec.
+    def execute(args: list[str], env: Mapping[str, str], /) -> int:
+        """Record the run.
 
         Args:
-            file: The program.
             args: Its argv.
             env: Its environment.
 
         Returns:
-            None.
+            Success.
         """
         executed.append(args)
-        return None
+        return 0
 
     def obtain(**_: object) -> InstallationToken:
         """A usable token.

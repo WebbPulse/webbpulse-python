@@ -3,7 +3,7 @@
 `GH_TOKEN="$(webbpulse-gh-token)" gh ...` hands `gh` an empty `GH_TOKEN` when the helper
 fails, and `gh` then quietly falls back to the operator's own login. This wrapper takes the
 token in-process instead, through the same `obtain_token` path as `webbpulse-gh-token`, and
-replaces itself with `gh` only once it holds a usable token:
+starts `gh` only once it holds a usable token:
 
     webbpulse-gh pr checks 123 --watch
 
@@ -15,47 +15,58 @@ each defaulting to the `webbpulse-gh-token` default: `WEBBPULSE_GH_ORGANIZATION`
 
 When anything goes wrong (no `gh` on `PATH`, no AWS credentials, a missing secret, a GitHub
 refusal, or a token that is empty, expired or not shell-safe) it writes the failure to stderr
-and exits `EXIT_FAILURE` without starting `gh`. On success `gh` runs with `GH_TOKEN` set in its
-environment, never in its arguments, after every token variable `gh` reads (`GH_TOKEN`,
-`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) is removed, so no ambient
-credential can outrank it. Because the process becomes `gh`, `gh`'s exit code is the exit code.
+and exits `EXIT_FAILURE` without starting `gh`. On success `gh` runs as a child that reads the
+token from a private configuration directory made for that call and removed after it (see
+`webbpulse.ops.gh_child`), so the token is never in its arguments or its environment, where
+`ps -E` would show it (PLAT-992). Every token variable `gh` reads (`GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) is removed, so no ambient credential can
+outrank it. `gh`'s exit code is the exit code.
 
-The wrapper refuses, before it obtains a token, every `gh` command that could hand the token
-to something that prints it (PLAT-463): `auth token`, `auth status` with `-t` or
-`--show-token`, `alias`, `extension` and `copilot`, and any first command word that is not one of
-`gh`'s own top-level commands, since that word would run a user alias or an extension with the
-token in its environment. `auth git-credential` still passes through, because git runs it as
-its credential helper. `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to harmless programs
-so a pager, editor or browser setting cannot run a command that prints the environment.
+A `gh` on `PATH` that is the wrapper itself, or a script that runs it, is refused before a token
+is obtained, and so is a wrapper started from inside `gh`, except as git's credential helper:
+such a loop once held every call slot on the machine (PLAT-992).
+
+The wrapper refuses, before it obtains a token, every `gh` command that could hand the token to
+something that prints it (PLAT-463): `auth token`, `auth status` with `-t` or `--show-token`,
+`config`, `alias`, `extension` and `copilot`, and any first command word that is not one of `gh`'s
+own top-level commands, since that word would run a user alias or an extension that can read the
+token. It also refuses `auth login`, `logout`, `refresh` and `switch`, which would change the
+operator's own login in the OS keyring. `auth git-credential` still passes through, because git
+runs it as its credential helper. `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to harmless
+programs so a pager, editor or browser setting cannot run a command that reads the token.
 
 Every agent on a machine calls GitHub as the same App, so the wrapper keeps all of them under
 GitHub's secondary limits together (PLAT-916, see `webbpulse.ops.gh_limits`). Each `gh` call it
-starts holds one of `WEBBPULSE_GH_MAX_CONCURRENCY` (default 4) machine-wide slots while it runs;
-an exec'd command passes its slot to `gh`, which holds it until it exits. `auth`, `help`,
-`version`, `completion` and bare flags take no slot, since git runs `auth git-credential` from
-inside other `gh` commands. A read-only one-shot command (see `retry_safe`) whose output is not a
-terminal runs as a child instead of being exec'd, so that when GitHub refuses it with a rate
-limit the wrapper waits as told, plus jitter, and runs it again, at most `ONESHOT_RETRIES` times
-and never for longer than `ONESHOT_MAX_WAIT_SECONDS` at a time; it then prints the last
-attempt's output and exits with its code. A command that could change something is exec'd once
-and never re-run. The slots, the retries and the watch sharing below need the shared state
+starts holds one of `WEBBPULSE_GH_MAX_CONCURRENCY` (default 4) machine-wide slots while it runs; a
+call that gets none in `SLOT_WAIT_SECONDS` fails with `EXIT_SLOTS_BUSY`, naming the PIDs that hold
+them, and `gh` is not run. Watch polls may use only half of the slots and give way to one-off
+calls, and a watch holds none between polls. `auth`, `help`, `version`, `completion` and bare
+flags take no slot, since git runs `auth git-credential` from inside other `gh` commands. A
+read-only one-shot command (see `retry_safe`) whose output is not a terminal has its output
+captured, so that when GitHub refuses it with a rate limit the wrapper waits as told, plus jitter,
+and runs it again, at most `ONESHOT_RETRIES` times and never for longer than
+`ONESHOT_MAX_WAIT_SECONDS` at a time; it then prints the last attempt's output and exits with its
+code. A captured call still running after `CALL_TIMEOUT_SECONDS` is stopped and answers
+`EXIT_CALL_TIMEOUT`, so a hung `gh` cannot keep a slot. A command that could change something runs
+once and is never re-run. The slots, the retries and the watch sharing below need the shared state
 directory; with no `WEBBPULSE_GH_STATE_DIR`, `XDG_CACHE_HOME` or `HOME` they are all off.
 
 The watch commands, `pr checks --watch` and `run watch <id>`, are not handed to `gh`, whose own
 watches poll every few seconds and die on the first refusal. The wrapper polls instead, with a
 one-shot `gh pr checks --json name,bucket` or `gh run view --json status,conclusion` every
 `--interval` seconds (`WATCH_POLL_SECONDS` when none is given, never less than
-`WATCH_POLL_FLOOR_SECONDS`), and when nothing is pending, or a check failed under
-`--fail-fast`, it runs `gh pr checks` or `gh run view` (with `--exit-status` when the watch had
-it) once and prints that, exiting with its code. A rate-limited poll, judged only by `gh`'s
-own error lines and never by standard output, does not end a watch: the wrapper prints one line
-naming the limit, so it cannot be mistaken for failed checks or an
-exhausted hourly quota, waits as told, and keeps going. Only
-`WATCH_LIMIT_MAX_SECONDS` of nothing but rate limits, longer than the hourly quota takes to reset,
-ends it, with `EXIT_RATE_LIMITED`. Before each poll inside
-`REFRESH_MARGIN_SECONDS` of the token's expiry it obtains a fresh token; when that fails the
-watch keeps its current token, and once that token has expired with no replacement it exits
-`EXIT_TOKEN_EXPIRED`, which no `gh` command answers, so the caller can tell it from failed checks.
+`WATCH_POLL_FLOOR_SECONDS`), and when nothing is pending, or a check failed under `--fail-fast`,
+it runs `gh pr checks` or `gh run view` (with `--exit-status` when the watch had it) once and
+prints that, exiting with its code. A run that passed needs no `gh run view`, which asks for every
+job's annotations one job at a time: the wrapper prints one line and exits 0. A rate-limited poll,
+judged only by `gh`'s own error lines and never by standard output, does not end a watch: the
+wrapper prints one line naming the limit, so it cannot be mistaken for failed checks or an
+exhausted hourly quota, waits as told, and keeps going. Only `WATCH_LIMIT_MAX_SECONDS` of nothing
+but rate limits, longer than the hourly quota takes to reset, ends it, with `EXIT_RATE_LIMITED`.
+Before each poll inside `REFRESH_MARGIN_SECONDS` of the token's expiry it obtains a fresh token;
+when that fails the watch keeps its current token, and once that token has expired with no
+replacement it exits `EXIT_TOKEN_EXPIRED`, which no `gh` command answers, so the caller can tell
+it from failed checks.
 
 Only one process watches a target, named by its repository (`--repo`, `GH_REPO`, a pull
 request URL, or the `origin` remote) and the rest of the command. Every other process watching
@@ -79,7 +90,7 @@ refuses it and every route to the `gh stack` extension, and the wrapper instead 
 `webbpulse.ops.gh_stack` command, which calls GitHub's stack endpoints in-process with the App
 token (PLAT-630).
 
-Before it execs `pr create` or `auth git-credential get`, the wrapper records the calling agent
+Before it runs `pr create` or `auth git-credential get`, the wrapper records the calling agent
 (`WEBBPULSE_AGENT_ID`) and its session against the branch in the `webbpulse.ops.gh_authorship`
 ledger, so `webbpulse-gh-review` can refuse to let that agent approve its own pull request
 (PLAT-795, PLAT-814); without `WEBBPULSE_AGENT_ID` the record names the session alone. Inside
@@ -94,6 +105,7 @@ older than the floor, or a floor that is not a version, is refused with `EXIT_FA
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -119,10 +131,19 @@ from webbpulse.ops.gh_authorship import (
     record_authorship,
     run_git,
 )
+from webbpulse.ops.gh_child import (
+    credentials,
+    exit_code,
+    recursion_refusal,
+    run_foreground,
+    stop_signals,
+    wrapper_refusal,
+)
 from webbpulse.ops.gh_limits import (
     DEFAULT_CONCURRENCY,
     CallSlots,
     RateLimit,
+    SlotTimeoutError,
     WatchBoard,
     WatchResult,
     backoff_seconds,
@@ -130,6 +151,7 @@ from webbpulse.ops.gh_limits import (
     rate_limit,
     response_headers,
     state_directory,
+    untrusted_directory,
 )
 from webbpulse.ops.gh_stack import STACK_COMMAND, StackRunner
 from webbpulse.ops.gh_stack import run as run_stack
@@ -154,23 +176,23 @@ __all__ = [
     "BUILTIN_COMMANDS",
     "CHECKS_GRACE_SECONDS",
     "CHECKS_POLL_SECONDS",
+    "EXIT_CALL_TIMEOUT",
     "EXIT_INTERRUPTED",
     "EXIT_NO_CHECKS",
     "EXIT_RATE_LIMITED",
+    "EXIT_SLOTS_BUSY",
     "EXIT_TOKEN_EXPIRED",
     "FOLLOW_POLL_SECONDS",
     "GH_EXECUTABLE",
     "ONESHOT_MAX_WAIT_SECONDS",
     "ONESHOT_RETRIES",
     "ORGANIZATION_VARIABLE",
-    "PINNED_PROGRAMS",
     "PROFILE_VARIABLE",
     "PROG",
     "REFRESH_MARGIN_SECONDS",
     "REFRESH_RETRY_SECONDS",
     "REGION_VARIABLE",
     "SECRET_ID_VARIABLE",
-    "STRIPPED_VARIABLES",
     "VERSION_FLAG",
     "WATCH_LIMIT_MAX_SECONDS",
     "WATCH_POLL_FLOOR_SECONDS",
@@ -182,7 +204,6 @@ __all__ = [
     "Spawner",
     "WatchPlan",
     "checks_listing",
-    "child_environment",
     "main",
     "refusal",
     "require_usable_token",
@@ -196,17 +217,16 @@ __all__ = [
 
 PROG: Final = "webbpulse-gh"
 GH_EXECUTABLE: Final = "gh"
-STRIPPED_VARIABLES: Final = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 ORGANIZATION_VARIABLE: Final = "WEBBPULSE_GH_ORGANIZATION"
 PROFILE_VARIABLE: Final = "WEBBPULSE_GH_PROFILE"
 REGION_VARIABLE: Final = "WEBBPULSE_GH_REGION"
 SECRET_ID_VARIABLE: Final = "WEBBPULSE_GH_SECRET_ID"
-PINNED_PROGRAMS: Final[Mapping[str, str]] = {"GH_PAGER": "cat", "GH_EDITOR": "false", "GH_BROWSER": "echo"}
 REFUSED_COMMANDS: Final[Mapping[str, str]] = {
-    "alias": "aliases run commands with the App token in their environment",
-    "extension": "extensions run with the App token in their environment",
-    "ext": "extensions run with the App token in their environment",
-    "copilot": "it runs a downloaded program with the App token in its environment",
+    "alias": "aliases run commands that can read the App token",
+    "extension": "extensions are programs that can read the App token",
+    "ext": "extensions are programs that can read the App token",
+    "copilot": "it runs a downloaded program that can read the App token",
+    "config": "each call has a configuration of its own, which holds the App token and is removed after it",
 }
 BUILTIN_COMMANDS: Final = frozenset(
     {
@@ -262,7 +282,6 @@ REFRESH_MARGIN_SECONDS: Final = 300
 REFRESH_RETRY_SECONDS: Final = 60
 EXIT_INTERRUPTED: Final = 130
 EXIT_TOKEN_EXPIRED: Final = 75
-SIGNAL_EXIT_BASE: Final = 128
 WATCH_FLAG: Final = "--watch"
 FAIL_FAST_FLAG: Final = "--fail-fast"
 INTERVAL_FLAG: Final = "--interval"
@@ -271,6 +290,10 @@ CHECKS_GRACE_SECONDS: Final = 300
 CHECKS_POLL_SECONDS: Final = 120
 EXIT_NO_CHECKS: Final = 69
 EXIT_RATE_LIMITED: Final = 74
+EXIT_SLOTS_BUSY: Final = 71
+EXIT_CALL_TIMEOUT: Final = 124
+CALL_TIMEOUT_SECONDS: Final = 300
+AUTH_CHANGES: Final = frozenset({"login", "logout", "refresh", "switch"})
 WATCH_LIMIT_MAX_SECONDS: Final = 7200
 NO_CHECKS_MESSAGE: Final = "no checks reported"
 WATCH_POLL_SECONDS: Final = CHECKS_POLL_SECONDS
@@ -282,6 +305,7 @@ EXIT_STATUS_FLAG: Final = "--exit-status"
 REPO_FLAG: Final = "--repo"
 SHORT_REPO_FLAG: Final = "-R"
 CHECKS_VALUED_FLAGS: Final = frozenset({"-R", "--repo", "-i", "--interval", "--json", "-q", "--jq", "-t", "--template"})
+RUN_POLL_FIELDS: Final = "status,conclusion,workflowName,url"
 RUN_WATCH_VALUED_FLAGS: Final = frozenset({"-R", "--repo", "-i", "--interval"})
 SLOTLESS_COMMANDS: Final = frozenset({"auth", "help", "version", "completion"})
 READ_ONLY_SUBCOMMANDS: Final[Mapping[str, frozenset[str]]] = {
@@ -306,18 +330,17 @@ REMOTE_PATTERN: Final = re.compile(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$")
 
 
 class Executor(Protocol):
-    """Replace the process with a program, the shape of `os.execvpe`."""
+    """Run a program to completion on this process's streams, the shape of `run_foreground`."""
 
-    def __call__(self, file: str, args: list[str], env: Mapping[str, str], /) -> object:
-        """Run `file` with `args` and `env` in place of this process.
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> int:
+        """Run `args` with `env` and wait for it to exit.
 
         Args:
-            file: The program to run.
             args: Its full argv, program name first.
             env: Its whole environment.
 
         Returns:
-            Nothing in production, where the call never returns.
+            Its shell exit code.
         """
         ...
 
@@ -415,11 +438,25 @@ def _capture(args: list[str], env: Mapping[str, str], /) -> subprocess.Completed
         env: Its whole environment.
 
     Returns:
-        Its return code and its captured standard output and error.
+        Its return code and its captured standard output and error; `EXIT_CALL_TIMEOUT` and a
+        message saying so when it had to be stopped after `CALL_TIMEOUT_SECONDS`.
     """
-    return subprocess.run(
-        args, env=dict(env), capture_output=True, encoding="utf-8", errors="surrogateescape", check=False
-    )
+    try:
+        return subprocess.run(
+            args,
+            env=dict(env),
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            check=False,
+            timeout=CALL_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        message = (
+            f"{PROG}: {GH_EXECUTABLE} had not finished after {CALL_TIMEOUT_SECONDS}s and was stopped, so there is no"
+            f" answer from GitHub. This is not a check failure\n"
+        )
+        return subprocess.CompletedProcess(args, EXIT_CALL_TIMEOUT, "", message)
 
 
 def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]) -> str:
@@ -445,23 +482,6 @@ def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]
         msg = "GitHub answered a token with unexpected characters"
         raise TokenMintError(msg)
     return token.token
-
-
-def child_environment(environ: Mapping[str, str], token: str) -> dict[str, str]:
-    """A fresh environment for `gh` that authenticates with `token` alone.
-
-    Args:
-        environ: The parent environment, left unchanged.
-        token: The installation token.
-
-    Returns:
-        A copy of `environ` without `STRIPPED_VARIABLES`, with `PINNED_PROGRAMS` set and with
-        `GH_TOKEN` set to `token`.
-    """
-    child = {name: value for name, value in environ.items() if name not in STRIPPED_VARIABLES}
-    child.update(PINNED_PROGRAMS)
-    child["GH_TOKEN"] = token
-    return child
 
 
 def _shows_token(flag: str) -> bool:
@@ -494,7 +514,9 @@ def refusal(args: Sequence[str]) -> str | None:
 
     Returns:
         The reason for `auth token` and `auth status` with `-t` or `--show-token`, which print
-        the token; for `alias`, `extension`, `ext` and `copilot`; and for a first command word
+        the token; for `auth login`, `logout`, `refresh` and `switch`, which change the
+        operator's own login in the OS keyring; for `alias`, `extension`, `ext`, `copilot` and
+        `config`; and for a first command word
         that is not in `BUILTIN_COMMANDS`, including none before `--` or only flags other than
         `BARE_FLAGS`. None for everything else, `auth git-credential` included.
     """
@@ -518,6 +540,8 @@ def refusal(args: Sequence[str]) -> str | None:
     subcommand = next((word for word in rest if not word.startswith("-")), None)
     if subcommand == "token":
         return "refusing gh auth token: it prints the App token"
+    if subcommand in AUTH_CHANGES:
+        return f"refusing gh auth {subcommand}: it would change the operator's own login, not the App's"
     if subcommand == "status" and any(_shows_token(word) for word in rest):
         return "refusing gh auth status --show-token: it prints the App token"
     return None
@@ -764,7 +788,7 @@ def watch_plan(args: Sequence[str]) -> WatchPlan | None:
     exit_status = [EXIT_STATUS_FLAG] if _set(words, EXIT_STATUS_FLAG) else []
     return WatchPlan(
         kind="run",
-        poll=["run", "view", run_id, *repo_words, "--json", "status,conclusion"],
+        poll=["run", "view", run_id, *repo_words, "--json", RUN_POLL_FIELDS],
         final=["run", "view", run_id, *repo_words, *exit_status],
         interval=interval,
         fail_fast=False,
@@ -908,19 +932,23 @@ class _Calls:
     slots: CallSlots
 
     def attempt(
-        self, args: Sequence[str], token: InstallationToken
+        self, args: Sequence[str], token: InstallationToken, *, watch: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], RateLimit | None]:
         """Run `gh` once with `args` and tell whether GitHub rate-limited it.
 
         Args:
             args: The arguments for `gh`.
             token: The usable token to run it with.
+            watch: Whether the call is a watch's poll, which gives way to one-off calls.
 
         Returns:
             The finished call, and the limit that refused it or None.
+
+        Raises:
+            SlotTimeoutError: No call slot came free in time, so `gh` was not run.
         """
-        with self.slots.held():
-            result = self.probe([self.gh, *args], child_environment(self.environ, token.token))
+        with self.slots.held(watch=watch), credentials(self.environ, token.token, args) as env:
+            result = self.probe([self.gh, *args], env)
         headers = response_headers(result.stdout) if _includes_headers(args) else ""
         return result, rate_limit(result.returncode, result.stderr, headers=headers)
 
@@ -964,7 +992,7 @@ def _run_read_only(
                 f" run it again later",
                 file=stderr,
             )
-            return _exit_code(result.returncode)
+            return exit_code(result.returncode)
         if attempt == 0:
             print(
                 f"{PROG}: {limit.describe()}; trying again in {wait:.0f}s, up to {ONESHOT_RETRIES} times",
@@ -977,7 +1005,7 @@ def _run_read_only(
             return EXIT_INTERRUPTED
     _emit(stdout, result.stdout)
     _emit(stderr, result.stderr)
-    return _exit_code(result.returncode)
+    return exit_code(result.returncode)
 
 
 def _poll_state(
@@ -1011,6 +1039,33 @@ def _poll_state(
     if "pending" in buckets and not (plan.fail_fast and buckets & FAILED_BUCKETS):
         return "pending"
     return "done"
+
+
+def _passed_run(plan: WatchPlan, result: subprocess.CompletedProcess[str]) -> WatchResult | None:
+    """The result of a run watch whose last poll already says that the run passed.
+
+    `gh run view` makes one request per job for annotations, one after another, holding a call
+    slot throughout, so it is kept for the runs it has something to say about.
+
+    Args:
+        plan: The watch.
+        result: The poll that found the target done.
+
+    Returns:
+        One line naming the run and its URL, with exit code 0; None for a watch on checks and
+        for a run with any conclusion but success.
+    """
+    if plan.kind != "run":
+        return None
+    try:
+        run: object = json.loads(result.stdout)
+    except ValueError:
+        return None
+    if not isinstance(run, dict) or run.get("conclusion") != "success":
+        return None
+    name, url = run.get("workflowName") or "", run.get("url") or ""
+    line = " ".join(part for part in ("Run", name, f"({plan.selector})", "completed with 'success'", url) if part)
+    return WatchResult(exit_code=EXIT_OK, stdout=f"{line}\n", stderr="")
 
 
 def _no_checks_result() -> WatchResult:
@@ -1071,7 +1126,8 @@ def _watch_api(
         stderr: Where diagnostics go.
 
     Returns:
-        The final command's result, a failed poll's result, the no-checks result, or
+        The final command's result, the poll's own for a run that passed, a failed poll's
+        result, the no-checks result, or
         `EXIT_RATE_LIMITED` with `gh`'s own output once every look for
         `WATCH_LIMIT_MAX_SECONDS` was rate-limited, all of which followers repeat;
         or `EXIT_TOKEN_EXPIRED` or `EXIT_INTERRUPTED`, which they do not.
@@ -1104,7 +1160,18 @@ def _watch_api(
                         file=stderr,
                     )
                     refresh_reported = True
-        result, limit = calls.attempt(plan.final if finishing else plan.poll, current)
+        try:
+            result, limit = calls.attempt(plan.final if finishing else plan.poll, current, watch=True)
+        except SlotTimeoutError as exc:
+            print(
+                f"{PROG}: {exc}; the watch looks again in {plan.interval}s. This is not a check failure",
+                file=stderr,
+            )
+            try:
+                waits.sleep(plan.interval)
+            except KeyboardInterrupt:
+                return EXIT_INTERRUPTED
+            continue
         if limit is not None:
             wait = backoff_seconds(limit, streak, now=waits.clock(), random=waits.jitter)
             if streak == 0:
@@ -1128,6 +1195,9 @@ def _watch_api(
             if state == "error":
                 return WatchResult(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
             if state == "done":
+                passed = _passed_run(plan, result)
+                if passed is not None:
+                    return passed
                 finishing = True
                 continue
             wait = plan.interval
@@ -1223,7 +1293,7 @@ def _watch(
         if isinstance(followed, WatchResult):
             _emit(stdout, followed.stdout)
             _emit(stderr, followed.stderr)
-            return _exit_code(followed.exit_code)
+            return exit_code(followed.exit_code)
         if followed is not None:
             return followed
         leads = True
@@ -1236,7 +1306,7 @@ def _watch(
         board.finish(outcome)
     _emit(stdout, outcome.stdout)
     _emit(stderr, outcome.stderr)
-    return _exit_code(outcome.exit_code)
+    return exit_code(outcome.exit_code)
 
 
 def _refresh_deadline(token: InstallationToken) -> float | None:
@@ -1289,18 +1359,6 @@ def _stale(token: InstallationToken, clock: Callable[[], float]) -> bool:
     return deadline is not None and deadline <= clock()
 
 
-def _exit_code(returncode: int) -> int:
-    """The shell exit code for a child's return code.
-
-    Args:
-        returncode: The code `wait` answered, negative for the signal that ended the child.
-
-    Returns:
-        `returncode` itself, or `SIGNAL_EXIT_BASE` plus the signal number.
-    """
-    return returncode if returncode >= 0 else SIGNAL_EXIT_BASE - returncode
-
-
 def supervise(
     command: list[str],
     environ: Mapping[str, str],
@@ -1329,8 +1387,36 @@ def supervise(
         interrupted.
     """
     current = token
-    child = spawn(command, child_environment(environ, current.token))
-    next_attempt = _refresh_deadline(current)
+    while True:
+        with credentials(environ, current.token, command[1:]) as env:
+            ended = _until_stale(spawn(command, env), current, refresh=refresh, clock=clock, stderr=stderr)
+        if isinstance(ended, int):
+            return ended
+        current = ended
+
+
+def _until_stale(
+    child: Child,
+    token: InstallationToken,
+    *,
+    refresh: Callable[[], InstallationToken],
+    clock: Callable[[], float],
+    stderr: IO[str],
+) -> InstallationToken | int:
+    """Wait on one watch child until it ends for good or needs restarting on a fresh token.
+
+    Args:
+        child: The running child.
+        token: The token it holds.
+        refresh: Obtains a new usable token.
+        clock: The epoch-seconds clock.
+        stderr: Where diagnostics go.
+
+    Returns:
+        The token to restart it on, once it has stopped; otherwise the exit code `supervise`
+        answers.
+    """
+    next_attempt = _refresh_deadline(token)
     reported = False
     while True:
         timeout = None if next_attempt is None else max(next_attempt - clock(), 0.0)
@@ -1352,31 +1438,32 @@ def supervise(
             child.terminate()
             child.wait()
             print(f"{PROG}: refreshed the App token before it expired; restarting {GH_EXECUTABLE}", file=stderr)
+            return fresh
         except KeyboardInterrupt:
             child.terminate()
             child.wait()
             return EXIT_INTERRUPTED
-        else:
-            if returncode == 0 or not _stale(current, clock):
-                return _exit_code(returncode)
-            try:
-                fresh = _renewed(refresh, clock)
-            except TokenMintError as exc:
-                print(
-                    f"{PROG}: {GH_EXECUTABLE} stopped after its App token expired, and no fresh token could be had:"
-                    f" {exc}. This is not a check failure, and the GitHub CLI's advice to log in does not apply:"
-                    f" rerun {PROG} once a token can be minted",
-                    file=stderr,
-                )
-                return EXIT_TOKEN_EXPIRED
+        except SystemExit:
+            child.terminate()
+            child.wait()
+            raise
+        if returncode == 0 or not _stale(token, clock):
+            return exit_code(returncode)
+        try:
+            fresh = _renewed(refresh, clock)
+        except TokenMintError as exc:
             print(
-                f"{PROG}: {GH_EXECUTABLE} stopped after its App token expired; restarting it on a fresh token",
+                f"{PROG}: {GH_EXECUTABLE} stopped after its App token expired, and no fresh token could be had:"
+                f" {exc}. This is not a check failure, and the GitHub CLI's advice to log in does not apply:"
+                f" rerun {PROG} once a token can be minted",
                 file=stderr,
             )
-        current = fresh
-        child = spawn(command, child_environment(environ, current.token))
-        next_attempt = _refresh_deadline(current)
-        reported = False
+            return EXIT_TOKEN_EXPIRED
+        print(
+            f"{PROG}: {GH_EXECUTABLE} stopped after its App token expired; restarting it on a fresh token",
+            file=stderr,
+        )
+        return fresh
 
 
 def _setting(environ: Mapping[str, str], name: str, default: str) -> str:
@@ -1402,7 +1489,7 @@ def main(
     http: httpx.Client | None = None,
     keyring_backend: KeyringBackend | None = None,
     clock: Callable[[], float] = time.time,
-    execute: Executor = os.execvpe,
+    execute: Executor = run_foreground,
     which: PathFinder = shutil.which,
     spawn: Spawner = _popen,
     stack: StackRunner = run_stack,
@@ -1412,7 +1499,7 @@ def main(
     ledger: AuthorshipLedger | None = None,
     jitter: Callable[[], float] = random.random,
 ) -> int:
-    """Obtain the App token and replace this process with `gh`, or fail without starting it.
+    """Obtain the App token and run `gh` with it, or fail without starting it.
 
     A watch command with a target (see `watch_plan`) is polled by the wrapper itself, `run
     watch` without a run id runs under `supervise`, a read-only one-shot command (see
@@ -1430,7 +1517,7 @@ def main(
         http: An `httpx.Client` for GitHub, for tests.
         keyring_backend: The keyring to cache in, defaulting to the OS keyring when it is safe.
         clock: The epoch-seconds clock.
-        execute: The exec call, for tests.
+        execute: Runs `gh` in the foreground, for tests.
         which: The `PATH` lookup, for tests.
         spawn: Starts `gh` as a child for a watch command, for tests.
         stack: Runs a `stack` command, for tests.
@@ -1447,7 +1534,10 @@ def main(
         `EXIT_FAILURE` when `gh` was not started; the `stack` command's exit code for `stack`;
         `EXIT_NO_CHECKS` when a `pr checks --watch` found no checks to watch;
         the watch's exit code for a watch command; the command's for a retried read-only one;
-        otherwise `EXIT_OK` only when `execute` returns, which `os.execvpe` never does.
+        `EXIT_SLOTS_BUSY` when no call slot came free, so `gh` was not run; otherwise `gh`'s own.
+
+    Raises:
+        SystemExit: The wrapper was told to stop by SIGTERM or SIGHUP, once `gh` had stopped.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     env: Mapping[str, str] = os.environ if environ is None else environ
@@ -1456,7 +1546,11 @@ def main(
         print(f"webbpulse {__version__}", file=stdout if stdout is not None else sys.stdout)
         return EXIT_OK
     stacked = args[:1] == [STACK_COMMAND]
-    reason = version_refusal(env) or (None if stacked else refusal(args) or authorship_refusal(args, env))
+    reason = (
+        version_refusal(env)
+        or recursion_refusal(args, env)
+        or (None if stacked else refusal(args) or authorship_refusal(args, env))
+    )
     slots_size = DEFAULT_CONCURRENCY
     if reason is None and not stacked:
         try:
@@ -1508,6 +1602,10 @@ def main(
     if gh is None:
         print(f"{PROG}: {GH_EXECUTABLE} is not on PATH; install the GitHub CLI", file=err)
         return EXIT_FAILURE
+    looped = wrapper_refusal(gh)
+    if looped is not None:
+        print(f"{PROG}: {looped}; not running {GH_EXECUTABLE}", file=err)
+        return EXIT_FAILURE
     try:
         token = mint()
     except TokenMintError as exc:
@@ -1515,34 +1613,38 @@ def main(
         return EXIT_FAILURE
     out: IO[str] = stdout if stdout is not None else sys.stdout
     shared: Path | None = state_directory(env)
+    untrusted = untrusted_directory(shared) if shared is not None else None
+    if untrusted is not None:
+        print(f"{PROG}: {untrusted}; not sharing GitHub's limits with other processes", file=err)
+        shared = None
     waits = _Waits(clock=clock, sleep=sleep, jitter=jitter)
-    slots = CallSlots(shared, slots_size, clock=clock, sleep=sleep, random=jitter, stderr=err, prog=PROG)
+    slots = CallSlots(shared, slots_size, clock=clock, sleep=sleep, random=jitter)
     calls = _Calls(gh=gh, environ=env, probe=probe, slots=slots)
     plan = watch_plan(args)
     try:
-        if plan is not None:
-            key = watch_key(plan, env, git=git) if shared is not None else None
-            board = WatchBoard(shared, key, clock=clock) if shared is not None and key is not None else None
-            return _watch(plan, calls, token, waits, refresh=mint, board=board, stdout=out, stderr=err)
-        if watches(args):
-            return supervise([gh, *args], env, token, refresh=mint, spawn=spawn, clock=clock, stderr=err)
-        warning = record_authorship(args, env, git=git, ledger=ledger, clock=clock)
-        if warning is not None:
-            print(f"{PROG}: {warning}", file=err)
-        if shared is not None and retry_safe(args) and not out.isatty():
-            return _run_read_only(calls, args, token, waits, stdout=out, stderr=err)
-        slot = slots.acquire() if _takes_slot(args) else None
-        try:
-            if slot is not None:
-                slot.keep_across_exec()
-            execute(gh, [gh, *args], child_environment(env, token.token))
-        finally:
-            if slot is not None:
-                slot.release()
+        with stop_signals():
+            if plan is not None:
+                key = watch_key(plan, env, git=git) if shared is not None else None
+                board = WatchBoard(shared, key, clock=clock) if shared is not None and key is not None else None
+                return _watch(plan, calls, token, waits, refresh=mint, board=board, stdout=out, stderr=err)
+            if watches(args):
+                return supervise([gh, *args], env, token, refresh=mint, spawn=spawn, clock=clock, stderr=err)
+            warning = record_authorship(args, env, git=git, ledger=ledger, clock=clock)
+            if warning is not None:
+                print(f"{PROG}: {warning}", file=err)
+            if shared is not None and retry_safe(args) and not out.isatty():
+                return _run_read_only(calls, args, token, waits, stdout=out, stderr=err)
+            limited = slots.held() if _takes_slot(args) else contextlib.nullcontext()
+            with limited, credentials(env, token.token, args) as child:
+                return execute([gh, *args], child)
+    except SlotTimeoutError as exc:
+        print(f"{PROG}: {exc}; {GH_EXECUTABLE} was not run", file=err)
+        return EXIT_SLOTS_BUSY
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
     except OSError as exc:
         print(f"{PROG}: could not start {GH_EXECUTABLE}: {exc.strerror}", file=err)
         return EXIT_FAILURE
-    return EXIT_OK
 
 
 if __name__ == "__main__":

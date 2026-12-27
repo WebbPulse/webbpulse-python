@@ -343,17 +343,26 @@ terminal on stdout is refused. Exit codes: `0` success, `1` failure, `2` stdout 
 
 `webbpulse-gh <gh args...>` is the fail-closed form (PLAT-458). An empty `GH_TOKEN` makes `gh`
 fall back to the operator's own login, so the wrapper obtains the token in-process through the
-same keyring-or-mint path and replaces itself with `gh` only once it holds a non-empty,
+same keyring-or-mint path and starts `gh` only once it holds a non-empty,
 unexpired token. Every argument goes to `gh`; settings come from `WEBBPULSE_GH_ORGANIZATION`,
-`WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`. `gh` gets the token
-as `GH_TOKEN` after `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
-`GITHUB_ENTERPRISE_TOKEN` are removed, and its exit code is the
-wrapper's. Any failure exits `1` without starting `gh`. Commands that could print the token are
+`WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`. `gh` reads the
+token from a private configuration directory (`GH_CONFIG_DIR`, mode `0700`, files `0600`) made
+for that call and removed after it, so the token is in neither its arguments nor its
+environment, where `ps -E` would show it (PLAT-992). `GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` are removed, the caller's own `config.yml`
+still applies, and `gh`'s exit code is the wrapper's. Any failure exits `1` without starting `gh`. Commands that could print the token are
 refused with exit `1` before any token is obtained (PLAT-463): `auth token`, `auth status
--t`/`--show-token`, `alias`, `extension`/`ext`, `copilot`, and any first word that is not a `gh`
-built-in, which would run a user alias or extension with the token in its environment.
+-t`/`--show-token`, `config`, `alias`, `extension`/`ext`, `copilot`, and any first word that is not
+a `gh` built-in, which would run a user alias or extension that can read the token. `auth login`,
+`logout`, `refresh` and `switch` are refused too, since they would change the operator's own login.
 `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to `cat`, `false` and `echo`. `auth
 git-credential` still works as git's credential helper.
+
+The wrapper never runs itself (PLAT-992). A `gh` on `PATH` that is `webbpulse-gh`, or a script
+that runs it, is refused before a token is obtained, and `gh` runs with `WEBBPULSE_GH_ACTIVE`
+set, which makes any `webbpulse-gh` started from inside it exit `1`. The one exception is git
+asking for a credential, once. So a git hook that runs during `gh pr create` cannot call
+`webbpulse-gh`.
 
 `webbpulse-gh --webbpulse-version` prints the installed release (`webbpulse 0.211.0`) without
 obtaining a token; `--version` is still `gh`'s own (PLAT-822). Set `WEBBPULSE_GH_MIN_VERSION`
@@ -367,18 +376,23 @@ safeguards (PLAT-916), kept under `$WEBBPULSE_GH_STATE_DIR` (default
 
 - **A concurrency cap.** Every `gh` call holds one of `WEBBPULSE_GH_MAX_CONCURRENCY` (default
   `4`) file-lock slots until it exits, so parallel agents cannot burst past GitHub's secondary
-  limit. A call that finds every slot busy for ten minutes goes ahead with a warning.
+  limit. A call that finds every slot busy for two minutes is not run: it exits `71` and names
+  the PIDs that hold them. Watch polls may use only half of the slots and stand back while a
+  one-off call waits; a watch holds none between polls. A `gh` whose output is captured is
+  stopped after five minutes, with exit `124`. A state directory that is a link, belongs to
+  someone else or can be written by others is reported and not used.
   `auth`, `help`, `version` and `completion` take no slot. A value that is not a positive
   integer is refused before any token is minted.
 - **Rate-limit retries for reads.** A read-only command (`view`, `list`, `status`, `diff`,
-  `pr checks`, `search`, and `gh api` GETs) whose output is not a terminal is run as a child; a
+  `pr checks`, `search`, and `gh api` GETs) whose output is not a terminal has it captured; a
   403 or 429 that is a rate limit is waited out (GitHub's `retry-after` or reset, else a
   jittered backoff) and retried a few times, and the message names which limit it was: the
-  secondary limit or the hourly quota. Writes are exec'd once and never retried.
+  secondary limit or the hourly quota. Writes run once and never retried.
 - **Watches the wrapper drives itself.** `pr checks --watch` and `run watch <run id>` poll
   `gh ... --json` every `--interval` seconds (default 120, at least 30), refresh the one-hour
   App token between polls, and end by running `gh pr checks` or `gh run view [--exit-status]`
-  once, with its output and exit code. A rate limit prints one line and the watch keeps
+  once, with its output and exit code. A run that passed ends with one line instead, since
+  `gh run view` asks for each job's annotations in turn. A rate limit prints one line and the watch keeps
   waiting; only two hours of nothing but rate limits, longer than the hourly quota takes to
   reset, ends it, with exit `74`. Only one process watches a given repository's pull request or run; a second
   one follows the first's status file instead of the API and exits with the same code, and

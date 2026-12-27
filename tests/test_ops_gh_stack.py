@@ -1144,11 +1144,10 @@ class Keyring:
         self.entries.pop((service_name, username), None)
 
 
-def _never_exec(file: str, args: list[str], env: Mapping[str, str], /) -> object:
-    """Fail the test if `gh` would be exec'd.
+def _never_exec(args: list[str], env: Mapping[str, str], /) -> int:
+    """Fail the test if `gh` would run.
 
     Args:
-        file: The program.
         args: Its argv.
         env: Its environment.
 
