@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.245.1
+
+### Fixed
+
+- `webbpulse-gh` no longer leaves `gh` running when it is told to stop just as it starts `gh`, or while a watch refreshes its token (PLAT-1017). A signal that arrives while `gh` is being started is now acted on once `gh` can be stopped. This holds for one-off calls, captured calls and watches alike, and for a second signal that comes while the wrapper gives `gh` time to act on a Ctrl-C.
+
 ## 0.245.0
 
 ### Security

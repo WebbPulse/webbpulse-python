@@ -119,6 +119,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Final, Literal, Protocol
 
@@ -134,9 +135,11 @@ from webbpulse.ops.gh_authorship import (
     run_git,
 )
 from webbpulse.ops.gh_child import (
+    Child,
     credentials,
     exit_code,
     recursion_refusal,
+    run_child,
     run_foreground,
     stop_signals,
     wrapper_refusal,
@@ -363,28 +366,6 @@ class PathFinder(Protocol):
         ...
 
 
-class Child(Protocol):
-    """A running program, the part of `subprocess.Popen` the supervisor uses."""
-
-    def wait(self, timeout: float | None = None) -> int:
-        """Wait for the program to exit.
-
-        Args:
-            timeout: The most seconds to wait, or None to wait until it exits.
-
-        Returns:
-            Its return code, negative for the signal that ended it.
-
-        Raises:
-            subprocess.TimeoutExpired: It was still running after `timeout` seconds.
-        """
-        ...
-
-    def terminate(self) -> None:
-        """Ask the program to stop."""
-        ...
-
-
 class Spawner(Protocol):
     """Start a program as a child, the shape of `subprocess.Popen` with an environment."""
 
@@ -431,7 +412,7 @@ class Prober(Protocol):
 
 
 def _capture(args: list[str], env: Mapping[str, str], /) -> subprocess.CompletedProcess[str]:
-    """Run `args` with `env` through `subprocess.run`, capturing its output as text.
+    """Run `args` with `env` to completion, capturing its output as text.
 
     Output that is not UTF-8 is kept byte for byte as surrogate escapes, so `_emit` can write
     it back unchanged.
@@ -444,22 +425,48 @@ def _capture(args: list[str], env: Mapping[str, str], /) -> subprocess.Completed
         Its return code and its captured standard output and error; `EXIT_CALL_TIMEOUT` and a
         message saying so when it had to be stopped after `CALL_TIMEOUT_SECONDS`.
     """
-    try:
-        return subprocess.run(
+
+    def start() -> subprocess.Popen[str]:
+        """Start the program with its output on pipes.
+
+        Returns:
+            The running child.
+        """
+        return subprocess.Popen(
             args,
             env=dict(env),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="surrogateescape",
-            check=False,
-            timeout=CALL_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
-        message = (
-            f"{PROG}: {GH_EXECUTABLE} had not finished after {CALL_TIMEOUT_SECONDS}s and was stopped, so there is no"
-            f" answer from GitHub. This is not a check failure\n"
-        )
-        return subprocess.CompletedProcess(args, EXIT_CALL_TIMEOUT, "", message)
+
+    def answer(child: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
+        """Collect what the program prints until it ends or runs out of time.
+
+        Args:
+            child: The running child.
+
+        Returns:
+            Its return code and output, or `EXIT_CALL_TIMEOUT` and a message.
+        """
+        try:
+            stdout, stderr = child.communicate(timeout=CALL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+            message = (
+                f"{PROG}: {GH_EXECUTABLE} had not finished after {CALL_TIMEOUT_SECONDS}s and was stopped, so there"
+                f" is no answer from GitHub. This is not a check failure\n"
+            )
+            return subprocess.CompletedProcess(args, EXIT_CALL_TIMEOUT, "", message)
+        finally:
+            for pipe in (child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+        return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+
+    return run_child(start, answer)
 
 
 def require_usable_token(token: InstallationToken, *, clock: Callable[[], float]) -> str:
@@ -1400,7 +1407,10 @@ def supervise(
     current = token
     while True:
         with credentials(environ, current.token, command[1:]) as env:
-            ended = _until_stale(spawn(command, env), current, refresh=refresh, clock=clock, stderr=stderr)
+            ended = run_child(
+                partial(spawn, command, env),
+                partial(_until_stale, token=current, refresh=refresh, clock=clock, stderr=stderr),
+            )
         if isinstance(ended, int):
             return ended
         current = ended
@@ -1454,10 +1464,6 @@ def _until_stale(
             child.terminate()
             child.wait()
             return EXIT_INTERRUPTED
-        except SystemExit:
-            child.terminate()
-            child.wait()
-            raise
         if returncode == 0 or not _stale(token, clock):
             return exit_code(returncode)
         try:
