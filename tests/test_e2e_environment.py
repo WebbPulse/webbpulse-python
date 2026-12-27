@@ -26,6 +26,15 @@ COMPLETE = {
     "E2E_RUN_ID": "1234567890",
 }
 
+MINTING = {
+    "E2E_MINT_ENABLED": "true",
+    "E2E_KMS_KEY_ID": "arn:aws:kms:us-west-2:1:key/abc",
+    "E2E_ISSUER": "https://issuer.invalid",
+    "E2E_AUDIENCE": "api",
+}
+
+DURABLE_USER = ("E2E_USER_EMAIL", "E2E_USER_PASSWORD")
+
 
 class TestParsing:
     """Tests for a well-formed environment."""
@@ -123,6 +132,25 @@ class TestMissingVariables:
         assert "E2E_KMS_KEY_ID" in str(error.value)
         assert "E2E_ISSUER" in str(error.value)
         assert "E2E_AUDIENCE" in str(error.value)
+
+    @pytest.mark.parametrize("empty", [("E2E_USER_PASSWORD",), ("E2E_USER_EMAIL",), DURABLE_USER])
+    def test_minting_needs_no_durable_user(self, empty: tuple[str, ...]) -> None:
+        """A run that can create its own user parses with the durable one empty."""
+        env = E2EEnvironment.from_environ({**COMPLETE, **MINTING, **dict.fromkeys(empty, "")})
+        assert env.mint_enabled
+        assert env.signs_in
+
+    @pytest.mark.parametrize("name", DURABLE_USER)
+    def test_a_run_that_cannot_mint_needs_the_durable_user(self, name: str) -> None:
+        """With minting off the durable user is the only one there is, so it is still required."""
+        with pytest.raises(MissingEnvironment, match=name):
+            E2EEnvironment.from_environ({**COMPLETE, **MINTING, "E2E_MINT_ENABLED": "false", name: ""})
+
+    @pytest.mark.parametrize("name", DURABLE_USER)
+    def test_a_local_run_needs_the_durable_user_whatever_the_mint_flag(self, name: str) -> None:
+        """A local stack never mints, so asking for it does not lift the requirement."""
+        with pytest.raises(MissingEnvironment, match=name):
+            E2EEnvironment.from_environ({**COMPLETE, **MINTING, "E2E_ENVIRONMENT": "local", name: ""})
 
     def test_the_error_points_at_the_documentation(self) -> None:
         """The message says where the variables come from, so the fix is one read away."""
