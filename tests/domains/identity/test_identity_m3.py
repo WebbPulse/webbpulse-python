@@ -1742,3 +1742,172 @@ def test_flows_register_never_passes_the_e2e_marker(
 def test_registration_attributes_default_to_empty() -> None:
     """The allowlist is empty unless the adopter declares one."""
     assert make_settings().registration_attributes == []
+
+
+def verification_required_flows(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    sender: RecordingEmailSender,
+) -> IdentityFlows:
+    """Identity flows that refuse a session until the address is confirmed."""
+    settings = make_settings(email_verification_required=True)
+    return IdentityFlows(
+        settings,
+        hooks,
+        stores,
+        TokenService(settings, kms),
+        attempts=attempts,
+        email_sender=sender,
+    )
+
+
+def register_refusal(flows: IdentityFlows, email: str = EMAIL) -> tuple[str, str, int]:
+    """The message, code and status a registration is refused with."""
+    with pytest.raises(LoginRejected) as caught:
+        flows.register(email=email, password=PASSWORD)
+    return caught.value.message, caught.value.error_code, caught.value.status_code
+
+
+def test_a_registration_that_must_verify_reports_a_failed_send_as_503(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    failing_sender: RecordingEmailSender,
+) -> None:
+    """With no mail sent the user is not told to check their email, and the account remains."""
+    flows = verification_required_flows(kms, hooks, stores, attempts, failing_sender)
+
+    refusal = register_refusal(flows)
+
+    assert refusal == (EMAIL_UNAVAILABLE_MESSAGE, "EMAIL_UNAVAILABLE", 503)
+    assert hooks.by_email[EMAIL]
+
+
+def test_a_registration_whose_send_failed_can_resend_verification_once_mail_recovers(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    failing_sender: RecordingEmailSender,
+) -> None:
+    """The account the failed registration created is reachable through the resend flow."""
+    flows = verification_required_flows(kms, hooks, stores, attempts, failing_sender)
+    register_refusal(flows)
+    failing_sender.fail = False
+
+    flows.request_verification(EMAIL)
+    flows.confirm_verification(token_from(failing_sender))
+
+    assert created_user(hooks)["email_verified"] is True
+
+
+def test_a_taken_address_gets_the_identical_503_when_sending_fails(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    failing_sender: RecordingEmailSender,
+) -> None:
+    """A repeat sign-up during an outage is refused exactly as a new one, so it discloses nothing."""
+    seed_account(hooks, stores)
+    flows = verification_required_flows(kms, hooks, stores, attempts, failing_sender)
+
+    assert register_refusal(flows, EMAIL) == register_refusal(flows, OTHER_EMAIL)
+
+
+def test_a_taken_address_and_a_new_one_still_match_while_mail_works(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    sender: RecordingEmailSender,
+) -> None:
+    """With a working sender both paths still answer "check your email" and each gets one mail."""
+    seed_account(hooks, stores)
+    sender.clear()
+    flows = verification_required_flows(kms, hooks, stores, attempts, sender)
+
+    taken = register_refusal(flows, EMAIL)
+    fresh = register_refusal(flows, OTHER_EMAIL)
+
+    assert taken == fresh
+    assert taken[1] == "EMAIL_VERIFICATION_REQUIRED"
+    assert sender.last_for(EMAIL) is not None
+    assert sender.last_for(OTHER_EMAIL) is not None
+
+
+def test_a_registration_with_a_session_still_tolerates_a_failed_send(
+    failing_flows: IdentityFlows, hooks: FakeHooks
+) -> None:
+    """Where registering signs the user in, a failed verification mail does not refuse them."""
+    assert failing_flows.register(email=EMAIL, password=PASSWORD) is not None
+    assert hooks.by_email[EMAIL]
+
+
+def test_the_register_route_renders_the_failed_send_as_the_503_envelope(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    failing_sender: RecordingEmailSender,
+) -> None:
+    """The register route answers a failed verification send with the shared 503 body."""
+    app = FastAPI()
+    register_error_handlers(app, error_codes=True)
+    app.include_router(
+        build_identity_router(
+            make_settings(email_verification_required=True),
+            hooks,
+            stores,
+            kms_client=kms,
+            attempts=attempts,
+            email_sender=failing_sender,
+            limiter_enabled=False,
+        )
+    )
+    with TestClient(app, base_url="https://api.example.com") as client:
+        response = client.post(f"{prefix()}/register", json={"email": EMAIL, "password": PASSWORD})
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error_code"] == "EMAIL_UNAVAILABLE"
+    assert body["message"] == EMAIL_UNAVAILABLE_MESSAGE
+
+
+def test_a_failed_verification_send_logs_no_sent_event(
+    failing_flows: IdentityFlows, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`email.verification_sent` is written only once the provider accepted the mail."""
+    with caplog.at_level("INFO"):
+        failing_flows.register(email=EMAIL, password=PASSWORD)
+
+    events = _logged_events(caplog)
+    assert "email.send_failed" in events
+    assert "email.verification_sent" not in events
+
+
+def test_a_failed_reset_send_logs_no_requested_event(
+    failing_flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reset whose mail failed is not recorded as a reset that went out."""
+    seed_account(hooks, stores)
+
+    with caplog.at_level("INFO"), pytest.raises(LoginRejected):
+        failing_flows.request_password_reset(EMAIL)
+
+    assert "password.reset_requested" not in _logged_events(caplog)
+
+
+def test_a_sent_reset_logs_its_requested_event(
+    flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reset that went out keeps its event."""
+    seed_account(hooks, stores)
+
+    with caplog.at_level("INFO"):
+        flows.request_password_reset(EMAIL)
+
+    assert "password.reset_requested" in _logged_events(caplog)
