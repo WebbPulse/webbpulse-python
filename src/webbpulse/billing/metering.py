@@ -16,6 +16,15 @@ walks only the `METERED` directory items, so free and comp orgs are never read.
 `require_quota` enforces plan limits before work starts, and `reserve` and `settle` give a
 hard per-org cap that overshoots by at most one call.
 
+A batch may name a `scope`, such as a project, to count a second, finer counter beside the
+org's; scoped counters are never billed and never fold into the org's totals, so a product
+that wants both writes both. `require_quota` reads an hour, a UTC day or a month, optionally
+for one scope and against an explicit allowance, and can refuse with the 429
+`QuotaWindowExceeded`, which names the scope and when the period resets, instead of the
+default 402 `QuotaExceeded`. A meter with a `report_divisor` above 1 reports whole reporting
+units: each hour sends the month-to-date floor difference, so the sub-unit remainder carries
+into the next hour rather than being dropped.
+
 Every item carries a TTL. The layout and the decisions are in the Standupless document
 "Shared multi-tenant interface (PLAT-241)", sections 3.7, 6.1, 6.2 and 11.
 """
@@ -24,6 +33,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -54,6 +65,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable
 
     import stripe
+    from boto3.dynamodb.conditions import ConditionBase
 
     from webbpulse.dynamodb import Item, Repository
 
@@ -72,7 +84,10 @@ __all__ = [
     "MeteringError",
     "MeteringRuntime",
     "QuotaExceeded",
+    "QuotaPeriod",
+    "QuotaRefusal",
     "QuotaStatus",
+    "QuotaWindowExceeded",
     "ReconcileSummary",
     "ReportSummary",
     "Reservation",
@@ -85,6 +100,7 @@ __all__ = [
     "UsageEvent",
     "UsageReportIncomplete",
     "meter_index",
+    "quota_period_bounds",
     "quota_status",
     "reconcile_usage_handler",
     "report_gauges_handler",
@@ -127,6 +143,14 @@ _SETTLE_WINDOW: Final = "settle_window"
 _HELD_PREFIX: Final = "HELD#"
 _REPORTED: Final = "reported"
 _METRIC_NAMESPACE: Final = "WebbPulse/Metering"
+_COUNT_PREFIX: Final = "COUNT#"
+_SCOPE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+QuotaPeriod = Literal["hour", "day", "month"]
+"""The UTC period a quota counts usage over."""
+
+QuotaRefusal = Literal["payment_required", "rate_limited"]
+"""How a `hard` limit refuses: the 402 `QuotaExceeded` or the 429 `QuotaWindowExceeded`."""
 
 
 class MeteringError(BillingError):
@@ -178,6 +202,49 @@ def usage_period(moment: datetime) -> str:
     return _aware(moment).strftime("%Y-%m")
 
 
+def quota_period_bounds(period: QuotaPeriod, moment: datetime) -> tuple[datetime, datetime]:
+    """The UTC hour, day or month a moment falls in.
+
+    Args:
+        period: `hour`, `day` or `month`.
+        moment: Any aware time.
+
+    Returns:
+        The period's start, inclusive, and its end, exclusive, which is when its quota resets.
+
+    Raises:
+        ValueError: When `moment` is naive.
+    """
+    hour = window_start(moment)
+    if period == "hour":
+        return hour, hour + timedelta(hours=1)
+    day = hour.replace(hour=0)
+    if period == "day":
+        return day, day + timedelta(days=1)
+    month = day.replace(day=1)
+    if month.month == 12:
+        return month, month.replace(year=month.year + 1, month=1)
+    return month, month.replace(month=month.month + 1)
+
+
+def _check_scope(value: str | None) -> str | None:
+    """Hold a counter scope to a short key-safe token, or None for the org's own counter.
+
+    Raises:
+        ValueError: When the scope is empty, too long or holds a character outside
+            `A-Z a-z 0-9 _ . : -`.
+    """
+    if value is not None and not _SCOPE.fullmatch(value):
+        msg = "A scope is 1 to 128 characters of A-Z, a-z, 0-9, _, ., : or -."
+        raise ValueError(msg)
+    return value
+
+
+def _count_stem(meter: str, scope: str | None) -> str:
+    """The sort key prefix every hourly counter of one meter and scope starts with."""
+    return f"{_COUNT_PREFIX}{meter}#" if scope is None else f"{_COUNT_PREFIX}{meter}@{scope}#"
+
+
 def _previous_period(period: str) -> str:
     """The month before `period`, both `YYYY-MM`."""
     first = datetime.strptime(f"{period}-01", "%Y-%m-%d").replace(tzinfo=UTC)
@@ -205,6 +272,10 @@ class Meter(BaseModel):
         ledgered: Whether each event also keeps a ledger line; only TF and OMNI meters that
             cost WebbPulse money set it.
         ledger_ttl_days: How long a ledger line is kept.
+        report_divisor: How many counted units make one reported unit, such as `1_000_000`
+            to count bytes and bill megabytes. Above 1, each hour reports the month-to-date
+            floor difference, so the remainder carries into the next hour; the remainder
+            left at the month's end is not billed. Only a `sum` meter can set it.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -215,6 +286,7 @@ class Meter(BaseModel):
     billed: bool = True
     ledgered: bool = False
     ledger_ttl_days: int = Field(default=LEDGER_TTL_DAYS, ge=1)
+    report_divisor: int = Field(default=1, ge=1)
 
     @field_validator("name")
     @classmethod
@@ -230,6 +302,9 @@ class Meter(BaseModel):
         """Only a `sum` meter keeps ledger lines."""
         if self.ledgered and self.aggregation != "sum":
             msg = "Only a sum meter can be ledgered."
+            raise ValueError(msg)
+        if self.report_divisor != 1 and self.aggregation != "sum":
+            msg = "Only a sum meter can set a report_divisor."
             raise ValueError(msg)
         return self
 
@@ -301,6 +376,8 @@ class UsageBatch(BaseModel):
         event_count: How many events were summed.
         window_start: The hour the batch counts in, pinned so a retry lands on the same
             counter; None counts it in the hour it is written.
+        scope: A finer counter under the org, such as a project id, counted apart from the
+            org's own counter and never billed; None counts the org's counter.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -311,6 +388,7 @@ class UsageBatch(BaseModel):
     value: int = Field(ge=0)
     event_count: int = Field(ge=0)
     window_start: datetime | None = None
+    scope: str | None = None
 
     @field_validator("org_id")
     @classmethod
@@ -323,6 +401,12 @@ class UsageBatch(BaseModel):
     def _check_window(cls, value: datetime | None) -> datetime | None:
         """Hold `window_start` to the start of an aware UTC hour."""
         return None if value is None else window_start(value)
+
+    @field_validator("scope")
+    @classmethod
+    def _check_scope(cls, value: str | None) -> str | None:
+        """Hold `scope` to a short key-safe token."""
+        return _check_scope(value)
 
 
 class Reservation(BaseModel):
@@ -417,9 +501,63 @@ class ConcurrencyLimited(MeteringError):
         return dict(self.status.model_dump(mode="json"))
 
 
+class QuotaWindowExceeded(MeteringError):
+    """A `hard` limit refuses work until its period resets: HTTP 429 with `Retry-After`.
+
+    `require_quota` raises it instead of `QuotaExceeded` only when asked with
+    `refusal="rate_limited"`. The exception map gives the status alone; send `headers` with
+    the response for the `Retry-After` value.
+    """
+
+    status_code: ClassVar[int] = 429
+
+    def __init__(
+        self, status: QuotaStatus, *, period: QuotaPeriod, scope: str | None, resets_at: datetime, now: datetime
+    ) -> None:
+        """Carry the standing, the scope, and when the period resets.
+
+        Args:
+            status: The quota status the frontend shows.
+            period: The period the quota counts over.
+            scope: The scope that was over its allowance, or None for the org.
+            resets_at: When the period ends and the quota resets, aware.
+            now: The moment of the refusal, aware.
+        """
+        where = "the org" if scope is None else f"scope {scope}"
+        super().__init__(
+            f"Quota exceeded on {status.meter} for {where}: {status.used} of {status.limit} used this {period}."
+        )
+        self.status = status
+        self.period: QuotaPeriod = period
+        self.scope = scope
+        self.resets_at = _aware(resets_at)
+        self.retry_after_seconds = max(1, math.ceil((self.resets_at - _aware(now)).total_seconds()))
+
+    @property
+    def headers(self) -> dict[str, str]:
+        """The response headers: `Retry-After` in whole seconds until the reset."""
+        return {"Retry-After": str(self.retry_after_seconds)}
+
+    def payload(self) -> dict[str, object]:
+        """The response body detail: the quota status plus the period, scope and reset.
+
+        Returns:
+            The quota status as JSON-ready attributes, with `period`, `scope`, `resets_at`
+            and `retry_after`.
+        """
+        return {
+            **self.status.model_dump(mode="json"),
+            "period": self.period,
+            "scope": self.scope,
+            "resets_at": self.resets_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "retry_after": self.retry_after_seconds,
+        }
+
+
 METERING_EXCEPTION_MAP: Final[Mapping[type[BaseException], int]] = {
     QuotaExceeded: QuotaExceeded.status_code,
     ConcurrencyLimited: ConcurrencyLimited.status_code,
+    QuotaWindowExceeded: QuotaWindowExceeded.status_code,
 }
 """The statuses to pass as `exception_map` to `webbpulse.http`."""
 
@@ -453,6 +591,18 @@ class UsageCounter(Protocol):
 
     async def window_total(self, org_id: OrgId, meter: str, window: datetime) -> int:
         """One hourly counter's value."""
+        ...
+
+    async def hourly_totals(
+        self, org_id: OrgId, meter: str, start: datetime, end: datetime, *, scope: str | None = None
+    ) -> Mapping[datetime, int]:
+        """Every non-empty hourly counter from `start`, inclusive, to `end`, exclusive."""
+        ...
+
+    async def period_total(
+        self, org_id: OrgId, meter: str, *, period: QuotaPeriod, at: datetime, scope: str | None = None
+    ) -> int:
+        """The total of the hour, UTC day or month `at` falls in, for the org or one scope."""
         ...
 
     async def gauge(self, org_id: OrgId, meter: str, period: str) -> int | None:
@@ -610,6 +760,8 @@ class DynamoUsageCounter:
 
     - `<org_id>#USAGE#<YYYY-MM>` / `COUNT#<meter>#<window_start>`: an hourly counter, with
       `value` and the `batch_ids` string set.
+    - `<org_id>#USAGE#<YYYY-MM>` / `COUNT#<meter>@<scope>#<window_start>`: a scoped hourly
+      counter, such as a project's, kept apart from the org's so its totals never include it.
     - `<org_id>#USAGE#<YYYY-MM>` / `GAUGE#<meter>`: a gauge's latest snapshot.
     - `<org_id>#USAGE#<YYYY-MM>` / `LEDGER#<meter>#<idempotency_key>`: a ledger line, for
       ledgered meters only; its month is the event's.
@@ -617,9 +769,9 @@ class DynamoUsageCounter:
     - `<org_id>#RESERVE#<meter>` / `<reservation_id>`: one reservation.
 
     Only `record` writes transactionally, putting the ledger line and adding to the counter
-    together; every other write is a single item write. `total` caches the month's closed
-    hours until the hour turns and the open hour for `total_cache_seconds`; `reserve` always
-    reads the open hour.
+    together; every other write is a single item write. `total` and `period_total` cache the
+    period's closed hours until the hour turns and the open hour for `total_cache_seconds`;
+    `reserve` always reads the open hour, and `hourly_totals` never caches.
     """
 
     def __init__(
@@ -643,7 +795,7 @@ class DynamoUsageCounter:
         self._clock = clock
         self._cache_seconds = total_cache_seconds
         self._closed: dict[tuple[OrgId, str, str], tuple[datetime, int]] = {}
-        self._open: dict[tuple[OrgId, str, datetime], tuple[datetime, int]] = {}
+        self._open: dict[tuple[OrgId, str], tuple[datetime, int]] = {}
 
     def meter(self, name: str) -> Meter:
         """The meter called `name`.
@@ -681,9 +833,12 @@ class DynamoUsageCounter:
         """The partition of an org's reservations on one meter."""
         return partition_key(org_id, _RESERVE_ENTITY, meter)
 
-    def _count_key(self, org_id: OrgId, meter: str, window: datetime) -> dict[str, str]:
-        """The key of one hourly counter."""
-        return {_PK: self._usage_pk(org_id, usage_period(window)), _SK: f"COUNT#{meter}#{_hour_iso(window)}"}
+    def _count_key(self, org_id: OrgId, meter: str, window: datetime, scope: str | None = None) -> dict[str, str]:
+        """The key of one hourly counter, the org's or one scope's."""
+        return {
+            _PK: self._usage_pk(org_id, usage_period(window)),
+            _SK: f"{_count_stem(meter, scope)}{_hour_iso(window)}",
+        }
 
     def _gauge_key(self, org_id: OrgId, meter: str, period: str) -> dict[str, str]:
         """The key of one month's gauge."""
@@ -706,7 +861,7 @@ class DynamoUsageCounter:
 
         self._sum_meter(batch.meter)
         window = batch.window_start or window_start(self._clock())
-        key = self._count_key(batch.org_id, batch.meter, window)
+        key = self._count_key(batch.org_id, batch.meter, window, batch.scope)
         try:
             await asyncio.to_thread(
                 self.repository.update,
@@ -730,7 +885,7 @@ class DynamoUsageCounter:
             )
         except ConditionFailed:
             return False
-        self._open.pop((batch.org_id, batch.meter, window), None)
+        self._open.pop((batch.org_id, key[_SK]), None)
         return True
 
     async def record(self, event: UsageEvent) -> bool:
@@ -794,7 +949,7 @@ class DynamoUsageCounter:
             if _ledger_already_written(exc):
                 return False
             raise
-        self._open.pop((event.org_id, meter.name, window), None)
+        self._open.pop((event.org_id, self._count_key(event.org_id, meter.name, window)[_SK]), None)
         return True
 
     async def set_gauge(self, org_id: OrgId, meter: str, value: int) -> None:
@@ -898,36 +1053,133 @@ class DynamoUsageCounter:
 
     async def _total(self, org_id: OrgId, meter: str, period: str, *, fresh: bool) -> int:
         """The month's total, reading the open hour afresh when `fresh` is set."""
-        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
-
         if self.meter(meter).aggregation == "last":
             return await self.gauge(org_id, meter, period) or 0
+        return await self._prefix_total(org_id, period, _count_stem(meter, None), "", fresh=fresh)
+
+    async def _prefix_total(self, org_id: OrgId, period: str, stem: str, within: str, *, fresh: bool) -> int:
+        """The sum of one month's hourly counters of one stem whose hour starts with `within`.
+
+        The closed hours are cached until the hour turns and the open hour for
+        `total_cache_seconds`, unless `fresh` is set.
+        """
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
+
         now = self._clock()
         current = window_start(now)
-        open_window = current if usage_period(current) == period else None
-        open_sk = self._count_key(org_id, meter, current)[_SK] if open_window is not None else None
-        closed_key = (org_id, meter, period)
+        prefix = f"{stem}{within}"
+        current_sk = f"{stem}{_hour_iso(current)}"
+        open_sk = current_sk if usage_period(current) == period and current_sk.startswith(prefix) else None
+        closed_key = (org_id, period, prefix)
         cached = self._closed.get(closed_key)
         if cached is not None and cached[0] == current:
             closed = cached[1]
+        elif open_sk == prefix:
+            closed = 0
         else:
-            condition = Key(_PK).eq(self._usage_pk(org_id, period)) & Key(_SK).begins_with(f"COUNT#{meter}#")
-            items = await asyncio.to_thread(
-                lambda: list(
-                    iter_all(self.repository.query_pages(condition, consistent=True), reason="client-side-aggregate")
-                )
-            )
+            condition = Key(_PK).eq(self._usage_pk(org_id, period)) & Key(_SK).begins_with(prefix)
+            items = await asyncio.to_thread(self._aggregate_query, condition)
             closed = sum(_as_int(item.get(_VALUE)) for item in items if item.get(_SK) != open_sk)
             self._closed[closed_key] = (current, closed)
-        if open_window is None:
+        if open_sk is None:
             return closed
-        open_key = (org_id, meter, open_window)
+        open_key = (org_id, open_sk)
         remembered = self._open.get(open_key)
         if not fresh and remembered is not None and (now - remembered[0]).total_seconds() < self._cache_seconds:
             return closed + remembered[1]
-        value = await self.window_total(org_id, meter, open_window)
+        item = await asyncio.to_thread(
+            self.repository.get, {_PK: self._usage_pk(org_id, period), _SK: open_sk}, consistent=True
+        )
+        value = 0 if item is None else _as_int(item.get(_VALUE))
         self._open[open_key] = (now, value)
         return closed + value
+
+    async def period_total(
+        self, org_id: OrgId, meter: str, *, period: QuotaPeriod, at: datetime, scope: str | None = None
+    ) -> int:
+        """The total of the UTC hour, day or month `at` falls in, for the org or one scope.
+
+        A day or an hour is read with one query on the month's partition, never one read per
+        hour. A `last` meter has no period and returns the month's gauge.
+
+        Args:
+            org_id: The org.
+            meter: The meter.
+            period: `hour`, `day` or `month`.
+            at: Any aware time in the period.
+            scope: The scope whose counters are read, or None for the org's.
+
+        Returns:
+            The total, zero when nothing was counted.
+
+        Raises:
+            UnknownMeter: When the meter is unknown.
+            MeteringError: When a scope is asked of a `last` meter.
+            ValueError: When `scope` is malformed or `at` is naive.
+        """
+        found = self.meter(meter)
+        start, _ = quota_period_bounds(period, at)
+        month = usage_period(start)
+        if found.aggregation == "last":
+            if scope is not None:
+                msg = f"{meter} is a gauge; gauges have no scope."
+                raise MeteringError(msg)
+            return await self.gauge(org_id, meter, month) or 0
+        if period == "month":
+            within = ""
+        elif period == "day":
+            within = start.strftime("%Y-%m-%dT")
+        else:
+            within = _hour_iso(start)
+        return await self._prefix_total(org_id, month, _count_stem(meter, _check_scope(scope)), within, fresh=False)
+
+    async def hourly_totals(
+        self, org_id: OrgId, meter: str, start: datetime, end: datetime, *, scope: str | None = None
+    ) -> Mapping[datetime, int]:
+        """Every non-empty hourly counter from `start`, inclusive, to `end`, exclusive.
+
+        Reads one query per month the range touches, uncached.
+
+        Args:
+            org_id: The org.
+            meter: The `sum` meter.
+            start: The first hour, aware; a time inside an hour starts at that hour.
+            end: The end, aware and exclusive.
+            scope: The scope whose counters are read, or None for the org's.
+
+        Returns:
+            Each hour's start mapped to its counted value; hours with nothing counted are
+            left out.
+
+        Raises:
+            UnknownMeter: When the meter is unknown.
+            MeteringError: When the meter is a gauge.
+            ValueError: When `end` is not after `start`, `scope` is malformed or a time is naive.
+        """
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
+
+        self._sum_meter(meter)
+        first = window_start(start)
+        if _aware(end) <= _aware(start):
+            msg = "hourly_totals needs an end after its start."
+            raise ValueError(msg)
+        last = window_start(_aware(end) - timedelta(microseconds=1))
+        stem = _count_stem(meter, _check_scope(scope))
+        low, high = f"{stem}{_hour_iso(first)}", f"{stem}{_hour_iso(last)}"
+        totals: dict[datetime, int] = {}
+        month = quota_period_bounds("month", first)[0]
+        while month <= last:
+            condition = Key(_PK).eq(self._usage_pk(org_id, usage_period(month))) & Key(_SK).between(low, high)
+            for item in await asyncio.to_thread(self._aggregate_query, condition):
+                value = _as_int(item.get(_VALUE))
+                if value:
+                    totals[_parse_iso(str(item[_SK])[len(stem) :])] = value
+            month = quota_period_bounds("month", month)[1]
+        return totals
+
+    def _aggregate_query(self, condition: ConditionBase) -> list[Item]:
+        """Every item a key condition matches, read consistently for a client-side sum."""
+        return list(iter_all(self.repository.query_pages(condition, consistent=True), reason="client-side-aggregate"))
 
     async def _release_expired(self, org_id: OrgId, meter: str, now: datetime) -> None:
         """Release every unsettled reservation on a meter whose hold has expired."""
@@ -1128,7 +1380,7 @@ class DynamoUsageCounter:
 
 @dataclass
 class UsageAggregator:
-    """Sums usage in process and writes one `UsageBatch` per (org, meter) on `flush`.
+    """Sums usage in process and writes one `UsageBatch` per (org, meter, scope) on `flush`.
 
     Use one per ingest request or SQS batch, flushing at the end, or one per container,
     flushing when `due` turns true. Batch ids are `<source>:<seq>`, so `source` must be unique
@@ -1146,7 +1398,7 @@ class UsageAggregator:
     source: str
     max_window_seconds: int = 60
     clock: Callable[[], float] = time.monotonic
-    _sums: dict[tuple[OrgId, str], tuple[int, int]] = field(default_factory=dict, init=False)
+    _sums: dict[tuple[OrgId, str, str | None], tuple[int, int]] = field(default_factory=dict, init=False)
     _pending: list[UsageBatch] = field(default_factory=list, init=False)
     _sequence: int = field(default=0, init=False)
     _opened: float | None = field(default=None, init=False)
@@ -1164,21 +1416,24 @@ class UsageAggregator:
             msg = "max_window_seconds must be positive."
             raise ValueError(msg)
 
-    def add(self, org_id: OrgId, meter: str, value: int = 1) -> None:
+    def add(self, org_id: OrgId, meter: str, value: int = 1, *, scope: str | None = None) -> None:
         """Count usage in process.
+
+        A scoped count is a separate counter, not part of the org's: to count both, add twice.
 
         Args:
             org_id: The org.
             meter: The `sum` meter.
             value: Whole units, zero or more.
+            scope: The scope to count, such as a project id, or None for the org's counter.
 
         Raises:
-            ValueError: When `value` is negative.
+            ValueError: When `value` is negative or `scope` is malformed.
         """
         if value < 0:
             msg = "Usage cannot be negative."
             raise ValueError(msg)
-        key = (parse_org_id(org_id), meter)
+        key = (parse_org_id(org_id), meter, _check_scope(scope))
         total, count = self._sums.get(key, (0, 0))
         self._sums[key] = (total + value, count + 1)
         if self._opened is None:
@@ -1204,8 +1459,8 @@ class UsageAggregator:
             self._sequence += 1
             batch_id = f"{self.source}:{self._sequence}"
             self._pending = [
-                UsageBatch(org_id=org_id, meter=meter, batch_id=batch_id, value=total, event_count=count)
-                for (org_id, meter), (total, count) in self._sums.items()
+                UsageBatch(org_id=org_id, meter=meter, batch_id=batch_id, value=total, event_count=count, scope=scope)
+                for (org_id, meter, scope), (total, count) in self._sums.items()
                 if total > 0
             ]
             self._sums.clear()
@@ -1429,6 +1684,20 @@ async def _report_window(
         summary.sent += 1
 
 
+async def _divided_total(counter: UsageCounter, org_id: OrgId, meter: Meter, start: datetime, end: datetime) -> int:
+    """The whole reporting units a meter's month-to-date total gained from `start` to `end`.
+
+    Both ends lie in the month `start` falls in. The result is the floor of the month-to-date
+    total through `end` less the floor through `start`, each divided by `report_divisor`, so
+    the sub-unit remainder is carried into the next range instead of being dropped.
+    """
+    month_start = quota_period_bounds("month", start)[0]
+    hours = await counter.hourly_totals(org_id, meter.name, month_start, end)
+    before = sum(value for hour, value in hours.items() if hour < start)
+    through = sum(hours.values())
+    return through // meter.report_divisor - before // meter.report_divisor
+
+
 def _finish(runtime: MeteringRuntime, summary: ReportSummary, kind: Literal["sum", "gauge"]) -> ReportSummary:
     """Emit the run's metrics and raise when any send failed."""
     emit(
@@ -1451,7 +1720,9 @@ async def report_usage_handler(
     `lookback_hours` closed hours, so a missed run is caught up, and skips every org a
     previous run already reported for a window. A window older than `MAX_REPORT_AGE` is
     never sent. The identifier is `<org_id>:<meter>:<window_start>`, so a resend after a
-    lost progress write is deduplicated by Stripe.
+    lost progress write is deduplicated by Stripe. A meter with a `report_divisor` above 1
+    sends the hour's month-to-date floor difference in reporting units, which reads the
+    month's hourly counters instead of one.
 
     Args:
         event: The scheduler event; `window_start`, an ISO time, reports one hour instead.
@@ -1485,8 +1756,10 @@ async def report_usage_handler(
         for meter in runtime.billed("sum"):
 
             async def read(org_id: OrgId, meter: Meter = meter, window: datetime = window) -> int | None:
-                """One org's counter for the window."""
-                return await runtime.counter.window_total(org_id, meter.name, window)
+                """One org's counter for the window, in reporting units."""
+                if meter.report_divisor == 1:
+                    return await runtime.counter.window_total(org_id, meter.name, window)
+                return await _divided_total(runtime.counter, org_id, meter, window, window + timedelta(hours=1))
 
             await _report_window(
                 runtime,
@@ -1551,7 +1824,8 @@ async def reconcile_usage_handler(
 
     Only orgs the reporter sent a delta for that day are compared, so idle, free and comp
     orgs cost nothing. Each drift is logged as an error, counted in the `UsageDrift`
-    metric and passed to `runtime.alarm`.
+    metric and passed to `runtime.alarm`. A meter with a `report_divisor` above 1 is
+    compared in reporting units: the day's month-to-date floor difference.
 
     Args:
         event: The scheduler event; `day`, `YYYY-MM-DD`, reconciles that day instead of
@@ -1576,9 +1850,12 @@ async def reconcile_usage_handler(
             org_id = parse_org_id(raw_org_id)
             try:
                 customer = await _require_customer_id(runtime.directory, org_id)
-                counted = 0
-                for hour in hours:
-                    counted += await runtime.counter.window_total(org_id, meter.name, hour)
+                if meter.report_divisor == 1:
+                    counted = 0
+                    for hour in hours:
+                        counted += await runtime.counter.window_total(org_id, meter.name, hour)
+                else:
+                    counted = await _divided_total(runtime.counter, org_id, meter, day, day + timedelta(days=1))
                 stripe_total = await asyncio.to_thread(
                     runtime.gateway.meter_event_total,
                     event_name=meter.stripe_event_name,
@@ -1617,31 +1894,61 @@ async def reconcile_usage_handler(
 
 
 async def quota_status(
-    ctx: OrgContext, counter: UsageCounter, entitlements: Entitlements, meter: str, *, now: datetime | None = None
+    ctx: OrgContext,
+    counter: UsageCounter,
+    entitlements: Entitlements,
+    meter: str,
+    *,
+    now: datetime | None = None,
+    period: QuotaPeriod = "month",
+    scope: str | None = None,
+    allowance: int | None = None,
 ) -> QuotaStatus | None:
-    """An org's standing against its plan's limit on a meter, for the frontend.
+    """An org's standing against a limit on a meter, for the frontend.
+
+    By default the limit is the plan's and usage is the org's this month, read with
+    `counter.total`. Any other `period` or a `scope` reads `counter.period_total` instead.
 
     Args:
         ctx: The request's org context.
         counter: The usage counter.
         entitlements: The org's entitlements.
         meter: The meter.
-        now: The moment whose month is read; the current time by default.
+        now: The moment whose period is read; the current time by default.
+        period: The UTC hour, day or month usage is counted over.
+        scope: The scope whose usage is read, such as a project id, or None for the org's.
+        allowance: An explicit `hard` cap, such as a project's daily quota, used in place of
+            the plan's limit; None uses the plan's.
 
     Returns:
-        The status, `is_free` included, or None when the plan sets no limit on the meter.
+        The status, `is_free` included, or None when no allowance applies to the meter.
+
+    Raises:
+        ValueError: When `allowance` is negative.
     """
-    limit = entitlements.limit(meter)
-    allowance = entitlements.limits.get(meter)
-    if limit is None or allowance is None:
-        return None
-    used = await counter.total(ctx.org_id, meter, usage_period(now or _utcnow()))
+    kind: LimitKind
+    if allowance is None:
+        limit = entitlements.limit(meter)
+        included = entitlements.limits.get(meter)
+        if limit is None or included is None:
+            return None
+        kind, cap = limit.kind, included
+    else:
+        if allowance < 0:
+            msg = "An allowance cannot be negative."
+            raise ValueError(msg)
+        kind, cap = "hard", allowance
+    moment = now or _utcnow()
+    if period == "month" and scope is None:
+        used = await counter.total(ctx.org_id, meter, usage_period(moment))
+    else:
+        used = await counter.period_total(ctx.org_id, meter, period=period, at=moment, scope=scope)
     return QuotaStatus(
         meter=meter,
-        kind=limit.kind,
+        kind=kind,
         used=used,
-        limit=allowance,
-        remaining=max(allowance - used, 0),
+        limit=cap,
+        remaining=max(cap - used, 0),
         is_free=entitlements.is_free,
     )
 
@@ -1654,15 +1961,21 @@ async def require_quota(
     amount: int = 1,
     *,
     now: datetime | None = None,
+    period: QuotaPeriod = "month",
+    scope: str | None = None,
+    allowance: int | None = None,
+    refusal: QuotaRefusal = "payment_required",
 ) -> None:
-    """Refuse work that would cross the plan's limit on a meter.
+    """Refuse work that would cross a limit on a meter.
 
-    A `hard` limit raises `QuotaExceeded` (402) when this month's usage plus `amount`
-    would pass it. A `queue` limit raises `ConcurrencyLimited` (429) when the current
-    concurrency, the meter's gauge, plus `amount` would pass the ceiling; an asynchronous
-    caller queues instead of calling this. An `overage` limit never refuses, and nor does a
-    meter the plan does not limit. This is check-then-act; use `reserve_quota` for a hard
-    cap that concurrent callers cannot both pass.
+    A `hard` limit raises `QuotaExceeded` (402) when the period's usage plus `amount` would
+    pass it, or `QuotaWindowExceeded` (429, naming the scope and when the period resets) when
+    `refusal` is `rate_limited`. A `queue` limit raises `ConcurrencyLimited` (429) when the
+    current concurrency, the meter's gauge, plus `amount` would pass the ceiling; an
+    asynchronous caller queues instead of calling this. An `overage` limit never refuses, and
+    nor does a meter the plan does not limit, unless an explicit `allowance` is given, which
+    is always enforced as `hard`. This is check-then-act; use `reserve_quota` for a hard cap
+    that concurrent callers cannot both pass.
 
     Args:
         ctx: The request's org context.
@@ -1670,19 +1983,33 @@ async def require_quota(
         entitlements: The org's entitlements.
         meter: The meter.
         amount: The usage the work would add.
-        now: The moment whose month is read; the current time by default.
+        now: The moment whose period is read; the current time by default.
+        period: The UTC hour, day or month usage is counted over; `month` by default.
+        scope: The scope whose usage is limited, such as a project id, or None for the org.
+        allowance: An explicit `hard` cap used in place of the plan's limit.
+        refusal: `payment_required` for the 402 `QuotaExceeded`, or `rate_limited` for the
+            429 `QuotaWindowExceeded`.
 
     Raises:
-        QuotaExceeded: When a `hard` limit refuses.
+        QuotaExceeded: When a `hard` limit refuses with `payment_required`.
+        QuotaWindowExceeded: When a `hard` limit refuses with `rate_limited`.
         ConcurrencyLimited: When a `queue` limit refuses.
+        ValueError: When `allowance` is negative.
     """
-    limit = entitlements.limit(meter)
-    if limit is None or limit.kind == "overage":
-        return
-    status = await quota_status(ctx, counter, entitlements, meter, now=now)
+    if allowance is None:
+        limit = entitlements.limit(meter)
+        if limit is None or limit.kind == "overage":
+            return
+    moment = now or _utcnow()
+    status = await quota_status(
+        ctx, counter, entitlements, meter, now=moment, period=period, scope=scope, allowance=allowance
+    )
     if status is None or status.used + amount <= status.limit:
         return
-    if limit.kind == "hard":
+    if status.kind == "hard":
+        if refusal == "rate_limited":
+            resets_at = quota_period_bounds(period, moment)[1]
+            raise QuotaWindowExceeded(status, period=period, scope=scope, resets_at=resets_at, now=moment)
         raise QuotaExceeded(status)
     raise ConcurrencyLimited(status)
 
