@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.235.0
+
+### Added
+
+- `webbpulse.identity.workload` proves which workload is calling, so a service can accept machine callers without giving them a stored key (AUDIT-17). It checks the proof only; the service decides what to mint.
+  - `AwsWorkloadVerifier` replays a caller's signed STS `GetCallerIdentity` request and returns the assumed role STS names. The caller signs the receiving service's audience into the request, so one service cannot pass a proof on to another. The STS host, method and body are fixed here, a header outside the allowlist is refused, and a signature older than five minutes is refused. `AwsWorkload.has_role` compares the caller with a registered role ARN.
+  - `OidcWorkloadVerifier` checks a JWT against an `OidcTrust`: exact issuer, one audience and a subject that may hold `*` wildcards. Keys are fetched through `safe_client`, cached, and fetched at most once per cooldown.
+  - `sign_aws_identity` builds the headers on the caller's side.
+  - A bad proof raises `WorkloadIdentityRejected` with a `reason` that is safe to log. An STS or issuer outage raises `WorkloadIdentityUnavailable`.
+
 ## 0.234.0
 
 ### Fixed
