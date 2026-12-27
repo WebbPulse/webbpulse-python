@@ -11,6 +11,8 @@
     wp-tf discard run-01M3...
     wp-tf logs run-01M3... --phase plan --follow
     wp-tf status run-01M3...
+    wp-tf runs platform-staging --pr 123
+    wp-tf wait run-01M3... --until applied --timeout 1800
     wp-tf workspaces
     wp-tf var list -w platform-staging
     wp-tf var set region us-west-2 -w platform-staging
@@ -28,13 +30,17 @@ from the host's discovery document, and must be https on the host or a subdomain
 `--api-url` or `WP_TF_API_URL` names an https origin.
 The access gate value comes from `WP_TF_GATE`, else from the gate's SSM parameter
 `/<prefix>/access-gate/origin-verify` when AWS credentials can read it, with the prefix
-from `--gate-prefix`, `WP_TF_GATE_PREFIX` or the known host. Only `apply` and `confirm`
+from `--gate-prefix`, `WP_TF_GATE_PREFIX` or the known host, read with the AWS profile from
+`--gate-profile`, `WP_TF_GATE_PROFILE`, the environment, or else the host's AgentToolkit
+profile. Only `apply` and `confirm`
 apply, and `apply` asks first unless `--auto-approve` is given. No command reads state, and
 no token, gate value or sensitive variable value is ever printed.
 
 Log lines go to stdout, progress and the confirmation prompt to stderr. Exit codes: 0 when
 the plan or apply succeeded, 1 on any failure or a declined apply, 2 under
-`--detailed-exitcode` when the plan has changes, 130 after Ctrl-C.
+`--detailed-exitcode` when the plan has changes, 130 after Ctrl-C. `wait` exits 0 when the
+run reached its target, 2 when it stopped at a plan with changes, 1 when it errored or was
+cancelled or discarded, and 3 on timeout.
 """
 
 from __future__ import annotations
@@ -75,6 +81,7 @@ ISSUER_PATH = "/api/auth"
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_CHANGES = 2
+EXIT_TIMEOUT = 3
 EXIT_INTERRUPTED = 130
 
 DEFAULT_MESSAGE = "Triggered via wp-tf"
@@ -138,6 +145,44 @@ VARIABLE_SCOPES_HINT = (
 SENSITIVE_PLACEHOLDER = "<sensitive>"
 """What `var list` shows in place of a sensitive value, which the plane never returns."""
 
+RUN_STATUSES = (
+    "pending",
+    "planning",
+    "planned",
+    "awaiting_confirmation",
+    "applying",
+    "applied",
+    "planned_and_finished",
+    "errored",
+    "cancelled",
+    "discarded",
+)
+"""Every status a run can hold, the choices of `runs --status`."""
+
+DEFAULT_RUNS_LIMIT = 20
+"""How many runs `runs` prints when `--limit` is not given."""
+
+DEFAULT_WAIT_TIMEOUT = 3600.0
+"""How long `wait` waits, in seconds, when `--timeout` is not given."""
+
+WAIT_POLL_SECONDS = 5.0
+"""How often `wait` reads the run."""
+
+WAIT_TARGETS = ("planned", "applied", "finished")
+"""The `wait --until` choices."""
+
+FAILED_STATUSES = frozenset({"errored", "cancelled", "discarded"})
+"""Run statuses that end a run without its plan or apply succeeding."""
+
+PLANNED_STATUSES = frozenset({"planned", "awaiting_confirmation", "planned_and_finished", "applying", "applied"})
+"""Run statuses past a successful plan."""
+
+SHORT_SHA = 7
+"""How many characters of a commit `runs` prints."""
+
+MIN_SHA_PREFIX = 4
+"""The shortest commit prefix `runs --sha` accepts."""
+
 DRAIN_EMPTY_PAGES = 2
 """Empty log pages read after a run ends before the stream counts as complete, since the
 runner's last lines can reach the log group a moment after the status changes."""
@@ -167,6 +212,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gate-prefix",
         help="SSM prefix of the access gate value, /<prefix>/access-gate/origin-verify (default by host)",
+    )
+    parser.add_argument(
+        "--gate-profile",
+        help="AWS profile the access gate value is read with (default: the environment's, else the host's)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -209,6 +258,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", help="print a run as JSON")
     status.add_argument("run_id")
+
+    runs = commands.add_parser(
+        "runs", help="list a workspace's runs, newest first: id, status, source, commit, created, changes"
+    )
+    runs.add_argument("workspace", help="workspace name or ws- id")
+    runs.add_argument("--pr", type=_positive_int, help="only runs for this pull request number")
+    runs.add_argument("--sha", type=_sha_prefix, help="only runs whose commit starts with this")
+    runs.add_argument("--status", choices=RUN_STATUSES, help="only runs in this status")
+    runs.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=DEFAULT_RUNS_LIMIT,
+        help=f"at most this many (default {DEFAULT_RUNS_LIMIT})",
+    )
+    runs.add_argument("--json", action="store_true", help="print the runs as a JSON array")
+
+    wait = commands.add_parser(
+        "wait",
+        help="wait quietly for a run, print one line and exit 0 done, 2 plan has changes, 1 failed, 3 timeout",
+    )
+    wait.add_argument("run_id")
+    wait.add_argument(
+        "--until",
+        choices=WAIT_TARGETS,
+        default="finished",
+        help="planned: the plan is done; applied: the apply is done; finished: the run ended (default)",
+    )
+    wait.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=DEFAULT_WAIT_TIMEOUT,
+        help=f"seconds to wait before exiting 3 (default {int(DEFAULT_WAIT_TIMEOUT)})",
+    )
 
     commands.add_parser("workspaces", help="list workspaces: id, name, working directory")
 
@@ -271,6 +353,69 @@ def build_parser() -> argparse.ArgumentParser:
     logout = commands.add_parser("logout", help="revoke and forget the wp-tf login session")
     logout.add_argument("--issuer", help="identity issuer URL (default <api>/api/auth)")
     return parser
+
+
+def _positive_int(text: str) -> int:
+    """An argument that must be a whole number above zero.
+
+    Args:
+        text: The argument as typed.
+
+    Returns:
+        The number.
+
+    Raises:
+        argparse.ArgumentTypeError: It is not a positive whole number.
+    """
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        msg = f"{text!r} is not a positive whole number"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def _positive_float(text: str) -> float:
+    """An argument that must be a number of seconds above zero.
+
+    Args:
+        text: The argument as typed.
+
+    Returns:
+        The number.
+
+    Raises:
+        argparse.ArgumentTypeError: It is not a positive number.
+    """
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if not value > 0:
+        msg = f"{text!r} is not a positive number of seconds"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def _sha_prefix(text: str) -> str:
+    """A commit prefix of at least `MIN_SHA_PREFIX` hex digits, lowercased.
+
+    Args:
+        text: The argument as typed.
+
+    Returns:
+        The lowercased prefix.
+
+    Raises:
+        argparse.ArgumentTypeError: It is too short or not hexadecimal.
+    """
+    cleaned = text.strip().lower()
+    if len(cleaned) < MIN_SHA_PREFIX or any(char not in "0123456789abcdef" for char in cleaned):
+        msg = f"{text!r} is not a commit prefix of at least {MIN_SHA_PREFIX} hex digits"
+        raise argparse.ArgumentTypeError(msg)
+    return cleaned
 
 
 def _changes_line(run: Mapping[str, Any]) -> str:
@@ -672,6 +817,204 @@ def _var_command(
     return EXIT_OK
 
 
+def _vcs(run: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The run's VCS block, or an empty mapping for a run that did not come from a commit.
+
+    Args:
+        run: The run as the plane returns it.
+
+    Returns:
+        The `vcs` mapping.
+    """
+    vcs = run.get("vcs")
+    return vcs if isinstance(vcs, Mapping) else {}
+
+
+def _run_pr_numbers(run: Mapping[str, Any]) -> set[int]:
+    """The pull requests a run belongs to: the one it planned, or the one its pushed commit merged.
+
+    Args:
+        run: The run as the plane returns it.
+
+    Returns:
+        The pull request numbers, empty for a run tied to none.
+    """
+    vcs = _vcs(run)
+    numbers: set[int] = set()
+    if isinstance(vcs.get("pr_number"), int):
+        numbers.add(int(vcs["pr_number"]))
+    merged = vcs.get("pull_request")
+    if isinstance(merged, Mapping) and isinstance(merged.get("number"), int):
+        numbers.add(int(merged["number"]))
+    return numbers
+
+
+def _run_commits(run: Mapping[str, Any]) -> list[str]:
+    """The commits a run names, the pull request head first, lowercased.
+
+    Args:
+        run: The run as the plane returns it.
+
+    Returns:
+        The commit shas, empty for a run that did not come from a commit.
+    """
+    vcs = _vcs(run)
+    return [str(vcs[key]).lower() for key in ("head_sha", "sha") if vcs.get(key)]
+
+
+def _run_source(run: Mapping[str, Any]) -> str:
+    """Where a run came from: `pr#N`, the pushed branch, or the plane's source name.
+
+    Args:
+        run: The run as the plane returns it.
+
+    Returns:
+        A short label.
+    """
+    vcs = _vcs(run)
+    source = str(run.get("source") or "api")
+    if source == "vcs_pr" and vcs.get("pr_number") is not None:
+        return f"pr#{vcs['pr_number']}"
+    if source == "vcs_push" and vcs.get("branch"):
+        merged = vcs.get("pull_request")
+        number = merged.get("number") if isinstance(merged, Mapping) else None
+        return f"{vcs['branch']} (pr#{number})" if number is not None else str(vcs["branch"])
+    return source
+
+
+def _change_counts(run: Mapping[str, Any]) -> str:
+    """A run's plan change counts as `+add ~change -destroy`, or `-` before it has planned.
+
+    Args:
+        run: The run as the plane returns it.
+
+    Returns:
+        The counts.
+    """
+    changes = run.get("changes")
+    if not isinstance(changes, Mapping):
+        return "-"
+    return f"+{int(changes.get('add', 0))} ~{int(changes.get('change', 0))} -{int(changes.get('destroy', 0))}"
+
+
+def _run_matches(run: Mapping[str, Any], args: argparse.Namespace) -> bool:
+    """Whether a run passes the `runs` filters.
+
+    Args:
+        run: The run as the plane returns it.
+        args: The parsed `runs` command line.
+
+    Returns:
+        True when every filter given matches.
+    """
+    if args.status and run.get("status") != args.status:
+        return False
+    if args.pr is not None and args.pr not in _run_pr_numbers(run):
+        return False
+    return not args.sha or any(commit.startswith(args.sha) for commit in _run_commits(run))
+
+
+def _runs_command(args: argparse.Namespace, plane: ControlPlane, stdout: IO[str]) -> int:
+    """List a workspace's runs, newest first, filtered on the client.
+
+    The plane returns a workspace's runs in full in one answer and filters none of them, so
+    `--pr`, `--sha` and `--status` are applied here before `--limit`.
+
+    Args:
+        args: The parsed `runs` command line.
+        plane: The control plane client.
+        stdout: Where the runs are printed.
+
+    Returns:
+        The exit code.
+    """
+    workspace = plane.resolve_workspace(args.workspace)
+    matched = [run for run in plane.list_runs(str(workspace["workspace_id"])) if _run_matches(run, args)]
+    shown = matched[: args.limit]
+    if args.json:
+        print(json.dumps(shown, indent=2, sort_keys=True), file=stdout)
+        return EXIT_OK
+    for run in shown:
+        commits = _run_commits(run)
+        row = (
+            run.get("run_id", ""),
+            run.get("status", ""),
+            _run_source(run),
+            commits[0][:SHORT_SHA] if commits else "-",
+            run.get("created_at", ""),
+            _change_counts(run),
+        )
+        print("\t".join(str(part) for part in row), file=stdout)
+    return EXIT_OK
+
+
+def _wait_outcome(run: Mapping[str, Any], until: str) -> int | None:
+    """The exit code a run's status gives under `wait --until`, or None while it should wait on.
+
+    Args:
+        run: The run as the plane returns it.
+        until: `planned`, `applied` or `finished`.
+
+    Returns:
+        `EXIT_OK`, `EXIT_CHANGES` or `EXIT_ERROR`, or None when the run has not got there.
+    """
+    from .client import TERMINAL_STATUSES  # noqa: PLC0415
+
+    status = str(run.get("status", ""))
+    if status in FAILED_STATUSES:
+        return EXIT_ERROR
+    changed = EXIT_CHANGES if _has_changes(run) else EXIT_OK
+    if until == "planned":
+        return changed if status in PLANNED_STATUSES else None
+    if status == "applied":
+        return EXIT_OK
+    if status == "planned_and_finished":
+        return changed
+    if until == "finished" and status in TERMINAL_STATUSES:
+        return EXIT_OK
+    return None
+
+
+def _wait_command(
+    args: argparse.Namespace,
+    plane: ControlPlane,
+    stdout: IO[str],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> int:
+    """Poll a run quietly until it reaches `--until` or the timeout, then print one line.
+
+    Args:
+        args: The parsed `wait` command line.
+        plane: The control plane client.
+        stdout: Where the final line is printed.
+        sleep: Waits between polls.
+        clock: A monotonic clock, in seconds.
+
+    Returns:
+        0 at the target, 2 at a plan with changes, 1 on a failed run, 3 on timeout.
+    """
+    deadline = clock() + args.timeout
+    while True:
+        run = plane.get_run(args.run_id)
+        status = str(run.get("status", ""))
+        outcome = _wait_outcome(run, args.until)
+        if outcome is not None:
+            error = run.get("error")
+            detail = f" {error}" if outcome == EXIT_ERROR and error else ""
+            print(f"{args.run_id} {status} {_change_counts(run)}{detail}", file=stdout, flush=True)
+            return outcome
+        remaining = deadline - clock()
+        if remaining <= 0:
+            print(
+                f"{args.run_id} {status} timed out after {args.timeout:g}s waiting for {args.until}",
+                file=stdout,
+                flush=True,
+            )
+            return EXIT_TIMEOUT
+        sleep(min(WAIT_POLL_SECONDS, remaining))
+
+
 def _requested_scopes(args: argparse.Namespace) -> list[str]:
     """The scopes `login` asks for: exactly `--scope`, the standard set plus `--add-scope`, or none
     so the plane grants its default set."""
@@ -726,6 +1069,7 @@ class _Endpoint:
                 self.host,
                 self._environ,
                 self._args.gate_prefix,
+                profile=self._args.gate_profile,
                 warn=lambda message: print(f"{PROG}: {message}", file=sys.stderr),
             )
         return self._gate
@@ -856,6 +1200,7 @@ def main(
     connect: Callable[[argparse.Namespace, Mapping[str, str], Path | None], tuple[str, ControlPlane]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     device: Callable[[argparse.Namespace, Mapping[str, str], IO[str]], DeviceLoginClient] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """Run the CLI and return its exit code."""
     out = stdout if stdout is not None else sys.stdout
@@ -903,6 +1248,10 @@ def main(
                 return EXIT_OK
             if args.command == "var":
                 return _var_command(args, plane, inp, out, err)
+            if args.command == "runs":
+                return _runs_command(args, plane, out)
+            if args.command == "wait":
+                return _wait_command(args, plane, out, sleep, clock)
             if args.command == "status":
                 print(json.dumps(plane.get_run(args.run_id), indent=2, sort_keys=True), file=out)
                 return EXIT_OK

@@ -18,13 +18,16 @@ from pytest import MonkeyPatch
 from webbpulse.tf import cli
 from webbpulse.tf import client as tf_client
 from webbpulse.tf.client import GATE_HEADER
-from webbpulse.tf.gate import GateError, gate_parameter_name, resolve_gate
+from webbpulse.tf.gate import GateError, gate_parameter_name, gate_profile, resolve_gate
 
 STAGING = "staging.terraform.webbpulse.com"
 PROD = "terraform.webbpulse.com"
 STAGING_PARAMETER = "/webbpulse-terraform-stg/access-gate/origin-verify"
 VALUE = "gate-unit-test-value"
 REGION = "us-west-2"
+PROD_PROFILE = "WebbPulse-Terraform-Production/AgentToolkit"
+STAGING_PROFILE = "WebbPulse-Terraform-Staging/AgentToolkit"
+MOTO_ACCOUNT = "123456789012"
 
 
 def _strip_aws(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
@@ -62,8 +65,8 @@ def aws(monkeypatch: MonkeyPatch, tmp_path: Path) -> Iterator[Any]:
 def test_environment_wins_without_reading_ssm(aws: Any) -> None:
     """A set `WP_TF_GATE` is used as is, even when SSM holds another value."""
 
-    def refuse() -> Any:
-        msg = "SSM was read"
+    def refuse(profile: str | None) -> Any:
+        msg = f"SSM was read with {profile}"
         raise AssertionError(msg)
 
     assert resolve_gate(STAGING, {"WP_TF_GATE": " from-env "}, session_factory=refuse) == "from-env"
@@ -113,7 +116,9 @@ def test_missing_parameter_warns_for_a_host_default(aws: Any) -> None:
     assert resolve_gate(PROD, {}, warn=warnings.append) == ""
     assert warnings == [
         "could not read the access gate value from SSM "
-        "/webbpulse-terraform-prod/access-gate/origin-verify: ParameterNotFound"
+        f"/webbpulse-terraform-prod/access-gate/origin-verify with the default AWS credentials, "
+        f"account {MOTO_ACCOUNT}: ParameterNotFound; the value is read with the {PROD_PROFILE} profile, "
+        f"so set WP_TF_GATE_PROFILE={PROD_PROFILE}"
     ]
 
 
@@ -167,7 +172,10 @@ def test_cli_explicit_prefix_failure_exits_1(aws: Any, tmp_path: Path) -> None:
         home=tmp_path,
     )
     assert code == 1
-    assert "/absent/access-gate/origin-verify: ParameterNotFound" in err.getvalue()
+    assert (
+        f"/absent/access-gate/origin-verify with the default AWS credentials, account {MOTO_ACCOUNT}: "
+        "ParameterNotFound\n"
+    ) in err.getvalue()
 
 
 def test_parser_takes_gate_prefix() -> None:
@@ -185,6 +193,10 @@ def test_a_failing_credential_provider_warns_and_goes_on() -> None:
 
         region_name = REGION
 
+        def __init__(self, profile: str | None) -> None:
+            """Accept the profile the gate asks for."""
+            self.profile = profile
+
         def get_credentials(self) -> Any:
             """Fail the way the login provider does without botocore[crt]."""
             raise MissingDependencyException(msg="crt")
@@ -194,3 +206,83 @@ def test_a_failing_credential_provider_warns_and_goes_on() -> None:
     assert warnings and "MissingDependencyException" in warnings[0]
     with pytest.raises(GateError):
         resolve_gate(STAGING, {}, "webbpulse-terraform-stg", session_factory=Broken)
+
+
+def _ambient(profile: str | None) -> Any:
+    """The moto-backed default session, whatever profile was asked for."""
+    del profile
+    return boto3.session.Session()
+
+
+@pytest.mark.parametrize(("host", "expected"), [(PROD, PROD_PROFILE), (STAGING, STAGING_PROFILE)])
+def test_no_profile_set_defaults_to_the_hosts_agenttoolkit_profile(host: str, expected: str) -> None:
+    """With no AWS profile or credentials in the environment, the host's own profile is used."""
+    configured = frozenset({PROD_PROFILE, STAGING_PROFILE, "Other/AgentToolkit"})
+    assert gate_profile(host, {}, configured=lambda: configured) == (expected, False)
+
+
+def test_a_host_default_the_machine_lacks_uses_the_default_chain() -> None:
+    """A machine that does not define the host's profile, such as CI, keeps boto3's default chain."""
+    assert gate_profile(PROD, {}, configured=frozenset) == (None, False)
+
+
+@pytest.mark.parametrize("variable", ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID"])
+def test_ambient_aws_settings_stand_the_default_aside(variable: str) -> None:
+    """A profile or credentials chosen in the environment are used as they are."""
+    configured = frozenset({PROD_PROFILE})
+    assert gate_profile(PROD, {variable: "chosen"}, configured=lambda: configured) == (None, False)
+
+
+def test_flag_and_environment_name_the_profile_explicitly() -> None:
+    """`--gate-profile` wins over `WP_TF_GATE_PROFILE`, which wins over `AWS_PROFILE` and the host."""
+    environ = {"WP_TF_GATE_PROFILE": "Env/Profile", "AWS_PROFILE": "Ambient/Profile"}
+    assert gate_profile(PROD, environ, "Flag/Profile", configured=frozenset) == ("Flag/Profile", True)
+    assert gate_profile(PROD, environ, configured=frozenset) == ("Env/Profile", True)
+
+
+def test_the_read_uses_the_chosen_profile(aws: Any) -> None:
+    """The session is built for the host's default profile and the value is read with it."""
+    asked: list[str | None] = []
+
+    def session(profile: str | None) -> Any:
+        asked.append(profile)
+        return _ambient(profile)
+
+    configured = frozenset({STAGING_PROFILE})
+    assert resolve_gate(STAGING, {}, session_factory=session, configured_profiles=lambda: configured) == VALUE
+    assert asked == [STAGING_PROFILE]
+
+
+def test_a_failed_read_names_the_profile_and_account(aws: Any) -> None:
+    """A host default read with its own profile that fails says which profile and account it used."""
+    warnings: list[str] = []
+    configured = frozenset({PROD_PROFILE})
+    assert (
+        resolve_gate(PROD, {}, session_factory=_ambient, configured_profiles=lambda: configured, warn=warnings.append)
+        == ""
+    )
+    assert warnings == [
+        "could not read the access gate value from SSM /webbpulse-terraform-prod/access-gate/origin-verify "
+        f"with AWS profile {PROD_PROFILE}, account {MOTO_ACCOUNT}: ParameterNotFound"
+    ]
+
+
+def test_an_explicit_profile_that_fails_is_an_error(aws: Any) -> None:
+    """A profile named on purpose whose read fails raises, naming the profile, account and the right one."""
+    with pytest.raises(GateError) as caught:
+        resolve_gate(PROD, {"WP_TF_GATE_PROFILE": "Wrong/Profile"}, session_factory=_ambient)
+    message = str(caught.value)
+    assert f"with AWS profile Wrong/Profile, account {MOTO_ACCOUNT}: ParameterNotFound" in message
+    assert f"set WP_TF_GATE_PROFILE={PROD_PROFILE}" in message
+
+
+def test_an_undefined_explicit_profile_is_an_error(aws: Any) -> None:
+    """A named profile this machine does not define is refused, not silently skipped."""
+    with pytest.raises(GateError, match="AWS profile Missing/Profile: ProfileNotFound"):
+        resolve_gate(STAGING, {}, profile="Missing/Profile")
+
+
+def test_parser_takes_gate_profile() -> None:
+    """`--gate-profile` is a top-level option."""
+    args = cli.build_parser().parse_args(["--gate-profile", "p", "workspaces"])
+    assert args.gate_profile == "p"
