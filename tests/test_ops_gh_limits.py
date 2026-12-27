@@ -48,6 +48,8 @@ from webbpulse.ops.gh_limits import (
 )
 from webbpulse.ops.gh_token import EXIT_FAILURE, EXIT_OK, TokenMintError
 
+pytestmark = pytest.mark.usefixtures("private_temp")
+
 NOW = 1_800_000_000.0
 GH = "/opt/bin/gh"
 TOKEN = "ghs_lim.its-1"

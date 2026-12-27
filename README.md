@@ -345,16 +345,20 @@ terminal on stdout is refused. Exit codes: `0` success, `1` failure, `2` stdout 
 fall back to the operator's own login, so the wrapper obtains the token in-process through the
 same keyring-or-mint path and starts `gh` only once it holds a non-empty,
 unexpired token. Every argument goes to `gh`; settings come from `WEBBPULSE_GH_ORGANIZATION`,
-`WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`. `gh` reads the
-token from a private configuration directory (`GH_CONFIG_DIR`, mode `0700`, files `0600`) made
-for that call and removed after it, so the token is in neither its arguments nor its
-environment, where `ps -E` would show it (PLAT-992). `GH_TOKEN`, `GITHUB_TOKEN`,
-`GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` are removed, the caller's own `config.yml`
-still applies, and `gh`'s exit code is the wrapper's. Any failure exits `1` without starting `gh`. Commands that could print the token are
-refused with exit `1` before any token is obtained (PLAT-463): `auth token`, `auth status
--t`/`--show-token`, `config`, `alias`, `extension`/`ext`, `copilot`, and any first word that is not
-a `gh` built-in, which would run a user alias or extension that can read the token. `auth login`,
-`logout`, `refresh` and `switch` are refused too, since they would change the operator's own login.
+`WEBBPULSE_GH_PROFILE`, `WEBBPULSE_GH_REGION` and `WEBBPULSE_GH_SECRET_ID`. `gh` reads the token
+from a private configuration directory (`GH_CONFIG_DIR`, mode `0700`, files `0600`) made for
+that call, so the token is in neither its arguments nor its environment, where `ps -E` would
+show it (PLAT-992). After the call that directory holds a dummy token, and a later call deletes
+it once it is a day old: a `gh` that finds no sign-in there would use the operator's own login.
+`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` are removed, the
+caller's own `config.yml` still applies, and `gh`'s exit code is the wrapper's. Any failure
+exits `1` without starting `gh`. Commands that could print the token are refused with exit `1`
+before any token is obtained (PLAT-463): every `auth` subcommand except `status`,
+`git-credential` and `setup-git`, `auth status -t`/`--show-token`, `config`, `alias`,
+`extension`/`ext`, `copilot`, and any first word that is not a `gh` built-in, which would run a
+user alias or extension that can read the token. A flag before the command is refused too, so
+write `webbpulse-gh pr list -R owner/repo`, not `webbpulse-gh -R owner/repo pr list`; only
+`--help`, `-h` and `--version` may stand alone.
 `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to `cat`, `false` and `echo`. `auth
 git-credential` still works as git's credential helper.
 

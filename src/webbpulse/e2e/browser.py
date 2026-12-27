@@ -24,7 +24,7 @@ import re
 import sys
 import tempfile
 import zipfile
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -63,6 +63,10 @@ SESSION_PROBE_STATUS = 401
 REPORT_ONLY_CSP = "report-only content security policy"
 TRACE_REDACTION_MARKER = b"[redacted]"
 GUARD_ATTRIBUTE = "_webbpulse_read_only_guard"
+
+TYPED_PASSWORDS_ATTRIBUTE = "_webbpulse_typed_passwords"
+
+RUN_PASSWORDS_KEY: pytest.StashKey[set[str]] = pytest.StashKey()
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _RESOURCE_LOAD_PREFIX = re.compile(r"\b(?:Failed to load resource|HTTP load failed|NS_ERROR_|was loaded over)\b")
 _RESOURCE_LOAD_STATUS = re.compile(r"\bstatus(?: of|:)? (\d{3})\b")
@@ -527,7 +531,9 @@ def context(
 
     On failure the trace and a full-page screenshot are written under the artifacts
     directory, named after the node id. On success the trace is discarded, because a
-    passing run's traces are a hundred megabytes of nothing anyone reads.
+    passing run's traces are a hundred megabytes of nothing anyone reads. Every password the
+    case could have typed is scrubbed from the trace: the durable user's, this run's
+    ephemeral user's, and any other `sign_in` was given.
 
     A case marked `e2e_signed_in_read_only` on an opted-in read-only run gets a context
     that records no trace and saves no screenshot, because it holds a production session,
@@ -543,6 +549,7 @@ def context(
         instance.route(guard.matches, guard)
         setattr(instance, GUARD_ATTRIBUTE, guard)
     else:
+        setattr(instance, TYPED_PASSWORDS_ATTRIBUTE, set())
         instance.tracing.start(screenshots=True, snapshots=True, sources=False)
     stem = artifact_name(request.node.nodeid)
     try:
@@ -550,12 +557,43 @@ def context(
     finally:
         try:
             if not guarded:
-                _finish_tracing(instance, request, browser_artifacts_dir, stem, e2e_env.user_password)
+                secrets = _passwords_to_redact(instance, request.config, e2e_env)
+                _finish_tracing(instance, request, browser_artifacts_dir, stem, secrets)
         finally:
             instance.close()
 
 
-def _finish_tracing(instance: Any, request: pytest.FixtureRequest, directory: Any, stem: str, secret: str) -> None:
+def _passwords_to_redact(instance: Any, config: pytest.Config, e2e_env: Any) -> frozenset[str]:
+    """Every password that could be in one context's trace, without creating any user.
+
+    Args:
+        instance: The browser context, carrying the passwords `sign_in` typed into it.
+        config: The pytest config, carrying the passwords of users this run created.
+        e2e_env: The parsed `E2EEnvironment`, for the durable user's password.
+
+    Returns:
+        The non-empty passwords. Empty only when the run knows no password at all.
+    """
+    typed: set[str] = getattr(instance, TYPED_PASSWORDS_ATTRIBUTE, set())
+    created = config.stash.get(RUN_PASSWORDS_KEY, set())
+    return frozenset(password for password in {e2e_env.user_password, *typed, *created} if password)
+
+
+def _note_typed_password(page: Any, password: str) -> None:
+    """Record on the page's context that a password is about to be typed into it.
+
+    Args:
+        page: The Playwright page. A context the `context` fixture is not tracing is ignored.
+        password: The password to scrub from that context's trace.
+    """
+    typed = getattr(getattr(page, "context", None), TYPED_PASSWORDS_ATTRIBUTE, None)
+    if isinstance(typed, set):
+        typed.add(password)
+
+
+def _finish_tracing(
+    instance: Any, request: pytest.FixtureRequest, directory: Any, stem: str, secrets: Collection[str]
+) -> None:
     """Write a failed case's redacted trace and screenshots, or discard a passing case's trace.
 
     Args:
@@ -563,37 +601,60 @@ def _finish_tracing(instance: Any, request: pytest.FixtureRequest, directory: An
         request: The case's fixture request.
         directory: The artifacts directory.
         stem: The file name stem for this case.
-        secret: The password to scrub from the trace.
+        secrets: The passwords to scrub from the trace.
     """
     if _test_failed(request):
-        _stop_tracing_redacted(instance, directory / f"{stem}-trace.zip", secret)
+        _stop_tracing_redacted(instance, directory / f"{stem}-trace.zip", secrets)
         _screenshot_open_pages(instance, directory, stem)
     else:
         instance.tracing.stop()
 
 
-def _stop_tracing_redacted(instance: Any, destination: Any, secret: str) -> None:
-    """Stop tracing and write the trace out with the password replaced everywhere.
+def _stop_tracing_redacted(instance: Any, destination: Any, secrets: Collection[str]) -> None:
+    """Stop tracing and write the trace out with every password replaced everywhere.
 
     Playwright records a `fill` step's parameters, and every other typing path it offers
     records the value just as verbatim, so there is no way to type a password that keeps it
     out of the recording. The trace is therefore written to a temporary file first, scrubbed,
     and only then moved into the artifacts directory, so a secret never exists at the path
     CI collects.
+
+    Args:
+        instance: The browser context whose tracing is running.
+        destination: Where the scrubbed trace is written.
+        secrets: The passwords to scrub.
     """
     target = pathlib.Path(destination)
-    if not secret:
-        instance.tracing.stop(path=str(target))
-        return
-
     with tempfile.TemporaryDirectory() as staging:
         raw = pathlib.Path(staging) / "trace.zip"
         instance.tracing.stop(path=str(raw))
-        redact_zip(raw, target, secret)
+        redact_zip(raw, target, secrets)
 
 
-def redact_zip(source: Any, destination: Any, secret: str, marker: bytes = TRACE_REDACTION_MARKER) -> int:
-    """Copy one zip to `destination`, replacing every occurrence of `secret` in every entry.
+def _needles(secret: str | Collection[str]) -> list[bytes]:
+    """The byte strings to replace for one secret or several, longest first.
+
+    Args:
+        secret: One secret, or a collection of them. Empty ones are ignored.
+
+    Returns:
+        Each secret as typed and as JSON escapes it. Longest first, so a secret that contains
+        another is replaced whole.
+    """
+    secrets = {secret} if isinstance(secret, str) else set(secret)
+    shapes = {
+        shape.encode()
+        for value in secrets
+        if value
+        for shape in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
+    }
+    return sorted(shapes, key=lambda shape: (-len(shape), shape))
+
+
+def redact_zip(
+    source: Any, destination: Any, secret: str | Collection[str], marker: bytes = TRACE_REDACTION_MARKER
+) -> int:
+    """Copy one zip to `destination`, replacing every occurrence of each secret in every entry.
 
     Entries are rewritten byte for byte rather than parsed, because the password reaches a
     trace through several shapes at once: the `fill` call parameters and its log line in
@@ -602,9 +663,16 @@ def redact_zip(source: Any, destination: Any, secret: str, marker: bytes = TRACE
     catches all of them, and because the secret only ever appears inside a JSON string or a
     resource body, the result stays valid JSONL and `playwright show-trace` still opens it.
 
-    Returns the number of entries that were changed, so a caller can assert on it.
+    Args:
+        source: The zip to read.
+        destination: Where the scrubbed copy is written.
+        secret: The secret to replace, or several of them. Empty ones are ignored.
+        marker: What each occurrence is replaced with.
+
+    Returns:
+        The number of entries that were changed, so a caller can assert on it.
     """
-    needle = secret.encode()
+    needles = _needles(secret)
     changed = 0
     source_path = pathlib.Path(source)
     destination_path = pathlib.Path(destination)
@@ -612,9 +680,11 @@ def redact_zip(source: Any, destination: Any, secret: str, marker: bytes = TRACE
 
     with zipfile.ZipFile(source_path) as reader, zipfile.ZipFile(destination_path, "w", zipfile.ZIP_DEFLATED) as writer:
         for info in reader.infolist():
-            data = reader.read(info.filename)
-            if needle and needle in data:
+            original = reader.read(info.filename)
+            data = original
+            for needle in needles:
                 data = data.replace(needle, marker)
+            if data != original:
                 changed += 1
             writer.writestr(_copied_info(info), data)
     return changed
@@ -755,12 +825,14 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
 
     Signs in as whoever `credentials` names, which is this run's ephemeral user where one
     was created and the durable user otherwise. Falling back to the environment's own
-    fields keeps a caller that predates the ephemeral user working.
+    durable user keeps a caller that predates the ephemeral user working, and raises
+    `MissingEnvironment` before touching the page when that user is not configured.
 
     On a read-only run that signs in, this raises `BrowserFailure` before touching the page
     unless the page's context routes the API through `ReadOnlyRouteGuard`.
 
-    The password reaches `Locator.fill` and nowhere else. A timeout here is reported as
+    The password is recorded on the page's context, so the `context` fixture scrubs it from
+    a failed case's trace, and otherwise reaches only `Locator.fill`. A timeout here is reported as
     the sign-in failing, with no value from the form in the message.
 
     The signed-in marker going visible is not on its own a settled sign-in. An app whose
@@ -772,11 +844,11 @@ def sign_in(page: Any, form: LoginForm, env: Any, credentials: Any = None) -> No
     navigation down, so a caller is handed a page showing only the signed-in state.
     """
     _refuse_unguarded(page, env)
-    email = credentials.email if credentials is not None else env.user_email
-    password = credentials.password if credentials is not None else env.user_password
+    user = credentials if credentials is not None else env.durable_credentials()
+    _note_typed_password(page, user.password)
     page.goto(form.path, wait_until="domcontentloaded")
-    page.fill(form.email, email)
-    page.fill(form.password, password)
+    page.fill(form.email, user.email)
+    page.fill(form.password, user.password)
     page.click(form.submit)
     try:
         page.wait_for_selector(form.signed_in_marker, state="visible", timeout=env.browser_timeout_ms)

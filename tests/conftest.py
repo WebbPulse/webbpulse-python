@@ -10,12 +10,14 @@ that default removes it.
 from __future__ import annotations
 
 import os
+import tempfile
 from typing import TYPE_CHECKING
 
 import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from webbpulse.testing import CheckedKey
 
@@ -29,6 +31,22 @@ os.environ.setdefault("IDENTITY_ENVIRONMENT", "local")
 def _primary_keys_only(primary_keys_only: list[CheckedKey]) -> list[CheckedKey]:
     """Refuse any key that is not exactly its table's primary key, as DynamoDB does."""
     return primary_keys_only
+
+
+@pytest.fixture
+def private_temp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Keep the configuration directories `webbpulse-gh` leaves behind out of the user's own temporary directory.
+
+    Args:
+        monkeypatch: The pytest monkeypatch fixture.
+        tmp_path_factory: Makes the directory used instead.
+
+    Returns:
+        That directory.
+    """
+    directory = tmp_path_factory.mktemp("private")
+    monkeypatch.setattr(tempfile, "tempdir", str(directory))
+    return directory
 
 
 @pytest.fixture(autouse=True, scope="session")

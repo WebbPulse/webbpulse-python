@@ -5,12 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.241.0
+## 0.244.0
 
 ### Security
 
-- `webbpulse-gh` no longer puts the App token in `gh`'s environment, where `ps -E` shows it to any process of the same user (PLAT-992). `gh` reads it from a `hosts.yml` of mode `0600` in a private `GH_CONFIG_DIR` made for that one call and removed after it, also when the wrapper is stopped by a signal. The caller's `config.yml` still applies.
-- `webbpulse-gh` refuses `auth login`, `logout`, `refresh` and `switch`, which would change the operator's own login, and `config`.
+- `webbpulse-gh` no longer puts the App token in `gh`'s environment, where `ps -E` shows it to any process of the same user (PLAT-992). `gh` reads it from a `hosts.yml` of mode `0600` in a private `GH_CONFIG_DIR` made for that one call. After the call, also when a signal stops the wrapper, that file holds a dummy token, so a `git` that outlives `gh` is refused instead of falling back to the operator's own login; the directory is deleted a day later. The caller's `config.yml` still applies.
+- `webbpulse-gh` refuses `config`.
 - The shared state directory is used only when it is a real directory that belongs to this user and that nobody else can write, and its files are never opened through a link.
 
 ### Fixed
@@ -25,6 +25,30 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A call that finds every slot busy for two minutes exits `71`, names the PIDs that hold them and does not run `gh`. It used to go ahead without a slot after ten minutes. A watch says so and looks again at its next interval.
 - `webbpulse-gh` stays `gh`'s parent instead of being replaced by it. The slot is no longer passed on, so a process `gh` leaves running cannot keep it.
 - `webbpulse.ops.gh.main` takes an `execute` of the shape `(args, env) -> int`, and `child_environment` is gone; `webbpulse.ops.gh_child.credentials` replaces it.
+
+## 0.243.0
+
+### Security
+
+- `webbpulse-gh` refuses any flag before the command, and any flag between `auth` and its subcommand (PLAT-997). `gh` skips such a flag together with its value, so the wrapper could check one command while `gh` ran another, `auth token` included. Put the command first: `webbpulse-gh pr list -R owner/repo`. `--help`, `-h` and `--version` may still stand alone.
+- `webbpulse-gh auth` runs only `status`, `git-credential` and `setup-git`. `login`, `logout`, `refresh` and `switch`, which act on the operator's own sign-in, are now refused, as is any subcommand a later `gh` adds.
+- `auth status` is refused with `-t` or `--show-token` anywhere in its arguments, including after `--`.
+
+## 0.240.0
+
+### Security
+
+- A failed browser case's trace no longer holds the ephemeral e2e user's password (PLAT-985). Only the durable user's password was scrubbed, and with none configured the trace was written unscrubbed. The `context` fixture now scrubs the durable password, the ephemeral user's and any other password `sign_in` was given, as typed and as JSON escapes it.
+
+### Changed
+
+- `webbpulse.e2e` no longer requires `E2E_USER_EMAIL` and `E2E_USER_PASSWORD` when minting is enabled (PLAT-311), so a run that only uses its ephemeral user needs no durable-user secret or placeholder. With minting off, which includes every local run, a run that signs in still refuses at collection without them.
+- A minting run that ends up without an ephemeral user still falls back to the durable user when one is configured. When it is not, `credentials` and every fixture built on it raise `MissingEnvironment` naming the unset variable, before any login is attempted. `sign_in` in `webbpulse.e2e.browser` does the same when called without `credentials`.
+
+### Added
+
+- `redact_zip` takes several secrets as well as one.
+- `E2EEnvironment.durable_credentials()` returns the durable user's `Credentials`, or raises `MissingEnvironment` naming what is unset.
 
 ## 0.239.0
 

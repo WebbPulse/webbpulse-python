@@ -23,6 +23,8 @@ from webbpulse.ops.gh import refusal as gh_refusal
 from webbpulse.ops.gh_stack import EXIT_USAGE, MERGE_POLL_SECONDS, GitResult, TokenSource, run
 from webbpulse.ops.gh_token import EXIT_FAILURE, EXIT_OK, KEYRING_SERVICE, TokenMintError
 
+pytestmark = pytest.mark.usefixtures("private_temp")
+
 NOW = 1_800_000_000.0
 TOKEN = "ghs_stackTOKEN0123456789"
 REPO = "WebbPulse/demo"

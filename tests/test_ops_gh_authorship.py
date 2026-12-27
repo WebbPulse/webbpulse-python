@@ -36,6 +36,8 @@ from webbpulse.ops.gh_authorship import (
 )
 from webbpulse.ops.gh_token import EXIT_FAILURE
 
+pytestmark = pytest.mark.usefixtures("private_temp")
+
 NOW = 1_800_000_000.0
 SESSION = "11111111-2222-3333-4444-555555555555"
 AGENT = "a0b70143a44fb77c3"
