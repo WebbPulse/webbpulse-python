@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.232.0
+
+### Changed
+
+- `webbpulse-gh-review --approve` approves a pull request that has already merged into `staging`, so the security reviewer can approve a merged workflow change at its exact head for the release gate (PLAT-747). The approval is posted with `commit_id` equal to the pull request's `head.sha`, and the new `--commit SHA` refuses it unless that is the head. A pull request closed without merging, or merged into any base but `staging`, is still refused, and each refusal names the condition that failed. `--agent-id` and the self-approval gate apply as before, and open pull requests are unchanged.
+
 ## 0.231.0
 
 ### Added

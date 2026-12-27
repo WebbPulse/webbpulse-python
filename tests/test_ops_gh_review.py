@@ -68,6 +68,8 @@ class GitHub:
 
     state: str = "open"
     author: str = AGENT_APP_LOGIN
+    merged: bool = False
+    base: str = "staging"
     review_status: int = 200
     pull_body: bytes | None = None
     requests: list[httpx.Request] = field(default_factory=list)
@@ -95,6 +97,8 @@ class GitHub:
                 200,
                 json={
                     "state": self.state,
+                    "merged": self.merged,
+                    "base": {"ref": self.base},
                     "user": {"login": self.author},
                     "head": {"ref": BRANCH, "sha": HEAD_SHA, "repo": {"full_name": REPO}},
                 },
@@ -451,6 +455,110 @@ def test_a_closed_pull_request_may_not_be_approved(github: GitHub, ledger: Autho
     _record(ledger, AUTHOR_SESSION)
     github.state = "closed"
     assert _run(github, ledger, *_review_args("--approve")).code == EXIT_REFUSED
+    assert github.reviews() == []
+
+
+def _merge(github: GitHub, base: str = "staging") -> None:
+    """Make the scripted pull request one that was merged into `base`.
+
+    Args:
+        github: The scripted GitHub.
+        base: The base branch it was merged into.
+    """
+    github.state = "closed"
+    github.merged = True
+    github.base = base
+
+
+def test_a_pull_request_merged_into_staging_is_approved_at_its_head(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A merged staging pull request is approved, pinned to the head GitHub reports."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    _merge(github)
+    result = _run(github, ledger, *_review_args("--approve"), "--commit", HEAD_SHA)
+    assert result.code == EXIT_OK, result.stderr
+    [review] = github.reviews()
+    assert review["event"] == "APPROVE"
+    assert review["commit_id"] == HEAD_SHA
+
+
+def test_a_merged_staging_pull_request_is_approved_at_its_head_without_a_commit(
+    github: GitHub, ledger: AuthorshipLedger
+) -> None:
+    """Without `--commit` the approval still carries the pull request's own head."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    _merge(github)
+    result = _run(github, ledger, *_review_args("--approve"))
+    assert result.code == EXIT_OK, result.stderr
+    assert [review["commit_id"] for review in github.reviews()] == [HEAD_SHA]
+
+
+def test_a_pull_request_merged_into_main_may_not_be_approved(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """Only a merge into staging opens a closed pull request to approval."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    _merge(github, base="main")
+    result = _run(github, ledger, *_review_args("--approve"))
+    assert result.code == EXIT_REFUSED
+    assert "merged into main" in result.stderr
+    assert "only when its base is staging" in result.stderr
+    assert github.reviews() == []
+
+
+def test_a_pull_request_closed_without_merging_may_not_be_approved(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A staging pull request that was closed unmerged stays refused."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    github.state = "closed"
+    result = _run(github, ledger, *_review_args("--approve"))
+    assert result.code == EXIT_REFUSED
+    assert "closed without being merged" in result.stderr
+    assert github.reviews() == []
+
+
+@pytest.mark.parametrize("state", ["merged", "open"])
+def test_a_commit_that_is_not_the_head_is_refused(github: GitHub, ledger: AuthorshipLedger, state: str) -> None:
+    """A `--commit` other than the pull request's head refuses the approval, merged or open."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    if state == "merged":
+        _merge(github)
+    other = "f" * 40
+    result = _run(github, ledger, *_review_args("--approve"), "--commit", other)
+    assert result.code == EXIT_REFUSED
+    assert f"--commit {other} is not the pull request's head {HEAD_SHA}" in result.stderr
+    assert github.reviews() == []
+
+
+@pytest.mark.parametrize("commit", ["abc123", "F" * 40, ""])
+def test_a_malformed_commit_is_a_usage_error(github: GitHub, ledger: AuthorshipLedger, commit: str) -> None:
+    """`--commit` takes only a full lowercase sha, checked before anything is minted."""
+    _store_secret()
+    result = _run(github, ledger, *_review_args("--approve"), "--commit", commit)
+    assert result.code == EXIT_USAGE
+    assert github.requests == []
+
+
+def test_a_merged_pull_request_without_an_agent_id_is_refused(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A merged staging pull request still needs `--agent-id`."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    _merge(github)
+    result = _run(github, ledger, "--repo", REPO, "--approve", "--body", "x", "--commit", HEAD_SHA, str(NUMBER))
+    assert result.code == EXIT_REFUSED
+    assert "--agent-id" in result.stderr
+    assert github.requests == []
+
+
+def test_the_authoring_agent_may_not_approve_its_merged_pull_request(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """Self-approval stays refused after the merge."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION, agent=AGENT_ID)
+    _merge(github)
+    result = _run(github, ledger, *_review_args("--approve"), "--commit", HEAD_SHA)
+    assert result.code == EXIT_REFUSED
+    assert "may not approve its own work" in result.stderr
     assert github.reviews() == []
 
 
