@@ -1,0 +1,637 @@
+"""Tests for the shared GitHub limits `webbpulse-gh` keeps across processes (PLAT-916).
+
+`gh` is a scripted fake, the token comes from a stub `obtain_token`, sleep advances a fake
+clock, and the call slots and watch status files live in the test's temporary directory.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+import webbpulse.ops.gh as gh_module
+from webbpulse.integrations.github import InstallationToken
+from webbpulse.ops.gh import (
+    EXIT_NO_CHECKS,
+    EXIT_TOKEN_EXPIRED,
+    main,
+    retry_safe,
+    watch_key,
+    watch_plan,
+)
+from webbpulse.ops.gh_limits import (
+    CONCURRENCY_VARIABLE,
+    STATE_DIR_VARIABLE,
+    CallSlots,
+    RateLimit,
+    WatchBoard,
+    WatchResult,
+    backoff_seconds,
+    concurrency,
+    rate_limit,
+    state_directory,
+)
+from webbpulse.ops.gh_token import EXIT_FAILURE, EXIT_OK, TokenMintError
+
+NOW = 1_800_000_000.0
+GH = "/opt/bin/gh"
+TOKEN = "ghs_lim.its-1"
+REPO = "WebbPulse/webbpulse-python"
+SECONDARY = "HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\n"
+PENDING = json.dumps([{"name": "lint", "bucket": "pass"}, {"name": "test", "bucket": "pending"}])
+PASSED = json.dumps([{"name": "lint", "bucket": "pass"}, {"name": "test", "bucket": "pass"}])
+FAILED = json.dumps([{"name": "lint", "bucket": "fail"}, {"name": "test", "bucket": "pending"}])
+
+
+@dataclass
+class Clock:
+    """A settable clock standing in for `time.time`."""
+
+    now: float = NOW
+
+    def __call__(self) -> float:
+        """The current fake time.
+
+        Returns:
+            The fake epoch second.
+        """
+        return self.now
+
+
+@dataclass
+class Sleep:
+    """A sleep that advances the fake clock and runs an optional hook after each wait."""
+
+    clock: Clock
+    calls: list[float] = field(default_factory=list)
+    hook: Callable[[int], None] | None = None
+
+    def __call__(self, seconds: float) -> None:
+        """Advance the clock by `seconds`, then run the hook with this wait's 1-based number.
+
+        Args:
+            seconds: How long the caller asked to wait.
+        """
+        self.calls.append(seconds)
+        self.clock.now += seconds
+        if self.hook is not None:
+            self.hook(len(self.calls))
+
+
+@dataclass
+class Gh:
+    """A scripted `gh` run as a captured child: answers in order, then the last one forever."""
+
+    answers: list[tuple[int, str, str]] = field(default_factory=list)
+    calls: list[list[str]] = field(default_factory=list)
+    tokens: list[str] = field(default_factory=list)
+    during: Callable[[], None] | None = None
+
+    def __call__(self, args: list[str], env: Mapping[str, str], /) -> subprocess.CompletedProcess[str]:
+        """Answer the next scripted call.
+
+        Args:
+            args: Its argv.
+            env: Its environment.
+
+        Returns:
+            The next answer's return code, stdout and stderr.
+        """
+        self.calls.append(list(args[1:]))
+        self.tokens.append(env.get("GH_TOKEN", ""))
+        if self.during is not None:
+            self.during()
+        code, out, err = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        return subprocess.CompletedProcess(args, code, out, err)
+
+
+@dataclass
+class Exec:
+    """A recorded `os.execvpe` that returns, running an optional hook while it is "running"."""
+
+    calls: list[list[str]] = field(default_factory=list)
+    during: Callable[[], None] | None = None
+
+    def __call__(self, file: str, args: Sequence[str], env: Mapping[str, str], /) -> object:
+        """Record one exec.
+
+        Args:
+            file: The program.
+            args: Its argv.
+            env: Its environment.
+
+        Returns:
+            None.
+        """
+        self.calls.append(list(args[1:]))
+        if self.during is not None:
+            self.during()
+        return None
+
+
+@dataclass
+class Tokens:
+    """A stub `obtain_token` that hands out one-hour tokens until `limit`, then fails."""
+
+    clock: Clock
+    limit: int | None = None
+    minted: int = 0
+
+    def __call__(self, **_: object) -> InstallationToken:
+        """Obtain the next token.
+
+        Args:
+            **_: The real call's settings, ignored.
+
+        Returns:
+            A token expiring an hour from now.
+
+        Raises:
+            TokenMintError: `limit` tokens were already handed out.
+        """
+        if self.limit is not None and self.minted >= self.limit:
+            msg = "GitHub refused the exchange"
+            raise TokenMintError(msg)
+        self.minted += 1
+        return InstallationToken(token=f"ghs_lim.its-{self.minted}", expires_at=self.clock.now + 3600)
+
+
+@dataclass(frozen=True)
+class Result:
+    """One wrapper run's exit code, stdout and stderr."""
+
+    code: int
+    out: str
+    err: str
+
+
+@dataclass
+class Harness:
+    """Runs `main` with the fakes, the call slots and watch files in a temporary directory."""
+
+    state: Path
+    clock: Clock
+    gh: Gh
+    execute: Exec
+    sleep: Sleep
+    tokens: Tokens
+    patch: pytest.MonkeyPatch
+
+    def environ(self, **extra: str) -> dict[str, str]:
+        """The environment the wrapper runs with.
+
+        Args:
+            **extra: Variables to add.
+
+        Returns:
+            An environment whose shared state lives in the temporary directory.
+        """
+        return {STATE_DIR_VARIABLE: str(self.state), **extra}
+
+    def __call__(self, *argv: str, environ: Mapping[str, str] | None = None) -> Result:
+        """Run `webbpulse-gh` once.
+
+        Args:
+            *argv: The arguments for `gh`.
+            environ: The environment, `environ()` when omitted.
+
+        Returns:
+            The exit code and what it printed.
+        """
+        out, err = io.StringIO(), io.StringIO()
+        self.patch.setattr(gh_module, "obtain_token", self.tokens)
+        code = main(
+            list(argv),
+            environ=self.environ() if environ is None else environ,
+            stdout=out,
+            stderr=err,
+            clock=self.clock,
+            execute=self.execute,
+            which=lambda _: GH,
+            probe=self.gh,
+            sleep=self.sleep,
+            git=_no_git,
+            jitter=lambda: 0.0,
+        )
+        return Result(code=code, out=out.getvalue(), err=err.getvalue())
+
+
+def _no_git(args: list[str], env: Mapping[str, str], /) -> subprocess.CompletedProcess[str]:
+    """A `git` outside any checkout.
+
+    Args:
+        args: Its arguments.
+        env: Its environment.
+
+    Returns:
+        A failure, as from a directory that is not a repository.
+    """
+    return subprocess.CompletedProcess(args, 128, "", "fatal: not a git repository")
+
+
+@pytest.fixture
+def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
+    """The wrapper harness.
+
+    Args:
+        tmp_path: Where the shared state lives.
+        monkeypatch: Patches `obtain_token`.
+
+    Returns:
+        The harness.
+    """
+    clock = Clock()
+    return Harness(
+        state=tmp_path / "state",
+        clock=clock,
+        gh=Gh(answers=[(0, "", "")]),
+        execute=Exec(),
+        sleep=Sleep(clock=clock),
+        tokens=Tokens(clock=clock),
+        patch=monkeypatch,
+    )
+
+
+def _slots(run: Harness, size: int = 1) -> CallSlots:
+    """Call slots over the harness's state, as another process would see them.
+
+    Args:
+        run: The harness.
+        size: How many slots there are.
+
+    Returns:
+        The slots, on a clock of their own so their waits leave the harness's untouched.
+    """
+    clock = Clock()
+    return CallSlots(
+        run.state, size, clock=clock, sleep=Sleep(clock=clock), random=lambda: 0.0, stderr=io.StringIO(), prog="t"
+    )
+
+
+def _board(run: Harness, *argv: str) -> WatchBoard:
+    """The watch board the wrapper uses for `argv`, as another process would see it.
+
+    Args:
+        run: The harness.
+        *argv: The watch command.
+
+    Returns:
+        The board.
+    """
+    plan = watch_plan(argv)
+    assert plan is not None
+    key = watch_key(plan, run.environ(), git=_no_git)
+    assert key is not None
+    return WatchBoard(run.state, key, clock=run.clock)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "kind"),
+    [
+        (SECONDARY, "secondary"),
+        ("HTTP 403: You have triggered an abuse detection mechanism.\n", "secondary"),
+        ("HTTP 429: Too Many Requests\n", "secondary"),
+        ("HTTP 403: API rate limit exceeded for installation ID 77.\n", "primary"),
+        ("HTTP 403\nx-ratelimit-remaining: 0\nx-ratelimit-reset: 1800000600\n", "primary"),
+        ("HTTP 403\nRetry-After: 30\n", "secondary"),
+    ],
+)
+def test_rate_limits_are_told_apart_from_each_other(stderr: str, kind: str) -> None:
+    """A secondary limit and an exhausted hourly quota are each recognised as what they are."""
+    limit = rate_limit(1, "", stderr)
+
+    assert limit is not None
+    assert limit.kind == kind
+    assert ("not the hourly quota" in limit.describe()) == (kind == "secondary")
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr"),
+    [(0, SECONDARY), (1, "HTTP 403: Resource not accessible by integration\n"), (1, "HTTP 404: Not Found\n")],
+)
+def test_other_outcomes_are_not_rate_limits(code: int, stderr: str) -> None:
+    """Success and ordinary refusals are not mistaken for a rate limit."""
+    assert rate_limit(code, "", stderr) is None
+
+
+def test_backoff_follows_retry_after_then_the_reset_then_doubles_within_a_cap() -> None:
+    """GitHub's own wait wins; without one the wait doubles, jittered, and never passes the cap."""
+    assert backoff_seconds(RateLimit("secondary", retry_after=30), 0, now=NOW, random=lambda: 0.0) == 30
+    assert backoff_seconds(RateLimit("primary", reset_at=NOW + 90), 0, now=NOW, random=lambda: 0.0) == 90
+    first = backoff_seconds(RateLimit("secondary"), 0, now=NOW, random=lambda: 0.0)
+    assert backoff_seconds(RateLimit("secondary"), 1, now=NOW, random=lambda: 0.0) == 2 * first
+    assert backoff_seconds(RateLimit("secondary"), 1, now=NOW, random=lambda: 0.5) > 2 * first
+    assert backoff_seconds(RateLimit("secondary"), 40, now=NOW, random=lambda: 0.0) == 900
+
+
+def test_the_shared_state_and_cap_come_from_the_environment(tmp_path: Path) -> None:
+    """The state directory falls back from its own variable to the XDG cache to the home cache."""
+    assert state_directory({STATE_DIR_VARIABLE: str(tmp_path)}) == tmp_path
+    assert state_directory({"XDG_CACHE_HOME": "/c"}) == Path("/c/webbpulse/gh")
+    assert state_directory({"HOME": "/h"}) == Path("/h/.cache/webbpulse/gh")
+    assert state_directory({}) is None
+    assert concurrency({}) == 4
+    assert concurrency({CONCURRENCY_VARIABLE: "2"}) == 2
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "four"])
+def test_an_invalid_cap_is_refused_before_minting(run: Harness, value: str) -> None:
+    """A cap that is not a positive integer stops the wrapper before any token or `gh`."""
+    result = run("pr", "view", "1", environ=run.environ(**{CONCURRENCY_VARIABLE: value}))
+
+    assert result.code == EXIT_FAILURE
+    assert CONCURRENCY_VARIABLE in result.err
+    assert run.tokens.minted == 0
+    assert run.execute.calls == []
+
+
+def test_an_execd_command_holds_a_call_slot_until_gh_exits(run: Harness) -> None:
+    """While the exec'd `gh` runs, the only slot is taken; once it returns, the slot is free."""
+    seen: list[bool] = []
+
+    def other_process() -> None:
+        """Try for the slot as a second process would."""
+        slot = _slots(run).acquire()
+        seen.append(slot is not None)
+        if slot is not None:
+            slot.release()
+
+    run.execute.during = other_process
+    result = run("pr", "merge", "5", "--squash", environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
+
+    assert result.code == EXIT_OK
+    assert seen == [False]
+    slot = _slots(run).acquire()
+    assert slot is not None
+    slot.release()
+
+
+def test_a_full_machine_waits_for_a_slot_then_goes_ahead_with_a_warning(run: Harness) -> None:
+    """With every slot busy the call waits, bounded, then runs anyway and says why."""
+    held = _slots(run).acquire()
+    assert held is not None
+    try:
+        result = run("pr", "merge", "5", environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
+    finally:
+        held.release()
+
+    assert result.code == EXIT_OK
+    assert run.execute.calls == [["pr", "merge", "5"]]
+    assert "stayed busy" in result.err
+    assert sum(run.sleep.calls) >= 600
+
+
+def test_help_and_credential_requests_take_no_slot(run: Harness) -> None:
+    """`auth git-credential` runs inside other `gh` calls, so it never waits on a slot."""
+    held = _slots(run).acquire()
+    assert held is not None
+    try:
+        result = run("auth", "git-credential", "get", environ=run.environ(**{CONCURRENCY_VARIABLE: "1"}))
+    finally:
+        held.release()
+
+    assert result.code == EXIT_OK
+    assert run.sleep.calls == []
+
+
+def test_without_a_home_the_limits_are_off_and_gh_is_execd(run: Harness) -> None:
+    """With nowhere to keep shared state, every command is exec'd exactly as before."""
+    result = run("pr", "view", "1", environ={})
+
+    assert result.code == EXIT_OK
+    assert run.execute.calls == [["pr", "view", "1"]]
+    assert run.gh.calls == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "safe"),
+    [
+        (["pr", "view", "1"], True),
+        (["run", "list", "-R", REPO], True),
+        (["api", "repos/o/r"], True),
+        (["api", "-X", "GET", "repos/o/r", "-f", "per_page=1"], True),
+        (["api", "repos/o/r/issues", "-f", "title=x"], False),
+        (["api", "--method=POST", "repos/o/r/dispatches"], False),
+        (["pr", "merge", "1"], False),
+        (["pr", "create", "--fill"], False),
+        (["pr", "checks", "1", "--watch"], False),
+        (["search", "prs", "x"], True),
+    ],
+)
+def test_only_reads_are_safe_to_send_again(argv: list[str], safe: bool) -> None:
+    """Reads may be retried after a rate limit; writes and watches never are."""
+    assert retry_safe(argv) is safe
+
+
+def test_a_rate_limited_read_is_retried_and_prints_only_the_final_answer(run: Harness) -> None:
+    """A read refused by the secondary limit waits, tries again, and prints the answer once."""
+    run.gh.answers = [(1, "", SECONDARY), (1, "", SECONDARY), (0, '{"number":1}\n', "")]
+
+    result = run("pr", "view", "1", "--json", "number")
+
+    assert result.code == EXIT_OK
+    assert result.out == '{"number":1}\n'
+    assert len(run.gh.calls) == 3
+    assert result.err.count("secondary limit") == 1
+    assert SECONDARY not in result.err
+    assert run.execute.calls == []
+
+
+def test_a_read_still_limited_after_its_retries_says_which_limit_and_gives_up(run: Harness) -> None:
+    """Retries are bounded; the failure names the limit and keeps `gh`'s own exit code."""
+    run.gh.answers = [(1, "", SECONDARY)]
+
+    result = run("run", "view", "9")
+
+    assert result.code == 1
+    assert len(run.gh.calls) == 3
+    assert run.sleep.calls == [60, 120]
+    assert "gave up after 3 tries" in result.err
+    assert "not the hourly quota" in result.err
+
+
+def test_a_write_is_never_retried(run: Harness) -> None:
+    """A mutation is exec'd once, so a rate limit can never make it happen twice."""
+    result = run("pr", "comment", "1", "--body", "x")
+
+    assert result.code == EXIT_OK
+    assert run.execute.calls == [["pr", "comment", "1", "--body", "x"]]
+    assert run.gh.calls == []
+
+
+def test_a_checks_watch_polls_rides_out_rate_limits_and_ends_on_the_final_listing(run: Harness) -> None:
+    """Rate-limited polls print one line and wait; the watch ends with `gh pr checks`'s own answer."""
+    run.gh.answers = [
+        (0, PENDING, ""),
+        (1, "", SECONDARY),
+        (1, "", SECONDARY),
+        (0, PASSED, ""),
+        (0, "lint\tpass\ntest\tpass\n", ""),
+    ]
+
+    result = run("pr", "checks", "12", "--watch", "--interval", "300", "-R", REPO)
+
+    assert result.code == EXIT_OK
+    assert result.out == "lint\tpass\ntest\tpass\n"
+    assert run.gh.calls[0] == ["pr", "checks", "12", "-R", REPO, "--json", "name,bucket"]
+    assert run.gh.calls[-1] == ["pr", "checks", "12", "-R", REPO]
+    assert len(run.gh.calls) == 5
+    assert result.err.count("rate-limited") == 1
+    assert "not a check failure" in result.err
+    assert run.sleep.calls[0] == 300
+
+
+def test_a_failing_checks_watch_exits_with_the_listings_code(run: Harness) -> None:
+    """Under `--fail-fast` a failed check ends the watch at once, with `gh`'s failure code."""
+    run.gh.answers = [(0, FAILED, ""), (1, "lint\tfail\n", "")]
+
+    result = run("pr", "checks", "12", "--watch", "--fail-fast", "-R", REPO)
+
+    assert result.code == 1
+    assert result.out == "lint\tfail\n"
+    assert run.sleep.calls == []
+
+
+def test_a_poll_interval_has_a_floor(run: Harness) -> None:
+    """An interval below the floor is raised to it, so a watch cannot hammer the API."""
+    run.gh.answers = [(0, PENDING, ""), (0, PASSED, ""), (0, "", "")]
+
+    run("pr", "checks", "12", "--watch", "-i", "1", "-R", REPO)
+
+    assert run.sleep.calls == [30]
+
+
+def test_a_run_watch_polls_the_run_and_ends_on_its_exit_status(run: Harness) -> None:
+    """`run watch <id>` polls the run's status and ends with `run view --exit-status`."""
+    run.gh.answers = [
+        (0, '{"status":"in_progress","conclusion":""}', ""),
+        (0, '{"status":"completed","conclusion":"failure"}', ""),
+        (1, "X build failed\n", ""),
+    ]
+
+    result = run("run", "watch", "123", "--exit-status", "-R", REPO, "--interval", "300")
+
+    assert result.code == 1
+    assert run.gh.calls[0] == ["run", "view", "123", "-R", REPO, "--json", "status,conclusion"]
+    assert run.gh.calls[-1] == ["run", "view", "123", "-R", REPO, "--exit-status"]
+    assert result.out == "X build failed\n"
+
+
+def test_a_pull_request_whose_checks_never_register_is_not_a_pass(run: Harness) -> None:
+    """No checks within the grace period ends the watch with its own code, never 0."""
+    run.gh.answers = [(1, "", "no checks reported on the 'tw/x' branch\n")]
+
+    result = run("pr", "checks", "12", "--watch", "-R", REPO)
+
+    assert result.code == EXIT_NO_CHECKS
+    assert "not a passing result" in result.err
+
+
+def test_a_watch_whose_token_expires_without_a_replacement_says_so(run: Harness) -> None:
+    """An expired token that cannot be replaced is its own exit code, never failed checks."""
+    run.gh.answers = [(0, PENDING, "")]
+    run.tokens.limit = 1
+
+    result = run("pr", "checks", "12", "--watch", "--interval", "300", "-R", REPO)
+
+    assert result.code == EXIT_TOKEN_EXPIRED
+    assert "could not refresh" in result.err
+    assert "token expired" in result.err
+
+
+def test_a_watch_refreshes_its_token_and_never_prints_one(run: Harness) -> None:
+    """Polls after the refresh point use a fresh token, and no token reaches output."""
+    run.gh.answers = [(0, PENDING, "")] * 20 + [(0, PASSED, ""), (0, "ok\n", "")]
+
+    result = run("pr", "checks", "12", "--watch", "--interval", "300", "-R", REPO)
+
+    assert result.code == EXIT_OK
+    assert run.gh.tokens[0] == TOKEN
+    assert run.gh.tokens[-1] != TOKEN
+    assert "ghs_" not in result.out + result.err
+    assert all("ghs_" not in word for call in run.gh.calls for word in call)
+
+
+def test_a_second_watcher_follows_the_first_and_exits_with_its_code(run: Harness) -> None:
+    """While one process watches a run, another reads its result instead of calling GitHub."""
+    argv = ("run", "watch", "123", "--exit-status", "-R", REPO)
+    leader = _board(run, *argv)
+    assert leader.lead()
+
+    def leader_finishes(wait: int) -> None:
+        """The other process's watch ends after the follower's second look.
+
+        Args:
+            wait: Which wait just ended.
+        """
+        if wait == 2:
+            leader.finish(WatchResult(exit_code=1, stdout="X failed\n", stderr="run failed\n"))
+
+    run.sleep.hook = leader_finishes
+    result = run(*argv)
+
+    assert result.code == 1
+    assert result.out == "X failed\n"
+    assert "already watching run 123" in result.err
+    assert "run failed" in result.err
+    assert run.gh.calls == []
+
+
+def test_a_follower_takes_over_when_the_watch_it_followed_stops_without_a_result(run: Harness) -> None:
+    """A leader that is interrupted leaves no result, so the follower watches GitHub itself."""
+    argv = ("pr", "checks", "12", "--watch", "-R", REPO)
+    leader = _board(run, *argv)
+    assert leader.lead()
+    run.sleep.hook = lambda wait: leader.release() if wait == 1 else None
+    run.gh.answers = [(0, PASSED, ""), (0, "ok\n", "")]
+
+    result = run(*argv)
+
+    assert result.code == EXIT_OK
+    assert result.out == "ok\n"
+    assert "stopped without a result" in result.err
+    assert len(run.gh.calls) == 2
+
+
+def test_a_finished_watch_is_not_reused_by_a_later_one(run: Harness) -> None:
+    """A result left by an earlier watch is stale: a new watch of the same target asks GitHub."""
+    argv = ("run", "watch", "123", "-R", REPO)
+    earlier = _board(run, *argv)
+    assert earlier.lead()
+    earlier.finish(WatchResult(exit_code=1, stdout="", stderr=""))
+    run.gh.answers = [(0, '{"status":"completed","conclusion":"success"}', ""), (0, "ok\n", "")]
+
+    result = run(*argv)
+
+    assert result.code == EXIT_OK
+    assert len(run.gh.calls) == 2
+
+
+def test_watches_of_different_targets_do_not_share(run: Harness) -> None:
+    """Another pull request's watch, or the same number in another repository, is its own target."""
+    plans = [
+        watch_plan(["pr", "checks", "12", "--watch", "-R", REPO]),
+        watch_plan(["pr", "checks", "13", "--watch", "-R", REPO]),
+        watch_plan(["pr", "checks", "12", "--watch", "-R", "WebbPulse/Standupless"]),
+        watch_plan(["pr", "checks", "12", "--watch", "--fail-fast", "-R", REPO]),
+    ]
+    keys = {watch_key(plan, run.environ(), git=_no_git) for plan in plans if plan is not None}
+
+    assert len(keys) == 4
+    assert None not in keys
+
+
+def test_a_watch_with_no_repository_is_not_shared(run: Harness) -> None:
+    """Without a repository flag, `GH_REPO` or an origin remote, there is no key to share on."""
+    plan = watch_plan(["pr", "checks", "12", "--watch"])
+
+    assert plan is not None
+    assert watch_key(plan, {}, git=_no_git) is None
+    assert watch_key(plan, {"GH_REPO": REPO}, git=_no_git) is not None
+    assert watch_plan(["run", "watch"]) is None
