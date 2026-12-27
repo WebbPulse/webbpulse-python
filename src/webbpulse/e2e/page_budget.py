@@ -275,7 +275,7 @@ class ApiCall:
 
     Attributes:
         method: The HTTP method.
-        url: The full URL. Used for duplicate detection and never reported as is.
+        url: The full URL. Used for duplicate detection and never reported as is, `repr` included.
         start_ms: When the request started, in milliseconds on any monotonic clock.
         end_ms: When the response finished, on the same clock.
         status: The HTTP status, or 0 when the request failed.
@@ -283,7 +283,7 @@ class ApiCall:
     """
 
     method: str
-    url: str
+    url: str = field(repr=False)
     start_ms: float
     end_ms: float
     status: int
@@ -1208,7 +1208,8 @@ class PageBudgetHarness:
         runs: How many times `record` measures a page by default.
         summary_title: The heading of the trend table in the job summary.
         environ: The environment `GITHUB_STEP_SUMMARY` and `PERF_RESULTS_PATH` are read
-            from; the process's when None.
+            from; the process's when None. Kept out of `repr`, since it may be a whole process
+            environment.
         budgets: Per-page ceilings the summary compares each run with.
         cpu_benchmark_target_ms: The CPU benchmark time each navigation is throttled to
             emulate, or None for the profile's fixed rate.
@@ -1219,7 +1220,7 @@ class PageBudgetHarness:
     network: NetworkProfile = DEFAULT_NETWORK
     runs: int = DEFAULT_RUNS
     summary_title: str = DEFAULT_SUMMARY_TITLE
-    environ: Mapping[str, str] | None = None
+    environ: Mapping[str, str] | None = field(default=None, repr=False)
     budgets: Mapping[str, PageBudget] = field(default_factory=dict)
     cpu_benchmark_target_ms: float | None = None
 

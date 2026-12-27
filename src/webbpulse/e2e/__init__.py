@@ -82,6 +82,7 @@ from .journeys import (
     Record,
     RouteSpec,
 )
+from .reporting import withhold_frame_values
 from .xdist import SHARED_STATE_GROUP, GroupingPlugin, worker_id
 
 __all__ = [
@@ -612,7 +613,12 @@ def pytest_configure(config: pytest.Config) -> None:
     The grouping is its own `tryfirst` plugin so it runs ahead of xdist's worker hook, which
     reads the group markers, while the rest of this plugin's collection hook keeps its order
     relative to a product's conftest.
+
+    Any run but a local one also reports failures without argument or local values, since a
+    deployed environment's credentials are live and its CI log is public.
     """
+    if not _local_from_environ():
+        withhold_frame_values(config)
     if not config.pluginmanager.has_plugin(GROUPING_PLUGIN_NAME):
         config.pluginmanager.register(GroupingPlugin(), GROUPING_PLUGIN_NAME)
     config.addinivalue_line(

@@ -262,8 +262,8 @@ class E2EClient:
     anonymous probe of the refresh route would then rotate the session's family, and the
     session's own refresh would replay a spent token and have the family revoked.
 
-    The token stays out of `repr`, so a failing assertion that prints the client prints no
-    credential.
+    The gate headers, the token and the token source stay out of `repr`, so a failing
+    assertion that prints the client prints no credential.
 
     Never raises on a status: every assertion in the suite is about the status, so a raise
     would turn a finding into a traceback. Transport failures do raise, because a request
@@ -271,9 +271,9 @@ class E2EClient:
     """
 
     base_url: str
-    gate_headers: Mapping[str, str] = field(default_factory=dict)
+    gate_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     token: str | None = field(default=None, repr=False)
-    token_source: TokenSource | None = None
+    token_source: TokenSource | None = field(default=None, repr=False)
     transport: httpx.BaseTransport | None = None
     timeout: float = 30.0
     per_minute: int = DEFAULT_PER_MINUTE
