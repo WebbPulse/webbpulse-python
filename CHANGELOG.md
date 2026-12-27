@@ -18,6 +18,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `webbpulse.e2e.register_trace_secret(page, secret)` scrubs a value a case types itself, such as a new password, from its trace. It raises `TypeError` for a page the plugin's `context` fixture did not make.
 - `webbpulse.e2e.masking.mask_in_runner_log(*values)` masks other values a product suite creates.
 
+## 0.245.1
+
+### Fixed
+
+- `webbpulse-gh` no longer leaves `gh` running when it is told to stop just as it starts `gh`, or while a watch refreshes its token (PLAT-1017). A signal that arrives while `gh` is being started is now acted on once `gh` can be stopped. This holds for one-off calls, captured calls and watches alike, and for a second signal that comes while the wrapper gives `gh` time to act on a Ctrl-C.
+
 ## 0.245.0
 
 ### Security
