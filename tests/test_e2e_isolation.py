@@ -880,7 +880,7 @@ def test_a_slug_valued_org_param_probes_with_the_intruder_slug(items: Items, ten
     """Mapping `workspace_slug` to `"slug"` probes the intruder's own slug with the owner's item, and catches it."""
     app = workspace_slug_app(items, tenants)
     report = check_app_isolation(app, retarget(tenants, app), item_seed(items), org_params={"workspace_slug": "slug"})
-    slugs = {tenant.org.org_id: tenant.org.slug for tenant in tenants}
+    slugs: dict[str, str] = {tenant.org.org_id: tenant.org.slug for tenant in tenants}
     owner_items = {row["org_id"]: item_id for item_id, row in items.rows.items()}
     intruder_results = [result for result in report.results if result.path_org == "intruder"]
     assert len(intruder_results) == len(tenant_pairs(tenants))
