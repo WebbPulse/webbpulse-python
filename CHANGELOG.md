@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.230.0
+
+### Added
+
+- `wp-tf runs` and `wp-tf wait`, so an agent can find a run and wait for it using only `wp-tf` and its own login (TF-327).
+  - `wp-tf runs <workspace>` lists a workspace's runs, newest first, one tab-separated line each: id, status, source (`PR #N`, the branch, or what started it), short commit, created time and change counts. It filters by `--pr N`, `--sha PREFIX` and `--status S` (repeatable or comma-separated), caps the list with `--limit` (default 20), and prints the same fields as a JSON list with `--json`.
+  - `wp-tf wait <run> [--until planned|applied|finished] [--timeout SECONDS] [--interval SECONDS]` polls without printing the log, then prints one line. It exits 0 when the run reached the target, 1 when the run errored, was cancelled or was discarded, 2 when it stopped at a plan with changes (under `planned`, or `applied` for a plan that will never apply), and 3 on timeout.
+  - `webbpulse.tf.runs` holds the filters, summaries and wait logic. `cli.main` takes a `clock` for `wait --timeout`.
+
 ## 0.229.0
 
 ### Changed

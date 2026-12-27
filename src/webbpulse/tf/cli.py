@@ -12,6 +12,8 @@
     wp-tf logs run-01M3... --phase plan --follow
     wp-tf logs run-01M3... --phase apply --tail 200
     wp-tf status run-01M3...
+    wp-tf runs platform-staging --pr 123
+    wp-tf wait run-01M3... --until applied --timeout 1800
     wp-tf workspaces
     wp-tf var list -w platform-staging
     wp-tf var set region us-west-2 -w platform-staging
@@ -37,7 +39,9 @@ no token, gate value or sensitive variable value is ever printed.
 
 Log lines go to stdout, progress and the confirmation prompt to stderr. Exit codes: 0 when
 the plan or apply succeeded, 1 on any failure or a declined apply, 2 under
-`--detailed-exitcode` when the plan has changes, 130 after Ctrl-C.
+`--detailed-exitcode` when the plan has changes, 130 after Ctrl-C. `wait` exits 0 when the
+run reached its target, 1 when it errored, was cancelled or was discarded, 2 when it stopped
+at a plan with changes, and 3 on a timeout.
 """
 
 from __future__ import annotations
@@ -55,6 +59,18 @@ from typing import IO, TYPE_CHECKING, Any, NoReturn
 from .archive import ArchiveError, build_bundle
 from .credentials import CredentialsError, resolve_token
 from .gate import GateError, resolve_gate
+from .runs import (
+    DEFAULT_INTERVAL_SECONDS,
+    DEFAULT_LIMIT,
+    DEFAULT_TIMEOUT_SECONDS,
+    WAIT_TARGETS,
+    RunFilter,
+    WaitTarget,
+    format_row,
+    select_runs,
+    statuses_from,
+    wait_for_run,
+)
 
 if TYPE_CHECKING:
     from webbpulse.device_login import DeviceLoginClient
@@ -121,7 +137,7 @@ when the plane's default set lacks it, sign in with `wp-tf login --add-scope run
 STOCK_TERRAFORM_NOTE = (
     "For a configuration with a cloud {} block, prefer stock terraform (terraform login, then "
     "terraform plan, apply, state and import). wp-tf covers what the stock CLI cannot: device-flow "
-    "login, confirm, discard, status and logs on VCS-triggered runs, workspaces, variables, and "
+    "login, confirm, discard, status, logs, runs and wait on VCS-triggered runs, workspaces, variables, and "
     "speculative plans for configurations that carry no cloud {} block. apply is legacy."
 )
 """The `wp-tf --help` epilog: when to reach for stock `terraform` instead."""
@@ -191,6 +207,69 @@ def _tail_count(value: str) -> int:
     return count
 
 
+def _positive_int(value: str) -> int:
+    """Parse a whole number of at least 1.
+
+    Args:
+        value: The number as typed.
+
+    Returns:
+        The number.
+
+    Raises:
+        argparse.ArgumentTypeError: The value is not a whole number of at least 1.
+    """
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        message = f"takes a whole number of at least 1, not {value!r}"
+        raise argparse.ArgumentTypeError(message)
+    return number
+
+
+def _positive_seconds(value: str) -> float:
+    """Parse a number of seconds above zero.
+
+    Args:
+        value: The seconds as typed.
+
+    Returns:
+        The seconds.
+
+    Raises:
+        argparse.ArgumentTypeError: The value is not a number above zero.
+    """
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not seconds > 0 or seconds == float("inf"):
+        message = f"takes a number of seconds above 0, not {value!r}"
+        raise argparse.ArgumentTypeError(message)
+    return seconds
+
+
+def _wait_target(value: str) -> WaitTarget:
+    """Parse a `wait --until` target.
+
+    Args:
+        value: The target as typed.
+
+    Returns:
+        The target.
+
+    Raises:
+        argparse.ArgumentTypeError: The value is not one of `WAIT_TARGETS`.
+    """
+    for target in WAIT_TARGETS:
+        if value == target:
+            return target
+    message = f"--until is one of {', '.join(WAIT_TARGETS)}, not {value!r}"
+    raise argparse.ArgumentTypeError(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The `wp-tf` command line."""
     parser = _Parser(
@@ -253,6 +332,52 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", help="print a run as JSON")
     status.add_argument("run_id")
+
+    runs = commands.add_parser(
+        "runs",
+        help="list a workspace's runs, newest first: id, status, source, commit, created time, changes",
+    )
+    runs.add_argument("workspace", help="workspace name or ws- id")
+    runs.add_argument("--pr", type=_positive_int, metavar="N", help="only runs for pull request N")
+    runs.add_argument("--sha", metavar="SHA", help="only runs whose commit starts with SHA")
+    runs.add_argument(
+        "--status", action="append", metavar="S", help="only runs in status S, repeatable or comma-separated"
+    )
+    runs.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=DEFAULT_LIMIT,
+        metavar="N",
+        help=f"at most N runs (default {DEFAULT_LIMIT})",
+    )
+    runs.add_argument("--json", action="store_true", help="print the runs as a JSON list")
+
+    wait = commands.add_parser(
+        "wait",
+        help="wait quietly for a run, print one line and exit 0 done, 1 failed, 2 unapplied changes, 3 timed out",
+    )
+    wait.add_argument("run_id")
+    wait.add_argument(
+        "--until",
+        type=_wait_target,
+        default="finished",
+        metavar="TARGET",
+        help="planned, applied or finished (default finished)",
+    )
+    wait.add_argument(
+        "--timeout",
+        type=_positive_seconds,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help=f"give up after this long (default {DEFAULT_TIMEOUT_SECONDS:g})",
+    )
+    wait.add_argument(
+        "--interval",
+        type=_positive_seconds,
+        default=DEFAULT_INTERVAL_SECONDS,
+        metavar="SECONDS",
+        help=f"seconds between reads (default {DEFAULT_INTERVAL_SECONDS:g})",
+    )
 
     commands.add_parser("workspaces", help="list workspaces: id, name, working directory")
 
@@ -731,6 +856,63 @@ def _var_command(
     return EXIT_OK
 
 
+def _runs_command(args: argparse.Namespace, plane: ControlPlane, stdout: IO[str]) -> int:
+    """Print a workspace's runs that pass the filters, newest first, as lines or as JSON.
+
+    Args:
+        args: The parsed `runs` command line.
+        plane: The control plane client.
+        stdout: Where the runs go.
+
+    Returns:
+        `EXIT_OK`, also when no run matches.
+    """
+    workspace = plane.resolve_workspace(args.workspace)
+    run_filter = RunFilter(pr_number=args.pr, sha=args.sha, statuses=statuses_from(args.status))
+    kept = select_runs(plane.list_runs(str(workspace["workspace_id"])), run_filter, args.limit)
+    if args.json:
+        print(json.dumps(kept, indent=2), file=stdout)
+        return EXIT_OK
+    for summary in kept:
+        print(format_row(summary), file=stdout)
+    return EXIT_OK
+
+
+def _wait_command(
+    args: argparse.Namespace,
+    plane: ControlPlane,
+    stdout: IO[str],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> int:
+    """Wait on a run without printing its log, then print one line and return its exit code.
+
+    Args:
+        args: The parsed `wait` command line.
+        plane: The control plane client.
+        stdout: Where the final line goes.
+        sleep: Waits between reads.
+        clock: A monotonic clock in seconds.
+
+    Returns:
+        The outcome's exit code, or `EXIT_INTERRUPTED` after Ctrl-C, which leaves the run alone.
+    """
+    try:
+        outcome = wait_for_run(
+            plane.get_run,
+            args.run_id,
+            args.until,
+            timeout=args.timeout,
+            interval=args.interval,
+            sleep=sleep,
+            clock=clock,
+        )
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    print(outcome.line, file=stdout, flush=True)
+    return outcome.exit_code
+
+
 def _requested_scopes(args: argparse.Namespace) -> list[str]:
     """The scopes `login` asks for: exactly `--scope`, the standard set plus `--add-scope`, or none
     so the plane grants its default set."""
@@ -915,8 +1097,25 @@ def main(
     connect: Callable[[argparse.Namespace, Mapping[str, str], Path | None], tuple[str, ControlPlane]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     device: Callable[[argparse.Namespace, Mapping[str, str], IO[str]], DeviceLoginClient] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
-    """Run the CLI and return its exit code."""
+    """Run the CLI and return its exit code.
+
+    Args:
+        argv: The arguments, `sys.argv[1:]` when None.
+        stdout: Where output goes, `sys.stdout` when None.
+        stderr: Where progress and errors go, `sys.stderr` when None.
+        stdin: Where answers and `--value-stdin` come from, `sys.stdin` when None.
+        environ: The environment, `os.environ` when None.
+        home: The home directory the `terraform login` credentials are read under.
+        connect: Builds the host and client, in place of the real connection.
+        sleep: Waits between polls.
+        device: Builds the device login client for `login` and `logout`.
+        clock: A monotonic clock in seconds, for `wait --timeout`.
+
+    Returns:
+        The exit code.
+    """
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
     inp = stdin if stdin is not None else sys.stdin
@@ -964,6 +1163,10 @@ def main(
                 return EXIT_OK
             if args.command == "var":
                 return _var_command(args, plane, inp, out, err)
+            if args.command == "runs":
+                return _runs_command(args, plane, out)
+            if args.command == "wait":
+                return _wait_command(args, plane, out, sleep, clock)
             if args.command == "status":
                 print(json.dumps(plane.get_run(args.run_id), indent=2, sort_keys=True), file=out)
                 return EXIT_OK
