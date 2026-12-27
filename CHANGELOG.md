@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.234.0
+
+### Fixed
+
+- `wp-tf plan` now works on a workspace bound to a repository, which every product workspace is (TF-368). It uploads its configuration version as `speculative`, so the plane lets only a plan use it, instead of an applyable upload the plane refuses with `422 CONFIG_VERSION_VCS_WORKSPACE`. This needs a control plane that reads `speculative` on `POST /api/v1/workspaces/{id}/config-versions` (WebbPulse-Terraform, TF-368); an older plane ignores the field and refuses as before. `ControlPlane.upload_config` takes `speculative`, false by default.
+
+### Changed
+
+- `wp-tf apply` on a workspace bound to a repository is refused before the configuration is bundled or uploaded, naming the repository and pointing at `wp-tf plan`, because the plane applies only what that repository's tracked branch holds.
+
 ## 0.233.0
 
 ### Changed

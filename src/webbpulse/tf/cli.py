@@ -535,14 +535,29 @@ def _start_run(
     *,
     plan_only: bool,
 ) -> tuple[str, str]:
-    """Upload the directory and start a run on the workspace; return the run id and workspace name."""
+    """Upload the directory and start a run on the workspace; return the run id and workspace name.
+
+    A plan uploads a speculative version, which only a plan may use, so it plans a
+    workspace bound to a repository too. An apply on such a workspace is refused before
+    the bundle is built, because the plane applies only what its tracked branch holds.
+
+    Raises:
+        UsageError: An apply was asked of a workspace bound to a repository.
+    """
     workspace = plane.resolve_workspace(args.workspace)
     workspace_id = str(workspace["workspace_id"])
     name = str(workspace.get("name") or workspace_id)
+    repo = workspace.get("vcs_repo")
+    if repo and not plan_only:
+        msg = (
+            f"{name} applies only what {repo}'s tracked branch holds, so it takes no uploaded "
+            f"configuration to apply. Merge to that branch, or run `{PROG} plan` to plan this directory."
+        )
+        raise UsageError(msg)
     bundle = build_bundle(Path(args.directory), str(workspace.get("working_directory") or ""))
     print(f"{PROG}: config bundle {bundle.describe()}", file=stderr, flush=True)
     print(f"{PROG}: uploading {bundle.size} bytes to {name}", file=stderr, flush=True)
-    config_version_id = plane.upload_config(workspace_id, bundle.data)
+    config_version_id = plane.upload_config(workspace_id, bundle.data, speculative=plan_only)
     create = plane.create_plan_run if plan_only else plane.create_apply_run
     run = create(workspace_id, config_version_id, message=args.message, is_destroy=args.destroy)
     run_id = str(run["run_id"])
