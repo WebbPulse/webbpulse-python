@@ -491,6 +491,106 @@ class TestUrlCredentials:
         assert scrub_one_url(tmp_path, url) == url
 
 
+BARE_TOKEN = "FAKEINVITE1234synthetic"
+SEGMENT_TOKEN = "FAKEPATHTOKEN5678synthetic"
+
+
+class TestBareUrlTokens:
+    """A token carried bare in a fragment, query or path segment is replaced, not only `name=value` ones."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (f"https://app.example.invalid/invites#{BARE_TOKEN}", "https://app.example.invalid/invites#%5Bredacted%5D"),
+            (f"/invites#{BARE_TOKEN}", "/invites#%5Bredacted%5D"),
+            (f"https://app.example.invalid/join?{BARE_TOKEN}", "https://app.example.invalid/join?%5Bredacted%5D"),
+            (
+                f"https://app.example.invalid/invites/{SEGMENT_TOKEN}",
+                "https://app.example.invalid/invites/%5Bredacted%5D",
+            ),
+            (
+                f"https://app.example.invalid/invites/accept/{SEGMENT_TOKEN}?lang=en",
+                "https://app.example.invalid/invites/accept/%5Bredacted%5D?lang=en",
+            ),
+            (f"/reset-password/{SEGMENT_TOKEN}", "/reset-password/%5Bredacted%5D"),
+            (
+                f"https://app.example.invalid/#/magic-link/{SEGMENT_TOKEN}",
+                "https://app.example.invalid/#/magic-link/%5Bredacted%5D",
+            ),
+        ],
+    )
+    def test_a_bare_token_is_replaced_and_the_route_kept(self, tmp_path: pathlib.Path, url: str, expected: str) -> None:
+        """The token goes, the fragment marker and the rest of the URL stay."""
+        assert scrub_one_url(tmp_path, url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://app.example.invalid/docs#comment-3",
+            "https://app.example.invalid/docs#Getting-started",
+            "https://app.example.invalid/list?debug",
+            "https://app.example.invalid/invites/pending",
+            "https://app.example.invalid/teams/01MAWY5TXMNF7FMCF1WKSH8G5R/issues",
+            "https://app.example.invalid/#/settings/profile",
+        ],
+    )
+    def test_anchors_flags_and_ordinary_routes_are_kept(self, tmp_path: pathlib.Path, url: str) -> None:
+        """A name-shaped fragment or query piece, and a segment after no token route, are not tokens."""
+        assert scrub_one_url(tmp_path, url) == url
+
+    def test_a_bare_token_is_scrubbed_everywhere_a_trace_carries_it(self, tmp_path: pathlib.Path) -> None:
+        """Referrer headers, console messages and nested JSON all lose the token, and it is reported."""
+        fragment_link = f"https://app.example.invalid/invites#{BARE_TOKEN}"
+        segment_link = f"https://app.example.invalid/invites/{SEGMENT_TOKEN}"
+        events = jsonl(
+            {"type": "before", "method": "goto", "params": {"url": fragment_link}},
+            {
+                "type": "console",
+                "messageType": "log",
+                "text": f"opened {fragment_link} then /invites/{SEGMENT_TOKEN}",
+                "args": [{"preview": f"{segment_link}", "value": f"/invites#{BARE_TOKEN}"}],
+                "location": {"url": fragment_link, "lineNumber": 1},
+            },
+            {"type": "log", "message": f"the invite {BARE_TOKEN} and {SEGMENT_TOKEN} were accepted"},
+        )
+        network = {
+            "type": "resource-snapshot",
+            "snapshot": {
+                "request": {
+                    "url": "https://api.example.invalid/v1/invites/accept",
+                    "headers": [
+                        {"name": "Referer", "value": fragment_link},
+                        {"name": "Referer", "value": segment_link},
+                    ],
+                },
+                "response": {
+                    "status": 200,
+                    "headers": [{"name": "Location", "value": f"/invites#{BARE_TOKEN}"}],
+                    "content": {"mimeType": "text/plain", "text": "ok"},
+                    "_meta": {"links": [{"next": {"href": f"/invites/{SEGMENT_TOKEN}"}}, {"self": fragment_link}]},
+                },
+            },
+        }
+        source = write_trace(tmp_path / "raw.zip", {"trace.trace": events, "trace.network": jsonl(network)})
+        found = scrub_trace(source, tmp_path / "out.zip")
+        out = read_trace(tmp_path / "out.zip")
+        for raw in out.values():
+            assert BARE_TOKEN.encode() not in raw
+            assert SEGMENT_TOKEN.encode() not in raw
+        assert {BARE_TOKEN, SEGMENT_TOKEN} <= found
+        snapshot = json.loads(out["trace.network"])["snapshot"]
+        assert [header["value"] for header in snapshot["request"]["headers"]] == [
+            "https://app.example.invalid/invites#%5Bredacted%5D",
+            "https://app.example.invalid/invites/%5Bredacted%5D",
+        ]
+        assert snapshot["request"]["url"] == "https://api.example.invalid/v1/invites/accept"
+        console = [json.loads(line) for line in out["trace.trace"].splitlines()][1]
+        assert console["location"]["url"] == "https://app.example.invalid/invites#%5Bredacted%5D"
+        assert console["text"] == (
+            "opened https://app.example.invalid/invites#%5Bredacted%5D then /invites/%5Bredacted%5D"
+        )
+
+
 class TestNonJsonBodies:
     """Bodies that are neither JSON nor a form still lose every known and found value."""
 

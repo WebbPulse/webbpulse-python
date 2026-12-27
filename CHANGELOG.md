@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.248.0
+
+### Security
+
+- The trace scrub no longer misses a token that a URL carries bare, with no `name=` in front of it (PLAT-1030). A fragment or query piece without `=`, such as the token in `/invites#<token>` or `/join?<token>`, is replaced by the encoded marker and the `#` or `?` is kept. Name-shaped pieces stay, such as an in-page anchor like `#comment-3` or a flag like `?debug`. A path segment that follows a token route, such as `invite`, `invites`, `join`, `reset-password`, `verify-email`, `confirm`, `activate`, `magic-link`, `unsubscribe` or `token`, is replaced too unless it is shaped like a name, so `/invites/accept/<token>` keeps `accept`. Hash routes such as `#/magic-link/<token>` are read the same way. Relative paths inside free text, such as a console message, are now scrubbed alongside absolute URLs. As with every value the scrub finds, the token is then replaced wherever else it appears in the trace and is returned among the found values.
+
 ## 0.246.0
 
 ### Security
