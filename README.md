@@ -523,6 +523,12 @@ wp-tf logout
   you set is never overridden. With no credentials it goes on without a gate. A host default
   that cannot be read prints a warning naming the parameter and the profile that can read
   it, and a prefix named on purpose that cannot be read fails the command.
+- **What a pending run is waiting on.** `wp-tf status` prints the run's JSON to stdout. For a
+  `pending` run it also prints one line to stderr, such as `run-... is pending: Queued behind
+  run-..., which is applying.` Other reasons are a speculative plan slot, a start the plane never
+  made, and an execution that has not picked the run up yet. The line comes from the plane's
+  `waiting_on` field. A plane too old to send that field gets the same reason worked out from
+  `queued_behind` and `execution_arn`, with one extra read of the run ahead.
 - **For agents: find a run, then wait on it.** Use `wp-tf runs` and `wp-tf wait` instead of
   reading the API with a token of your own.
   - `wp-tf runs <workspace>` takes a name or `ws-` id and prints one tab-separated line per run,

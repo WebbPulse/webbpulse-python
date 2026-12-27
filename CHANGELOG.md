@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.231.0
+
+### Added
+
+- `wp-tf status` prints one line to stderr for a `pending` run saying what it is waiting on, so a run queued behind a long apply no longer looks the same as a lost dispatch (TF-347). The line names the run it is queued behind and that run's status, a speculative plan slot, a start the plane never made, or an execution that has not picked the run up yet. It uses the plane's `waiting_on.reason` when the plane sends one, and otherwise works the reason out from `queued_behind` and `execution_arn`. Stdout is still exactly the run's JSON. The logic is in `webbpulse.tf.pending`.
+
 ## 0.230.0
 
 ### Added
