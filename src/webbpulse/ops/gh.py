@@ -20,13 +20,16 @@ environment, never in its arguments, after every token variable `gh` reads (`GH_
 `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) is removed, so no ambient
 credential can outrank it. Because the process becomes `gh`, `gh`'s exit code is the exit code.
 
-The wrapper refuses, before it obtains a token, every `gh` command that could hand the token
-to something that prints it (PLAT-463): `auth token`, `auth status` with `-t` or
-`--show-token`, `alias`, `extension` and `copilot`, and any first command word that is not one of
-`gh`'s own top-level commands, since that word would run a user alias or an extension with the
-token in its environment. `auth git-credential` still passes through, because git runs it as
-its credential helper. `GH_PAGER`, `GH_EDITOR` and `GH_BROWSER` are pinned to harmless programs
-so a pager, editor or browser setting cannot run a command that prints the environment.
+The wrapper refuses, before it obtains a token, every `gh` command that could hand the token to
+something that prints it (PLAT-463): every `auth` subcommand except `status`, `git-credential`
+and `setup-git`, `auth status` with `-t` or `--show-token`, `alias`, `extension` and `copilot`,
+and any first command word that is not one of `gh`'s own top-level commands, since that word
+would run a user alias or an extension with the token in its environment. It also refuses a flag
+before the command or before the `auth` subcommand, because `gh` skips that flag's value and
+could run a different command from the one checked (PLAT-997); put `-R` after the command. `auth
+git-credential` still passes through, because git runs it as its credential helper. `GH_PAGER`,
+`GH_EDITOR` and `GH_BROWSER` are pinned to harmless programs so a pager, editor or browser
+setting cannot run a command that prints the environment.
 
 Every agent on a machine calls GitHub as the same App, so the wrapper keeps all of them under
 GitHub's secondary limits together (PLAT-916, see `webbpulse.ops.gh_limits`). Each `gh` call it
@@ -253,7 +256,9 @@ BUILTIN_COMMANDS: Final = frozenset(
         "workflow",
     }
 )
-BARE_FLAGS: Final = frozenset({"--help", "-h", "--version"})
+HELP_FLAGS: Final = frozenset({"--help", "-h"})
+BARE_FLAGS: Final = HELP_FLAGS | {"--version"}
+AUTH_SUBCOMMANDS: Final = frozenset({"git-credential", "setup-git", "status"})
 VERSION_FLAG: Final = "--webbpulse-version"
 SHOW_TOKEN_FLAG: Final = "--show-token"
 SHORT_SHOW_TOKEN: Final = "t"
@@ -489,35 +494,47 @@ def _shows_token(flag: str) -> bool:
 def refusal(args: Sequence[str]) -> str | None:
     """Explain why `gh` must not run with `args`, or return None when it may.
 
+    `gh` skips a leading flag together with its value when it looks for the command, and this
+    wrapper cannot know which flags take one, so a flag in front of a command word would leave
+    the two disagreeing about which command it is. Only the exact first argument, and for `auth`
+    the exact second one, is ever taken for a command.
+
     Args:
         args: The arguments for `gh`.
 
     Returns:
-        The reason for `auth token` and `auth status` with `-t` or `--show-token`, which print
-        the token; for `alias`, `extension`, `ext` and `copilot`; and for a first command word
-        that is not in `BUILTIN_COMMANDS`, including none before `--` or only flags other than
-        `BARE_FLAGS`. None for everything else, `auth git-credential` included.
+        The reason for a flag or `--` before the command word, unless every argument is in
+        `BARE_FLAGS`; for `alias`, `extension`, `ext` and `copilot`; for a first word that is
+        not in `BUILTIN_COMMANDS`; for `auth` followed by anything but one of `AUTH_SUBCOMMANDS`
+        or a lone help flag; and for `auth status` with `-t` or `--show-token` anywhere, even
+        after `--`, which a flag before it can take as its value, since that prints the token.
+        None for everything else, `auth git-credential` included.
     """
     words = list(args)
-    ended = "--" in words
-    if ended:
-        words = words[: words.index("--")]
-    positions = [index for index, word in enumerate(words) if not word.startswith("-")]
-    if not positions:
-        if not ended and all(word in BARE_FLAGS for word in words):
-            return None
-        return "refusing gh without a built-in command word: only --help and --version may stand alone"
-    command = words[positions[0]]
+    if all(word in BARE_FLAGS for word in words):
+        return None
+    command = words[0]
+    if command.startswith("-"):
+        return (
+            "refusing gh with a flag before the command: put the command first;"
+            " only --help and --version may stand alone"
+        )
     if command in REFUSED_COMMANDS:
         return f"refusing gh {command}: {REFUSED_COMMANDS[command]}"
     if command not in BUILTIN_COMMANDS:
         return f"refusing gh {command}: not a gh built-in command, so it would run an alias or extension"
     if command != "auth":
         return None
-    rest = words[positions[0] + 1 :]
-    subcommand = next((word for word in rest if not word.startswith("-")), None)
+    rest = words[1:]
+    if not rest or (len(rest) == 1 and rest[0] in HELP_FLAGS):
+        return None
+    subcommand = rest[0]
+    if subcommand.startswith("-"):
+        return "refusing gh auth with a flag before the subcommand: put the subcommand first"
     if subcommand == "token":
         return "refusing gh auth token: it prints the App token"
+    if subcommand not in AUTH_SUBCOMMANDS:
+        return f"refusing gh auth {subcommand}: only {', '.join(sorted(AUTH_SUBCOMMANDS))} may run"
     if subcommand == "status" and any(_shows_token(word) for word in rest):
         return "refusing gh auth status --show-token: it prints the App token"
     return None
