@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.226.0
+
+### Added
+
+- `webbpulse.dynamodb.table_name`, and so `Repository` and `TableResolver`, emits the new `webbpulse.dynamodb.PrefixedTableNameWarning` (a `UserWarning`) when a logical name already starts with `<prefix>-` (PLAT-873). It is emitted once per process for each prefix and name, and a test suite that runs with `filterwarnings = error` fails on it. The resolved name is unchanged: it is still `<prefix>-<logical>`, because a logical name may legitimately begin with the prefix. The warning names the usual mistake, a physical table name passed while `DYNAMODB_TABLE_PREFIX` is set, which otherwise shows up only as a DynamoDB AccessDenied on a doubled name such as `flagvane-staging-flagvane-staging-directory`. Pass the logical name, or pass the physical name with `prefix=""`. This is not a breaking change.
+
 ## 0.225.0
 
 ### Added
