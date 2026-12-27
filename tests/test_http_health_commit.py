@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from webbpulse.http import health_router
+from webbpulse.http import deployed_commit, health_router
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -159,3 +159,36 @@ def test_sha_is_read_when_the_router_is_built(monkeypatch: pytest.MonkeyPatch, t
     monkeypatch.delenv("DEPLOY_COMMIT_SHA")
     _write_task_root(monkeypatch, tmp_path, FILE_SHA)
     assert client.get("/health").json()["commit"] == ENV_SHA
+
+
+def test_deployed_commit_reads_the_env_sha(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`deployed_commit` returns a valid `DEPLOY_COMMIT_SHA` for a hand-rolled `/health`."""
+    monkeypatch.setenv("DEPLOY_COMMIT_SHA", ENV_SHA)
+    assert deployed_commit() == ENV_SHA
+
+
+def test_deployed_commit_falls_back_to_the_task_root_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A malformed env value falls through to the stripped `$LAMBDA_TASK_ROOT` file."""
+    _write_task_root(monkeypatch, tmp_path, f"\n{FILE_SHA}  \n")
+    monkeypatch.setenv("DEPLOY_COMMIT_SHA", ENV_SHA.upper())
+    assert deployed_commit() == FILE_SHA
+
+
+@pytest.mark.parametrize("value", MALFORMED)
+def test_deployed_commit_is_none_without_a_valid_source(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    """`deployed_commit` returns `None` when no source holds a valid sha."""
+    monkeypatch.setenv("DEPLOY_COMMIT_SHA", value)
+    assert deployed_commit() is None
+
+
+def test_deployed_commit_rereads_its_sources_on_each_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unlike the router, which resolves once, each call sees the current environment."""
+    assert deployed_commit() is None
+    monkeypatch.setenv("DEPLOY_COMMIT_SHA", ENV_SHA)
+    assert deployed_commit() == ENV_SHA
+
+
+def test_deployed_commit_matches_what_health_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The public reader and `GET /health` agree on the commit."""
+    monkeypatch.setenv("DEPLOY_COMMIT_SHA", ENV_SHA)
+    assert _client().get("/health").json()["commit"] == deployed_commit()
