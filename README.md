@@ -360,12 +360,29 @@ to a release such as `0.211.0` and `webbpulse-gh`, `webbpulse-gh-token` and
 `webbpulse-gh-review` refuse with exit `1`, before any token is minted, when the installed
 release is older or the floor is not a dotted run of numbers. Unset or blank means no check.
 
-An installation token lives one hour and `gh` reads `GH_TOKEN` only at start, so the two
-read-only watch commands, `pr checks --watch` and `run watch`, run as a child instead (PLAT-512):
-five minutes before the token expires the wrapper obtains a fresh one, stops the child and starts
-the same watch on the new token, so one `--watch` call outlives any number of token lifetimes.
-Every other command is exec'd once and never re-run. A failed refresh is reported on stderr and
-leaves the watch on its current token.
+Every `webbpulse-gh` process on a machine shares GitHub's rate limits, so they share three
+safeguards (PLAT-916), kept under `$WEBBPULSE_GH_STATE_DIR` (default
+`$XDG_CACHE_HOME/webbpulse/gh`, then `~/.cache/webbpulse/gh`; with no home they are off):
+
+- **A concurrency cap.** Every `gh` call holds one of `WEBBPULSE_GH_MAX_CONCURRENCY` (default
+  `4`) file-lock slots until it exits, so parallel agents cannot burst past GitHub's secondary
+  limit. A call that finds every slot busy for ten minutes goes ahead with a warning.
+  `auth`, `help`, `version` and `completion` take no slot. A value that is not a positive
+  integer is refused before any token is minted.
+- **Rate-limit retries for reads.** A read-only command (`view`, `list`, `status`, `diff`,
+  `pr checks`, `search`, and `gh api` GETs) whose output is not a terminal is run as a child; a
+  403 or 429 that is a rate limit is waited out (GitHub's `retry-after` or reset, else a
+  jittered backoff) and retried a few times, and the message names which limit it was: the
+  secondary limit or the hourly quota. Writes are exec'd once and never retried.
+- **Watches the wrapper drives itself.** `pr checks --watch` and `run watch <run id>` poll
+  `gh ... --json` every `--interval` seconds (default 120, at least 30), refresh the one-hour
+  App token between polls, and end by running `gh pr checks` or `gh run view [--exit-status]`
+  once, with its output and exit code. A rate limit prints one line and the watch keeps
+  waiting; only two hours of nothing but rate limits, longer than the hourly quota takes to
+  reset, ends it, with exit `74`. Only one process watches a given repository's pull request or run; a second
+  one follows the first's status file instead of the API and exits with the same code, and
+  takes over if the first stops without a result. `run watch` with no run id still runs as a
+  child restarted on each fresh token (PLAT-512).
 
 ```bash
 webbpulse-gh pr checks 123 --watch
