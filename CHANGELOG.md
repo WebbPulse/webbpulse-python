@@ -5,6 +5,24 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.222.0
+
+### Changed
+
+- The development lock takes the minor-patch dependency group: boto3 and botocore 1.44.23, fastapi 0.168.0, uvicorn 0.57.0, playwright 1.66.0, hypothesis 6.173.3 and ruff 0.17.7. Only `uv.lock` changes; the published package's dependency ranges are unchanged.
+
+## 0.221.0
+
+### Changed
+
+- The `[tool.uv]` dependency cooldown now matches the org `.github` template exactly (PLAT-721). The dated `pytest-xdist = "2026-12-12T00:00:00Z"` cutoff in `exclude-newer-package`, which PLAT-697 added so pytest-xdist 3.9.0 could be locked inside the 7-day window, is gone now that 3.9.0 is older than the window. `uv.lock` drops the matching override and no package version changes. The published package is unchanged.
+
+## 0.220.0
+
+### Added
+
+- The cross-tenant isolation harness's `org_params` (on `check_app_isolation`, `probe`, `run_isolation` and the `isolation_org_params` fixture) also takes a mapping of path parameter name to `"id"` or `"slug"` (PLAT-810). A slug-valued tenant parameter under a name other than `org_slug`, such as `{"workspace_slug": "slug"}`, is now filled with the owner's slug and, in the intruder-org probe, the intruder's own slug, where before it was filled with the org id and could pass a check it should fail. A plain set of names keeps its behavior: `org_slug` gets the slug and every other name the org id. A mapping that gives any other kind is refused with `IsolationTableError`. `webbpulse.e2e.isolation` exports the `OrgParamKind` and `OrgParams` types.
+
 ## 0.219.0
 
 ### Changed
