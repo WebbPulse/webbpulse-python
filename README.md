@@ -444,7 +444,7 @@ running as the same user can edit the ledger.
 control plane. For a configuration with a `cloud {}` block, prefer stock `terraform`:
 `terraform login`, then `terraform plan`, `apply`, `state` and `import` work against the plane
 directly. Reach for `wp-tf` for device-flow `login` (a short-lived keyring session, the agent
-path), `confirm`, `discard`, `status` and `logs` on VCS-triggered runs, `workspaces`, `var`, and
+path), `confirm`, `discard`, `status`, `logs`, `runs` and `wait` on VCS-triggered runs, `workspaces`, `var`, and
 `plan -w WS DIR` for a speculative plan of a configuration that carries no `cloud {}` block.
 `wp-tf apply` is legacy: it keeps working but gets no new features.
 
@@ -463,6 +463,8 @@ wp-tf confirm run-... [--comment ...] [--no-follow]
 wp-tf discard run-... [--comment ...]
 wp-tf logs run-... [--phase apply] [-f]
 wp-tf status run-...
+wp-tf runs my-workspace [--pr 123] [--sha 4ebd8df] [--status applied] [--limit 20] [--json]
+wp-tf wait run-... [--until planned|applied|finished] [--timeout 3600] [--interval 10]
 wp-tf workspaces
 wp-tf var list -w my-workspace              # key, category, flags, value; sensitive ones redacted
 wp-tf var get region -w my-workspace [--json]
@@ -521,6 +523,26 @@ wp-tf logout
   you set is never overridden. With no credentials it goes on without a gate. A host default
   that cannot be read prints a warning naming the parameter and the profile that can read
   it, and a prefix named on purpose that cannot be read fails the command.
+- **For agents: find a run, then wait on it.** Use `wp-tf runs` and `wp-tf wait` instead of
+  reading the API with a token of your own.
+  - `wp-tf runs <workspace>` takes a name or `ws-` id and prints one tab-separated line per run,
+    newest first: id, status, source (`PR #N`, else the branch, else what started it), short
+    commit, created time and `+add ~change -destroy`. `--pr N` keeps one pull request's runs,
+    `--sha` a commit prefix, and `--status` some statuses (repeatable or comma-separated).
+    `--limit` caps the count (default 20), and `--json` prints the same fields as a list. The
+    plane returns the workspace's whole run list and the filters apply locally.
+  - `wp-tf wait <run>` reads the run every `--interval` seconds without printing its log, then
+    prints one line and exits with a code you can branch on:
+
+    | Exit | `--until planned` | `--until applied` | `--until finished` (default) |
+    |---|---|---|---|
+    | 0 | the plan finished with no changes | applied, or ended at a plan with no changes | ended any way but a failure |
+    | 1 | errored, cancelled or discarded | the same | the same |
+    | 2 | the plan finished with changes | ended at a plan with changes, never applied | never |
+    | 3 | `--timeout` ran out (default 3600 seconds) | the same | the same |
+
+    For example, `wp-tf runs Standupless-staging --pr 123 --limit 1` finds the pull request's
+    speculative plan, and `wp-tf wait <run> --until planned` returns 2 when that plan has changes.
 - **Working directory.** When a workspace has a working directory, run `wp-tf` from that
   directory. The upload is rooted that many levels up, as HCP Terraform does.
 - **What the upload skips.** go-slug's defaults always apply: `.git/` and `.terraform/` are
