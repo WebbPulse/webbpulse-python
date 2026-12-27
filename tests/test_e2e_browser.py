@@ -1436,3 +1436,24 @@ class TestTraceFailsClosed:
         (note,) = artifacts.glob(f"*{DROPPED_TRACE_SUFFIX}")
         assert "RuntimeError" in note.read_text()
         assert "went away" not in note.read_text()
+
+    def test_a_secret_that_survives_the_scrub_drops_the_trace(self, pytester: pytest.Pytester) -> None:
+        """The final check finds a registered value no replacement could reach, so nothing is kept."""
+        conftest = TRACE_CONFTEST.replace(
+            'writer.writestr("trace.trace", json.dumps(self.entries))',
+            'writer.writestr("trace.trace", json.dumps([*self.entries, 12345678]))',
+        )
+        artifacts = self._run(
+            pytester,
+            conftest,
+            "from webbpulse.e2e import register_trace_secret\n\n"
+            "def test_it(page):\n"
+            "    register_trace_secret(page, '12345678')\n"
+            "    assert False\n",
+        )
+        assert list(artifacts.glob("*-trace.zip")) == []
+        (note,) = artifacts.glob(f"*{DROPPED_TRACE_SUFFIX}")
+        text = note.read_text()
+        assert "still present" in text
+        assert "12345678" not in text
+        assert "was dropped rather than kept unscrubbed" in self.output

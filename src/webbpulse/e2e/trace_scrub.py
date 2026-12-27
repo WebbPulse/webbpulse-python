@@ -17,10 +17,19 @@ a credential, whatever the value is:
   `id_token`, `token`, `password` or `client_secret`, matched case-insensitively at any
   depth, in the trace events, in inline bodies and in the JSON or form bodies saved as
   resources;
-- the value of a password input in a DOM snapshot.
+- the value of a password input in a DOM snapshot;
+- the value of every URL query or fragment parameter that names a credential, such as
+  `token`, `access_token`, `code` (and `state` beside it), `password`, `signature`, `sig`,
+  `key`, `X-Amz-Signature` or `X-Amz-Credential`, in every URL the trace's JSON holds:
+  request and page URLs, `Referer`, a network entry's `queryString`, and `Location` and
+  `Content-Location` headers even when relative. Magic-link, password-reset and OAuth
+  callback URLs carry their token this way. Form bodies follow the same names.
 
 Each value found that way is then also scrubbed wherever else it appears, beside the known
-secrets the caller passes in. The result is checked before it is returned: if any secret
+secrets the caller passes in, including inside bodies inlined as base64, which are decoded
+for it whatever their content type. Cookie attributes such as `Domain` and `Path`, and
+HTTP/2 pseudo-headers such as `:authority`, are never treated as found values, so the host
+stays readable. The result is checked before it is returned: if any secret
 is still present, or any entry could not be read as the format its name promises, the
 scrub raises `TraceScrubError` and writes nothing, and the caller drops the trace rather
 than keep an unscrubbed one.
@@ -40,7 +49,7 @@ import zipfile
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, quote, unquote_plus, urlencode
 
 __all__ = [
     "CREDENTIAL_HEADERS",
@@ -49,6 +58,7 @@ __all__ = [
     "TraceScrubError",
     "is_credential_header",
     "is_credential_key",
+    "is_credential_query_param",
     "scrub_trace",
 ]
 
@@ -62,7 +72,30 @@ type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValu
 
 _HEADER_HINT: Final = re.compile(r"token|secret|auth|session|api-?key|signature|verify|password|credential", re.I)
 _CREDENTIAL_KEYS: Final = frozenset(
-    {"password", "passwd", "pwd", "passcode", "secret", "token", "authorization", "cookie", "setcookie", "apikey"}
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "secret",
+        "token",
+        "authorization",
+        "cookie",
+        "setcookie",
+        "apikey",
+        "devicecode",
+        "usercode",
+        "jwt",
+        "credential",
+        "credentials",
+        "sessionid",
+        "privatekey",
+        "signature",
+        "otp",
+    }
+)
+_COOKIE_ATTRIBUTES: Final = frozenset(
+    {"domain", "path", "expires", "maxage", "samesite", "priority", "partitioned", "secure", "httponly"}
 )
 _CREDENTIAL_SUFFIXES: Final = ("token", "secret", "password", "passwd", "apikey", "cookie")
 _STORAGE_KEYS: Final = frozenset({"localstorage", "sessionstorage"})
@@ -71,6 +104,14 @@ _JSON_LINES_SUFFIXES: Final = (".trace", ".network")
 _JSON_SUFFIXES: Final = (".json", ".stacks")
 _FORM_MIME: Final = "application/x-www-form-urlencoded"
 _NON_ALNUM: Final = re.compile(r"[^a-z0-9]")
+_QUERY_CREDENTIAL_KEYS: Final = frozenset(
+    {"code", "codeverifier", "key", "sig", "signature", "xamzsignature", "xamzcredential"}
+)
+_PAIRED_WITH_CODE: Final = "state"
+_LOCATION_HEADERS: Final = frozenset({"location", "content-location"})
+_QUERY_STRING_KEY: Final = "querystring"
+_URL_IN_TEXT: Final = re.compile(r"[a-z][a-z0-9+.\-]*://[^\s\"'<>]+", re.IGNORECASE)
+_BASE64_ENCODING: Final = "base64"
 
 
 class TraceScrubError(Exception):
@@ -99,6 +140,25 @@ def is_credential_key(name: str) -> bool:
     return key in _CREDENTIAL_KEYS or key.endswith(_CREDENTIAL_SUFFIXES)
 
 
+def is_credential_query_param(name: str, *, beside_code: bool = False) -> bool:
+    """Whether a URL query, fragment or form parameter of this name carries a credential.
+
+    Args:
+        name: The decoded parameter name, in any case, such as `X-Amz-Signature`.
+        beside_code: Whether the same query also carries a `code`, which makes `state` part
+            of an OAuth callback's credential.
+
+    Returns:
+        True for every name `is_credential_key` accepts, for `code`, `code_verifier`, `key`,
+        `sig`, `signature`, `X-Amz-Signature` and `X-Amz-Credential`, and for `state` beside
+        a `code`.
+    """
+    key = _normalised(name)
+    if beside_code and key == _PAIRED_WITH_CODE:
+        return True
+    return key in _QUERY_CREDENTIAL_KEYS or is_credential_key(name)
+
+
 def is_credential_header(name: str) -> bool:
     """Whether an HTTP header of this name carries a credential.
 
@@ -106,9 +166,13 @@ def is_credential_header(name: str) -> bool:
         name: The header name, in any case.
 
     Returns:
-        True for the named credential headers and any whose name says it holds one.
+        True for the named credential headers and any whose name says it holds one. An
+        HTTP/2 pseudo-header such as `:authority` never is: it names the host, and scrubbing
+        it would blank the host across the whole trace.
     """
     lowered = name.strip().lower()
+    if lowered.startswith(":"):
+        return False
     return lowered in CREDENTIAL_HEADERS or bool(_HEADER_HINT.search(lowered)) or is_credential_key(lowered)
 
 
@@ -132,14 +196,19 @@ class _Scrubber:
             value: What sat in a credential position.
 
         Returns:
-            The marker for a string or number, the walked container for a list or object,
-            and the value unchanged for null and booleans.
+            The marker for a string or number, a container with every such leaf replaced,
+            and the value unchanged for null and booleans. Only strings are remembered for
+            replacement elsewhere: a number long enough to remember is usually a timestamp,
+            and replacing it everywhere would only break the trace.
         """
         if isinstance(value, bool) or value is None:
             return value
-        if isinstance(value, (dict, list)):
-            return self.walk(value)
-        self.remember(str(value))
+        if isinstance(value, list):
+            return [self.redact(item) for item in value]
+        if isinstance(value, dict):
+            return {key: self.redact(item) for key, item in value.items()}
+        if isinstance(value, str):
+            self.remember(value)
         return self.marker
 
     def redact_header(self, value: JsonValue) -> JsonValue:
@@ -169,7 +238,76 @@ class _Scrubber:
             return [self.walk(item) for item in node]
         if isinstance(node, dict):
             return self._walk_object(node)
+        if isinstance(node, str):
+            return self._scrub_urls_in_text(node)
         return node
+
+    def _scrub_urls_in_text(self, text: str) -> str:
+        """Scrub a string that is a path with a query or fragment, or holds absolute URLs."""
+        if text.startswith("/") and ("?" in text or "#" in text):
+            return self.scrub_url(text)
+        if "://" not in text:
+            return text
+        return _URL_IN_TEXT.sub(lambda match: self.scrub_url(match.group(0)), text)
+
+    def scrub_url(self, url: str) -> str:
+        """Replace the value of every credential parameter in a URL's query and fragment.
+
+        Everything else in the URL is kept byte for byte, so a scrubbed page URL still names
+        the same route and still matches the same URL elsewhere in the trace.
+
+        Args:
+            url: An absolute or relative URL.
+
+        Returns:
+            The URL with each credential parameter's value replaced by the encoded marker.
+        """
+        base, hash_mark, fragment = url.partition("#")
+        path, question_mark, query = base.partition("?")
+        if question_mark:
+            query = self._scrub_query(query)
+        if hash_mark and "=" in fragment:
+            fragment = self._scrub_query(fragment)
+        return f"{path}{question_mark}{query}{hash_mark}{fragment}"
+
+    def _scrub_query(self, query: str) -> str:
+        """Replace the credential values in one `name=value&...` string, keeping its encoding."""
+        pairs = [segment.partition("=") for segment in query.split("&")]
+        beside_code = any(_normalised(unquote_plus(name)) == "code" for name, _, _ in pairs)
+        encoded_marker = quote(self.marker, safe="")
+        kept: list[str] = []
+        for name, equals, value in pairs:
+            if equals and value and is_credential_query_param(unquote_plus(name), beside_code=beside_code):
+                self.remember(value)
+                self.remember(unquote_plus(value))
+                kept.append(f"{name}{equals}{encoded_marker}")
+            else:
+                kept.append(f"{name}{equals}{value}")
+        return "&".join(kept)
+
+    def _scrub_query_string(self, entries: list[JsonValue]) -> list[JsonValue]:
+        """Scrub a network entry's `queryString` list of `{name, value}` parameters."""
+        names = [entry.get("name") for entry in entries if isinstance(entry, dict)]
+        beside_code = any(isinstance(name, str) and _normalised(name) == "code" for name in names)
+        scrubbed: list[JsonValue] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                scrubbed.append(self.walk(entry))
+                continue
+            walked = self._walk_object(entry)
+            name = entry.get("name")
+            if isinstance(name, str) and "value" in entry and is_credential_query_param(name, beside_code=beside_code):
+                walked["value"] = self.redact(entry["value"])
+            scrubbed.append(walked)
+        return scrubbed
+
+    def _scrub_header(self, name: str, value: JsonValue) -> JsonValue:
+        """Scrub one header's value by its name: a credential replaced, a location's URL scrubbed."""
+        if is_credential_header(name):
+            return self.redact_header(value)
+        if name.strip().lower() in _LOCATION_HEADERS and isinstance(value, str):
+            return self.scrub_url(value)
+        return self.walk(value)
 
     def _walk_object(self, node: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """Scrub one JSON object by the rules its keys and shape call for."""
@@ -177,8 +315,11 @@ class _Scrubber:
         for key, value in node.items():
             scrubbed[key] = self._walk_member(key, value)
         name = node.get("name")
-        if isinstance(name, str) and "value" in node and (is_credential_header(name) or is_credential_key(name)):
-            scrubbed["value"] = self.redact_header(node["value"])
+        if isinstance(name, str) and "value" in node:
+            if is_credential_header(name) or is_credential_key(name):
+                scrubbed["value"] = self.redact_header(node["value"])
+            elif name.strip().lower() in _LOCATION_HEADERS:
+                scrubbed["value"] = self._scrub_header(name, node["value"])
         kind = node.get("type")
         if isinstance(kind, str) and kind.lower() == "password":
             for key in _SNAPSHOT_VALUE_KEYS:
@@ -198,10 +339,9 @@ class _Scrubber:
         if lowered in _STORAGE_KEYS and isinstance(value, list):
             return [self._redact_entry_value(item) for item in value]
         if lowered == "headers" and isinstance(value, dict):
-            return {
-                name: self.redact_header(item) if is_credential_header(name) else self.walk(item)
-                for name, item in value.items()
-            }
+            return {name: self._scrub_header(name, item) for name, item in value.items()}
+        if lowered == _QUERY_STRING_KEY and isinstance(value, list):
+            return self._scrub_query_string(value)
         if is_credential_key(key):
             return self.redact(value)
         return self.walk(value)
@@ -272,12 +412,13 @@ class _Scrubber:
             return json.dumps(self.walk(parsed), ensure_ascii=False)
         if _FORM_MIME in lowered:
             pairs = parse_qsl(text, keep_blank_values=True)
-            return urlencode([(key, self._form_value(key, value)) for key, value in pairs])
+            beside_code = any(_normalised(key) == "code" for key, _ in pairs)
+            return urlencode([(key, self._form_value(key, value, beside_code=beside_code)) for key, value in pairs])
         return text
 
-    def _form_value(self, key: str, value: str) -> str:
+    def _form_value(self, key: str, value: str, *, beside_code: bool) -> str:
         """One form field's value, replaced when its name carries a credential."""
-        if not is_credential_key(key):
+        if not is_credential_query_param(key, beside_code=beside_code):
             return value
         self.remember(value)
         return self.marker
@@ -290,7 +431,9 @@ def _header_credentials(value: str) -> list[str]:
         value: The header value: a scheme and token, a `Cookie` list or `Set-Cookie` lines.
 
     Returns:
-        The whole value, the token after an auth scheme, and every cookie value.
+        The whole value, the token after an auth scheme, and every cookie value, but not a
+        `Set-Cookie` attribute such as `Domain` or `Path`, whose value is no secret and
+        appears all over the trace.
     """
     pieces = [value]
     for line in value.splitlines():
@@ -298,8 +441,8 @@ def _header_credentials(value: str) -> list[str]:
         if len(words) == 2:
             pieces.append(words[1])
         for segment in line.split(";"):
-            _, separator, cookie_value = segment.partition("=")
-            if separator:
+            name, separator, cookie_value = segment.partition("=")
+            if separator and _normalised(name) not in _COOKIE_ATTRIBUTES:
                 pieces.append(cookie_value.strip().strip('"'))
     return pieces
 
@@ -320,20 +463,71 @@ def _byte_needles(secrets: Iterable[str]) -> list[bytes]:
     return sorted(shapes, key=lambda shape: (-len(shape), shape))
 
 
-def _replace_known(node: JsonValue, shapes: Collection[str], marker: str) -> JsonValue:
-    """Replace every known secret inside every string and key of a parsed value."""
+def _decoded_body(node: Mapping[str, JsonValue]) -> bytes | None:
+    """The bytes of a body inlined as base64, or None when the object carries no such body.
+
+    Raises:
+        TraceScrubError: The object says its `text` is base64 and it does not decode.
+    """
+    text = node.get("text")
+    if node.get("encoding") != _BASE64_ENCODING or not isinstance(text, str):
+        return None
+    try:
+        return base64.b64decode(text, validate=True)
+    except binascii.Error as error:
+        msg = "an inline body declared as base64 does not decode"
+        raise TraceScrubError(msg) from error
+
+
+def _replace_known(node: JsonValue, shapes: Collection[str], needles: Collection[bytes], marker: str) -> JsonValue:
+    """Replace every known secret inside every string, key and base64 body of a parsed value.
+
+    A body Playwright inlined as base64 is decoded, replaced byte for byte and encoded again,
+    whatever its content type, so a secret in an HTML or binary body cannot hide behind the
+    encoding.
+
+    Raises:
+        TraceScrubError: A body declared as base64 does not decode.
+    """
     if isinstance(node, str):
         for shape in shapes:
             node = node.replace(shape, marker)
         return node
     if isinstance(node, list):
-        return [_replace_known(item, shapes, marker) for item in node]
-    if isinstance(node, dict):
-        return {
-            str(_replace_known(key, shapes, marker)): _replace_known(value, shapes, marker)
-            for key, value in node.items()
-        }
-    return node
+        return [_replace_known(item, shapes, needles, marker) for item in node]
+    if not isinstance(node, dict):
+        return node
+    replaced: dict[str, JsonValue] = {
+        str(_replace_known(key, shapes, needles, marker)): _replace_known(value, shapes, needles, marker)
+        for key, value in node.items()
+    }
+    body = _decoded_body(node)
+    if body is not None:
+        scrubbed = body
+        for needle in needles:
+            scrubbed = scrubbed.replace(needle, marker.encode())
+        replaced["text"] = node["text"] if scrubbed == body else base64.b64encode(scrubbed).decode()
+    return replaced
+
+
+def _decoded_bodies(node: JsonValue) -> Iterable[bytes]:
+    """Every body inlined as base64 anywhere in a parsed value, decoded.
+
+    Yields:
+        Each decoded body, so the leftover check sees through the encoding.
+
+    Raises:
+        TraceScrubError: A body declared as base64 does not decode.
+    """
+    if isinstance(node, list):
+        for item in node:
+            yield from _decoded_bodies(item)
+    elif isinstance(node, dict):
+        body = _decoded_body(node)
+        if body is not None:
+            yield body
+        for value in node.values():
+            yield from _decoded_bodies(value)
 
 
 @dataclass
@@ -446,8 +640,12 @@ def scrub_trace(
     written: list[tuple[zipfile.ZipInfo, bytes]] = []
     for entry in entries:
         if entry.documents is not None:
-            entry.documents = [_replace_known(document, shapes, marker) for document in entry.documents]
+            entry.documents = [_replace_known(document, shapes, needles, marker) for document in entry.documents]
             data = _serialise(entry)
+            bodies = [body for document in entry.documents for body in _decoded_bodies(document)]
+            if any(needle in body for body in bodies for needle in needles):
+                msg = f"a secret is still present in a base64 body in the trace entry {entry.info.filename}"
+                raise TraceScrubError(msg)
         else:
             data = entry.raw
             for needle in needles:

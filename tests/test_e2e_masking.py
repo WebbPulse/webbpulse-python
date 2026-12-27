@@ -16,7 +16,15 @@ import pytest
 from webbpulse.e2e import identity
 from webbpulse.e2e.client import E2EClient
 from webbpulse.e2e.ephemeral import attempt_ephemeral_user
-from webbpulse.e2e.identity import DEFAULT_LOGIN_PATH, login
+from webbpulse.e2e.identity import (
+    DEFAULT_LOGIN_PATH,
+    DEFAULT_REFRESH_PATH,
+    DEFAULT_STEP_UP_PATH,
+    IdentitySession,
+    login,
+    refresh,
+    step_up,
+)
 from webbpulse.e2e.masking import GITHUB_ACTIONS_VARIABLE, mask_in_runner_log, workflow_command_data
 
 pytest_plugins = ["pytester"]
@@ -181,3 +189,50 @@ class TestCredentialsAreMaskedWhenCreated:
         with pytest.raises(httpx.ConnectError):
             attempt_ephemeral_user(Refusing(), run_id="run-1", admin_token="admin", password="synthetic-Ephemeral-1!")
         assert "synthetic-Ephemeral-1!" in masked(capfd)
+
+
+ROTATED_ACCESS = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSIsIm4iOjJ9.synthetic-rotated-signature"
+ROTATED_REFRESH = "synthetic-rotated-refresh-token"
+ROTATED_COOKIE = "synthetic-rotated-refresh-cookie"
+STEPPED_ACCESS = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSIsIm4iOjN9.synthetic-stepped-signature"
+
+
+def identity_backend(request: httpx.Request) -> httpx.Response:
+    """Answer sign-in, a rotating refresh and a step-up, each with a different made-up token."""
+    if request.url.path == DEFAULT_REFRESH_PATH:
+        return httpx.Response(
+            200,
+            json={"access_token": ROTATED_ACCESS, "refresh_token": ROTATED_REFRESH},
+            headers={"set-cookie": f"refresh={ROTATED_COOKIE}; Path=/; HttpOnly"},
+        )
+    if request.url.path == DEFAULT_STEP_UP_PATH:
+        return httpx.Response(200, json={"access_token": STEPPED_ACCESS})
+    return recorder(request)
+
+
+def signed_in_session() -> IdentitySession:
+    """A session signed in against `identity_backend`."""
+    client = E2EClient(
+        base_url="https://api.example.invalid", transport=httpx.MockTransport(identity_backend), per_minute=0
+    )
+    return login(client, "e2e@example.invalid", "synthetic-password")
+
+
+class TestRotatedCredentialsAreMasked:
+    """Credentials a refresh or a step-up hands back are masked as they arrive."""
+
+    @pytest.mark.usefixtures("on_actions")
+    def test_a_refresh_masks_the_rotated_tokens_and_cookie(self, capfd: pytest.CaptureFixture[str]) -> None:
+        """The new access token, the rotated refresh token and the rotated cookie are all registered."""
+        session = signed_in_session()
+        capfd.readouterr()
+        refresh(session)
+        assert {ROTATED_ACCESS, ROTATED_REFRESH, ROTATED_COOKIE} <= set(masked(capfd))
+
+    @pytest.mark.usefixtures("on_actions")
+    def test_a_step_up_masks_the_stepped_up_token(self, capfd: pytest.CaptureFixture[str]) -> None:
+        """The token the step-up route returns is registered, and so is what the refresh after it rotates."""
+        session = signed_in_session()
+        capfd.readouterr()
+        step_up(session, "synthetic-step-up-password")
+        assert {STEPPED_ACCESS, ROTATED_ACCESS, ROTATED_REFRESH} <= set(masked(capfd))

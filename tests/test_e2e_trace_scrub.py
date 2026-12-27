@@ -27,6 +27,7 @@ from webbpulse.e2e.trace_scrub import (
     TraceScrubError,
     is_credential_header,
     is_credential_key,
+    is_credential_query_param,
     scrub_trace,
 )
 
@@ -110,7 +111,25 @@ class TestCredentialNames:
 
     @pytest.mark.parametrize(
         "name",
-        ["access_token", "Refresh-Token", "id_token", "token", "PASSWORD", "client_secret", "apiKey", "set_cookie"],
+        [
+            "access_token",
+            "Refresh-Token",
+            "id_token",
+            "token",
+            "PASSWORD",
+            "client_secret",
+            "apiKey",
+            "set_cookie",
+            "device_code",
+            "userCode",
+            "jwt",
+            "credential",
+            "Credentials",
+            "session_id",
+            "private_key",
+            "signature",
+            "OTP",
+        ],
     )
     def test_token_and_password_keys_are_credentials(self, name: str) -> None:
         """A key is matched however it is cased or punctuated."""
@@ -327,6 +346,229 @@ class TestFailsClosed:
         with pytest.raises(zipfile.BadZipFile):
             scrub_trace(source, tmp_path / "out.zip")
         assert not (tmp_path / "out.zip").exists()
+
+
+URL_SECRET = "synthetic-url-credential-1"
+
+
+def scrub_one_url(tmp_path: pathlib.Path, url: str, secrets: frozenset[str] = frozenset()) -> str:
+    """Scrub a trace whose only event navigates to `url`, and return the URL as written."""
+    source = write_trace(tmp_path / "raw.zip", {"trace.trace": jsonl({"type": "frame-snapshot", "frameUrl": url})})
+    scrub_trace(source, tmp_path / "out.zip", secrets)
+    return str(json.loads(read_trace(tmp_path / "out.zip")["trace.trace"])["frameUrl"])
+
+
+class TestUrlCredentials:
+    """Credentials carried in a URL's query or fragment are replaced and the URL kept."""
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "token",
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "code",
+            "password",
+            "secret",
+            "signature",
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            "key",
+            "sig",
+            "Signature",
+            "device_code",
+        ],
+    )
+    def test_each_credential_parameter_in_a_query_is_replaced(self, tmp_path: pathlib.Path, name: str) -> None:
+        """The value goes and the route and other parameters stay byte for byte."""
+        written = scrub_one_url(tmp_path, f"https://app.example.invalid/cb?next=%2Fhome&{name}={URL_SECRET}&lang=en")
+        assert written == "https://app.example.invalid/cb?next=%2Fhome&" + name + "=%5Bredacted%5D&lang=en"
+
+    @pytest.mark.parametrize(
+        "name", ["token", "access_token", "refresh_token", "id_token", "code", "password", "secret", "key", "sig"]
+    )
+    def test_query_names_match_whatever_their_case(self, name: str) -> None:
+        """A parameter name is matched case-insensitively."""
+        assert is_credential_query_param(name.upper())
+
+    @pytest.mark.parametrize("name", ["next", "lang", "page", "redirect_uri", "state", "scope"])
+    def test_ordinary_parameters_are_not_credentials(self, name: str) -> None:
+        """Routing parameters, and `state` on its own, are kept."""
+        assert not is_credential_query_param(name)
+
+    def test_state_is_replaced_beside_a_code_and_kept_alone(self, tmp_path: pathlib.Path) -> None:
+        """An OAuth callback's state is part of the credential; a lone state is not."""
+        callback = scrub_one_url(tmp_path, f"https://app.example.invalid/oauth/callback?code={URL_SECRET}&state=s-1")
+        assert callback == "https://app.example.invalid/oauth/callback?code=%5Bredacted%5D&state=%5Bredacted%5D"
+        alone = scrub_one_url(tmp_path, "https://app.example.invalid/list?state=open")
+        assert alone == "https://app.example.invalid/list?state=open"
+
+    def test_a_magic_link_fragment_token_is_replaced(self, tmp_path: pathlib.Path) -> None:
+        """A share or magic-link token in the fragment is scrubbed and the path kept."""
+        written = scrub_one_url(tmp_path, f"https://app.example.invalid/share/abc#token={URL_SECRET}&view=board")
+        assert written == "https://app.example.invalid/share/abc#token=%5Bredacted%5D&view=board"
+
+    def test_a_password_reset_link_is_scrubbed_wherever_it_appears(self, tmp_path: pathlib.Path) -> None:
+        """The token found in one URL is replaced in every other place, such as page text."""
+        link = f"https://app.example.invalid/reset?token={URL_SECRET}"
+        events = jsonl(
+            {"type": "before", "params": {"url": link}},
+            {"type": "log", "message": f"opened {link} and kept {URL_SECRET}"},
+        )
+        source = write_trace(tmp_path / "raw.zip", {"trace.trace": events})
+        found = scrub_trace(source, tmp_path / "out.zip")
+        out = read_trace(tmp_path / "out.zip")["trace.trace"]
+        assert URL_SECRET.encode() not in out
+        assert b"https://app.example.invalid/reset?token=%5Bredacted%5D" in out
+        assert URL_SECRET in found
+
+    def test_a_percent_encoded_value_is_replaced_in_its_decoded_form_too(self, tmp_path: pathlib.Path) -> None:
+        """A value encoded in the URL is also found where it appears decoded."""
+        events = jsonl(
+            {"type": "before", "params": {"url": "https://app.example.invalid/v?token=synthetic%2Bencoded%2Fvalue"}},
+            {"type": "log", "message": "synthetic+encoded/value"},
+        )
+        source = write_trace(tmp_path / "raw.zip", {"trace.trace": events})
+        scrub_trace(source, tmp_path / "out.zip")
+        assert b"synthetic+encoded/value" not in read_trace(tmp_path / "out.zip")["trace.trace"]
+
+    def test_request_url_referer_location_and_query_string_are_scrubbed(self, tmp_path: pathlib.Path) -> None:
+        """Every URL a network entry records loses its credential parameters."""
+        network = {
+            "snapshot": {
+                "request": {
+                    "url": f"https://cdn.example.invalid/f.png?X-Amz-Credential={URL_SECRET}a&X-Amz-Date=20261227",
+                    "headers": [{"name": "Referer", "value": f"https://app.example.invalid/verify?code={URL_SECRET}b"}],
+                    "queryString": [
+                        {"name": "X-Amz-Credential", "value": f"{URL_SECRET}a"},
+                        {"name": "X-Amz-Date", "value": "20261227"},
+                    ],
+                },
+                "response": {
+                    "status": 302,
+                    "headers": [
+                        {"name": "Location", "value": f"/invite/accept?token={URL_SECRET}c"},
+                        {"name": "Content-Location", "value": f"/reset?password={URL_SECRET}d"},
+                    ],
+                },
+            }
+        }
+        source = write_trace(tmp_path / "raw.zip", {"trace.network": jsonl(network)})
+        scrub_trace(source, tmp_path / "out.zip")
+        raw = read_trace(tmp_path / "out.zip")["trace.network"]
+        assert URL_SECRET.encode() not in raw
+        snapshot = json.loads(raw)["snapshot"]
+        request, response = snapshot["request"], snapshot["response"]
+        assert request["url"] == "https://cdn.example.invalid/f.png?X-Amz-Credential=%5Bredacted%5D&X-Amz-Date=20261227"
+        assert request["headers"][0]["value"] == "https://app.example.invalid/verify?code=%5Bredacted%5D"
+        assert request["queryString"] == [
+            {"name": "X-Amz-Credential", "value": SCRUB_MARKER},
+            {"name": "X-Amz-Date", "value": "20261227"},
+        ]
+        assert [header["value"] for header in response["headers"]] == [
+            "/invite/accept?token=%5Bredacted%5D",
+            "/reset?password=%5Bredacted%5D",
+        ]
+
+    def test_a_page_url_inside_a_snapshot_is_scrubbed(self, tmp_path: pathlib.Path) -> None:
+        """A frame snapshot's document URL and a link inside its text both lose the token."""
+        snapshot = {
+            "type": "frame-snapshot",
+            "snapshot": {
+                "frameUrl": f"https://app.example.invalid/verify-email?token={URL_SECRET}",
+                "html": ["A", {"href": f"/magic?token={URL_SECRET}x"}, "continue"],
+            },
+        }
+        source = write_trace(tmp_path / "raw.zip", {"trace.trace": jsonl(snapshot)})
+        scrub_trace(source, tmp_path / "out.zip")
+        out = read_trace(tmp_path / "out.zip")["trace.trace"]
+        assert URL_SECRET.encode() not in out
+
+    def test_a_url_without_credentials_is_kept_exactly(self, tmp_path: pathlib.Path) -> None:
+        """Nothing about an ordinary URL changes."""
+        url = "https://app.example.invalid/issues?team=PLAT&sort=-updated#comment-3"
+        assert scrub_one_url(tmp_path, url) == url
+
+
+class TestNonJsonBodies:
+    """Bodies that are neither JSON nor a form still lose every known and found value."""
+
+    def test_a_base64_html_body_has_a_known_value_replaced(self, tmp_path: pathlib.Path) -> None:
+        """An HTML body inlined as base64 is decoded, scrubbed and encoded again."""
+        html = f"<html><body><p>Your code is {PASSWORD}</p></body></html>".encode()
+        network = {
+            "snapshot": {
+                "response": {
+                    "content": {"mimeType": "text/html", "encoding": "base64", "text": base64.b64encode(html).decode()}
+                }
+            }
+        }
+        source = write_trace(tmp_path / "raw.zip", {"trace.network": jsonl(network)})
+        scrub_trace(source, tmp_path / "out.zip", {PASSWORD})
+        content = json.loads(read_trace(tmp_path / "out.zip")["trace.network"])["snapshot"]["response"]["content"]
+        assert base64.b64decode(content["text"]) == b"<html><body><p>Your code is [redacted]</p></body></html>"
+
+    def test_a_base64_text_body_loses_a_found_value(self, tmp_path: pathlib.Path) -> None:
+        """A value found in a header is also replaced inside an encoded plain-text body."""
+        network = {
+            "snapshot": {
+                "request": {"headers": [{"name": "Authorization", "value": f"Bearer {ACCESS}"}]},
+                "response": {
+                    "content": {
+                        "mimeType": "text/plain",
+                        "encoding": "base64",
+                        "text": base64.b64encode(f"echo {ACCESS}".encode()).decode(),
+                    }
+                },
+            }
+        }
+        source = write_trace(tmp_path / "raw.zip", {"trace.network": jsonl(network)})
+        scrub_trace(source, tmp_path / "out.zip")
+        content = json.loads(read_trace(tmp_path / "out.zip")["trace.network"])["snapshot"]["response"]["content"]
+        assert base64.b64decode(content["text"]) == b"echo [redacted]"
+
+
+class TestHostKept:
+    """Values that are no secret are never remembered, so the host stays readable."""
+
+    def test_set_cookie_attributes_and_the_authority_pseudo_header_are_kept(self, tmp_path: pathlib.Path) -> None:
+        """Domain and Path are not credentials and `:authority` is the host, not a key."""
+        network = {
+            "snapshot": {
+                "request": {
+                    "url": "https://app.example.invalid/api/me",
+                    "headers": [{"name": ":authority", "value": "app.example.invalid"}],
+                },
+                "response": {
+                    "headers": [
+                        {
+                            "name": "Set-Cookie",
+                            "value": f"refresh={COOKIE}; Domain=app.example.invalid; Path=/api/auth/refresh",
+                        }
+                    ]
+                },
+            }
+        }
+        source = write_trace(tmp_path / "raw.zip", {"trace.network": jsonl(network)})
+        found = scrub_trace(source, tmp_path / "out.zip")
+        request = json.loads(read_trace(tmp_path / "out.zip")["trace.network"])["snapshot"]["request"]
+        assert COOKIE in found
+        assert found.isdisjoint({"app.example.invalid", "/api/auth/refresh"})
+        assert request["url"] == "https://app.example.invalid/api/me"
+        assert request["headers"] == [{"name": ":authority", "value": "app.example.invalid"}]
+
+
+class TestLeftoverCheck:
+    """The last check before writing refuses a trace any secret survived."""
+
+    def test_a_secret_no_pass_can_replace_drops_the_trace(self, tmp_path: pathlib.Path) -> None:
+        """A known value held as a JSON number survives every replacement, so the scrub fails."""
+        source = write_trace(tmp_path / "raw.zip", {"trace.trace": jsonl({"type": "log", "n": 12345678})})
+        destination = tmp_path / "out.zip"
+        with pytest.raises(TraceScrubError, match=r"still present in the trace entry trace\.trace"):
+            scrub_trace(source, destination, {"12345678"})
+        assert not destination.exists()
 
 
 PAGE = (
