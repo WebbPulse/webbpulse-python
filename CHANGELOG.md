@@ -11,6 +11,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A failed browser case's trace no longer holds the signed gate cookies (SEC-88). Playwright records the cookies with every request, so an uploaded trace could be used to pass the web gate until they expired. The `context` fixture now scrubs their policy, signature and key pair id along with the passwords.
 
+## 0.243.0
+
+### Security
+
+- `webbpulse-gh` refuses any flag before the command, and any flag between `auth` and its subcommand (PLAT-997). `gh` skips such a flag together with its value, so the wrapper could check one command while `gh` ran another, `auth token` included. Put the command first: `webbpulse-gh pr list -R owner/repo`. `--help`, `-h` and `--version` may still stand alone.
+- `webbpulse-gh auth` runs only `status`, `git-credential` and `setup-git`. `login`, `logout`, `refresh` and `switch`, which act on the operator's own sign-in, are now refused, as is any subcommand a later `gh` adds.
+- `auth status` is refused with `-t` or `--show-token` anywhere in its arguments, including after `--`.
+
 ## 0.242.0
 
 ### Security
