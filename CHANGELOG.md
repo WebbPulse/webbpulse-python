@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.244.0
+
+### Security
+
+- A failed browser case's trace no longer holds the signed gate cookies (SEC-88). Playwright records the cookies with every request, so an uploaded trace could be used to pass the web gate until they expired. The `context` fixture now scrubs their policy, signature and key pair id along with the passwords.
+
 ## 0.242.0
 
 ### Security

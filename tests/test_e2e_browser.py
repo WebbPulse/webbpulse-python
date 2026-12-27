@@ -39,6 +39,7 @@ from webbpulse.e2e.browser import (
     sign_out,
 )
 from webbpulse.e2e.ephemeral import Credentials, EphemeralUser
+from webbpulse.e2e.gate import COOKIE_NAMES
 from webbpulse.e2e.journeys import LoginForm
 
 
@@ -969,6 +970,7 @@ os.environ.update(
 class Tracing:
     def __init__(self):
         self.entries = []
+        self.cookies = []
 
     def start(self, **_):
         pass
@@ -977,6 +979,7 @@ class Tracing:
         if path is not None:
             with zipfile.ZipFile(path, "w") as writer:
                 writer.writestr("trace.trace", json.dumps(self.entries))
+                writer.writestr("trace.network", json.dumps(self.cookies))
 
 
 class Page:
@@ -996,6 +999,9 @@ class Context:
     def __init__(self):
         self.tracing = Tracing()
         self.pages = []
+
+    def add_cookies(self, cookies):
+        self.tracing.cookies.extend(cookies)
 
     def new_page(self):
         return Page(self)
@@ -1276,3 +1282,48 @@ class TestBrowserChannel:
     def test_no_channel_is_passed_when_unset(self, pytester: pytest.Pytester) -> None:
         """Unset keeps the launch exactly as before, which is the headless shell."""
         assert self._launch_options(pytester) == {"headless": True}
+
+
+GATE_POLICY = "synthetic-Policy-value__"
+GATE_SIGNATURE = "synthetic~Signature-value_"
+GATE_KEY_PAIR_ID = "KSYNTHETIC"
+
+GATED_CASE = f"""
+import pytest
+
+from webbpulse.e2e.gate import GateCookies
+
+
+@pytest.fixture(scope="session")
+def gate_cookies():
+    return GateCookies(
+        policy="{GATE_POLICY}",
+        signature="{GATE_SIGNATURE}",
+        key_pair_id="{GATE_KEY_PAIR_ID}",
+        domain="staging.example.invalid",
+        expires=1,
+    )
+
+
+def test_it(page):
+    assert False
+"""
+
+
+class TestTraceKeepsNoGateCookie:
+    """A failed case's trace cannot be used to pass the web gate."""
+
+    def test_the_gate_cookies_are_scrubbed_from_the_network_log(self, pytester: pytest.Pytester) -> None:
+        """The cookies are still sent and named in the trace, without the values that admit a request."""
+        pytester.makeconftest(TRACE_CONFTEST)
+        pytester.makepyfile(test_gated=GATED_CASE)
+        pytester.runpytest_inprocess("-p", "no:cacheprovider").assert_outcomes(failed=1)
+
+        (written,) = (pytester.path / "artifacts").glob("*-trace.zip")
+        with zipfile.ZipFile(written) as reader:
+            network = reader.read("trace.network").decode()
+        values = {cookie["name"]: cookie["value"] for cookie in json.loads(network)}
+        assert {values[name] for name in COOKIE_NAMES} == {TRACE_REDACTION_MARKER.decode()}
+        assert GATE_POLICY not in network
+        assert GATE_SIGNATURE not in network
+        assert GATE_KEY_PAIR_ID not in network
