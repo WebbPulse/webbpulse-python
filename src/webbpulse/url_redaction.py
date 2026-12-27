@@ -83,6 +83,7 @@ _LONG_SECRET_LENGTH: Final = 32
 _MIN_SECRET_ENTROPY_BITS: Final = 3.0
 _MAX_NESTING: Final = 4
 _TOKEN_CHARACTERS: Final = re.compile(r"[A-Za-z0-9_\-.~+/=]+")
+_PAIR_SEPARATOR: Final = re.compile(r"([&;])")
 _LETTER: Final = re.compile(r"[A-Za-z]")
 _DIGIT: Final = re.compile(r"[0-9]")
 _ABSOLUTE_URL: Final = re.compile(r"""https?://[^\s'"<>`]+""", re.IGNORECASE)
@@ -121,14 +122,29 @@ def _entropy_bits(value: str) -> float:
     return -sum((count / total) * math.log2(count / total) for count in counts.values())
 
 
+def _is_secret_run(run: str) -> bool:
+    """Whether one unbroken run of token characters is long and random enough to be a secret.
+
+    Args:
+        run: Text made only of token characters.
+
+    Returns:
+        Whether it passes the length, letter, digit and entropy tests.
+    """
+    if len(run) < _MIN_SECRET_LENGTH or not _LETTER.search(run) or not _DIGIT.search(run):
+        return False
+    return len(run) >= _LONG_SECRET_LENGTH or _entropy_bits(run) >= _MIN_SECRET_ENTROPY_BITS
+
+
 def looks_like_secret(value: str) -> bool:
     """Whether a value with no telling name still looks like a token or a key.
 
-    The heuristic is deliberately broad: a value of at least 16 token characters with no
-    spaces, holding both a letter and a digit, that is either 32 characters long or spread
-    across at least 3 bits of entropy per character. That catches API keys, JWTs, signed
-    blobs and opaque ids alike; losing an id from a log line is the price of never losing a
-    token to one.
+    The heuristic is deliberately broad: any run of at least 16 token characters, holding
+    both a letter and a digit, that is either 32 characters long or spread across at least 3
+    bits of entropy per character. That catches API keys, JWTs, signed blobs and opaque ids
+    alike; losing an id from a log line is the price of never losing a token to one. Runs are
+    searched for rather than the whole value matched, so a token beside a space, a colon or
+    a comma, as in `Bearer <token>`, is still found.
 
     Args:
         value: The decoded value or path segment.
@@ -136,11 +152,7 @@ def looks_like_secret(value: str) -> bool:
     Returns:
         Whether it should be replaced with `REDACTED`.
     """
-    if len(value) < _MIN_SECRET_LENGTH or not _TOKEN_CHARACTERS.fullmatch(value):
-        return False
-    if not _LETTER.search(value) or not _DIGIT.search(value):
-        return False
-    return len(value) >= _LONG_SECRET_LENGTH or _entropy_bits(value) >= _MIN_SECRET_ENTROPY_BITS
+    return any(_is_secret_run(run) for run in _TOKEN_CHARACTERS.findall(value))
 
 
 def _looks_like_url(value: str) -> bool:
@@ -207,11 +219,13 @@ def _redact_query(query: str, depth: int) -> str:
         depth: How many URLs this query is nested inside.
 
     Returns:
-        The query with every pair redacted as `_redact_pair` decides.
+        The query with every pair, whether separated by `&` or `;`, redacted as
+        `_redact_pair` decides and every separator kept.
     """
     if not query:
         return query
-    return "&".join(_redact_pair(part, depth) for part in query.split("&"))
+    parts = _PAIR_SEPARATOR.split(query)
+    return "".join(part if part in {"&", ";"} else _redact_pair(part, depth) for part in parts)
 
 
 def redact_query(query: str) -> str:

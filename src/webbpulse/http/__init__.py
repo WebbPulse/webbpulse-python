@@ -693,7 +693,8 @@ def _route_path(scope: Mapping[str, Any]) -> str | None:
     distinct value, which would make the lines impossible to aggregate, and so a token in
     the path is never logged. With no matched route, such as a 404, the raw path is kept but
     every segment that looks like a token goes through `webbpulse.url_redaction.redact_path`.
-    The query string is never part of the result.
+    The root path is redacted the same way, since under a mount such as `/s/{token}` it is
+    the concrete path rather than a template. The query string is never part of the result.
 
     Args:
         scope: The ASGI scope of the request.
@@ -705,7 +706,7 @@ def _route_path(scope: Mapping[str, Any]) -> str | None:
     template = getattr(route, "path", None)
     if isinstance(template, str) and template:
         root = scope.get("root_path") or ""
-        return f"{root}{template}" if isinstance(root, str) else template
+        return f"{redact_path(root)}{template}" if isinstance(root, str) else template
     path = scope.get("path")
     return redact_path(path) if isinstance(path, str) else None
 

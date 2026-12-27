@@ -14,9 +14,11 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from opentelemetry import trace
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -24,7 +26,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from webbpulse import otel
 from webbpulse.http import create_app
 from webbpulse.logging import JsonFormatter
-from webbpulse.otel import instrument_fastapi, redact_server_span
+from webbpulse.otel import OtlpLoggingHandler, instrument_fastapi, redact_server_span
 from webbpulse.url_redaction import (
     REDACTED,
     looks_like_secret,
@@ -307,3 +309,84 @@ def test_redact_urls_in_text_rewrites_only_the_urls() -> None:
     """Text around a quoted URL is unchanged."""
     text = f"failed for url 'https://x.example.com/p?token={FAKE_TOKEN}' after 3 tries"
     assert redact_urls_in_text(text) == f"failed for url 'https://x.example.com/p?token={REDACTED}' after 3 tries"
+
+
+def test_an_exported_log_exception_carries_no_token() -> None:
+    """The OTLP log record's exception type, message and stack trace survive without the token."""
+    memory = InMemoryLogRecordExporter()
+    provider = LoggerProvider(shutdown_on_exit=False)
+    provider.add_log_record_processor(SimpleLogRecordProcessor(memory))
+    logger = logging.Logger("probe.otlp")
+    logger.addHandler(OtlpLoggingHandler(provider))
+    try:
+        int(NESTED_RETURN_TO)
+    except ValueError:
+        logger.exception("callback failed")
+
+    attributes = dict(memory.get_finished_logs()[0].log_record.attributes or {})
+    assert attributes["exception.type"] == "ValueError"
+    assert f"token={REDACTED}" in str(attributes["exception.message"])
+    assert "Traceback" in str(attributes["exception.stacktrace"])
+    assert not _leaks(repr(attributes))
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "a=1;token=short",
+        f"a=1;x={FAKE_TOKEN}",
+        f"x=Bearer+{FAKE_TOKEN}",
+        f"x={FAKE_TOKEN}%2C",
+        f"x=id%3A{FAKE_TOKEN}",
+    ],
+)
+def test_a_delimiter_beside_a_query_token_does_not_hide_it(query: str) -> None:
+    """A semicolon pair, a scheme word or stray punctuation leaves the token redacted."""
+    redacted = redact_query(query)
+    assert not _leaks(redacted)
+    assert "short" not in redacted
+    assert REDACTED in redacted
+
+
+def test_semicolon_pairs_keep_their_separator_and_plain_values() -> None:
+    """Splitting on `;` changes nothing in a query with no secret in it."""
+    assert redact_query("a=1;b=two&page=2") == "a=1;b=two&page=2"
+
+
+@pytest.mark.parametrize("segment", [f"id:{FAKE_TOKEN}", f"{FAKE_TOKEN},", f"{FAKE_TOKEN};a=1", f"{FAKE_TOKEN}%2C"])
+def test_a_delimiter_beside_a_path_token_does_not_hide_it(segment: str) -> None:
+    """Punctuation in a path segment does not stop the segment being redacted."""
+    assert redact_path(f"/x/{segment}/view") == f"/x/{REDACTED}/view"
+
+
+def test_punctuation_after_a_url_in_text_does_not_hide_its_token() -> None:
+    """A closing bracket the URL match swallows does not hide a token in the last segment."""
+    assert not _leaks(redact_urls_in_text(f"(url: https://h.example.com/s/{FAKE_TOKEN})"))
+
+
+def test_a_semicolon_query_token_never_reaches_a_span(exporter: InMemorySpanExporter) -> None:
+    """A real unmatched request with a `;` separated token exports no token."""
+    with TestClient(_app()) as client:
+        assert client.get(f"/missing?a=1;x={FAKE_TOKEN}").status_code == 404
+
+    spans = _server_spans(exporter)
+    assert len(spans) == 1
+    assert not _leaks(_span_text(spans[0]))
+
+
+def test_a_mount_path_parameter_is_redacted_in_the_request_log(caplog: pytest.LogCaptureFixture) -> None:
+    """The concrete mount path in front of a sub-application's template is redacted."""
+    sub = FastAPI()
+
+    @sub.get("/view")
+    def view() -> dict[str, bool]:
+        """Return a trivial payload."""
+        return {"ok": True}
+
+    app = create_app(service_name="probe", version="1.0.0", instrument=False)
+    app.mount("/s/{token}", sub)
+    with caplog.at_level(logging.INFO, logger="webbpulse.http"), TestClient(app) as client:
+        assert client.get(f"/s/{FAKE_TOKEN}/view").status_code == 200
+
+    paths = [getattr(record, "http_path", None) for record in caplog.records if record.getMessage() == "request"]
+    assert paths == [f"/s/{REDACTED}/view"]

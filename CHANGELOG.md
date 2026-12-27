@@ -16,7 +16,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `webbpulse.url_redaction`: `redact_url`, `redact_query`, `redact_path` and `redact_urls_in_text`. A query value is redacted when its name is on the deny-list (`token`, `access_token`, `id_token`, `code`, `state`, `signature`, `sig`, `key`, `secret`, `password`, `session`, `ticket`, `sentry_key` and others, any name starting `X-Amz-` or `X-Goog-`, and any containing `token`, `secret`, `password` or `signature`) or when it looks like a token: 16 or more token characters with a letter and a digit and high entropy. A value that is itself a URL, such as a `return_to` or `redirect_uri`, is decoded, redacted recursively and re-encoded.
+- `webbpulse.url_redaction`: `redact_url`, `redact_query`, `redact_path` and `redact_urls_in_text`. A query value is redacted when its name is on the deny-list (`token`, `access_token`, `id_token`, `code`, `state`, `signature`, `sig`, `key`, `secret`, `password`, `session`, `ticket`, `sentry_key` and others, any name starting `X-Amz-` or `X-Goog-`, and any containing `token`, `secret`, `password` or `signature`) or when it holds a run that looks like a token: 16 or more token characters with a letter and a digit and high entropy. Pairs may be separated by `&` or `;`. A value that is itself a URL, such as a `return_to` or `redirect_uri`, is decoded, redacted recursively and re-encoded.
 
 ## 0.236.0
 

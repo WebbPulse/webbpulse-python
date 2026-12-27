@@ -116,6 +116,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 import warnings
 from collections import deque
 from collections.abc import Mapping
@@ -1707,6 +1708,27 @@ def _record_attributes(record: logging.LogRecord) -> dict[str, str | bool | int 
     return attributes
 
 
+def _redacted_exception_attributes(exception: BaseException) -> dict[str, str]:
+    """The `exception.*` attributes of a log record, with every absolute URL redacted.
+
+    Built here because the SDK writes the raw message and stack trace when it is handed the
+    exception itself.
+
+    Args:
+        exception: The exception the record carries.
+
+    Returns:
+        `exception.type`, `exception.message` and `exception.stacktrace`.
+    """
+    kind = type(exception)
+    name = kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
+    return {
+        "exception.type": name,
+        "exception.message": redact_urls_in_text(str(exception)),
+        "exception.stacktrace": redact_urls_in_text("".join(traceback.format_exception(exception))),
+    }
+
+
 class OtlpLoggingHandler(logging.Handler):
     """Bridges standard library log records into an OpenTelemetry `LoggerProvider`.
 
@@ -1747,15 +1769,17 @@ class OtlpLoggingHandler(logging.Handler):
         if self._is_own_record(record):
             return
         try:
+            attributes = _record_attributes(record)
             exception = record.exc_info[1] if record.exc_info else None
+            if exception is not None:
+                attributes.update(_redacted_exception_attributes(exception))
             self._provider.get_logger(record.name).emit(
                 timestamp=int(record.created * 1_000_000_000),
                 observed_timestamp=time.time_ns(),
                 severity_number=_severity_number(record.levelno),
                 severity_text=record.levelname,
                 body=redact_urls_in_text(record.getMessage()),
-                attributes=_record_attributes(record),
-                exception=exception,
+                attributes=attributes,
             )
         except Exception:
             self.handleError(record)
