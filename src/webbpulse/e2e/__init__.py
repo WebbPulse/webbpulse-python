@@ -44,6 +44,7 @@ from webbpulse.config import rate_limits_apply
 
 from . import runwide
 from .access_log import AccessLogEntry, AccessLogLookup, logs_client
+from .browser import RUN_PASSWORDS_KEY
 from .client import DEFAULT_PER_MINUTE, READ_ONLY_SIGNED_IN_MARKER, E2EClient, ReadOnlyViolation, RequestRecord
 from .document import build_openapi_document, identity_document_environment
 from .ephemeral import (
@@ -961,6 +962,9 @@ def ephemeral_user(
     The user is created with whatever `ephemeral_user_attributes` yields, so a product that
     needs an admin or verified row overrides that one fixture rather than this whole one.
 
+    The user's password is stashed on the config, so a failed browser case's trace is scrubbed
+    of it however the case typed it.
+
     A run that could mint and still ends up on the durable user warns, through
     `_note_durable_fallback`, so the fallback reaches the terminal summary even under xdist.
     """
@@ -982,6 +986,8 @@ def ephemeral_user(
     user = attempt if isinstance(attempt, EphemeralUser) else None
     if isinstance(attempt, str):
         _note_durable_fallback(request.config, attempt)
+    if user is not None:
+        request.config.stash.setdefault(RUN_PASSWORDS_KEY, set()).add(user.credentials.password)
     try:
         yield user
     finally:
