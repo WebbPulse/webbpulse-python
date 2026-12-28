@@ -260,6 +260,8 @@ class ApiKeyView(BaseModel):
         expires_at: When it stops working, or `None`.
         last_used_at: When it last authenticated, or empty.
         revoked_at: When it was revoked, or empty.
+        created_by: Who minted it: the recorded creator, or the user the key acts as when none
+            was recorded apart from them. After a rotation, whoever asked for the rotation.
     """
 
     key_id: str
@@ -273,6 +275,7 @@ class ApiKeyView(BaseModel):
     expires_at: datetime | None
     last_used_at: str
     revoked_at: str
+    created_by: str | None = None
 
     @classmethod
     def from_record(cls, record: ApiKeyRecord) -> Self:
@@ -296,6 +299,7 @@ class ApiKeyView(BaseModel):
             expires_at=datetime.fromtimestamp(record.expires_at, UTC) if record.expires_at else None,
             last_used_at=record.last_used_at,
             revoked_at=record.revoked_at,
+            created_by=record.created_by or record.user_id or None,
         )
 
 
