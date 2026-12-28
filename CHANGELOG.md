@@ -5,17 +5,31 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.254.0
 
 ### Added
 
-- `webbpulse-gh-review --role sec` marks a security review with `Review-Role: sec` and `Reviewed-Head: <sha>` lines (PLAT-1049). It is refused unless `~/.config/webbpulse/review-roles.json` lists the `--agent-id`, so the hub must write that file before this release is installed. Reviews without a role never read it.
-- `webbpulse-gh-review-verify PR -R OWNER/NAME --role sec --commit SHA` exits 0 only when that commit is the head and the latest security review there is an approval. `webbpulse.ops.gh_review_roles.is_role_approval` is the same check in Python. This stops mistakes, not deliberate misuse: the lines are plain text.
-- `GitHubAppClient.list_pull_request_reviews` lists every review of a pull request, and raises rather than answer a partial list.
+- `ApiKeyView` gains an optional `created_by`, so the shared API key list, create and rotate answers name who created each key (PLAT-1067). A rotated key names whoever asked for the rotation. Only callers who may already list a tenant's keys see it.
+
+### Security
+
+- `DynamoOrgDirectory.get_membership` now always reads consistently, so a removed member or a changed role takes effect on the next request (PLAT-1064). The call uses twice the read capacity. `orgs_for_user` stays eventually consistent and must not be used to authorize.
+
+## 0.253.0
 
 ### Changed
 
-- `webbpulse-gh-review` refuses a body that starts with "SEC review" without `--role sec`, and any body that writes a `Review-Role` or `Reviewed-Head` line itself. A `SEC review: APPROVE at <sha>` approval without those lines still counts if it was submitted before `CUTOVER`.
+- In an agent session (`CLAUDE_CODE_SESSION_ID` set), `webbpulse-gh pr create` and the `webbpulse-gh-pre-push` hook now refuse to run when `WEBBPULSE_AGENT_ID` is unset, and record nothing (PLAT-1048). A script that pushes or opens pull requests must export it. Outside an agent session nothing changes.
+- An hourly usage counter item in `DynamoUsageCounter` now holds at most 256 batch ids; further batches go to overflow items next to it, so a busy counter no longer hits DynamoDB's item size limit (PLAT-955). Rolling back below 0.253.0 after an hour overflows can undercount or double-count that hour, or make `hourly_totals` raise.
+- `window_total` and reads of the open hour now use a consistent `Query`, so a role that calls `window_total` needs `dynamodb:Query` on the usage table (PLAT-955).
+
+### Fixed
+
+- `Repository.put`, `update` and `delete` could send a wrong value in a write condition when several threads shared one DynamoDB client, so a condition that should have refused a write could let it through (PLAT-1060). A retried usage batch could be counted twice. Each condition is now built on its own.
+
+### Security
+
+- `user_code` and `device_code` are now redacted in URLs, spans and logs, and masked as log field names (PLAT-1051). Until now the device sign-in page's URL carried the user code into traces.
 
 ## 0.252.0
 

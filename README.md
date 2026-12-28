@@ -88,6 +88,7 @@ its dev dependencies.
 | `webbpulse.identity.sso` | `SsoService`, `SsoConnection`, `SsoHooks`, `OidcSsoClient`, `PublicUrlGuard` and the DNS TXT domain verification helpers: per-tenant OIDC and SAML single sign-on issuing sessions whose `amr` carries `sso` | [Single sign-on](https://standupless.dev/w/webbpulse/documents/01M9CKDJRJTMST83049BH2S1FW) |
 | `webbpulse.identity.scim` | `build_scim_router`, `ScimService`, `ScimHooks`, `mint_scim_token`: SCIM 2.0 user and group provisioning for Okta and Entra ID, with per-tenant bearer tokens | [SCIM provisioning](https://standupless.dev/w/webbpulse/documents/01M9CKDJ6T44ZMJRFAV22S5N7Y) |
 | `webbpulse.identity.oauth_server` | An OAuth 2.1 authorization server for hosting a remote MCP server: discovery, PKCE code grant, dynamic registration, consent | [Identity: the OAuth 2.1 authorization server](https://standupless.dev/w/webbpulse/documents/01M9CKDNA69CXKX9YJ10SDVT0D) |
+| `webbpulse.identity.workload` | `AwsWorkloadVerifier`, `OidcWorkloadVerifier` and `OidcTrust`: prove which workload is calling from a signed STS request or an OIDC token, with no stored key | [Gotchas](#gotchas) |
 | `webbpulse.integrations.github` | `GitHubAppClient`: the App JWT, cached installation tokens, check runs, commit statuses, issue comments, releases, deployments and installation reads, with an optional per-call hook for metering; `load_github_app_settings` for the standard `GITHUB_*` keys; `convert_manifest_code` for the App manifest flow; `GitHubUserAccess`, which proves from the install's user authorization `code` which installations a user can reach | [GitHub App client](#github-app-client) |
 | `webbpulse.integrations.github_install` | Multi-tenant GitHub App installs: a signed single-redeem install `state`, `InstallationStore` binding an installation to one org, and `github_install_router` (install start, a setup callback that binds only an installation GitHub lists for the installing user through the OAuth `code`, signed webhook ingress) that hands `(org_id, event)` to `GitHubInstallHooks` and drops unknown, revoked or suspended installations; it needs the `github`, `fastapi` and `tenancy` extras | |
 | `webbpulse.integrations.stripe` | `load_stripe_settings` for the standard `STRIPE_*` keys; `stripe_client` for a `stripe.StripeClient`; `verify_webhook_event` and `claim_webhook_event` for a verified, exactly-once webhook receiver; `StripeGateway` for checkout, portal, one customer per owner, seats and cancel on delete | [Stripe](#stripe), [Stripe billing gateway](https://standupless.dev/w/webbpulse/documents/01M9CKDQQ7FCRR5C38BN927Q7Z) |
@@ -976,6 +977,11 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
   issuer path.** A browser tab opened by an MCP client carries no bearer. Narrow the cookie
   path and a signed-in user is sent to `mcp_login_url`, or answered 401, every time. The
   login page must allowlist the returned authorize URL by exact origin and path.
+- **`OidcWorkloadVerifier` accepts no key older than `key_ttl_seconds` unless you opt in.** While
+  an issuer cannot be reached, its cached keys verify until they are ten minutes old, then
+  tokens get `WorkloadIdentityUnavailable`. `outage_grace_seconds`, zero by default, extends
+  that, and a key withdrawn during the outage keeps working for as long. A product that sets
+  it needs SEC's review and Tyler's yes, asked for through the hub.
 - **Mount the identity router with no prefix.** The gateway builds the discovery URL as
   `issuer + "/.well-known/openid-configuration"`, so the issuer decides where the routes
   live and `build_identity_router` places itself there. A prefix of your own doubles the

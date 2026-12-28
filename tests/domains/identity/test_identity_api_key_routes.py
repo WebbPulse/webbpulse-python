@@ -15,6 +15,7 @@ from webbpulse.identity.api_key_routes import (
     ApiKeyAction,
     ApiKeyEvent,
     ApiKeyPrincipal,
+    ApiKeyView,
     principal_from_org_context,
     router,
 )
@@ -459,6 +460,50 @@ def test_an_admin_rotating_another_users_key_keeps_its_subject(store: InMemoryAp
     record = store.get(hash_key(rotated.json()["secret"]))
     assert record is not None
     assert (record.user_id, record.created_by) == ("alice", "bob")
+
+
+def test_every_answer_names_the_recorded_creator(store: InMemoryApiKeyStore) -> None:
+    def service_principal(request: Request) -> ApiKeyPrincipal:
+        """Act as the tenant's service, recording the person who asked."""
+        return ApiKeyPrincipal(
+            tenant_id="t1",
+            user_id="service:t1",
+            permissions=frozenset({"org:manage"}),
+            scopes=SCOPES,
+            created_by=request.headers["x-user"],
+        )
+
+    app = FastAPI()
+    app.include_router(router(store=store, principal=service_principal, scopes=SCOPES))
+    client = TestClient(app)
+    made = create(client, headers={"x-user": "alice"}).json()
+    rotated = client.post(f"/api-keys/{made['key_id']}/rotate", json={}, headers={"x-user": "bob"}).json()
+    listed = client.get("/api-keys", headers={"x-user": "carol"}).json()["items"]
+
+    assert (made["created_by"], rotated["created_by"]) == ("alice", "bob")
+    assert {item["key_id"]: item["created_by"] for item in listed} == {
+        made["key_id"]: "alice",
+        rotated["key_id"]: "bob",
+    }
+
+
+def test_a_key_someone_makes_for_themselves_names_them(store: InMemoryApiKeyStore) -> None:
+    client = build(store)
+    made = create(client).json()
+    (listed,) = client.get("/api-keys", headers=ADMIN).json()["items"]
+
+    (record,) = store.list_for_tenant("t1")
+    assert record.created_by is None
+    assert made["created_by"] == "alice"
+    assert listed["created_by"] == "alice"
+
+
+def test_a_view_saved_before_the_creator_was_shown_still_loads(store: InMemoryApiKeyStore) -> None:
+    create(build(store))
+    (record,) = store.list_for_tenant("t1")
+    older = ApiKeyView.from_record(record).model_dump(exclude={"created_by"})
+
+    assert ApiKeyView.model_validate(older).created_by is None
 
 
 def test_a_key_already_rotated_in_its_grace_period_cannot_be_rotated_again(store: InMemoryApiKeyStore) -> None:
