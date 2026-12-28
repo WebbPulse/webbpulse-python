@@ -47,21 +47,25 @@ The gate prevents mistakes; it is not a security boundary. An agent can name any
 any process running as the same user can edit the ledger or read the Reviewer App's key
 (PLAT-802).
 
-Every review body ends with the reviewing agent's `--agent-id` and session. The exit codes are
-the `EXIT_*` constants: `EXIT_REFUSED` for a refused approval, `EXIT_FAILURE` for anything that
-went wrong, `EXIT_USAGE` for bad arguments.
+`--role sec` marks a security review with the trailers `webbpulse.ops.gh_review_roles` describes,
+and is refused unless the hub's roster lists the agent. A body that starts with "SEC review" is
+refused without it, and no body may write those trailers itself.
+
+Every review body ends with the reviewing agent's `--agent-id` and session, then any trailers.
+The exit codes are the `EXIT_*` constants: `EXIT_REFUSED` for a refused review, `EXIT_FAILURE`
+for anything that went wrong, `EXIT_USAGE` for bad arguments.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import re
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import IO, Final, Literal
 
 import httpx
@@ -82,6 +86,16 @@ from webbpulse.ops.gh_authorship import (
     session_id,
 )
 from webbpulse.ops.gh_authorship import agent_id as environment_agent_id
+from webbpulse.ops.gh_review_roles import (
+    REVIEW_ROLES,
+    ReviewRole,
+    body_refusal,
+    commit_argument,
+    number_argument,
+    repository_argument,
+    role_trailers,
+    roster_refusal,
+)
 from webbpulse.ops.gh_token import (
     DEFAULT_ORGANIZATION,
     DEFAULT_PROFILE,
@@ -116,13 +130,11 @@ REVIEWER_SECRET_ID: Final = "webbpulse-platform/reviewer-github-app"
 REVIEWER_APP_ID: Final = "6281094"
 AGENT_APP_LOGIN: Final = "webbpulse-agent[bot]"
 EXIT_REFUSED: Final = 3
-REPOSITORY_PATTERN: Final = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 UNKNOWN_SESSION: Final = (
     "the approving session is unknown (CLAUDE_CODE_SESSION_ID is unset), so separation of duties cannot be shown"
 )
 MISSING_AGENT_ID: Final = "no --agent-id names the approving agent, so separation of duties cannot be shown"
 MERGED_APPROVAL_BASE: Final = "staging"
-COMMIT_PATTERN: Final = re.compile(r"^[0-9a-f]{40}$")
 BODY_LIMIT: Final = 60_000
 TIMEOUT_SECONDS: Final = 30.0
 
@@ -259,18 +271,21 @@ def approval_refusal(
     return None
 
 
-def review_body(body: str, agent_id: str, session: str | None) -> str:
+def review_body(body: str, agent_id: str, session: str | None, trailers: str = "") -> str:
     """The review body with the reviewing agent's identity appended.
 
     Args:
         body: The reviewer's own text.
         agent_id: The reviewing agent's id.
         session: The reviewing session's id, or None when unknown.
+        trailers: The role trailer lines to end with, or empty for none.
 
     Returns:
         The body to submit.
     """
     footer = f"Reviewed by agent `{agent_id}` in session `{session or 'unknown'}` through {PROG}."
+    if trailers:
+        footer = f"{footer}\n\n{trailers}"
     text = body.strip()
     return f"{text}\n\n---\n{footer}" if text else footer
 
@@ -289,60 +304,6 @@ def _identifier(value: str) -> str:
     """
     if not IDENTIFIER_PATTERN.fullmatch(value):
         msg = "must be letters, digits, '.', '_', ':' or '-', at most 128 characters"
-        raise argparse.ArgumentTypeError(msg)
-    return value
-
-
-def _repository(value: str) -> str:
-    """Validate a `--repo` argument.
-
-    Args:
-        value: The argument as typed.
-
-    Returns:
-        The value.
-
-    Raises:
-        argparse.ArgumentTypeError: It is not `owner/name`.
-    """
-    if not REPOSITORY_PATTERN.fullmatch(value) or value.split("/", 1)[1] in {".", ".."}:
-        msg = "must be owner/name"
-        raise argparse.ArgumentTypeError(msg)
-    return value
-
-
-def _number(value: str) -> int:
-    """Validate a pull request number.
-
-    Args:
-        value: The argument as typed.
-
-    Returns:
-        The number.
-
-    Raises:
-        argparse.ArgumentTypeError: It is not a positive whole number.
-    """
-    if not value.isdigit() or int(value) <= 0:
-        msg = "must be a positive whole number"
-        raise argparse.ArgumentTypeError(msg)
-    return int(value)
-
-
-def _commit(value: str) -> str:
-    """Validate a `--commit` argument.
-
-    Args:
-        value: The raw argument.
-
-    Returns:
-        The commit sha.
-
-    Raises:
-        argparse.ArgumentTypeError: It is not a full 40-character lowercase hex sha.
-    """
-    if not COMMIT_PATTERN.fullmatch(value):
-        msg = "must be a full 40-character lowercase hex commit sha"
         raise argparse.ArgumentTypeError(msg)
     return value
 
@@ -376,13 +337,14 @@ def build_parser() -> argparse.ArgumentParser:
         description="Submit one pull request review as the WebbPulse Reviewer App.",
         allow_abbrev=False,
     )
-    parser.add_argument("number", type=_number, help="the pull request number")
-    parser.add_argument("--repo", "-R", required=True, type=_repository, help="the repository, as owner/name")
+    parser.add_argument("number", type=number_argument, help="the pull request number")
+    parser.add_argument("--repo", "-R", required=True, type=repository_argument, help="the repository, as owner/name")
     parser.add_argument("--agent-id", default="", help="the reviewing agent's id; required")
     parser.add_argument("--body", "-b", required=True, type=_body, help="the review text")
     parser.add_argument(
-        "--commit", type=_commit, default=None, help="the head commit to approve; refused unless it is the head"
+        "--commit", type=commit_argument, default=None, help="the head commit to approve; refused unless it is the head"
     )
+    parser.add_argument("--role", choices=REVIEW_ROLES, default=None, help="the role this review speaks for")
     event = parser.add_mutually_exclusive_group(required=True)
     event.add_argument("--approve", dest="event", action="store_const", const="APPROVE")
     event.add_argument("--request-changes", dest="event", action="store_const", const="REQUEST_CHANGES")
@@ -587,8 +549,12 @@ def submit_review(
     token: str,
     transport: httpx.BaseTransport | None,
     commit: str | None = None,
+    role: ReviewRole | None = None,
 ) -> str:
     """Check the pull request and submit the review on its head commit.
+
+    A role review is submitted against `commit` when one is given, which an approval requires to
+    be the head, and its trailer names that same commit.
 
     Args:
         repo: The repository's `owner/name`.
@@ -601,6 +567,7 @@ def submit_review(
         token: The Reviewer App installation token.
         transport: The transport under the allowlist, for tests.
         commit: The head commit the caller expects, or None to take GitHub's.
+        role: The role the review speaks for, already allowed by the roster, or None.
 
     Returns:
         A one-line summary of the submitted review, without the token.
@@ -632,14 +599,16 @@ def submit_review(
             if reason is not None:
                 msg = f"refusing to approve {repo}#{number}: {reason}"
                 raise ReviewRefused(msg)
-        payload = {"event": event, "body": review_body(body, agent_id, session), "commit_id": facts.head_sha}
+        target = commit if role is not None and commit is not None else facts.head_sha
+        trailers = role_trailers(role, target) if role is not None else ""
+        payload = {"event": event, "body": review_body(body, agent_id, session, trailers), "commit_id": target}
         response = client.post(reviews_path, json=payload)
         if response.status_code != httpx.codes.OK:
             msg = f"GitHub refused the review on {repo}#{number}: {_error_message(response)}"
             raise GitHubError(msg)
         data = _json(response)
     review_id = data.get("id") if isinstance(data, dict) else None
-    return f"{event} review {review_id} submitted on {repo}#{number} at {facts.head_sha}"
+    return f"{event} review {review_id} submitted on {repo}#{number} at {target}"
 
 
 def _caller_refusal(environ: Mapping[str, str], agent: str, session: str | None) -> str | None:
@@ -732,6 +701,7 @@ def main(
     http: httpx.Client | None = None,
     transport: httpx.BaseTransport | None = None,
     ledger: AuthorshipLedger | None = None,
+    roster: Path | None = None,
     clock: Callable[[], float] = time.time,
 ) -> int:
     """Run the CLI and return its exit code.
@@ -745,6 +715,7 @@ def main(
         http: An `httpx.Client` for the token exchange, for tests.
         transport: The transport under the review allowlist, for tests.
         ledger: The authorship ledger, defaulting to the one `environ` points at.
+        roster: The role roster file, for tests; only `--role` reads it.
         clock: The epoch-seconds clock.
 
     Returns:
@@ -771,6 +742,12 @@ def main(
     except argparse.ArgumentTypeError as exc:
         print(f"{PROG}: argument --agent-id: {exc}", file=err)
         return EXIT_USAGE
+    refused = body_refusal(args.body, args.role)
+    if refused is None and args.role is not None:
+        refused = roster_refusal(args.role, reviewer, roster)
+    if refused is not None:
+        print(f"{PROG}: refusing to submit: {refused}", file=err)
+        return EXIT_REFUSED
     session = session_id(env)
     if args.event == "APPROVE":
         reason = _caller_refusal(env, reviewer, session)
@@ -795,6 +772,7 @@ def main(
             token=token,
             transport=transport,
             commit=args.commit,
+            role=args.role,
         )
     except ReviewRefused as exc:
         print(f"{PROG}: {exc}", file=err)

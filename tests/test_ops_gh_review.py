@@ -216,6 +216,7 @@ def _run(
     *argv: str,
     session: str | None = REVIEWER_SESSION,
     environ: Mapping[str, str] | None = None,
+    roster: Path | None = None,
 ) -> Result:
     """Run `webbpulse-gh-review` once.
 
@@ -225,6 +226,7 @@ def _run(
         *argv: The arguments.
         session: The calling session id, or None for none.
         environ: More environment for the call.
+        roster: The role roster, defaulting to a file that does not exist beside the ledger.
 
     Returns:
         The exit code and output.
@@ -243,6 +245,7 @@ def _run(
         http=httpx.Client(transport=transport),
         transport=transport,
         ledger=ledger,
+        roster=roster or ledger.path.with_name("absent-roster.json"),
         clock=lambda: NOW,
     )
     return Result(code=code, stdout=out.getvalue(), stderr=err.getvalue())
@@ -755,3 +758,135 @@ def test_a_satisfied_floor_lets_the_review_through(github: GitHub, ledger: Autho
     result = _run(github, ledger, *_review_args("--comment"), environ={"WEBBPULSE_GH_MIN_VERSION": "0.1.0"})
 
     assert result.code == EXIT_OK
+
+
+EVENTS = ("--approve", "--request-changes", "--comment")
+SEC_BODY = f"SEC review: APPROVE at {HEAD_SHA}"
+
+
+def _roster(ledger: AuthorshipLedger, content: str | None = None) -> Path:
+    """Write a role roster beside the ledger.
+
+    Args:
+        ledger: The ledger, whose directory is the test's own.
+        content: The file's text, defaulting to a roster that lists `AGENT_ID` for security.
+
+    Returns:
+        The roster's path.
+    """
+    path = ledger.path.with_name("review-roles.json")
+    default = {"version": 1, "roles": {"sec": [AGENT_ID]}, "updated_at": "2026-12-28T00:00:00Z"}
+    path.write_text(json.dumps(default) if content is None else content, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("event", EVENTS)
+@pytest.mark.parametrize("body", [SEC_BODY, "\n \n> **sec Review** of the diff", "## SEC REVIEW: blocked"])
+def test_a_security_review_body_without_the_role_is_refused(
+    github: GitHub, ledger: AuthorshipLedger, event: str, body: str
+) -> None:
+    """A body that opens as a security review needs `--role sec`, for every action."""
+    result = _run(github, ledger, *_review_args(event, body), roster=_roster(ledger))
+    assert result.code == EXIT_REFUSED
+    assert "needs --role sec" in result.stderr
+    assert github.requests == []
+
+
+@pytest.mark.parametrize("role", [[], ["--role", "sec"]])
+@pytest.mark.parametrize("line", ["Review-Role: sec", f"> reviewed-head: {HEAD_SHA}"])
+def test_a_body_may_not_write_a_role_trailer_itself(
+    github: GitHub, ledger: AuthorshipLedger, role: list[str], line: str
+) -> None:
+    """A trailer in the reviewer's own text is refused, so an ordinary review cannot pass for a role's."""
+    args = [*_review_args("--approve", f"Fine.\n{line}"), *role]
+    result = _run(github, ledger, *args, roster=_roster(ledger))
+    assert result.code == EXIT_REFUSED
+    assert "only --role may add" in result.stderr
+    assert github.requests == []
+
+
+@pytest.mark.parametrize(
+    ("content", "problem"),
+    [
+        (None, "does not exist"),
+        ("{", "is not valid JSON"),
+        ("[]", "is not a JSON object"),
+        (json.dumps({"version": 2, "roles": {"sec": [AGENT_ID]}}), "is not a version 1 roster"),
+        (json.dumps({"roles": {"sec": [AGENT_ID]}}), "is not a version 1 roster"),
+        (json.dumps({"version": 1, "roles": {"sec": AGENT_ID}}), "does not hold a list"),
+        (json.dumps({"version": 1, "roles": {"sec": [AUTHOR_AGENT]}}), "does not list agent"),
+        (json.dumps({"version": 1, "roles": {}}), "does not list agent"),
+    ],
+)
+@pytest.mark.parametrize("event", EVENTS)
+def test_the_role_is_refused_unless_the_roster_lists_the_agent(
+    github: GitHub, ledger: AuthorshipLedger, content: str | None, problem: str, event: str
+) -> None:
+    """A missing, broken or silent roster refuses the role, naming the file and who fixes it."""
+    path = ledger.path.with_name("missing.json") if content is None else _roster(ledger, content)
+    result = _run(github, ledger, *_review_args(event, SEC_BODY), "--role", "sec", roster=path)
+    assert result.code == EXIT_REFUSED
+    assert f"{path} {problem}" in result.stderr
+    assert "the hub must add the id" in result.stderr
+    assert github.requests == []
+
+
+def test_an_unreadable_roster_refuses_the_role(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """A roster that cannot be read as a file refuses the role."""
+    result = _run(github, ledger, *_review_args("--comment", SEC_BODY), "--role", "sec", roster=ledger.path.parent)
+    assert result.code == EXIT_REFUSED
+    assert "could not be read" in result.stderr
+
+
+@pytest.mark.parametrize("event", EVENTS)
+@pytest.mark.parametrize("commit", [[], ["--commit", HEAD_SHA]])
+def test_a_rostered_role_review_ends_with_its_trailers(
+    github: GitHub, ledger: AuthorshipLedger, event: str, commit: list[str]
+) -> None:
+    """The role and the exact commit the review is submitted against close the body."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    args = [*_review_args(event, SEC_BODY), "--role", "sec", *commit]
+    result = _run(github, ledger, *args, roster=_roster(ledger))
+    assert result.code == EXIT_OK, result.stderr
+    [review] = github.reviews()
+    assert review["commit_id"] == HEAD_SHA
+    assert str(review["body"]).startswith(SEC_BODY)
+    assert str(review["body"]).splitlines()[-2:] == ["Review-Role: sec", f"Reviewed-Head: {HEAD_SHA}"]
+
+
+def test_a_role_rejection_of_an_older_commit_names_that_commit(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """The trailer and `commit_id` are both `--commit` when the head has moved on."""
+    _store_secret()
+    older = "c" * 40
+    args = [*_review_args("--request-changes", "SEC review: blocked"), "--role", "sec", "--commit", older]
+    result = _run(github, ledger, *args, roster=_roster(ledger))
+    assert result.code == EXIT_OK, result.stderr
+    [review] = github.reviews()
+    assert review["commit_id"] == older
+    assert str(review["body"]).endswith(f"Reviewed-Head: {older}")
+
+
+def test_the_role_does_not_let_an_author_approve_its_own_work(github: GitHub, ledger: AuthorshipLedger) -> None:
+    """Separation of duties still applies to a rostered agent."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION, agent=AGENT_ID)
+    args = [*_review_args("--approve", SEC_BODY), "--role", "sec"]
+    result = _run(github, ledger, *args, roster=_roster(ledger))
+    assert result.code == EXIT_REFUSED
+    assert github.reviews() == []
+
+
+@pytest.mark.parametrize("event", EVENTS)
+@pytest.mark.parametrize("content", [None, "{"])
+def test_an_ordinary_review_never_needs_the_roster(
+    github: GitHub, ledger: AuthorshipLedger, event: str, content: str | None
+) -> None:
+    """Without a role, a missing or broken roster changes nothing and no trailer is added."""
+    _store_secret()
+    _record(ledger, AUTHOR_SESSION)
+    path = ledger.path.with_name("missing.json") if content is None else _roster(ledger, content)
+    result = _run(github, ledger, *_review_args(event), roster=path)
+    assert result.code == EXIT_OK, result.stderr
+    [review] = github.reviews()
+    assert "Review-Role" not in str(review["body"])
