@@ -539,6 +539,7 @@ def test_the_glue_stores_write_without_a_sink_by_default(identity_tables: Any) -
     assert tokens.get("t1") == _refresh_token()
 
 
+@pytest.mark.usefixtures("rate_limit_table")
 def test_build_dynamo_router_hands_the_sink_to_the_stores_it_builds(
     identity_tables: Any, fake_kms: Any, users: DynamoUsersRepository[User]
 ) -> None:
