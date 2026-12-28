@@ -16,6 +16,9 @@ those. Anything that records a URL goes through here first.
   redacts each: absolute URLs of any scheme, relative ones carrying a query or a fragment,
   and a bare path introduced as a URL, such as urllib3's `with url: /reset/<token>`.
 - `redact_urls_in_data` does the same for every string inside nested dicts and lists.
+- `redact_secrets_in_data` does that too, and also replaces the whole value under any
+  mapping key that `is_sensitive_name` flags, at any depth, so a structured log field
+  named for a credential is masked whatever its value looks like.
 
 Every replacement is the same marker, `REDACTED` (`[redacted]`), which `webbpulse.logging`
 re-exports and uses for its own masking. This module needs nothing beyond the standard library.
@@ -38,6 +41,7 @@ __all__ = [
     "redact_path",
     "redact_query",
     "redact_route",
+    "redact_secrets_in_data",
     "redact_url",
     "redact_urls_in_data",
     "redact_urls_in_text",
@@ -456,3 +460,26 @@ def redact_urls_in_data(value: object) -> object:
     if isinstance(value, list | tuple):
         return [redact_urls_in_data(item) for item in value]
     return value
+
+
+def redact_secrets_in_data(value: object) -> object:
+    """Redact every URL in a value and mask every value stored under a credential-named key.
+
+    Args:
+        value: Any value, such as a structured log field.
+
+    Returns:
+        A redacted copy, as `redact_urls_in_data` makes, in which the value under each
+        string mapping key that `is_sensitive_name` flags is `REDACTED`, at any nesting depth
+        and whatever its type.
+    """
+    if isinstance(value, Mapping):
+        return {
+            redact_urls_in_text(key) if isinstance(key, str) else key: REDACTED
+            if isinstance(key, str) and is_sensitive_name(key)
+            else redact_secrets_in_data(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [redact_secrets_in_data(item) for item in value]
+    return redact_urls_in_data(value)

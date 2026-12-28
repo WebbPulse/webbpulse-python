@@ -24,6 +24,7 @@ from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRe
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.util.types import AttributeValue
 
 from webbpulse import otel
 from webbpulse.http import create_app, mount_all
@@ -35,6 +36,7 @@ from webbpulse.url_redaction import (
     redact_path,
     redact_query,
     redact_route,
+    redact_secrets_in_data,
     redact_url,
     redact_urls_in_data,
     redact_urls_in_text,
@@ -625,3 +627,184 @@ def test_configure_tracing_redacts_spans_with_no_app(monkeypatch: pytest.MonkeyP
         otel._CONFIGURED = False
         otel._PROCESSOR = None
         _clear_global_tracer_provider()
+
+
+FAKE_SIGNATURE = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+FAKE_SESSION_TOKEN = "FwoGZXIvYXdzEFAKEsessionTOKENvalue0123456789"
+PRESIGNED_URL = (
+    "https://bucket.s3.us-west-2.amazonaws.com/exports/report.csv"
+    "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    "&X-Amz-Credential=ASIAFAKEFAKEFAKEFAKE%2F20261227%2Fus-west-2%2Fs3%2Faws4_request"
+    "&X-Amz-Date=20261227T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host"
+    f"&X-Amz-Security-Token={FAKE_SESSION_TOKEN}&X-Amz-Signature={FAKE_SIGNATURE}&part=2"
+)
+
+
+def _redacting_provider() -> tuple[TracerProvider, InMemorySpanExporter]:
+    """A provider that redacts every span the way `configure_tracing` arranges, exporting to memory.
+
+    Returns:
+        The provider and the exporter its finished spans land in.
+    """
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    otel._redact_errors_on_every_span(provider)
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    return provider, memory
+
+
+def _assert_presigned_url_redacted(value: AttributeValue | None) -> None:
+    """Check one exported URL attribute lost the presigned URL's signature and session token.
+
+    Args:
+        value: The attribute as exported.
+    """
+    assert isinstance(value, str)
+    assert FAKE_SIGNATURE not in value
+    assert FAKE_SESSION_TOKEN not in value
+    assert f"X-Amz-Signature={REDACTED}" in value
+    assert f"X-Amz-Security-Token={REDACTED}" in value
+    assert value.startswith("https://bucket.s3.us-west-2.amazonaws.com/exports/report.csv?")
+    assert value.endswith("&part=2")
+
+
+@pytest.mark.parametrize("key", ["url.full", "http.url"])
+def test_a_child_span_url_set_at_start_is_redacted(key: str) -> None:
+    """A presigned URL passed to `start_span` loses its signature and token before export."""
+    provider, memory = _redacting_provider()
+    with provider.get_tracer("probe").start_as_current_span("S3.GetObject", attributes={key: PRESIGNED_URL}):
+        pass
+
+    (span,) = memory.get_finished_spans()
+    _assert_presigned_url_redacted((span.attributes or {}).get(key))
+
+
+@pytest.mark.parametrize("key", ["url.full", "http.url"])
+def test_a_child_span_url_set_later_is_redacted(key: str) -> None:
+    """A URL written by `set_attribute` or `set_attributes` after the span started is redacted."""
+    provider, memory = _redacting_provider()
+    tracer = provider.get_tracer("probe")
+    with tracer.start_as_current_span("one") as one:
+        one.set_attribute(key, PRESIGNED_URL)
+    with tracer.start_as_current_span("many") as many:
+        many.set_attributes({key: PRESIGNED_URL, "http.request.method": "GET"})
+
+    spans = memory.get_finished_spans()
+    assert len(spans) == 2
+    for span in spans:
+        _assert_presigned_url_redacted((span.attributes or {}).get(key))
+    assert (spans[1].attributes or {}).get("http.request.method") == "GET"
+
+
+def test_query_target_and_path_attributes_on_a_child_span_are_redacted() -> None:
+    """`url.query`, `http.target` and `url.path` are redacted at start and when set later."""
+    provider, memory = _redacting_provider()
+    tracer = provider.get_tracer("probe")
+    query = f"token={FAKE_TOKEN}&page=2"
+    target = f"/reset/{FAKE_TOKEN}?{query}"
+    with tracer.start_as_current_span("start", attributes={"url.query": query, "http.target": target}):
+        pass
+    with tracer.start_as_current_span("later") as later:
+        later.set_attribute("url.query", query)
+        later.set_attribute("http.target", target)
+        later.set_attribute("url.path", f"/reset/{FAKE_TOKEN}")
+
+    for span in memory.get_finished_spans():
+        attributes = span.attributes or {}
+        assert attributes.get("url.query") == f"token={REDACTED}&page=2"
+        assert attributes.get("http.target") == f"/reset/{REDACTED}?token={REDACTED}&page=2"
+        assert not _leaks(_span_text(span))
+    assert (memory.get_finished_spans()[1].attributes or {}).get("url.path") == f"/reset/{REDACTED}"
+
+
+def test_other_child_span_attributes_are_kept() -> None:
+    """Attributes outside the URL keys are written as given, even when they hold a URL."""
+    provider, memory = _redacting_provider()
+    with provider.get_tracer("probe").start_as_current_span("call", attributes={"note": "x?token=raw"}) as span:
+        span.set_attribute("rpc.method", "GetObject")
+        span.set_attribute("url.full", "https://api.example.com/v1/items?page=2")
+
+    (finished,) = memory.get_finished_spans()
+    attributes = finished.attributes or {}
+    assert attributes.get("note") == "x?token=raw"
+    assert attributes.get("rpc.method") == "GetObject"
+    assert attributes.get("url.full") == "https://api.example.com/v1/items?page=2"
+
+
+def test_tail_sampling_redacts_child_span_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker on `configure_tracing` gets child span URL attributes redacted too."""
+    memory = InMemorySpanExporter()
+    monkeypatch.setattr(otel, "_build_span_exporter", lambda *_args, **_kwargs: memory)
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    _clear_global_tracer_provider()
+    try:
+        assert otel.configure_tracing("probe", endpoint="https://ingest.example.com/v1/traces", force=True)
+        with trace.get_tracer("probe").start_as_current_span("job", attributes={"url.full": PRESIGNED_URL}) as span:
+            span.set_attribute("http.url", PRESIGNED_URL)
+        otel.flush_tracing()
+        (finished,) = memory.get_finished_spans()
+        _assert_presigned_url_redacted((finished.attributes or {}).get("url.full"))
+        _assert_presigned_url_redacted((finished.attributes or {}).get("http.url"))
+    finally:
+        otel.shutdown_tracing(100)
+        otel._CONFIGURED = False
+        otel._PROCESSOR = None
+        _clear_global_tracer_provider()
+
+
+def test_redact_secrets_in_data_masks_credential_named_keys_at_any_depth() -> None:
+    """A value under a credential-named key is masked in dicts, inside lists, whatever its type."""
+    original: dict[object, object] = {
+        "auth": {"api_key": "fake-api-key-value", "region": "us-west-2"},
+        "calls": [{"client_secret": 12345, "attempt": 1}, ({"refresh_token": ["a", "b"]},)],
+        "headers": {"X-Amz-Security-Token": {"nested": "fake"}},
+        "count": 3,
+        7: "plain",
+    }
+
+    assert redact_secrets_in_data(original) == {
+        "auth": REDACTED,
+        "calls": [{"client_secret": REDACTED, "attempt": 1}, [{"refresh_token": REDACTED}]],
+        "headers": {"X-Amz-Security-Token": REDACTED},
+        "count": 3,
+        7: "plain",
+    }
+    assert redact_secrets_in_data({"wrapper": {"api_key": "fake"}}) == {"wrapper": {"api_key": REDACTED}}
+    assert redact_secrets_in_data({"link": "/cb?token=short"}) == {"link": f"/cb?token={REDACTED}"}
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({"token": "fake-token-value"}, {"token": REDACTED}),
+        ({"password": 1234}, {"password": REDACTED}),
+        ({"api_key": {"id": "fake"}}, {"api_key": REDACTED}),
+        ({"payload": {"auth": {"api_key": "fake-key"}}}, {"payload": {"auth": REDACTED}}),
+        ({"payload": {"inner": {"api_key": "fake-key"}}}, {"payload": {"inner": {"api_key": REDACTED}}}),
+        ({"rows": [{"secret": "fake"}, {"id": 2}]}, {"rows": [{"secret": REDACTED}, {"id": 2}]}),
+    ],
+)
+def test_json_formatter_masks_credential_named_extras(
+    extra: dict[str, object],
+    expected: dict[str, object],
+) -> None:
+    """A credential-named extra is masked at the top level and nested, whatever its value."""
+    record = logging.LogRecord("app", logging.INFO, "/app.py", 1, "hello", (), None)
+    record.__dict__.update(extra)
+
+    payload = json.loads(JsonFormatter().format(record))
+
+    for key, value in expected.items():
+        assert payload[key] == value
+
+
+def test_json_formatter_keeps_non_credential_extras() -> None:
+    """Extras whose names are not credential names come through unchanged."""
+    extra: dict[str, object] = {"count": 3, "job_id": "job-1", "detail": {"region": "us-west-2", "ok": True}}
+    record = logging.LogRecord("app", logging.INFO, "/app.py", 1, "hello", (), None)
+    record.__dict__.update(extra)
+
+    payload = json.loads(JsonFormatter().format(record))
+
+    for key, value in extra.items():
+        assert payload[key] == value

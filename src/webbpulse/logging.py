@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, TextIO
 
-from webbpulse.url_redaction import REDACTED, redact_urls_in_data, redact_urls_in_text
+from webbpulse.url_redaction import REDACTED, is_sensitive_name, redact_secrets_in_data, redact_urls_in_text
 
 __all__ = [
     "EXTRA_COLLISION_PREFIX",
@@ -243,7 +243,7 @@ class JsonFormatter(logging.Formatter):
 
         for key, value in record.__dict__.items():
             if key not in _RESERVED and key not in payload and not key.startswith("_"):
-                payload[key] = redact_urls_in_data(value)
+                payload[key] = REDACTED if is_sensitive_name(key) else redact_secrets_in_data(value)
 
         for key, value in _request_context().items():
             payload.setdefault(key, value)
