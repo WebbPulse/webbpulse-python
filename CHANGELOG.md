@@ -5,6 +5,20 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.251.0
+
+### Breaking
+
+- The rate limiter, lockout and email send cap now refuse when their table is unreachable. Every function that limits requests needs the `<DYNAMODB_TABLE_PREFIX>-rate-limits` table and a read/write grant on its role, in staging and production. On Lambda a missing prefix, table or grant now fails at startup. (PLAT-1037)
+
+### Changed
+
+- `RateLimiter`, `TieredRateLimiter` and the `rate_limit` dependency answer 429 with a `Retry-After` of at most five seconds when they cannot count, set `failed_closed` on the decision and emit `RateLimitFailedClosed`. An alarm on `RateLimitFailedOpen` should also cover it. `on_error="open"` keeps the old behaviour for one limit.
+- The sign-in lockout locks for five seconds when the attempt history is unreadable, and emits `LockoutFailedClosed`.
+- `EmailSendCap` refuses a send it cannot count, including notification mail, and emits `EmailCapFailedClosed`. `on_error="open"` opts out.
+- `rate_limit_middleware` still allows requests by default, and `LimitClass(on_error="closed")` closes one class. `SignupVelocityDetector` treats a failed-closed decision as an outage, so it does not suspend organizations.
+- The startup check runs when a limiter or cap is built, so one built on first use raises `RateLimitTableUnavailableError` in that request instead. The check only reads: a role with `GetItem` but not `UpdateItem` starts, then answers 429.
+
 ## 0.250.0
 
 ### Changed
