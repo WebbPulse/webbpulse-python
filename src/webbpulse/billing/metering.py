@@ -3,7 +3,9 @@
 Products aggregate usage in process with `UsageAggregator` and flush one `UsageBatch` per
 (org, meter). `DynamoUsageCounter.add` writes a batch as one non-transactional `UpdateItem`
 on the org's hourly counter, `ADD value :n, batch_ids :id`, conditioned on `batch_ids` not
-already holding the batch id, so a retried flush counts nothing. Only `ledgered` meters, the
+already holding the batch id, so a retried flush counts nothing. An hourly item holds a
+bounded number of batch ids; once it is full, later batches go to overflow items beside it,
+chosen by the batch id's hash, so a retry always finds the item that counted it. Only `ledgered` meters, the
 TF and OMNI meters that cost WebbPulse money, also keep one ledger line per event:
 `DynamoUsageCounter.record` writes the line and the counter increment in one transaction,
 conditioned on the line not existing, so the counter never grows a per-event batch id. That is
@@ -32,10 +34,12 @@ Every item carries a TTL. The layout and the decisions are in the Standupless do
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import re
 import time
+from base64 import urlsafe_b64encode
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -130,6 +134,13 @@ MAX_REPORT_AGE: Final = timedelta(hours=20)
 DEFAULT_REPORT_LOOKBACK_HOURS: Final = 3
 """How many closed hours each hourly run covers, so a missed run is caught up."""
 
+_MAX_BATCH_IDS: Final = 256
+"""How many batch ids one counter item holds before later batches go to its overflow items."""
+
+_MAX_REMEMBERED_ITEMS: Final = 128
+"""How many full counter items a `DynamoUsageCounter` remembers the batch ids of."""
+
+_OVERFLOW: Final = "#"
 _USAGE_ENTITY: Final = "USAGE"
 _RESERVE_ENTITY: Final = "RESERVE"
 _PK: Final = "pk"
@@ -243,6 +254,26 @@ def _check_scope(value: str | None) -> str | None:
 def _count_stem(meter: str, scope: str | None) -> str:
     """The sort key prefix every hourly counter of one meter and scope starts with."""
     return f"{_COUNT_PREFIX}{meter}#" if scope is None else f"{_COUNT_PREFIX}{meter}@{scope}#"
+
+
+def _overflow_slot(batch_id: str, depth: int) -> tuple[str, str]:
+    """Where a batch id is held at one overflow depth.
+
+    Each depth fans out sixteen ways on one more hex digit of the id's hash, so an id has one
+    fixed path of items and a retry walks the same one.
+
+    Args:
+        batch_id: The batch id.
+        depth: 0 for the hourly item, 1 for the overflow items it fills into, and so on.
+
+    Returns:
+        The suffix the item's sort key carries after the hour, and the token its `batch_ids`
+        holds: the id itself on the hourly item, and a fixed 16 character digest below it.
+    """
+    if depth == 0:
+        return "", batch_id
+    digest = hashlib.sha256(batch_id.encode()).digest()
+    return f"{_OVERFLOW}{digest.hex()[:depth]}", urlsafe_b64encode(digest[-12:]).decode()
 
 
 def _previous_period(period: str) -> str:
@@ -759,7 +790,11 @@ class DynamoUsageCounter:
     Items, every one with a TTL on `expires_at`:
 
     - `<org_id>#USAGE#<YYYY-MM>` / `COUNT#<meter>#<window_start>`: an hourly counter, with
-      `value` and the `batch_ids` string set.
+      `value` and the `batch_ids` string set, which stops growing at a fixed count.
+    - `<org_id>#USAGE#<YYYY-MM>` / `COUNT#<meter>#<window_start>#<hash prefix>`: an overflow
+      counter for batches that arrived once the hourly item was full, with the same
+      attributes and `batch_ids` holding digests. An hour's usage is the sum of its hourly
+      item and its overflow items. Scoped counters overflow the same way.
     - `<org_id>#USAGE#<YYYY-MM>` / `COUNT#<meter>@<scope>#<window_start>`: a scoped hourly
       counter, such as a project's, kept apart from the org's so its totals never include it.
     - `<org_id>#USAGE#<YYYY-MM>` / `GAUGE#<meter>`: a gauge's latest snapshot.
@@ -796,6 +831,7 @@ class DynamoUsageCounter:
         self._cache_seconds = total_cache_seconds
         self._closed: dict[tuple[OrgId, str, str], tuple[datetime, int]] = {}
         self._open: dict[tuple[OrgId, str], tuple[datetime, int]] = {}
+        self._full: dict[tuple[OrgId, str], frozenset[str]] = {}
 
     def meter(self, name: str) -> Meter:
         """The meter called `name`.
@@ -845,7 +881,13 @@ class DynamoUsageCounter:
         return {_PK: self._usage_pk(org_id, period), _SK: f"GAUGE#{meter}"}
 
     async def add(self, batch: UsageBatch) -> bool:
-        """Count a batch with one conditional `UpdateItem ADD`.
+        """Count a batch with a conditional `UpdateItem ADD`.
+
+        The value and the batch id land in one item write, so a batch is counted exactly once
+        however often it is retried. An item that already holds its limit of batch ids takes
+        no more, and the batch moves on to the next overflow item on its id's path. A full
+        item never changes its ids again, so they are remembered and later batches skip it
+        without a request.
 
         Args:
             batch: The batch.
@@ -857,11 +899,39 @@ class DynamoUsageCounter:
             UnknownMeter: When the meter is unknown.
             MeteringError: When the meter is a gauge.
         """
-        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
-
         self._sum_meter(batch.meter)
         window = batch.window_start or window_start(self._clock())
-        key = self._count_key(batch.org_id, batch.meter, window, batch.scope)
+        hour_key = self._count_key(batch.org_id, batch.meter, window, batch.scope)
+        depth = 0
+        while True:
+            suffix, token = _overflow_slot(batch.batch_id, depth)
+            key = {**hour_key, _SK: f"{hour_key[_SK]}{suffix}"}
+            held = self._full.get((batch.org_id, key[_SK]))
+            if held is None:
+                if await self._add_to_item(batch, key, window, token):
+                    self._open.pop((batch.org_id, hour_key[_SK]), None)
+                    return True
+                held = await self._held_batch_ids(batch.org_id, key)
+            if token in held:
+                return False
+            if len(held) >= _MAX_BATCH_IDS:
+                depth += 1
+
+    async def _add_to_item(self, batch: UsageBatch, key: dict[str, str], window: datetime, token: str) -> bool:
+        """Add a batch to one counter item, unless the item holds its token or is full.
+
+        Args:
+            batch: The batch.
+            key: The counter item's key.
+            window: The hour the batch counts in.
+            token: What `batch_ids` holds for the batch on this item.
+
+        Returns:
+            True when counted, False when the item refused it.
+        """
+        from boto3.dynamodb.conditions import Attr  # noqa: PLC0415
+
+        ids = Attr(_BATCH_IDS)
         try:
             await asyncio.to_thread(
                 self.repository.update,
@@ -879,14 +949,49 @@ class DynamoUsageCounter:
                     ":org": batch.org_id,
                     ":meter": batch.meter,
                     ":n": batch.value,
-                    ":ids": {batch.batch_id},
+                    ":ids": {token},
                 },
-                condition=~Attr(_BATCH_IDS).contains(batch.batch_id),
+                condition=ids.not_exists() | (~ids.contains(token) & ids.size().lt(_MAX_BATCH_IDS)),
             )
         except ConditionFailed:
             return False
-        self._open.pop((batch.org_id, key[_SK]), None)
         return True
+
+    async def _held_batch_ids(self, org_id: OrgId, key: dict[str, str]) -> frozenset[str]:
+        """The batch ids one counter item holds, remembered once the item is full.
+
+        Args:
+            org_id: The org.
+            key: The counter item's key.
+
+        Returns:
+            The item's `batch_ids`, empty when it has none.
+        """
+        item = await asyncio.to_thread(self.repository.get, key, consistent=True)
+        stored = item.get(_BATCH_IDS) if item is not None else None
+        held = frozenset(str(entry) for entry in stored) if isinstance(stored, set | frozenset) else frozenset[str]()
+        if len(held) >= _MAX_BATCH_IDS:
+            while len(self._full) >= _MAX_REMEMBERED_ITEMS:
+                self._full.pop(next(iter(self._full)), None)
+            self._full[(org_id, key[_SK])] = held
+        return held
+
+    async def _hour_total(self, org_id: OrgId, period: str, hour_sk: str) -> int:
+        """One hour's usage: its hourly item and any overflow items, in one consistent query.
+
+        Args:
+            org_id: The org.
+            period: The month the hour is in, `YYYY-MM`.
+            hour_sk: The hourly item's sort key.
+
+        Returns:
+            The counted value, zero when nothing was counted.
+        """
+        from boto3.dynamodb.conditions import Key  # noqa: PLC0415
+
+        condition = Key(_PK).eq(self._usage_pk(org_id, period)) & Key(_SK).begins_with(hour_sk)
+        items = await asyncio.to_thread(self._aggregate_query, condition)
+        return sum(_as_int(item.get(_VALUE)) for item in items)
 
     async def record(self, event: UsageEvent) -> bool:
         """Write a ledger line for a ledgered event and count it, in one transaction.
@@ -1020,7 +1125,7 @@ class DynamoUsageCounter:
         return value
 
     async def window_total(self, org_id: OrgId, meter: str, window: datetime) -> int:
-        """One hourly counter's value.
+        """One hour's counted value, overflow items included.
 
         Args:
             org_id: The org.
@@ -1030,10 +1135,7 @@ class DynamoUsageCounter:
         Returns:
             The counted value, zero when nothing was counted.
         """
-        item = await asyncio.to_thread(
-            self.repository.get, self._count_key(org_id, meter, window_start(window)), consistent=True
-        )
-        return 0 if item is None else _as_int(item.get(_VALUE))
+        return await self._hour_total(org_id, usage_period(window), self._count_key(org_id, meter, window)[_SK])
 
     async def total(self, org_id: OrgId, meter: str, period: str) -> int:
         """The month's total of a `sum` meter, or the gauge of a `last` meter.
@@ -1079,7 +1181,9 @@ class DynamoUsageCounter:
         else:
             condition = Key(_PK).eq(self._usage_pk(org_id, period)) & Key(_SK).begins_with(prefix)
             items = await asyncio.to_thread(self._aggregate_query, condition)
-            closed = sum(_as_int(item.get(_VALUE)) for item in items if item.get(_SK) != open_sk)
+            closed = sum(
+                _as_int(item.get(_VALUE)) for item in items if open_sk is None or not str(item[_SK]).startswith(open_sk)
+            )
             self._closed[closed_key] = (current, closed)
         if open_sk is None:
             return closed
@@ -1087,10 +1191,7 @@ class DynamoUsageCounter:
         remembered = self._open.get(open_key)
         if not fresh and remembered is not None and (now - remembered[0]).total_seconds() < self._cache_seconds:
             return closed + remembered[1]
-        item = await asyncio.to_thread(
-            self.repository.get, {_PK: self._usage_pk(org_id, period), _SK: open_sk}, consistent=True
-        )
-        value = 0 if item is None else _as_int(item.get(_VALUE))
+        value = await self._hour_total(org_id, period, open_sk)
         self._open[open_key] = (now, value)
         return closed + value
 
@@ -1165,7 +1266,7 @@ class DynamoUsageCounter:
             raise ValueError(msg)
         last = window_start(_aware(end) - timedelta(microseconds=1))
         stem = _count_stem(meter, _check_scope(scope))
-        low, high = f"{stem}{_hour_iso(first)}", f"{stem}{_hour_iso(last)}"
+        low, high = f"{stem}{_hour_iso(first)}", f"{stem}{_hour_iso(last)}{_OVERFLOW}~"
         totals: dict[datetime, int] = {}
         month = quota_period_bounds("month", first)[0]
         while month <= last:
@@ -1173,7 +1274,8 @@ class DynamoUsageCounter:
             for item in await asyncio.to_thread(self._aggregate_query, condition):
                 value = _as_int(item.get(_VALUE))
                 if value:
-                    totals[_parse_iso(str(item[_SK])[len(stem) :])] = value
+                    hour = _parse_iso(str(item[_SK])[len(stem) :].partition(_OVERFLOW)[0])
+                    totals[hour] = totals.get(hour, 0) + value
             month = quota_period_bounds("month", month)[1]
         return totals
 
