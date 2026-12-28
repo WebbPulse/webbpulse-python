@@ -86,7 +86,7 @@ from webbpulse.identity.service import ACCESS_TOKEN_TYPE, MFA_TICKET_TYPE, Inval
 from webbpulse.identity.storage import IdentityTokenRecord, _totp_factor_from_item
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
@@ -2430,3 +2430,48 @@ def test_a_locked_mfa_step_over_http_is_a_429_with_retry_after(
         assert int(response.headers["retry-after"]) >= 1
     factor = stores.require_totp_factors().get(USER_ID)
     assert factor is not None and factor.is_active
+
+
+def test_an_account_disabled_between_the_two_legs_gets_no_session(
+    client: TestClient, mfa: MfaService, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """The second leg re-checks `may_authenticate` and answers with login's own refusal."""
+    seed_account(hooks, stores)
+    seed, _ = enrol(mfa)
+    first = client.post(f"{prefix()}{LOGIN_PATH}", json={"email": EMAIL, "password": PASSWORD}).json()
+    hooks.refuse = "This account is disabled."
+
+    refused = client.post(
+        f"{prefix()}{LOGIN_TOTP_PATH}",
+        json={"mfa_ticket": first["mfa_ticket"], "code": code_now(seed, offset=1)},
+    )
+
+    assert refused.status_code == 401
+    assert refused.json()["error_code"] == "ACCOUNT_DISABLED"
+    assert "access_token" not in refused.json()
+    assert not refused.cookies
+
+
+@pytest.mark.parametrize("operation", ["step_up", "disable_totp", "regenerate_recovery_codes"])
+def test_a_disabled_account_cannot_step_up_or_change_its_factors(
+    operation: str, flows: IdentityFlows, mfa: MfaService, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """A valid code buys a barred account nothing, and is not spent."""
+    seed_account(hooks, stores)
+    seed, _ = enrol(mfa)
+    code = code_now(seed, offset=1)
+    calls: dict[str, Callable[[], object]] = {
+        "step_up": lambda: flows.step_up(user_id=USER_ID, session_id="session", code=code),
+        "disable_totp": lambda: flows.disable_totp(user_id=USER_ID, code=code),
+        "regenerate_recovery_codes": lambda: flows.regenerate_recovery_codes(user_id=USER_ID, code=code),
+    }
+    hooks.refuse = "This account is disabled."
+
+    with pytest.raises(LoginRejected) as caught:
+        calls[operation]()
+
+    assert caught.value.error_code == "ACCOUNT_DISABLED"
+    factor = stores.require_totp_factors().get(USER_ID)
+    assert factor is not None and factor.is_active
+    hooks.refuse = ""
+    calls[operation]()

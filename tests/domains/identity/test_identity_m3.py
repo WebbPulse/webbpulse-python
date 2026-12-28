@@ -1928,3 +1928,104 @@ def test_the_floor_defaults_to_one_second() -> None:
         ).email_request_min_seconds
         == 1.0
     )
+
+
+def test_a_disabled_account_is_never_sent_a_reset_link(
+    flows: IdentityFlows,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    sender: RecordingEmailSender,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A reset request for a barred account mails nothing, raises nothing and is logged."""
+    seed_account(hooks, stores)
+    sender.clear()
+    hooks.refuse = "This account is disabled."
+
+    with caplog.at_level("INFO"):
+        flows.request_password_reset(EMAIL)
+
+    assert sender.last_for(EMAIL) is None
+    assert "account.refused" in _logged_events(caplog)
+
+
+def test_the_reset_request_route_answers_identically_for_a_disabled_account(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """The reset request route does not reveal that an address belongs to a disabled account."""
+    seed_account(hooks, stores)
+    hooks.refuse = "This account is disabled."
+
+    disabled = client.post(f"{prefix()}{RESET_REQUEST_PATH}", json={"email": EMAIL})
+    unknown = client.post(f"{prefix()}{RESET_REQUEST_PATH}", json={"email": OTHER_EMAIL})
+
+    assert disabled.status_code == unknown.status_code == 200
+    assert disabled.content == unknown.content
+
+
+def test_an_account_disabled_after_the_link_was_mailed_cannot_reset(
+    client: TestClient, flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, sender: RecordingEmailSender
+) -> None:
+    """A live link for a barred account answers exactly as a dead one, is spent, and writes nothing."""
+    seed_account(hooks, stores)
+    sender.clear()
+    flows.request_password_reset(EMAIL)
+    token = token_from(sender)
+    sender.clear()
+    path = f"{prefix()}{RESET_CONFIRM_PATH}"
+    hooks.refuse = "This account is disabled."
+
+    disabled = client.post(path, json={"token": token, "new_password": "short"})
+    unknown = client.post(path, json={"token": "no-such-token", "new_password": "short"})
+
+    assert disabled.status_code == unknown.status_code == 400
+    assert disabled.json()["error_code"] == unknown.json()["error_code"] == "INVALID_LINK"
+    assert disabled.json()["message"] == unknown.json()["message"]
+    assert hooks.verified == []
+    assert sender.last_for(EMAIL) is None
+
+    hooks.refuse = ""
+    assert flows.login(email=EMAIL, password=PASSWORD).access_token
+    with pytest.raises(ConfirmationFailed):
+        flows.confirm_password_reset(token=token, new_password=NEW_PASSWORD)
+
+
+def test_a_reset_link_for_a_deleted_account_is_refused(
+    flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, sender: RecordingEmailSender
+) -> None:
+    """A link that outlives its account writes no credential."""
+    seed_account(hooks, stores)
+    sender.clear()
+    flows.request_password_reset(EMAIL)
+    before = stores.require_credentials().get(USER_ID, PASSWORD_CREDENTIAL_TYPE)
+    hooks.users.clear()
+
+    with pytest.raises(ConfirmationFailed) as caught:
+        flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD)
+
+    assert caught.value.reason == "account_missing"
+    assert stores.require_credentials().get(USER_ID, PASSWORD_CREDENTIAL_TYPE) == before
+
+
+def test_an_unverified_account_can_reset_where_login_demands_verification(
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    sender: RecordingEmailSender,
+    flows: IdentityFlows,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A product that bars unverified logins still lets such an account reset."""
+
+    def verified_only(user: Mapping[str, Any]) -> None:
+        """Refuse an account whose address is unverified."""
+        if not user.get("email_verified"):
+            msg = "Confirm your address first."
+            raise AuthenticationRefused(msg, error_code="EMAIL_NOT_VERIFIED")
+
+    seed_account(hooks, stores)
+    sender.clear()
+    monkeypatch.setattr(hooks, "may_authenticate", verified_only)
+
+    flows.request_password_reset(EMAIL)
+
+    assert flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD) == USER_ID

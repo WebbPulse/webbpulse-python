@@ -2310,3 +2310,21 @@ def test_the_dynamo_consent_store_stamps_only_a_present_row(dynamodb_resource: A
     store.delete("c1")
     assert not store.mark_used("c1", "2026-09-26T02:00:00Z")
     assert store.get("c1") is None
+
+
+def test_change_password_is_refused_for_a_disabled_account(
+    flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """A barred account keeps its old password, and only the right password learns it is barred."""
+    user = seed_account(hooks, stores)
+    before = stores.require_credentials().get(USER_ID, PASSWORD_CREDENTIAL_TYPE)
+    hooks.users[str(user["id"])]["disabled"] = True
+
+    with pytest.raises(LoginRejected) as wrong:
+        flows.change_password(user_id=USER_ID, current_password=OTHER_PASSWORD, new_password=OTHER_PASSWORD)
+    with pytest.raises(LoginRejected) as right:
+        flows.change_password(user_id=USER_ID, current_password=PASSWORD, new_password=OTHER_PASSWORD)
+
+    assert wrong.value.error_code == "INVALID_CREDENTIALS"
+    assert right.value.error_code == "DISABLED"
+    assert stores.require_credentials().get(USER_ID, PASSWORD_CREDENTIAL_TYPE) == before
