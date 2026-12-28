@@ -12,7 +12,9 @@ by the caller, and a header outside the allowlist refuses the proof.
 
 `OidcWorkloadVerifier` checks a JWT against an issuer the service already trusts: its
 signature, exact issuer, single audience, lifetime and subject. Discovery and key fetches
-go through `webbpulse.http.safe_client`, because a tenant may have supplied the issuer.
+go through `webbpulse.http.safe_client`, because a tenant may have supplied the issuer. They
+run on a background thread per issuer, so a slow issuer costs its own callers a bounded wait
+and nobody else anything.
 
 A signed AWS request can be replayed to the same service until it is `max_age_seconds`
 old, so mint only what the caller could have asked for again. Neither verifier logs or
@@ -22,13 +24,15 @@ raises the proof itself. Both need the `identity` and `safe-http` extras, and
 
 from __future__ import annotations
 
+import contextvars
 import hmac
 import json
+import math
 import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -88,6 +92,10 @@ DEFAULT_MAX_AGE_SECONDS: Final = 300.0
 DEFAULT_KEY_TTL_SECONDS: Final = 600.0
 
 DEFAULT_COOLDOWN_SECONDS: Final = 30.0
+
+DEFAULT_OUTAGE_GRACE_SECONDS: Final = 3000.0
+
+DEFAULT_FETCH_DEADLINE_SECONDS: Final = 5.0
 
 _CLOCK_SKEW_SECONDS: Final = 60.0
 
@@ -436,19 +444,36 @@ class OidcWorkload:
     claims: Mapping[str, Any]
 
 
-@dataclass(slots=True)
-class _IssuerKeys:
-    """An issuer's signing keys as last fetched.
+@dataclass(frozen=True, slots=True)
+class _Fetch:
+    """A key fetch that is still running.
 
     Attributes:
-        keys: The JWKs by `kid`, empty after a failed fetch.
-        fetched_at: When the fetch was made, on the monotonic clock.
-        failed: Whether that fetch failed.
+        started_at: When it began, on the monotonic clock.
+        done: Set once its outcome is recorded.
     """
 
-    keys: dict[str, dict[str, Any]]
-    fetched_at: float
-    failed: bool
+    started_at: float
+    done: threading.Event
+
+
+@dataclass(slots=True)
+class _IssuerKeys:
+    """What is known of one issuer's signing keys.
+
+    Attributes:
+        keys: The JWKs by `kid` from the last fetch that succeeded.
+        fetched_at: When that fetch began, on the monotonic clock.
+        attempted_at: When the last fetch ended, whether or not it succeeded.
+        failed: Whether the last fetch failed.
+        running: The fetch in progress, if any.
+    """
+
+    keys: dict[str, dict[str, Any]] = field(default_factory=dict)
+    fetched_at: float = -math.inf
+    attempted_at: float = -math.inf
+    failed: bool = False
+    running: _Fetch | None = None
 
 
 class OidcWorkloadVerifier:
@@ -456,6 +481,10 @@ class OidcWorkloadVerifier:
 
     Build one per execution environment and reuse it, since the key cache is on the instance.
     An unknown `kid` or a failing issuer is asked about at most once per cooldown.
+
+    A failed fetch never discards keys. They keep verifying until they are `key_ttl_seconds`
+    plus `outage_grace_seconds` old, and are refused after that. A fetch that succeeds replaces
+    them all, so a key the issuer withdrew stops working as soon as the issuer says so.
     """
 
     def __init__(
@@ -465,6 +494,8 @@ class OidcWorkloadVerifier:
         leeway_seconds: float = 30.0,
         key_ttl_seconds: float = DEFAULT_KEY_TTL_SECONDS,
         cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        outage_grace_seconds: float = DEFAULT_OUTAGE_GRACE_SECONDS,
+        fetch_deadline_seconds: float = DEFAULT_FETCH_DEADLINE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Build the verifier with an empty key cache.
@@ -474,12 +505,27 @@ class OidcWorkloadVerifier:
             leeway_seconds: The clock difference allowed on `exp`, `nbf` and `iat`.
             key_ttl_seconds: How long fetched keys are used before they are fetched again.
             cooldown_seconds: The least time between two fetches for one issuer.
+            outage_grace_seconds: How long past `key_ttl_seconds` the last fetched keys still
+                verify while the issuer cannot be asked. Zero refuses as soon as they are due.
+            fetch_deadline_seconds: The longest a caller waits for an issuer, discovery and
+                keys together. Keep it well under the request timeout.
             clock: The monotonic clock the cache is measured on.
+
+        Raises:
+            ValueError: The grace is negative or the deadline is not positive.
         """
+        if not outage_grace_seconds >= 0:
+            msg = "outage_grace_seconds must not be negative"
+            raise ValueError(msg)
+        if not fetch_deadline_seconds > 0:
+            msg = "fetch_deadline_seconds must be positive"
+            raise ValueError(msg)
         self._client = client or _default_client()
         self._leeway = leeway_seconds
         self._ttl = key_ttl_seconds
         self._cooldown = cooldown_seconds
+        self._expiry = key_ttl_seconds + outage_grace_seconds
+        self._fetch_deadline = fetch_deadline_seconds
         self._clock = clock
         self._issuers: dict[str, _IssuerKeys] = {}
         self._lock = threading.Lock()
@@ -499,7 +545,8 @@ class OidcWorkloadVerifier:
         Raises:
             WorkloadIdentityRejected: The token is malformed, expired, signed by another key,
                 or names another issuer, audience or subject.
-            WorkloadIdentityUnavailable: The issuer's keys could not be fetched.
+            WorkloadIdentityUnavailable: The issuer's keys could not be fetched in time, and no
+                unexpired key by the token's `kid` is cached.
         """
         import jwt  # noqa: PLC0415
 
@@ -554,29 +601,87 @@ class OidcWorkloadVerifier:
 
         Raises:
             WorkloadIdentityUnavailable: The keys could not be fetched, now or within the
-                cooldown.
+                cooldown, and no unexpired cached key answers.
         """
         with self._lock:
-            cached = self._issuers.get(issuer)
-            age = self._clock() - cached.fetched_at if cached is not None else 0.0
-            stale = cached is None or age >= self._ttl
-            retry = cached is not None and age >= self._cooldown and (cached.failed or kid not in cached.keys)
-            if cached is None or stale or retry:
-                cached = self._fetch(issuer)
-                self._issuers[issuer] = cached
-            if cached.failed:
+            entry = self._issuers.setdefault(issuer, _IssuerKeys())
+            fetch = self._refresh(issuer, entry) if self._is_due(entry, kid) else None
+        if fetch is not None:
+            fetch.done.wait(max(0.0, fetch.started_at + self._fetch_deadline - self._clock()))
+        with self._lock:
+            unanswered = entry.failed or entry.running is not None
+            expired = self._clock() - entry.fetched_at >= self._expiry
+            if unanswered and (expired or kid not in entry.keys):
                 msg = "the issuer's signing keys could not be fetched"
                 raise WorkloadIdentityUnavailable(msg)
-            return cached.keys.get(kid)
+            return entry.keys.get(kid)
 
-    def _fetch(self, issuer: str) -> _IssuerKeys:
+    def _is_due(self, entry: _IssuerKeys, kid: str) -> bool:
+        """Whether the issuer should be asked before answering for a `kid`.
+
+        Args:
+            entry: What is known of the issuer. The lock must be held.
+            kid: The token's key id.
+
+        Returns:
+            True when the keys are stale or lack the `kid`, unless the cooldown holds it off.
+        """
+        now = self._clock()
+        stale = now - entry.fetched_at >= self._ttl
+        if stale and not entry.failed:
+            return True
+        return (stale or kid not in entry.keys) and now - entry.attempted_at >= self._cooldown
+
+    def _refresh(self, issuer: str, entry: _IssuerKeys) -> _Fetch:
+        """Join the issuer's running fetch, or start one on a thread of its own.
+
+        An issuer has at most one fetch running, however long it takes.
+
+        Args:
+            issuer: The trusted issuer.
+            entry: What is known of the issuer. The lock must be held.
+
+        Returns:
+            The fetch to wait for.
+        """
+        if entry.running is None:
+            fetch = _Fetch(started_at=self._clock(), done=threading.Event())
+            context = contextvars.copy_context()
+            threading.Thread(
+                target=context.run, args=(self._record, issuer, entry, fetch), name="workload-jwks", daemon=True
+            ).start()
+            entry.running = fetch
+        return entry.running
+
+    def _record(self, issuer: str, entry: _IssuerKeys, fetch: _Fetch) -> None:
+        """Fetch an issuer's keys and record the outcome, keeping the old keys on a failure.
+
+        Args:
+            issuer: The trusted issuer.
+            entry: What is known of the issuer.
+            fetch: The fetch this call carries out.
+        """
+        keys: dict[str, dict[str, Any]] | None = None
+        try:
+            keys = self._fetch(issuer)
+        finally:
+            with self._lock:
+                entry.failed = keys is None
+                entry.attempted_at = self._clock()
+                entry.running = None
+                if keys is not None:
+                    entry.keys = keys
+                    entry.fetched_at = fetch.started_at
+            fetch.done.set()
+
+    def _fetch(self, issuer: str) -> dict[str, dict[str, Any]] | None:
         """Read the issuer's discovery document and the key set it names.
 
         Args:
             issuer: The trusted issuer.
 
         Returns:
-            The keys, or a failed entry the cooldown holds off retrying.
+            The signing keys by `kid`, or `None` when they could not be read.
         """
         document = self._json(f"{issuer.rstrip('/')}/.well-known/openid-configuration")
         jwks_uri = document.get("jwks_uri")
@@ -584,13 +689,12 @@ class OidcWorkloadVerifier:
         if document.get("issuer") == issuer and isinstance(jwks_uri, str) and jwks_uri.startswith("https://"):
             entries = self._json(jwks_uri).get("keys")
         if not isinstance(entries, list):
-            return _IssuerKeys(keys={}, fetched_at=self._clock(), failed=True)
-        keys = {
+            return None
+        return {
             entry["kid"]: entry
             for entry in entries
             if isinstance(entry, dict) and isinstance(entry.get("kid"), str) and entry.get("use", "sig") == "sig"
         }
-        return _IssuerKeys(keys=keys, fetched_at=self._clock(), failed=False)
 
     def _json(self, url: str) -> dict[str, Any]:
         """Fetch a JSON object.
@@ -606,7 +710,7 @@ class OidcWorkloadVerifier:
         try:
             response = self._client.get(url, headers={"accept": "application/json"}, follow_redirects=False)
             body = json.loads(response.content) if response.status_code == HTTPStatus.OK else None
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError):
             return {}
         return body if isinstance(body, dict) else {}
 
