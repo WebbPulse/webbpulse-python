@@ -720,8 +720,11 @@ def _apply_condition(action: dict[str, Any], condition: Any) -> None:
 
     A `boto3.dynamodb.conditions` object is translated by the resource layer, which for a
     transaction action hoists its placeholders to the top of the request where the API
-    rejects them. Building the expression here keeps the names and values inside the action
-    they belong to. A condition that is already a string is used as it stands.
+    rejects them. For a single write it numbers them from one counter every thread on the
+    client shares and resets, so two values in one condition can be given the same
+    placeholder and the write is checked against the wrong one. Building the expression here,
+    with a builder of its own, keeps the names and values inside the action they belong to
+    and distinct from each other. A condition that is already a string is used as it stands.
     """
     if isinstance(condition, str):
         action["ConditionExpression"] = condition
@@ -1966,7 +1969,7 @@ class Repository:
         if condition is None:
             self.table.put_item(**kwargs)
             return
-        kwargs["ConditionExpression"] = condition
+        _apply_condition(kwargs, condition)
         with self._conditional(condition, None):
             self.table.put_item(**kwargs)
 
@@ -1997,7 +2000,7 @@ class Repository:
         if expression_names:
             kwargs["ExpressionAttributeNames"] = dict(expression_names)
         if condition is not None:
-            kwargs["ConditionExpression"] = condition
+            _apply_condition(kwargs, condition)
 
         if condition is None:
             response = self.table.update_item(**kwargs)
@@ -2204,7 +2207,7 @@ class Repository:
         if condition is None:
             self.table.delete_item(**kwargs)
             return
-        kwargs["ConditionExpression"] = condition
+        _apply_condition(kwargs, condition)
         with self._conditional(condition, key):
             self.table.delete_item(**kwargs)
 

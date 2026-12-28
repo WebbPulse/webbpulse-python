@@ -449,15 +449,16 @@ from 0.207.0, which names no agent, compares the session instead. An approval wi
 `--agent-id` is refused with exit `3`.
 
 An agent names itself with `WEBBPULSE_AGENT_ID` on every command that opens or pushes a pull
-request, because Claude Code gives a subagent's shell no id of its own. Without it the ledger
-records the session alone, and then no agent in that session may approve the pull request:
+request, because Claude Code gives a subagent's shell no id of its own. A script that pushes or
+opens a pull request needs it in its environment too:
 
 ```bash
 WEBBPULSE_AGENT_ID=a0b1c2 webbpulse-gh pr create --fill
 WEBBPULSE_AGENT_ID=a0b1c2 git push origin HEAD:tw/my-branch
 ```
 
-Inside an agent session a `WEBBPULSE_AGENT_ID` that is set but blank or malformed is refused.
+Inside an agent session both commands are refused, and nothing is recorded, while
+`WEBBPULSE_AGENT_ID` is unset, blank or malformed. Outside one, neither is affected.
 Install `webbpulse-gh-pre-push` as git's `pre-push` hook in each agent worktree so every push
 is recorded under the branch it actually updates, over HTTPS or SSH; it aborts a push it cannot
 record:

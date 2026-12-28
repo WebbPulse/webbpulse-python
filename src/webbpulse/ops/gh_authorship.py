@@ -19,14 +19,12 @@ Every record names the agent and its session. The Claude Code harness sets
 `CLAUDE_CODE_SESSION_ID` in every agent shell, but every subagent of one session shares it and
 the harness exposes no per-agent id to a subagent's shell, so the agent id comes from
 `WEBBPULSE_AGENT_ID`, which the agent sets on the command that opens or pushes (its own agent id
-as its orchestrator gave it, or any id stable for that agent's work). Without it, `pr create`
-and the `pre-push` hook, which know they are authoring, write a line that names the session
-alone, exactly like a line written before PLAT-814, and the reviewer then refuses every agent in
-that session, so an agent cannot slip past the gate by leaving its id out; it only costs its
-siblings the right to approve. A `WEBBPULSE_AGENT_ID` that is set but blank or
-not a plain identifier is a mistake, and `pr create` and the `pre-push` hook refuse it. Nothing
-is recorded or refused for a process outside an agent session, such as the owner pushing by
-hand.
+as its orchestrator gave it, or any id stable for that agent's work). `pr create` and the
+`pre-push` hook, which know they are authoring, refuse to run while it is unset, blank or not a
+plain identifier, and record nothing (PLAT-1048). Versions before that wrote a line naming the
+session alone when it was unset, and the reviewer still refuses every agent of the session such
+a line names. Nothing is recorded or refused for a process outside an agent session, such as the
+owner pushing by hand.
 
 This is mistake prevention, not a security boundary: an agent can name any agent id, and any
 process running as the same user can rewrite the ledger or read the Reviewer App's key
@@ -88,10 +86,12 @@ REPO_FLAGS: Final = ("--repo", "-R")
 BRANCH_REF_PREFIX: Final = "refs/heads/"
 ZERO_SHA_PATTERN: Final = re.compile(r"^0+$")
 PRE_PUSH_FIELDS: Final = 4
-INVALID_AGENT: Final = (
-    f"{AGENT_VARIABLE} is set but blank or not a plain identifier; unset it or name the agent, "
-    f"for example {AGENT_VARIABLE}=<your agent id> git push"
+AGENT_HINT: Final = (
+    f"name the agent on the command, for example {AGENT_VARIABLE}=<your agent id> git push, "
+    "and export it in any script that pushes or opens a pull request"
 )
+MISSING_AGENT: Final = f"{AGENT_VARIABLE} is unset in an agent session; {AGENT_HINT}"
+INVALID_AGENT: Final = f"{AGENT_VARIABLE} is set but blank or not a plain identifier; {AGENT_HINT}"
 
 Via = Literal["pr-create", "push", "pre-push"]
 """How an agent touched a branch: opened a pull request from it, asked for credentials to push it, or pushed it."""
@@ -304,16 +304,18 @@ def authorship_action(args: Sequence[str]) -> Via | None:
     return None
 
 
-def _invalid_agent(environ: Mapping[str, str]) -> bool:
-    """Whether `WEBBPULSE_AGENT_ID` is set but does not name an agent.
+def _unnamed_agent(environ: Mapping[str, str]) -> str | None:
+    """Why `WEBBPULSE_AGENT_ID` does not name an agent, or None when it does.
 
     Args:
         environ: The environment to read.
 
     Returns:
-        True when the variable is present and blank or not a plain identifier.
+        A reason when the variable is unset, blank or not a plain identifier.
     """
-    return AGENT_VARIABLE in environ and agent_id(environ) is None
+    if agent_id(environ) is not None:
+        return None
+    return INVALID_AGENT if AGENT_VARIABLE in environ else MISSING_AGENT
 
 
 def authorship_refusal(args: Sequence[str], environ: Mapping[str, str]) -> str | None:
@@ -325,12 +327,11 @@ def authorship_refusal(args: Sequence[str], environ: Mapping[str, str]) -> str |
 
     Returns:
         A reason when the command is `pr create`, the caller is in an agent session, and
-        `WEBBPULSE_AGENT_ID` is set but blank or malformed; otherwise None. An unset variable
-        is allowed, and the record then names the session alone.
+        `WEBBPULSE_AGENT_ID` is unset, blank or malformed; otherwise None.
     """
-    if authorship_action(args) != "pr-create" or session_id(environ) is None or not _invalid_agent(environ):
+    if authorship_action(args) != "pr-create" or session_id(environ) is None:
         return None
-    return INVALID_AGENT
+    return _unnamed_agent(environ)
 
 
 def _flag_value(args: Sequence[str], flags: tuple[str, str]) -> str | None:
@@ -390,9 +391,9 @@ def record_authorship(
 
     The branch is `pr create`'s `--head`, or the checkout's current branch; the repository is
     `pr create`'s `--repo`, or the checkout's `origin`. A `--head` of the form `owner:branch`
-    keeps the branch part. Without a valid `WEBBPULSE_AGENT_ID` a `pr create` record names the
-    session alone, which makes the reviewer refuse every agent in that session; a credential
-    request records nothing, because it may be a fetch by an agent that authored nothing.
+    keeps the branch part. Without a valid `WEBBPULSE_AGENT_ID` nothing is recorded:
+    `authorship_refusal` has already stopped a `pr create`, and a credential request may be a
+    fetch by an agent that authored nothing.
 
     Args:
         args: The arguments for `gh`.
@@ -410,7 +411,7 @@ def record_authorship(
     if via is None or session is None:
         return None
     agent = agent_id(environ)
-    if agent is None and via == "push":
+    if agent is None:
         return None
     target = ledger or AuthorshipLedger.from_environment(environ)
     if target is None:
@@ -480,10 +481,9 @@ def pre_push_main(
 
     Git calls the hook with the remote's name and URL and the refs on standard input, and
     aborts the push when it exits non-zero. Inside an agent session the push is refused when
-    `WEBBPULSE_AGENT_ID` is set but blank or malformed, or when the ledger cannot be written, so
-    a push is never left unrecorded. An unset `WEBBPULSE_AGENT_ID` records the session alone.
-    Outside an agent session, and for a remote that is not a GitHub
-    repository, it records nothing and allows the push.
+    `WEBBPULSE_AGENT_ID` is unset, blank or malformed, or when the ledger cannot be written, so
+    a push is never left unrecorded or recorded without its agent. Outside an agent session, and
+    for a remote that is not a GitHub repository, it records nothing and allows the push.
 
     Args:
         argv: The hook's arguments, the remote's name and URL, defaulting to `sys.argv[1:]`.
@@ -507,8 +507,9 @@ def pre_push_main(
     repo = parse_repository(args[1]) if len(args) > 1 else None
     if repo is None or not pushed:
         return 0
-    if _invalid_agent(env):
-        print(f"{PRE_PUSH_PROG}: refusing the push: {INVALID_AGENT}", file=err)
+    unnamed = _unnamed_agent(env)
+    if unnamed is not None:
+        print(f"{PRE_PUSH_PROG}: refusing the push: {unnamed}", file=err)
         return 1
     agent = agent_id(env)
     target = ledger or AuthorshipLedger.from_environment(env)

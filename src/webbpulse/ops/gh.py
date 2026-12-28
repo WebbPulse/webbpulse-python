@@ -95,10 +95,9 @@ token (PLAT-630).
 Before it runs `pr create` or `auth git-credential get`, the wrapper records the calling agent
 (`WEBBPULSE_AGENT_ID`) and its session against the branch in the `webbpulse.ops.gh_authorship`
 ledger, so `webbpulse-gh-review` can refuse to let that agent approve its own pull request
-(PLAT-795, PLAT-814); without `WEBBPULSE_AGENT_ID` the record names the session alone. Inside
-an agent session a `pr create` whose `WEBBPULSE_AGENT_ID` is set but blank or malformed is
-refused before any token is obtained. A record that cannot be written is reported on stderr
-and never stops the command.
+(PLAT-795, PLAT-814). Inside an agent session a `pr create` whose `WEBBPULSE_AGENT_ID` is unset,
+blank or malformed is refused before any token is obtained (PLAT-1048). A record that
+cannot be written is reported on stderr and never stops the command.
 
 Before anything else that could obtain a token, `stack` and `auth git-credential` included, the
 wrapper applies the `WEBBPULSE_GH_MIN_VERSION` floor (see `webbpulse.ops.gh_token`): an install
