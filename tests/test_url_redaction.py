@@ -8,7 +8,9 @@ path, in the query and inside a nested `return_to` URL.
 
 from __future__ import annotations
 
+import json
 import logging
+import secrets
 from collections.abc import Iterator, Mapping
 from typing import Any
 from urllib.parse import quote, quote_plus
@@ -34,6 +36,7 @@ from webbpulse.url_redaction import (
     redact_query,
     redact_route,
     redact_url,
+    redact_urls_in_data,
     redact_urls_in_text,
 )
 
@@ -464,3 +467,161 @@ def test_redact_route_still_redacts_literal_segments() -> None:
     assert redact_route("/files/{oauth2_credential_path:path}") == "/files/{oauth2_credential_path:path}"
     assert redact_route(f"/s/{FAKE_TOKEN}/{{oauth2_credential_id}}") == f"/s/{REDACTED}/{{oauth2_credential_id}}"
     assert redact_route(f"/s/{{id}}-{FAKE_TOKEN}") == f"/s/{REDACTED}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Max retries exceeded with url: /cb?token=short (Caused by NewConnectionError)",
+            f"Max retries exceeded with url: /cb?token={REDACTED} (Caused by NewConnectionError)",
+        ),
+        (f"with url: /reset/{FAKE_TOKEN} (Caused", f"with url: /reset/{REDACTED} (Caused"),
+        (f"for url '/reset/{FAKE_TOKEN}'", f"for url '/reset/{REDACTED}'"),
+        ("GET cb?page=2&code=short failed", f"GET cb?page=2&code={REDACTED} failed"),
+        ("at /app#/callback?code=short", f"at /app#/callback?code={REDACTED}"),
+        ("at /app#access_token=short", f"at /app#access_token={REDACTED}"),
+        ("wss://ws.example.com/live?token=short", f"wss://ws.example.com/live?token={REDACTED}"),
+        ("(ws://ws.example.com/live?token=short", f"(ws://ws.example.com/live?token={REDACTED}"),
+        ("postgresql://user:pw@db.example.com/app", f"postgresql://{REDACTED}@db.example.com/app"),
+        ("myapp:///cb?token=short", f"myapp:///cb?token={REDACTED}"),
+        (
+            "/go?next=wss%3A%2F%2Fh.example.com%2F%3Fpin%3D1",
+            f"/go?next=wss%3A%2F%2Fh.example.com%2F%3Fpin%3D{REDACTED}",
+        ),
+    ],
+)
+def test_relative_and_other_scheme_urls_in_text_are_redacted(text: str, expected: str) -> None:
+    """A URL needs neither a host nor an http scheme to be redacted in free text."""
+    assert redact_urls_in_text(text).replace(quote(REDACTED, safe=""), REDACTED) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Really? Yes, see #general or WebbPulse/webbpulse-python#442.",
+        'File "/var/task/oauth2_credentials_store_v2.py", line 12, in <module>',
+        "webpack:///./src/index.ts and scheme:// and file:///etc/hosts",
+        "GET /items?page=2&sort=created_at#top",
+        "what?",
+    ],
+)
+def test_ordinary_text_is_left_exactly_as_it_was(text: str) -> None:
+    """Prose, issue references, file paths and harmless URLs come back unchanged."""
+    assert redact_urls_in_text(text) == text
+
+
+def test_structured_extras_and_the_stack_are_redacted_in_a_log_line() -> None:
+    """Nested `extra` values, objects rendered with `str` and `stackInfo` carry no token."""
+    record = logging.LogRecord("probe", logging.INFO, __file__, 1, "done", None, None)
+    record.request = {"urls": [NESTED_RETURN_TO, ("/cb?token=short", 7)], NESTED_RETURN_TO: None}
+    record.cause = ValueError(NESTED_RETURN_TO)
+    record.stack_info = f"Stack (most recent call last):\n  fetch({NESTED_RETURN_TO})"
+    line = JsonFormatter().format(record)
+
+    assert not _leaks(line)
+    payload = json.loads(line)
+    assert payload["request"]["urls"][1] == [f"/cb?token={REDACTED}", 7]
+    assert f"token={REDACTED}" in payload["cause"]
+    assert f"token={REDACTED}" in payload["stackInfo"][1]
+
+
+def test_redact_urls_in_data_keeps_other_values() -> None:
+    """Numbers, booleans, `None` and plain strings survive, and the input is not changed."""
+    original = {"count": 3, "ok": True, "none": None, "names": ["a", "b"], 4: "/x?pwd=short"}
+    assert redact_urls_in_data(original) == {**original, 4: f"/x?pwd={REDACTED}"}
+    assert original[4] == "/x?pwd=short"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "pwd",
+        "passcode",
+        "pin",
+        "nonce",
+        "SAMLRequest",
+        "credentials",
+        "%74oken",
+        "%2574oken",
+        "%252574oken",
+        "%2570in",
+    ],
+)
+def test_more_names_and_encoded_names_are_redacted(name: str) -> None:
+    """The added names are redacted, as is a name hidden behind repeated encoding."""
+    assert redact_query(f"{name}=short&page=2") == f"{name}={REDACTED}&page=2"
+
+
+def test_random_tokens_without_a_digit_look_like_secrets() -> None:
+    """Nearly every digit-free `token_urlsafe` value is caught."""
+    tokens: list[str] = []
+    while len(tokens) < 1000:
+        token = secrets.token_urlsafe(16)
+        if not any(character.isdigit() for character in token):
+            tokens.append(token)
+    missed = sum(not looks_like_secret(token) for token in tokens)
+    assert missed < 60
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "getUserAccountSettings",
+        "OrganizationMembershipRequest",
+        "webbpulse.identity.SessionRepository",
+        "terraform-aws-platform-modules",
+        "NOTIFICATION_PREFERENCES",
+        "createdAtDescending",
+    ],
+)
+def test_long_identifiers_are_not_mistaken_for_secrets(value: str) -> None:
+    """Words joined by case or punctuation stay readable however long they are."""
+    assert not looks_like_secret(value)
+
+
+def test_a_child_span_exports_no_token_from_an_exception(exporter: InMemorySpanExporter) -> None:
+    """A child span's exception event and status description are redacted, not only the server's."""
+    app = create_app(service_name="probe", version="1.0.0", instrument=False)
+
+    @app.get("/work")
+    def work() -> None:
+        """Fail inside a child span, quoting a relative URL and an absolute one."""
+        with trace.get_tracer("probe").start_as_current_span("call"):
+            msg = f"Max retries exceeded with url: /cb?token={FAKE_TOKEN} from {NESTED_RETURN_TO}"
+            raise RuntimeError(msg)
+
+    instrument_fastapi(app, excluded_urls="", flush_per_request=False, flush_on_shutdown=False)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.get("/work").status_code == 500
+
+    (child,) = [span for span in exporter.get_finished_spans() if span.name == "call"]
+    assert [event.name for event in child.events] == ["exception"]
+    assert f"/cb?token={REDACTED}" in str(child.status.description)
+    for span in exporter.get_finished_spans():
+        assert not _leaks(_span_text(span))
+        assert not _leaks(str(span.status.description))
+
+
+def test_configure_tracing_redacts_spans_with_no_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker that only calls `configure_tracing` gets the same redaction on its spans."""
+    memory = InMemorySpanExporter()
+    monkeypatch.setattr(otel, "_build_span_exporter", lambda *_args, **_kwargs: memory)
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    _clear_global_tracer_provider()
+    try:
+        assert otel.configure_tracing("probe", endpoint="https://ingest.example.com/v1/traces", force=True)
+        with (
+            pytest.raises(RuntimeError),
+            trace.get_tracer("probe").start_as_current_span("job"),
+        ):
+            raise RuntimeError(NESTED_RETURN_TO)
+        otel.flush_tracing()
+        (span,) = memory.get_finished_spans()
+        assert not _leaks(_span_text(span))
+        assert not _leaks(str(span.status.description))
+    finally:
+        otel.shutdown_tracing(100)
+        otel._CONFIGURED = False
+        otel._PROCESSOR = None
+        _clear_global_tracer_provider()
