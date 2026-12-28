@@ -730,7 +730,8 @@ class IdentityFlows:
 
         The ticket is consumed before the code is checked, so a stolen ticket cannot be used
         to grind codes, and the code is checked under the account's MFA lockout, so neither
-        can fresh tickets from a known password spread across addresses.
+        can fresh tickets from a known password spread across addresses. `may_authenticate`
+        is consulted again, so an account disabled after the first leg gets no session.
         """
         service = self._require_mfa()
         spent = service.redeem_ticket(ticket)
@@ -744,6 +745,7 @@ class IdentityFlows:
                 error_code="MFA_TICKET_INVALID",
             )
 
+        self._refuse_barred(user)
         method = self._verify_factor(service, user_id, code, ip=ip, user_agent=user_agent, now=now, purpose="mfa")
         _log.info(
             "MFA login completed.",
@@ -829,6 +831,7 @@ class IdentityFlows:
         if user is None:
             raise MfaRejected()
 
+        self._refuse_barred(user)
         method = self._verify_factor(
             service, user_id, code, ip=ip, user_agent=user_agent, now=now, purpose="mfa_step_up"
         )
@@ -1005,6 +1008,7 @@ class IdentityFlows:
         if user is None:
             raise MfaRejected()
 
+        self._refuse_barred(user, address_proven=True)
         method = self._verify_factor(
             service, user_id, code, ip=ip, user_agent=user_agent, now=now, purpose="totp_disable"
         )
@@ -1033,6 +1037,7 @@ class IdentityFlows:
         if user is None:
             raise MfaRejected()
 
+        self._refuse_barred(user, address_proven=True)
         method = self._verify_factor(
             service, user_id, code, ip=ip, user_agent=user_agent, now=now, purpose="recovery_regenerate"
         )
@@ -1042,6 +1047,68 @@ class IdentityFlows:
             extra={"event": "recovery.regenerated", "user_id": user_id, "method": method},
         )
         return codes
+
+    def _refuse_barred(self, user: Mapping[str, Any], *, address_proven: bool = False) -> None:
+        """Refuse an account the product's `may_authenticate` bars, as login refuses it.
+
+        Args:
+            user: The account, freshly loaded.
+            address_proven: Judge the account as if its address were confirmed, for a step
+                that an unverified account may take but a disabled one may not.
+
+        Raises:
+            LoginRejected: The hook refused, with the hook's own message and code.
+        """
+        judged = {**user, "email_verified": True} if address_proven else user
+        try:
+            self._hooks.may_authenticate(judged)
+        except AuthenticationRefused as refused:
+            _log.info(
+                "Account refused by the product's may_authenticate hook.",
+                extra={"event": "account.refused", "user_id": _user_id(user), "error_code": refused.error_code},
+            )
+            raise LoginRejected(refused.message, error_code=refused.error_code) from refused
+
+    def _refuse_barred_id(self, user_id: str) -> None:
+        """Load a signed-in caller's account and refuse it when it is gone or barred.
+
+        Args:
+            user_id: The caller's `sub`.
+
+        Raises:
+            LoginRejected: `USER_NOT_FOUND` with status 404, or the hook's own refusal.
+        """
+        user = self._hooks.load_user_by_id(user_id)
+        if user is None:
+            msg = "No such account."
+            raise LoginRejected(msg, error_code="USER_NOT_FOUND", status_code=404)
+        self._refuse_barred(user, address_proven=True)
+
+    def _refuse_barred_link(self, record: IdentityTokenRecord) -> None:
+        """Refuse a link whose account is gone or barred, exactly as a dead link is refused.
+
+        The answer never says why, so a link holder cannot tell a disabled account from an
+        expired link.
+
+        Args:
+            record: The consumed link.
+
+        Raises:
+            ConfirmationFailed: The account no longer exists or `may_authenticate` bars it.
+        """
+        from webbpulse.identity.verification import ConfirmationFailed  # noqa: PLC0415
+
+        user = self._hooks.load_user_by_id(record.user_id)
+        try:
+            if user is not None:
+                self._refuse_barred(user, address_proven=True)
+                return
+        except LoginRejected:
+            refusal = ConfirmationFailed("account_refused")
+        else:
+            refusal = ConfirmationFailed("account_missing")
+        self._require_links().log_refusal(refusal, record.purpose)
+        raise refusal
 
     def _require_mfa(self) -> MfaService:
         """The MFA service, or a 503 saying it is not configured."""
@@ -1071,7 +1138,8 @@ class IdentityFlows:
         `keep_family_id` spares the caller's own family. `family_ids` names the families to
         revoke, for the same reason `logout_all` takes them: a store whose table carries no
         user index cannot enumerate them, and then nothing but the named families is revoked.
-        Returns the number of records revoked.
+        Returns the number of records revoked. An account `may_authenticate` bars is refused
+        once the current password is proven, as login refuses it.
         """
         credential = self._stores.require_credentials().get(user_id, PASSWORD_CREDENTIAL_TYPE)
         presented = normalise_password(current_password)
@@ -1085,6 +1153,10 @@ class IdentityFlows:
         if not verify_password(presented, credential.secret):
             msg = "Your current password is not correct."
             raise LoginRejected(msg, error_code="INVALID_CREDENTIALS")
+        user = self._hooks.load_user_by_id(user_id)
+        if user is None:
+            raise LoginRejected()
+        self._refuse_barred(user, address_proven=True)
 
         checked = check_password(new_password, breach_check=self._settings.password_breach_check)
 
@@ -1198,7 +1270,8 @@ class IdentityFlows:
         including while the provider is refusing mail: a failed send is logged and counted,
         never reported to the caller. Every path takes at least
         `settings.email_request_min_seconds`, so a send's latency does not mark an account.
-        A link is issued whether or not the address is verified.
+        A link is issued whether or not the address is verified, but never to an account
+        `may_authenticate` bars for any other reason, such as a disabled one.
 
         Args:
             email: The address to send a reset link to.
@@ -1215,7 +1288,7 @@ class IdentityFlows:
             self._hold_until_floor(started)
 
     def _request_password_reset(self, email: str, *, ip: str) -> None:
-        """Send a reset link if the address has an account."""
+        """Send a reset link if the address has an account that may still sign in."""
         normalised = _normalise_email(email)
         if not normalised:
             return
@@ -1225,6 +1298,11 @@ class IdentityFlows:
                 "Password reset requested for an address with no account.",
                 extra={"event": "password.reset_requested", "found": False, "ip": ip},
             )
+            return
+
+        try:
+            self._refuse_barred(user, address_proven=True)
+        except LoginRejected:
             return
 
         links = self._require_links()
@@ -1255,6 +1333,7 @@ class IdentityFlows:
 
         Nothing is kept, unlike `change_password`: a reset is the remedy for a compromise.
         The link is consumed before the policy is checked, which makes it genuinely single use.
+        A disabled or missing account is refused as an invalid link and nothing is written.
         """
         links = self._require_links()
         from webbpulse.identity.verification import ConfirmationFailed  # noqa: PLC0415
@@ -1265,6 +1344,7 @@ class IdentityFlows:
             links.log_refusal(exc, "reset_password")
             raise
         self._refuse_moved_address(record)
+        self._refuse_barred_link(record)
 
         checked = check_password(new_password, breach_check=self._settings.password_breach_check)
 
@@ -1940,6 +2020,7 @@ class IdentityFlows:
                 error_code="NOT_AUTHENTICATED",
                 status_code=401,
             )
+        self._refuse_barred(user, address_proven=True)
         if _normalise_email(str(user.get("email", ""))) == normalised:
             msg = "That is already your sign-in address."
             raise LoginRejected(
@@ -1993,6 +2074,7 @@ class IdentityFlows:
             links.log_refusal(exc, "change_email")
             raise
         self._refuse_moved_address(record)
+        self._refuse_barred_link(record)
 
         new_email = _normalise_email(str(record.attributes.get("new_email", "")))
         if not _looks_like_email(new_email):
@@ -2313,8 +2395,13 @@ class IdentityFlows:
         credential: Mapping[str, Any],
         name: str = "",
     ) -> PasskeyRecord:
-        """Verify the attestation and store the credential against the caller's account."""
+        """Verify the attestation and store the credential against the caller's account.
+
+        `may_authenticate` is consulted again, so an account disabled since the options were
+        issued cannot finish enrolling.
+        """
         service = self._require_passkeys()
+        self._refuse_barred_id(user_id)
         record = service.finish_registration(user_id, challenge_id=challenge_id, credential=credential, name=name)
         _log.info(
             "Passkey registered.",
@@ -2413,9 +2500,11 @@ class IdentityFlows:
     def delete_passkey(self, *, user_id: str, credential_id: str) -> None:
         """Remove one of the caller's own passkeys, unless it is the only way in.
 
-        "Has a password" is read from the `credentials` store, so M5 needed no new hook.
+        "Has a password" is read from the `credentials` store, so M5 needed no new hook. A
+        disabled account is refused, since its credentials are frozen.
         """
         service = self._require_passkeys()
+        self._refuse_barred_id(user_id)
         credential = self._stores.require_credentials().get(user_id, PASSWORD_CREDENTIAL_TYPE)
         service.delete_passkey(user_id, credential_id, has_password=credential is not None and bool(credential.secret))
 

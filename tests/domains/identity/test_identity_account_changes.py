@@ -752,3 +752,31 @@ def test_a_reset_link_still_works_when_the_address_has_not_moved(
     """The binding refuses nothing for an account whose address is unchanged."""
     flows.request_password_reset(EMAIL)
     assert flows.confirm_password_reset(token=token_from(sender, EMAIL), new_password="another long passphrase here")
+
+
+def test_a_disabled_account_cannot_request_an_email_change(
+    flows: IdentityFlows, hooks: FakeHooks, sender: RecordingEmailSender
+) -> None:
+    """A barred account is refused and the new address is sent nothing."""
+    login = flows.login(email=EMAIL, password=PASSWORD)
+    hooks.users[USER_ID]["disabled"] = True
+
+    with pytest.raises(LoginRejected):
+        flows.request_email_change(user_id=USER_ID, new_email=NEW_EMAIL, family_id=login.family_id)
+
+    assert sender.last_for(NEW_EMAIL) is None
+
+
+def test_an_account_disabled_after_the_link_was_mailed_cannot_change_address(
+    flows: IdentityFlows, hooks: FakeHooks, sender: RecordingEmailSender
+) -> None:
+    """A live change link for a barred account is refused as invalid and moves nothing."""
+    login = flows.login(email=EMAIL, password=PASSWORD)
+    flows.request_email_change(user_id=USER_ID, new_email=NEW_EMAIL, family_id=login.family_id)
+    hooks.users[USER_ID]["disabled"] = True
+
+    with pytest.raises(ConfirmationFailed) as caught:
+        flows.confirm_email_change(token_from(sender, NEW_EMAIL))
+
+    assert caught.value.reason == "account_refused"
+    assert hooks.changes == []

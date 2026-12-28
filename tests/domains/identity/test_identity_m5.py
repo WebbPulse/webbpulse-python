@@ -2665,3 +2665,35 @@ class TestStepUpKeepsTheSignInAmr:
         seed_account(hooks, stores)
         session_id = flows.sessions.start_family(USER_ID, amr=OAUTH_GOOGLE).family_id
         assert self._password_step_up(flows, session_id) == [AMR_PASSWORD]
+
+
+def test_a_disabled_account_cannot_finish_enrolling_a_passkey(
+    flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """An account barred after the options were issued stores no credential."""
+    seed_account(hooks, stores)
+    challenge = flows.begin_passkey_registration(user_id=USER_ID)
+    credential = SoftAuthenticator().register(_challenge_of(challenge.options))
+    hooks.refuse = "This account is disabled."
+
+    with pytest.raises(LoginRejected) as caught:
+        flows.finish_passkey_registration(
+            user_id=USER_ID, challenge_id=challenge.challenge_id, credential=credential, name="Key"
+        )
+
+    assert caught.value.error_code == "ACCOUNT_DISABLED"
+    assert flows.list_passkeys(user_id=USER_ID) == []
+
+
+def test_a_disabled_account_cannot_delete_a_passkey(
+    flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, passkeys: PasskeyService
+) -> None:
+    """A barred account's passkeys stay as they are."""
+    seed_account(hooks, stores)
+    _, record = enrol_passkey(passkeys)
+    hooks.refuse = "This account is disabled."
+
+    with pytest.raises(LoginRejected):
+        flows.delete_passkey(user_id=USER_ID, credential_id=record.credential_id)
+
+    assert [row.credential_id for row in flows.list_passkeys(user_id=USER_ID)] == [record.credential_id]
