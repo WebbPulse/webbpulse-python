@@ -141,7 +141,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from opentelemetry.trace import Link, SpanKind
     from opentelemetry.trace import Span as TraceSpan
     from opentelemetry.trace.span import TraceState
-    from opentelemetry.util.types import Attributes
+    from opentelemetry.util.types import Attributes, AttributeValue
 
 __all__ = [
     "LOGS_ENDPOINT_ENV",
@@ -2318,6 +2318,13 @@ _HTTP_TARGET: Final = "http.target"
 _FASTAPI_TELEMETRY: Final = "fastapi.telemetry"
 _HTTP_ROUTE: Final = "http.route"
 _ERRORS_REDACTED_ATTR: Final = "_webbpulse_errors_redacted"
+_URL_ATTRIBUTE_REDACTORS: Final[Mapping[str, Callable[[str], str]]] = {
+    _URL_FULL: redact_url,
+    _HTTP_URL: redact_url,
+    _HTTP_TARGET: redact_url,
+    _URL_QUERY: redact_query,
+    _URL_PATH: redact_path,
+}
 _KNOWN_METHODS: Final[frozenset[str]] = frozenset(
     {"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"},
 )
@@ -2353,15 +2360,53 @@ def _redacted_event_attributes(attributes: Attributes) -> Attributes:
     return {key: redact_urls_in_text(value) if isinstance(value, str) else value for key, value in attributes.items()}
 
 
+def _redacted_url_attribute(key: str, value: AttributeValue) -> AttributeValue:
+    """One span attribute value, redacted when its key is one of the URL attributes.
+
+    Args:
+        key: The attribute key.
+        value: The attribute value as the caller gave it.
+
+    Returns:
+        The value through the redactor for its key when it is a string under one of
+        `_URL_ATTRIBUTE_REDACTORS`, and unchanged otherwise.
+    """
+    redactor = _URL_ATTRIBUTE_REDACTORS.get(key)
+    if redactor is None or not isinstance(value, str):
+        return value
+    return redactor(value)
+
+
+def _redact_url_attributes_present(span: TraceSpan) -> None:
+    """Rewrite the URL attributes a span already carries, such as those passed to `start_span`.
+
+    Args:
+        span: The span that just started.
+    """
+    existing = getattr(span, "attributes", None)
+    if not isinstance(existing, Mapping) or not span.is_recording():
+        return
+    for key, redactor in _URL_ATTRIBUTE_REDACTORS.items():
+        value = existing.get(key)
+        if isinstance(value, str) and (redacted := redactor(value)) != value:
+            span.set_attribute(key, redacted)
+
+
 def _redact_span_errors(span: TraceSpan) -> None:
-    """Make one span redact URLs in the exception events and status it records from now on.
+    """Make one span redact URLs in its URL attributes, exception events and status.
 
     The instrumentation records an escaping exception on the server span after the request
     hook has run, as an `exception` event whose message and stack trace quote whatever the
     exception said, and as an error status whose description does too. An HTTP client's
     error names the URL it called, query and all. Wrapping this span's own `add_event` and
-    `set_status` catches both, since `record_exception` goes through `add_event`. Wrapping a
-    span a second time does nothing.
+    `set_status` catches both, since `record_exception` goes through `add_event`.
+
+    A client span from botocore, httpx or requests also writes the URL it called to
+    `url.full` or `http.url`, and a presigned S3 URL carries its signature and session token
+    in that query. The URL attributes in `_URL_ATTRIBUTE_REDACTORS` are rewritten when they
+    are already on the span, and `set_attribute` and `set_attributes` are wrapped so a later
+    write is redacted too. Only those keys are inspected, so other attributes cost a dict
+    lookup. Wrapping a span a second time does nothing.
 
     Args:
         span: The span to wrap.
@@ -2371,8 +2416,19 @@ def _redact_span_errors(span: TraceSpan) -> None:
     setattr(span, _ERRORS_REDACTED_ATTR, True)
     from opentelemetry.trace import Status  # noqa: PLC0415
 
+    _redact_url_attributes_present(span)
     add_event = span.add_event
     set_status = span.set_status
+    set_attribute = span.set_attribute
+    set_attributes = span.set_attributes
+
+    def redacting_set_attribute(key: str, value: AttributeValue) -> None:
+        """Set the attribute, redacting it first when it is a URL attribute."""
+        set_attribute(key, _redacted_url_attribute(key, value))
+
+    def redacting_set_attributes(attributes: Mapping[str, AttributeValue]) -> None:
+        """Set the attributes, redacting the URL attributes among them first."""
+        set_attributes({key: _redacted_url_attribute(key, value) for key, value in attributes.items()})
 
     def redacting_add_event(name: str, attributes: Attributes = None, timestamp: int | None = None) -> None:
         """Add the event with its string attributes' URLs redacted."""
@@ -2386,6 +2442,8 @@ def _redact_span_errors(span: TraceSpan) -> None:
 
     span.add_event = redacting_add_event  # type: ignore[method-assign]
     span.set_status = redacting_set_status  # type: ignore[method-assign]
+    span.set_attribute = redacting_set_attribute  # type: ignore[method-assign]
+    span.set_attributes = redacting_set_attributes  # type: ignore[method-assign]
 
 
 class _ErrorRedactingSpanProcessor:
