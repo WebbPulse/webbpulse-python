@@ -886,6 +886,17 @@ class TestTraceRedaction:
         with zipfile.ZipFile(tmp_path / "trace.zip") as reader:
             assert reader.read("trace.trace") == b" ".join([TRACE_REDACTION_MARKER] * 3)
 
+    def test_a_percent_encoded_secret_is_scrubbed(self, tmp_path: Path) -> None:
+        """A password a URL or form body percent-encoded, in either hex case, is replaced."""
+        secret = "synthetic p@ss~word"
+        source = tmp_path / "raw.zip"
+        with zipfile.ZipFile(source, "w") as writer:
+            writer.writestr("trace.network", "p=synthetic+p%40ss~word q=synthetic%20p%40ss%7eword")
+
+        assert redact_zip(source, tmp_path / "trace.zip", secret) == 1
+        with zipfile.ZipFile(tmp_path / "trace.zip") as reader:
+            assert reader.read("trace.network") == b"p=" + TRACE_REDACTION_MARKER + b" q=" + TRACE_REDACTION_MARKER
+
     def test_a_secret_json_escapes_is_scrubbed(self, tmp_path: Path) -> None:
         """A quote or a backslash in the password does not hide it from the scrub."""
         secret = 'quote"back\\slash-secret'

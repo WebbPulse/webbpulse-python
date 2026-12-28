@@ -37,7 +37,7 @@ from .ephemeral import created_passwords
 from .gate import GateCookies
 from .identity import DEFAULT_LOGIN_PATH, DEFAULT_REFRESH_PATH
 from .journeys import Journey, LoginForm, RouteSpec
-from .trace_scrub import TraceScrubError, scrub_trace
+from .trace_scrub import TraceScrubError, scrub_trace, secret_spellings
 
 __all__ = [
     "DEFAULT_ARTIFACTS_DIR",
@@ -762,16 +762,12 @@ def _needles(secret: str | Collection[str]) -> list[bytes]:
         secret: One secret, or a collection of them. Empty ones are ignored.
 
     Returns:
-        Each secret as typed and as JSON escapes it. Longest first, so a secret that contains
-        another is replaced whole.
+        Each secret in every spelling `secret_spellings` names: as typed, JSON and HTML
+        escaped, and percent-encoded. Longest first, so a secret that contains another is
+        replaced whole.
     """
     secrets = {secret} if isinstance(secret, str) else set(secret)
-    shapes = {
-        shape.encode()
-        for value in secrets
-        if value
-        for shape in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
-    }
+    shapes = {shape.encode() for value in secrets for shape in secret_spellings(value)}
     return sorted(shapes, key=lambda shape: (-len(shape), shape))
 
 

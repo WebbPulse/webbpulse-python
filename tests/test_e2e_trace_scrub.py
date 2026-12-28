@@ -29,6 +29,7 @@ from webbpulse.e2e.trace_scrub import (
     is_credential_key,
     is_credential_query_param,
     scrub_trace,
+    secret_spellings,
 )
 
 ACCESS = "synthetic-access-token-value"
@@ -278,6 +279,78 @@ class TestKnownValues:
         source = write_trace(tmp_path / "raw.zip", {"trace.trace": jsonl({"type": "log", "message": "hello"})})
         scrub_trace(source, tmp_path / "out.zip", {""})
         assert json.loads(read_trace(tmp_path / "out.zip")["trace.trace"]) == {"type": "log", "message": "hello"}
+
+
+class TestEncodedSpellings:
+    """A known value is replaced in every spelling a URL, a form body or markup gives it."""
+
+    TILDE = "synthetic~cloudfront~value"
+    RESERVED = "synthetic P@ss/w0rd&more=1?#"
+
+    @pytest.mark.parametrize("spelling", ["synthetic%7Ecloudfront%7Evalue", "synthetic%7ecloudfront%7evalue"])
+    def test_a_tilde_written_as_an_escape_is_scrubbed_from_events_and_opaque_entries(
+        self, tmp_path: pathlib.Path, spelling: str
+    ) -> None:
+        """The `%7E` form of a CloudFront value is gone from parsed text and from raw bytes."""
+        entries = {
+            "trace.trace": jsonl({"type": "before", "params": {"url": f"https://app.example.invalid/p?x={spelling}"}}),
+            "screencast/frame.bin": b"\x00" + spelling.encode() + b"\x01",
+        }
+        source = write_trace(tmp_path / "raw.zip", entries)
+        scrub_trace(source, tmp_path / "out.zip", {self.TILDE})
+        out = read_trace(tmp_path / "out.zip")
+        assert json.loads(out["trace.trace"])["params"]["url"] == f"https://app.example.invalid/p?x={SCRUB_MARKER}"
+        assert out["screencast/frame.bin"] == b"\x00" + SCRUB_MARKER.encode() + b"\x01"
+
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "synthetic%20P%40ss%2Fw0rd%26more%3D1%3F%23",
+            "synthetic+P%40ss%2Fw0rd%26more%3D1%3F%23",
+            "synthetic+p%40ss%2fw0rd%26more%3d1%3f%23",
+        ],
+    )
+    def test_a_password_with_reserved_characters_is_scrubbed_from_a_url_and_a_form_body(
+        self, tmp_path: pathlib.Path, spelling: str
+    ) -> None:
+        """A password percent-encoded in a URL and in a saved form body is replaced in both."""
+        network = {
+            "type": "resource-snapshot",
+            "snapshot": {
+                "request": {
+                    "method": "POST",
+                    "url": f"https://app.example.invalid/next?p={spelling}",
+                    "headers": [],
+                    "postData": {"mimeType": "application/x-www-form-urlencoded", "_file": "resources/form.bin"},
+                },
+                "response": {"status": 200, "headers": [], "content": {"mimeType": "text/plain"}},
+            },
+        }
+        entries = {
+            "trace.network": jsonl(network),
+            "resources/form.bin": f"user=someone&secret={spelling}".encode(),
+        }
+        source = write_trace(tmp_path / "raw.zip", entries)
+        scrub_trace(source, tmp_path / "out.zip", {self.RESERVED})
+        out = read_trace(tmp_path / "out.zip")
+        url = json.loads(out["trace.network"])["snapshot"]["request"]["url"]
+        assert url == f"https://app.example.invalid/next?p={SCRUB_MARKER}"
+        assert spelling.encode() not in out["resources/form.bin"]
+        assert b"user=someone" in out["resources/form.bin"]
+
+    def test_the_spellings_cover_escapes_in_both_cases_and_markup(self) -> None:
+        """Upper- and lower-case hex, a `+` for a space, and HTML escapes are all named."""
+        spellings = secret_spellings('synthetic "a b"~&')
+        assert {
+            'synthetic "a b"~&',
+            "synthetic%20%22a%20b%22~%26",
+            "synthetic+%22a+b%22~%26",
+            "synthetic%20%22a%20b%22%7E%26",
+            "synthetic%20%22a%20b%22%7e%26",
+            "synthetic &quot;a b&quot;~&amp;",
+            'synthetic \\"a b\\"~&',
+        } <= spellings
+        assert secret_spellings("") == frozenset()
 
 
 class TestFailsClosed:
