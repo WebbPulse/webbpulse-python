@@ -1205,6 +1205,88 @@ def test_the_new_hook_defaults_to_false_so_old_hooks_keep_working() -> None:
     assert PreM6Hooks().has_other_sign_in_method("user-0001") is False
 
 
+DISABLED = "This account is disabled."
+
+
+class UnverifiedRefusingHooks(FakeHooks):
+    """A product that refuses sign in to an account whose address is unconfirmed."""
+
+    def may_authenticate(self, user: Mapping[str, Any]) -> None:
+        """Refuse an unconfirmed address, then apply the fake's own refusal."""
+        if not user.get("email_verified"):
+            msg = "Confirm your address first."
+            raise AuthenticationRefused(msg, error_code="EMAIL_NOT_VERIFIED")
+        super().may_authenticate(user)
+
+
+def test_a_link_start_for_a_disabled_account_is_refused(oauth: OAuthService, hooks: FakeHooks) -> None:
+    """A disabled account with a live token cannot begin linking a provider."""
+    user = hooks.add(EMAIL, email_verified=True)
+    hooks.refuse = DISABLED
+
+    with pytest.raises(OAuthRejected) as excinfo:
+        oauth.start(GOOGLE_PROVIDER, mode="link", user_id=str(user["id"]))
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.error_code == "ACCOUNT_DISABLED"
+    assert excinfo.value.message == DISABLED
+
+
+def test_a_link_start_for_a_missing_account_is_refused(oauth: OAuthService) -> None:
+    """A token whose account is gone cannot begin linking a provider."""
+    with pytest.raises(OAuthRejected) as excinfo:
+        oauth.start(GOOGLE_PROVIDER, mode="link", user_id="user-gone")
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.error_code == "OAUTH_ACCOUNT_MISSING"
+
+
+def test_a_link_for_an_account_disabled_since_the_start_stores_nothing(
+    oauth: OAuthService, provider: FakeProvider, hooks: FakeHooks
+) -> None:
+    """The callback asks the hook again, so a link begun before the account was disabled fails."""
+    user = hooks.add(EMAIL, email_verified=True)
+    identity = run_google_callback(oauth, provider, mode="link", user_id=str(user["id"]))
+    hooks.refuse = DISABLED
+
+    with pytest.raises(OAuthRejected) as excinfo:
+        oauth.link(identity, user_id=str(user["id"]))
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.error_code == "ACCOUNT_DISABLED"
+    assert oauth.list_links(str(user["id"])) == []
+
+
+def test_an_unverified_account_may_still_link(provider: FakeProvider, stores: IdentityStores) -> None:
+    """The account is judged as if its address were proven, as linking needs no email check."""
+    hooks = UnverifiedRefusingHooks()
+    service = OAuthService(
+        make_settings(),
+        hooks,
+        states=stores.require_oauth_states(),
+        links=stores.require_oauth_links(),
+        credentials=stores.credentials,
+        client_secrets={GOOGLE_PROVIDER: GOOGLE_SECRET, GITHUB_PROVIDER: GITHUB_SECRET},
+        http_client=provider.client(),
+    )
+    user = hooks.add(EMAIL, email_verified=False)
+
+    identity = run_google_callback(service, provider, mode="link", user_id=str(user["id"]))
+    record = service.link(identity, user_id=str(user["id"]))
+    assert record.user_id == user["id"]
+
+
+def test_unlink_for_a_disabled_account_is_refused_and_keeps_every_link(oauth: OAuthService, hooks: FakeHooks) -> None:
+    """A disabled account's sign-in methods are frozen, so unlinking one is refused."""
+    user = hooks.add(EMAIL, email_verified=True)
+    oauth.link(OAuthIdentity(GOOGLE_PROVIDER, "g", EMAIL, True), user_id=str(user["id"]))
+    oauth.link(OAuthIdentity(GITHUB_PROVIDER, "h", EMAIL, True), user_id=str(user["id"]))
+    hooks.refuse = DISABLED
+
+    with pytest.raises(OAuthRejected) as excinfo:
+        oauth.unlink(user_id=str(user["id"]), provider=GOOGLE_PROVIDER)
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.error_code == "ACCOUNT_DISABLED"
+    assert [r.provider for r in oauth.list_links(str(user["id"]))] == [GITHUB_PROVIDER, GOOGLE_PROVIDER]
+
+
 def test_unlinking_a_provider_that_is_not_linked_is_a_404(oauth: OAuthService, hooks: FakeHooks) -> None:
     """Unlinking a provider the user never linked is a 404."""
     user = hooks.add(EMAIL, email_verified=True)
@@ -1973,6 +2055,54 @@ def test_a_disabled_account_is_sent_back_with_its_refusal_code(link_client: Any,
     assert response.status_code == 303
     assert parse_qs(urlsplit(response.headers["location"]).query)["oauth_error"] == ["ACCOUNT_DISABLED"]
     assert not any(c.startswith(f"{settings.cookie_name}=") for c in response.headers.get_list("set-cookie"))
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("post", "/oauth/github/link"),
+        ("delete", "/oauth/github/link"),
+        ("get", "/oauth/github/start?mode=link"),
+    ],
+)
+def test_link_and_unlink_refuse_a_disabled_account_over_the_route(
+    link_client: Any, hooks: FakeHooks, stores: IdentityStores, method: str, path: str
+) -> None:
+    """Each route answers 401 with the hook's message and code, sets no cookie and keeps the link."""
+    user = hooks.add(EMAIL, email_verified=True)
+    prefix = identity_prefix(make_settings())
+    state = _state_of(_start_github_link(link_client, str(user["id"])).json()["authorization_url"])
+    link_client.get(f"{prefix}/oauth/callback?state={state}&code=abc")
+    hooks.extra_sign_in_methods = True
+    hooks.refuse = DISABLED
+
+    response = getattr(link_client, method)(
+        f"{prefix}{path}",
+        headers=_claims_header(str(user["id"]), auth_time=int(time.time())),
+        **({"json": {}} if method == "post" else {}),
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error_code"] == "ACCOUNT_DISABLED"
+    assert response.json()["message"] == DISABLED
+    assert "set-cookie" not in response.headers
+    assert len(stores.require_oauth_links().list_for_user(str(user["id"]))) == 1
+
+
+def test_a_link_callback_for_an_account_disabled_since_the_start_links_nothing(
+    link_client: Any, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """The callback redirects with `ACCOUNT_DISABLED` and stores no link."""
+    user = hooks.add(EMAIL, email_verified=True)
+    prefix = identity_prefix(make_settings())
+    state = _state_of(_start_github_link(link_client, str(user["id"])).json()["authorization_url"])
+    hooks.refuse = DISABLED
+
+    response = link_client.get(f"{prefix}/oauth/callback?state={state}&code=abc")
+
+    assert response.status_code == 303
+    assert parse_qs(urlsplit(response.headers["location"]).query)["oauth_error"] == ["ACCOUNT_DISABLED"]
+    assert stores.require_oauth_links().list_for_user(str(user["id"])) == []
 
 
 def test_an_mfa_ticket_travels_in_the_fragment_not_the_query(
@@ -3391,6 +3521,7 @@ def test_unlinking_apple_revokes_its_token_first(
     hooks: FakeHooks, stores: IdentityStores, provider: FakeProvider, apple_key: ec.EllipticCurvePrivateKey
 ) -> None:
     """Removing the link would otherwise leave the app authorized with no way to end it."""
+    hooks.add(EMAIL, user_id=APPLE_USER_ID, email_verified=True)
     secrets = {APPLE_PROVIDER: _apple_pem(apple_key)}
     settings = make_settings(**_sealing_settings())
     tokens = _provider_tokens(stores, provider, apple_key)

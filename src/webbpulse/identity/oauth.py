@@ -19,6 +19,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from webbpulse.dynamodb import ConditionFailed, now_iso, ttl_in
 from webbpulse.identity.crypto import EnvelopeCipher, SealedSecret, SecretMasterKeyCipher, resolve_totp_master_key
+from webbpulse.identity.hooks import AuthenticationRefused
 from webbpulse.identity.storage import constant_time_equals, is_expired
 from webbpulse.pagination import iter_all
 
@@ -1071,13 +1072,16 @@ class OAuthService:
 
         The row is written first and `redirect_uri` is checked against the allow-list here,
         so the callback can trust the stored value. A missing client secret refuses up front.
-        `binding` is the digest from `new_link_binding`, kept on the row in either mode.
+        `binding` is the digest from `new_link_binding`, kept on the row in either mode. A
+        link start for an account the product's `may_authenticate` bars is refused.
         """
         config = self._provider(provider)
         self._client_secret(provider)
         if mode == "link" and not user_id:
             msg = "Sign in first."
             raise OAuthRejected(msg, error_code="NOT_AUTHENTICATED", status_code=401)
+        if mode == "link":
+            self._refuse_barred(user_id)
 
         resolved_redirect = self._resolve_redirect_uri(redirect_uri)
         resolved_return = self._resolve_return_to(return_to)
@@ -1537,14 +1541,10 @@ class OAuthService:
 
         Needs no email check, since the caller proved they hold both accounts. An identity
         already attached is refused with the same message whoever holds it, and never moved.
+        `may_authenticate` is asked again here, so an account disabled since the link began
+        gains no way in.
         """
-        if not user_id or self._hooks.load_user_by_id(user_id) is None:
-            msg = "That account is no longer available."
-            raise OAuthRejected(
-                msg,
-                error_code="OAUTH_ACCOUNT_MISSING",
-                status_code=401,
-            )
+        self._refuse_barred(user_id)
         existing = self._links.get(identity.account_key)
         if existing is not None:
             msg = "That provider account is already linked."
@@ -1572,6 +1572,32 @@ class OAuthService:
         )
         return record
 
+    def _refuse_barred(self, user_id: str) -> None:
+        """Refuse a signed-in caller whose account is gone or barred from signing in.
+
+        The account is judged as if its address were confirmed, since linking needs no
+        email check but a disabled account may not change how it is entered.
+
+        Args:
+            user_id: The caller's `sub`.
+
+        Raises:
+            OAuthRejected: `OAUTH_ACCOUNT_MISSING` with status 401 when the account is gone,
+                or the hook's own message and code with status 401 when it refused.
+        """
+        user = self._hooks.load_user_by_id(user_id) if user_id else None
+        if user is None:
+            msg = "That account is no longer available."
+            raise OAuthRejected(msg, error_code="OAUTH_ACCOUNT_MISSING", status_code=401)
+        try:
+            self._hooks.may_authenticate({**user, "email_verified": True})
+        except AuthenticationRefused as refused:
+            _log.info(
+                "Account refused by the product's may_authenticate hook.",
+                extra={"event": "account.refused", "user_id": user_id, "error_code": refused.error_code},
+            )
+            raise OAuthRejected(refused.message, error_code=refused.error_code, status_code=401) from refused
+
     def list_links(self, user_id: str) -> list[OAuthLinkRecord]:
         """Every provider linked to this account, for the settings page."""
         return sorted(self._links.list_for_user(user_id), key=lambda record: record.provider)
@@ -1581,7 +1607,10 @@ class OAuthService:
 
         What would remain is counted first: another OAuth link, a password, or anything the
         `has_other_sign_in_method` hook reports. Only a non-empty answer permits the delete.
+        An account the product's `may_authenticate` bars is refused, since its sign-in
+        methods are frozen.
         """
+        self._refuse_barred(user_id)
         target = provider_account_key(provider, "")
         links = [
             record
