@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sys
 import tempfile
 import zipfile
@@ -660,10 +661,11 @@ def _stop_tracing_redacted(instance: Any, destination: Any, secrets: Collection[
     out of the recording; and a signed-in case's network log holds the session's tokens and
     cookies. The trace is therefore written to a temporary file first, scrubbed by
     `scrub_trace`, and only then moved into the artifacts directory, so a secret never exists
-    at the path CI collects.
+    at the path CI collects. The move copies when the temporary directory is on another
+    filesystem, which a rename cannot cross.
 
     The context's cookie values are read just before tracing stops and scrubbed as known
-    values too. Any failure on the way, reading the cookies or scrubbing, drops the trace:
+    values too. Any failure on the way, reading the cookies, scrubbing or moving, drops the trace:
     a note naming the failure is written beside where it would have been, and the same line
     goes to standard error, where the failed case's report shows it, but no trace is kept. It
     is not a warning, because a suite that turns warnings into errors would then lose the
@@ -688,13 +690,29 @@ def _stop_tracing_redacted(instance: Any, destination: Any, secrets: Collection[
         if failure is None:
             try:
                 scrub_trace(raw, scrubbed, frozenset(known))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _move_scrubbed_trace(scrubbed, target)
             except Exception as error:
                 failure = error
         if failure is not None:
             _note_dropped_trace(target, failure)
-            return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(scrubbed, target)
+
+
+def _move_scrubbed_trace(scrubbed: pathlib.Path, target: pathlib.Path) -> None:
+    """Move a scrubbed trace into place, leaving nothing half-written when the move fails.
+
+    Args:
+        scrubbed: The scrubbed trace in the temporary directory.
+        target: Where to keep it, on any filesystem.
+
+    Raises:
+        OSError: The trace could not be moved.
+    """
+    try:
+        shutil.move(scrubbed, target)
+    except OSError:
+        target.unlink(missing_ok=True)
+        raise
 
 
 def _cookie_values(instance: Any) -> set[str]:

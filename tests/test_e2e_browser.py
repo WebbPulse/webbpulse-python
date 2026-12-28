@@ -9,7 +9,10 @@ chromium is not installed, which is the ordinary state of this package's own CI.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -947,6 +950,40 @@ class TestTraceIsAlwaysStaged:
         with zipfile.ZipFile(destination) as reader:
             assert reader.namelist() == ["trace.trace"]
             assert reader.read("trace.trace") == expected
+
+    def test_a_trace_is_kept_across_filesystems(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A temporary directory on another filesystem, where a rename fails, still keeps the trace."""
+        monkeypatch.setattr(os, "rename", _refuse_cross_device)
+        monkeypatch.setattr(os, "replace", _refuse_cross_device)
+        destination = tmp_path / "artifacts" / "case-trace.zip"
+
+        _stop_tracing_redacted(_StagedTracing(b'["step"]\n'), destination, frozenset())
+
+        with zipfile.ZipFile(destination) as reader:
+            assert reader.read("trace.trace") == b'["step"]\n'
+        assert [path.name for path in destination.parent.iterdir()] == ["case-trace.zip"]
+
+    def test_a_failed_move_drops_the_trace_with_a_note(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A copy that fails part way leaves no partial trace and does not raise at teardown."""
+
+        def fill_the_disk(_source: object, target: Path) -> None:
+            """Write part of the file, then fail as a full disk does."""
+            target.write_bytes(b"partial")
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(shutil, "move", fill_the_disk)
+        destination = tmp_path / "artifacts" / "case-trace.zip"
+
+        _stop_tracing_redacted(_StagedTracing(b'["step"]\n'), destination, frozenset())
+
+        (note,) = destination.parent.iterdir()
+        assert note.name == "case-trace-dropped.txt"
+        assert "OSError" in note.read_text()
+
+
+def _refuse_cross_device(*_args: object, **_kwargs: object) -> None:
+    """Fail as a rename between two filesystems does."""
+    raise OSError(errno.EXDEV, "Cross-device link")
 
 
 EPHEMERAL_PASSWORD = "ephemeral-Secret-1"
