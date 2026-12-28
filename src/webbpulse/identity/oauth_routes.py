@@ -590,7 +590,10 @@ OAUTH_ROUTE_RESPONSES: Final[dict[tuple[str, str], dict[int, str]]] = {
     ("GET", OAUTH_START_PATH): {
         302: "The browser is redirected to the provider's authorization endpoint",
         400: "The provider is unknown or the redirect target is not allowed",
-        401: "A link start was made without a bearer token, or with a sign-in older than the link window",
+        401: (
+            "A link start was made without a bearer token, with a sign-in older than the link window, "
+            "or for an account that may not sign in"
+        ),
         429: "Too many authorization starts from this address",
         503: "The provider is configured but its client secret is absent",
     },
@@ -609,12 +612,12 @@ OAUTH_ROUTE_RESPONSES: Final[dict[tuple[str, str], dict[int, str]]] = {
     },
     ("POST", OAUTH_LINK_PATH): {
         400: "The provider is unknown",
-        401: "No bearer token was presented, or the sign-in is older than the link window",
+        401: "No bearer token was presented, the sign-in is older than the link window, or the account may not sign in",
         503: "The provider is configured but its client secret is absent",
     },
     ("DELETE", OAUTH_LINK_PATH): {
         400: "The provider is unknown",
-        401: "No bearer token was presented, or the sign-in is older than the link window",
+        401: "No bearer token was presented, the sign-in is older than the link window, or the account may not sign in",
         409: "That provider is the last way into the account",
     },
     ("GET", OAUTH_LINKS_PATH): {401: "No bearer token was presented"},
