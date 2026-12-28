@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import struct
@@ -24,6 +25,7 @@ from pydantic import ValidationError
 
 import webbpulse.identity.passwords as passwords
 import webbpulse.security as security
+from webbpulse.dynamodb import Repository
 from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
     LOGIN_PATH,
@@ -69,7 +71,14 @@ from webbpulse.identity.flows import (
     MfaChallengeRequired,
     RateLimited,
 )
-from webbpulse.identity.lockout import email_key, lockout_state, mfa_key
+from webbpulse.identity.lockout import (
+    LOCKOUT_UNREADABLE_DELAY,
+    LOGIN_ATTEMPTS_TABLE,
+    DynamoLoginAttemptStore,
+    email_key,
+    lockout_state,
+    mfa_key,
+)
 from webbpulse.identity.mfa import (
     AMR_MFA,
     AMR_OTP,
@@ -2381,6 +2390,34 @@ def test_the_mfa_lockout_lifts_after_its_delay_and_a_correct_code_clears_it(
     assert lockout_state(attempts.recent(mfa_key(USER_ID))).failures == 0
     with pytest.raises(MfaRejected):
         flows.step_up(user_id=USER_ID, session_id="session-1", code=wrong)
+
+
+def test_unreadable_login_attempts_refuse_login_step_up_and_the_second_factor(
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    kms: FakeKms,
+    dynamodb_resource: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With no attempts table, correct credentials are refused with a short retry on every path."""
+    assert dynamodb_resource is not None
+    settings = make_settings()
+    store = DynamoLoginAttemptStore(Repository(LOGIN_ATTEMPTS_TABLE, prefix="", region_name="us-west-2"))
+    flows = IdentityFlows(settings, hooks, stores, TokenService(settings, kms), attempts=store, kms_client=kms)
+    seed_account(hooks, stores)
+    assert flows.mfa is not None
+    seed, _ = enrol(flows.mfa)
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.identity.lockout"):
+        with pytest.raises(RateLimited) as by_login:
+            flows.login(email=EMAIL, password=PASSWORD)
+        with pytest.raises(RateLimited):
+            flows.step_up_with_password(user_id=USER_ID, session_id="session-1", password=PASSWORD)
+        with pytest.raises(RateLimited):
+            flows.step_up(user_id=USER_ID, session_id="session-1", code=code_now(seed, offset=1))
+
+    assert by_login.value.retry_after == LOCKOUT_UNREADABLE_DELAY.total_seconds()
+    assert sum(getattr(r, "lockout_failed_closed", False) for r in caplog.records) == 3
 
 
 def test_a_password_failure_and_an_mfa_failure_are_counted_apart(

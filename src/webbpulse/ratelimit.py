@@ -1,8 +1,12 @@
 """Per-identity fixed-window rate limiting on one DynamoDB table.
 
 One `UpdateItem` per request against `<prefix>-rate-limits`, with the window start in the
-key and a TTL to reclaim it. Every boto3 error fails open, logs at WARNING with
-`rate_limit_failed_open=True`, and emits a `RateLimitFailedOpen` count metric.
+key and a TTL to reclaim it. A counter that cannot be read or written refuses the request
+by default: it logs at WARNING with `rate_limit_failed_closed=True` and emits a
+`RateLimitFailedClosed` count metric. A limiter built with `on_error="open"` allows instead,
+with `rate_limit_failed_open=True` and `RateLimitFailedOpen`. `rate_limit_middleware` opts
+its classes and tiers into `open`, since it fronts a whole app; a `LimitClass` guarding a
+security-sensitive path sets `on_error="closed"`.
 
 Three bindings share that counter: `rate_limit` as a per-route FastAPI dependency,
 `rate_limit_middleware` as whole-app ASGI middleware that classifies each request with
@@ -38,12 +42,15 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = [
     "DEFAULT_EXEMPT_PATHS",
     "DEFAULT_EXEMPT_PREFIXES",
+    "FAILED_CLOSED_METRIC",
+    "FAILED_CLOSED_RETRY_SECONDS",
     "FAILED_OPEN_METRIC",
     "RATE_LIMIT_METRICS_NAMESPACE",
     "RATE_LIMIT_TABLE",
     "TTL_ATTRIBUTE",
     "Anchor",
     "LimitClass",
+    "OnError",
     "PlanLimits",
     "Quota",
     "RateLimitDecision",
@@ -76,6 +83,11 @@ RATE_LIMIT_METRICS_NAMESPACE: Final = "WebbPulse/RateLimit"
 
 FAILED_OPEN_METRIC: Final = "RateLimitFailedOpen"
 
+FAILED_CLOSED_METRIC: Final = "RateLimitFailedClosed"
+
+FAILED_CLOSED_RETRY_SECONDS: Final = 5
+"""The longest `reset_after` a failed-closed refusal reports, since no window is known to be spent."""
+
 DEFAULT_EXEMPT_PATHS: Final[tuple[str, ...]] = ("/", "/health", "/ready", "/openapi.json")
 """The paths no product counts: the root, the two probes and the OpenAPI document.
 
@@ -90,12 +102,16 @@ type Anchor = Literal["clock", "first_request"]
 
 type FailOpenOperation = Literal["check", "clear"]
 
+type OnError = Literal["closed", "open"]
+"""What a check decides when its counter cannot be reached: refuse, or allow uncounted."""
+
 
 class RateLimitDecision:
     """The outcome of one limiter check."""
 
     __slots__ = (
         "allowed",
+        "failed_closed",
         "failed_open",
         "limit",
         "limit_name",
@@ -113,15 +129,21 @@ class RateLimitDecision:
         reset_after: int,
         window_seconds: int,
         failed_open: bool = False,
+        failed_closed: bool = False,
         limit_name: str = "default",
     ) -> None:
-        """Record one limiter outcome and the quota state that produced it."""
+        """Record one limiter outcome and the quota state that produced it.
+
+        `failed_open` and `failed_closed` mark a decision made without a counter, so a caller
+        can tell an unreachable table from a spent quota.
+        """
         self.allowed = allowed
         self.limit = limit
         self.remaining = remaining
         self.reset_after = reset_after
         self.window_seconds = window_seconds
         self.failed_open = failed_open
+        self.failed_closed = failed_closed
         self.limit_name = limit_name
 
     def __repr__(self) -> str:
@@ -129,7 +151,7 @@ class RateLimitDecision:
         return (
             f"RateLimitDecision(allowed={self.allowed}, limit={self.limit}, "
             f"remaining={self.remaining}, reset_after={self.reset_after}, "
-            f"failed_open={self.failed_open})"
+            f"failed_open={self.failed_open}, failed_closed={self.failed_closed})"
         )
 
 
@@ -140,7 +162,9 @@ class LimitClass:
     A request matches when its method is in `methods` (or `methods` is unset) and its path
     sits under one of `path_prefixes` (or `path_prefixes` is unset), and its path is not in
     `exempt_paths`. `name` is both the counter namespace and the policy name in the headers,
-    so two classes never share a row.
+    so two classes never share a row. `on_error` is what the middleware does when the counter
+    cannot be reached: `open` serves the request, and a class covering a sign-in or another
+    security-sensitive path sets `closed` to refuse it.
     """
 
     name: str
@@ -149,6 +173,7 @@ class LimitClass:
     methods: Collection[str] | None = None
     path_prefixes: Collection[str] | None = None
     exempt_paths: Collection[str] = ()
+    on_error: OnError = "open"
 
     def matches(self, method: str, path: str) -> bool:
         """Whether one request belongs to this class.
@@ -310,16 +335,19 @@ class RateLimiter(Repository):
         metrics_namespace: str = RATE_LIMIT_METRICS_NAMESPACE,
         metrics_enabled: bool | None = None,
         clock: Callable[[], float] = time.time,
+        on_error: OnError = "closed",
         **kwargs: Any,
     ) -> None:
         """Build a limiter whose `namespace` separates limits sharing the table.
 
         A login limit and a search limit on the same IP are independent counters.
         `count_attribute` names the counter attribute, for a table already holding rows
-        written under another name. `metrics_namespace` is where the fail-open metric goes,
+        written under another name. `metrics_namespace` is where the failure metrics go,
         and `metrics_enabled=None` gates it on `metrics_enabled_from_env()` at emit time.
         `clock` supplies the current epoch time when a call passes no `now`, so a test can
-        pin every request to one window.
+        pin every request to one window. `on_error` decides a check whose counter cannot be
+        reached: `closed` refuses, and `open` allows, for a limit where serving uncounted
+        costs less than refusing.
         """
         super().__init__(**kwargs)
         self.clock = clock
@@ -328,6 +356,7 @@ class RateLimiter(Repository):
         self.count_attribute = count_attribute
         self.metrics_namespace = metrics_namespace
         self.metrics_enabled = metrics_enabled
+        self.on_error: OnError = on_error
 
     def _key(self, identity: str, window_start: int | None = None) -> str:
         """The partition key for one identity in this namespace.
@@ -339,8 +368,8 @@ class RateLimiter(Repository):
             return f"{self.namespace}#{identity}"
         return f"{self.namespace}#{identity}#{window_start}"
 
-    def _emit_failed_open(self, operation: FailOpenOperation) -> None:
-        """Emit one `RateLimitFailedOpen` count, dimensioned by limit class and operation.
+    def _emit_failure(self, metric: str, operation: FailOpenOperation) -> None:
+        """Emit one count of `metric`, dimensioned by limit class and operation.
 
         The limit class is this limiter's `namespace`, which code chooses, so the dimension
         stays bounded. Any failure is logged and swallowed, never raised into the request.
@@ -349,44 +378,51 @@ class RateLimiter(Repository):
             enabled = metrics_enabled_from_env() if self.metrics_enabled is None else self.metrics_enabled
             emit(
                 namespace=self.metrics_namespace,
-                metrics={FAILED_OPEN_METRIC: 1},
+                metrics={metric: 1},
                 dimensions={"LimitClass": self.namespace, "Operation": operation},
                 enabled=enabled,
             )
         except Exception as exc:
             _log.warning(
-                "Failed to emit the rate limit fail-open metric.",
+                "Failed to emit the rate limit failure metric.",
                 extra={"rate_limit_namespace": self.namespace, "error_type": type(exc).__name__},
             )
 
-    def _failed_open(
+    def _failed_check(
         self,
-        operation: FailOpenOperation,
         exc: BaseException,
         *,
         limit: int,
         window_seconds: int,
         reset_after: int,
     ) -> RateLimitDecision:
-        """Log one fail-open WARNING, emit the metric, and return the allowing decision."""
+        """Log one WARNING, emit the metric, and return the decision `on_error` calls for.
+
+        A refusal reports at most `FAILED_CLOSED_RETRY_SECONDS`, so a caller is not told to
+        wait out a window that nothing says is spent.
+        """
+        opened = self.on_error == "open"
         _log.warning(
-            "Rate limit check failed; allowing the request.",
+            "Rate limit check failed; allowing the request."
+            if opened
+            else "Rate limit check failed; refusing the request.",
             extra={
-                "rate_limit_failed_open": True,
+                "rate_limit_failed_open" if opened else "rate_limit_failed_closed": True,
                 "rate_limit_namespace": self.namespace,
-                "rate_limit_operation": operation,
+                "rate_limit_operation": "check",
                 "error_type": type(exc).__name__,
                 "error_message": str(exc),
             },
         )
-        self._emit_failed_open(operation)
+        self._emit_failure(FAILED_OPEN_METRIC if opened else FAILED_CLOSED_METRIC, "check")
         return RateLimitDecision(
-            allowed=True,
+            allowed=opened,
             limit=limit,
-            remaining=limit,
-            reset_after=reset_after,
+            remaining=limit if opened else 0,
+            reset_after=reset_after if opened else min(max(reset_after, 1), FAILED_CLOSED_RETRY_SECONDS),
             window_seconds=window_seconds,
-            failed_open=True,
+            failed_open=opened,
+            failed_closed=not opened,
             limit_name=self.namespace,
         )
 
@@ -401,8 +437,9 @@ class RateLimiter(Repository):
         """Count this request against `identity` and decide whether to allow it.
 
         Counted before the decision, so a rejected request still counts and a caller cannot
-        hold the counter at exactly the limit. Any boto3 failure fails open with
-        `failed_open` set on the decision.
+        hold the counter at exactly the limit. Any failure to count refuses with
+        `failed_closed` set on the decision, or allows with `failed_open` set when the
+        limiter was built with `on_error="open"`.
         """
         current = self.clock() if now is None else now
         if self.anchor == "first_request":
@@ -431,7 +468,7 @@ class RateLimiter(Repository):
                 return_values="UPDATED_NEW",
             )
         except Exception as exc:
-            return self._failed_open("check", exc, limit=limit, window_seconds=window_seconds, reset_after=reset_after)
+            return self._failed_check(exc, limit=limit, window_seconds=window_seconds, reset_after=reset_after)
 
         count = int((attributes or {}).get(self.count_attribute, 1))
         return RateLimitDecision(
@@ -472,17 +509,13 @@ class RateLimiter(Repository):
         except ConditionFailed:
             attributes = None
         except Exception as exc:
-            return self._failed_open(
-                "check", exc, limit=limit, window_seconds=window_seconds, reset_after=window_seconds
-            )
+            return self._failed_check(exc, limit=limit, window_seconds=window_seconds, reset_after=window_seconds)
 
         if attributes is None:
             try:
                 self.put({**key, self.count_attribute: 1, TTL_ATTRIBUTE: expires_at})
             except Exception as exc:
-                return self._failed_open(
-                    "check", exc, limit=limit, window_seconds=window_seconds, reset_after=window_seconds
-                )
+                return self._failed_check(exc, limit=limit, window_seconds=window_seconds, reset_after=window_seconds)
             count, window_end = 1, expires_at
         else:
             count = int(attributes.get(self.count_attribute, 1))
@@ -533,7 +566,7 @@ class RateLimiter(Repository):
                     "error_message": str(exc),
                 },
             )
-            self._emit_failed_open("clear")
+            self._emit_failure(FAILED_OPEN_METRIC, "clear")
 
 
 _MINUTE_SECONDS: Final = 60
@@ -765,8 +798,8 @@ class TieredRateLimiter(RateLimiter):
     ) -> RateLimitDecision:
         """Count one request against `key`'s `counter` under `quota`, and decide.
 
-        Usable directly for a per-route cap such as a search limit. Any boto3 failure fails
-        open, as every other limiter call does.
+        Usable directly for a per-route cap such as a search limit. Any failure
+        to count is decided by `on_error`, as for every other limiter check.
         """
         current = self.clock() if now is None else now
         minute = int(math.floor(current / _MINUTE_SECONDS) * _MINUTE_SECONDS)
@@ -796,8 +829,7 @@ class TieredRateLimiter(RateLimiter):
         try:
             attributes = self._claim(pk, counter, lease, minute, day + _DAY_SECONDS, same_minute=same_minute)
         except Exception as exc:
-            return self._failed_open(
-                "check",
+            return self._failed_check(
                 exc,
                 limit=quota.per_minute,
                 window_seconds=_MINUTE_SECONDS,
@@ -960,17 +992,22 @@ def rate_limit(
     window_seconds: int,
     namespace: str = "default",
     limiter: RateLimiter | None = None,
+    on_error: OnError = "closed",
 ) -> Callable[..., Awaitable[RateLimitDecision]]:
     """Build a FastAPI dependency that enforces one limit, per route.
 
     Rejection raises `HTTPException(429)` with `Retry-After` and the RateLimit headers,
     which a success instead leaves on `request.state.rate_limit_headers`. The limiter is
     built once, when the dependency is, so the cached table resource is reused.
+
+    A route whose counter cannot be reached is refused with the same 429. Pass
+    `on_error="open"` to serve it uncounted where that is the lesser harm. A `limiter` passed
+    in keeps its own `namespace` and `on_error`.
     """
     from fastapi import HTTPException  # noqa: PLC0415
     from starlette.concurrency import run_in_threadpool  # noqa: PLC0415
 
-    resolved = limiter if limiter is not None else RateLimiter(namespace=namespace)
+    resolved = limiter if limiter is not None else RateLimiter(namespace=namespace, on_error=on_error)
 
     _bind_fastapi_request()
 
@@ -1042,6 +1079,10 @@ def rate_limit_middleware(
     An allowed request carries the RateLimit headers on its response, and a failed-open one
     carries none, so a full quota is never advertised from a limiter that is not counting.
 
+    Each class's `on_error` decides a request whose counter cannot be reached, and defaults to
+    `open` because the middleware fronts every route. Tiered plan quotas are opened too.
+    Limiters passed in as `limiters` or `tiered_limiter` keep their own `on_error`.
+
     `enabled` is asked on every request; pass `lambda: settings.rate_limiting_enabled` so the
     middleware follows the environment convention and staging runs unlimited.
 
@@ -1062,13 +1103,19 @@ def rate_limit_middleware(
         limiters
         if limiters is not None
         else {
-            limit_class.name: RateLimiter(namespace=limit_class.name, anchor=anchor, **limiter_kwargs)
+            limit_class.name: RateLimiter(
+                namespace=limit_class.name, anchor=anchor, on_error=limit_class.on_error, **limiter_kwargs
+            )
             for limit_class in classes
         }
     )
     tiered: TieredRateLimiter | None = None
     if tiers is not None:
-        tiered = tiered_limiter if tiered_limiter is not None else TieredRateLimiter(tiers, **limiter_kwargs)
+        tiered = (
+            tiered_limiter
+            if tiered_limiter is not None
+            else TieredRateLimiter(tiers, on_error="open", **limiter_kwargs)
+        )
     ip_classes = frozenset(tiers.ip_classes) if tiers is not None else frozenset()
     exact = {_normalise_path(path) for path in exempt_paths}
     prefixes = tuple(_normalise_path(prefix) for prefix in exempt_prefixes)
@@ -1140,7 +1187,8 @@ def rate_limit_middleware(
             }
             if plan_name is not None:
                 extra["rate_limit_plan"] = plan_name
-            _log.warning("Rate limit exceeded.", extra=extra)
+            if not decision.failed_closed:
+                _log.warning("Rate limit exceeded.", extra=extra)
             rendered = resolved_renderer(decision)
             assert isinstance(rendered, StarletteResponse)
             return rendered

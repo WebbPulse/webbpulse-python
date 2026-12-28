@@ -19,6 +19,8 @@ from webbpulse import ratelimit
 from webbpulse.identity.api_keys import is_api_key
 from webbpulse.messages import rate_limited
 from webbpulse.ratelimit import (
+    FAILED_CLOSED_METRIC,
+    FAILED_CLOSED_RETRY_SECONDS,
     FAILED_OPEN_METRIC,
     RATE_LIMIT_METRICS_NAMESPACE,
     LimitClass,
@@ -191,7 +193,7 @@ def test_check_writes_a_ttl_in_epoch_seconds(limiter: RateLimiter) -> None:
 def test_check_fails_open_and_logs_a_warning(
     limiter: RateLimiter, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A DynamoDB error fails open and logs one WARNING carrying `rate_limit_failed_open`."""
+    """Opted into `open`, a DynamoDB error fails open and logs one WARNING carrying `rate_limit_failed_open`."""
     error = ClientError(
         {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}},
         "UpdateItem",
@@ -201,12 +203,13 @@ def test_check_fails_open_and_logs_a_warning(
         """Raise the prepared ClientError in place of the DynamoDB call."""
         raise error
 
+    monkeypatch.setattr(limiter, "on_error", "open")
     monkeypatch.setattr(limiter, "update", explode)
 
     with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
         decision = limiter.check("198.51.100.10", limit=3, window_seconds=60, now=1_000.0)
 
-    assert decision.allowed is True, "a limiter is protective, not authorising; it fails open"
+    assert decision.allowed is True, "a limiter opted into open serves uncounted"
     assert decision.failed_open is True
     assert decision.remaining == decision.limit, "a failed-open decision reports a full quota"
 
@@ -228,6 +231,7 @@ def test_check_fails_open_on_a_non_botocore_error(
         msg = "anything at all"
         raise RuntimeError(msg)
 
+    monkeypatch.setattr(limiter, "on_error", "open")
     monkeypatch.setattr(limiter, "update", explode)
 
     with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
@@ -238,9 +242,9 @@ def test_check_fails_open_on_a_non_botocore_error(
 
 
 def test_missing_table_fails_open(caplog: pytest.LogCaptureFixture, dynamodb_resource: Any) -> None:
-    """With no rate limit table at all, the limiter still lets the request through."""
+    """With no rate limit table at all, an `open` limiter still lets the request through."""
     assert dynamodb_resource is not None
-    limiter = RateLimiter(prefix="", region_name="us-west-2")
+    limiter = RateLimiter(prefix="", region_name="us-west-2", on_error="open")
 
     with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
         decision = limiter.check("198.51.100.12", limit=1, window_seconds=60, now=1_000.0)
@@ -621,6 +625,7 @@ def test_first_request_anchor_fails_open(
         msg = "no table"
         raise RuntimeError(msg)
 
+    monkeypatch.setattr(login_limiter, "on_error", "open")
     monkeypatch.setattr(login_limiter, "update", explode)
 
     with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
@@ -649,6 +654,7 @@ def test_first_request_anchor_fails_open_when_the_replacing_put_fails(
         msg = "put refused"
         raise RuntimeError(msg)
 
+    monkeypatch.setattr(login_limiter, "on_error", "open")
     monkeypatch.setattr(login_limiter, "update", refuse)
     monkeypatch.setattr(login_limiter, "put", explode)
 
@@ -669,6 +675,7 @@ def test_a_non_conditional_client_error_fails_open(login_limiter: RateLimiter, m
         """Raise a throttling error in place of the DynamoDB update."""
         raise throttled
 
+    monkeypatch.setattr(login_limiter, "on_error", "open")
     monkeypatch.setattr(login_limiter, "update", explode)
 
     decision = login_limiter.check("198.51.100.50", limit=5, window_seconds=900, now=1_000.0)
@@ -1034,7 +1041,7 @@ def test_a_failed_open_check_emits_the_metric(rate_limit_table: Any, monkeypatch
     """A failed-open check emits one `RateLimitFailedOpen` count, dimensioned by class and operation."""
     assert rate_limit_table is not None
     calls = _capture_emits(monkeypatch)
-    limiter = RateLimiter(namespace="auth", prefix="", region_name="us-west-2", metrics_enabled=True)
+    limiter = RateLimiter(namespace="auth", prefix="", region_name="us-west-2", metrics_enabled=True, on_error="open")
     monkeypatch.setattr(limiter, "update", _explode)
 
     decision = limiter.check("198.51.100.90", limit=3, window_seconds=60, now=1_000.0)
@@ -1093,7 +1100,7 @@ def test_the_failed_open_metric_is_written_as_emf(
 ) -> None:
     """Enabled, the metric reaches stdout as one EMF document with a Count unit."""
     assert rate_limit_table is not None
-    limiter = RateLimiter(namespace="auth", prefix="", region_name="us-west-2", metrics_enabled=True)
+    limiter = RateLimiter(namespace="auth", prefix="", region_name="us-west-2", metrics_enabled=True, on_error="open")
     monkeypatch.setattr(limiter, "update", _explode)
 
     limiter.check("198.51.100.94", limit=3, window_seconds=60, now=1_000.0)
@@ -1135,6 +1142,7 @@ def test_a_failing_emitter_does_not_break_fail_open_on_check(
         raise ValueError(msg)
 
     monkeypatch.setattr(ratelimit, "emit", broken)
+    monkeypatch.setattr(limiter, "on_error", "open")
     monkeypatch.setattr(limiter, "update", _explode)
 
     with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
@@ -1251,3 +1259,105 @@ def test_middleware_keeps_random_key_shaped_bearers_in_one_ip_bucket(rate_limit_
     for _ in range(2):
         assert client.get("/api/cars", headers=forged()).status_code == 200
     assert client.get("/api/cars", headers=forged()).status_code == 429
+
+
+@pytest.mark.parametrize("anchor", ["clock", "first_request"])
+def test_a_check_that_cannot_count_is_refused_by_default(
+    anchor: ratelimit.Anchor,
+    rate_limit_table: Any,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A throttled table refuses with a short retry, one marked WARNING and one metric."""
+    assert rate_limit_table is not None
+    calls = _capture_emits(monkeypatch)
+    limiter = RateLimiter(
+        namespace="auth", anchor=anchor, prefix="", region_name="us-west-2", metrics_enabled=True, clock=_frozen_clock
+    )
+    throttled = ClientError(
+        {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "UpdateItem"
+    )
+
+    def throttle(*args: Any, **kwargs: Any) -> Any:
+        """Raise a throttling error in place of the DynamoDB update."""
+        raise throttled
+
+    monkeypatch.setattr(limiter, "update", throttle)
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
+        decision = limiter.check("198.51.100.110", limit=3, window_seconds=900)
+
+    assert (decision.allowed, decision.failed_closed, decision.failed_open) == (False, True, False)
+    assert decision.remaining == 0
+    assert decision.reset_after == FAILED_CLOSED_RETRY_SECONDS
+    marked = [r for r in caplog.records if getattr(r, "rate_limit_failed_closed", None) is True]
+    assert len(marked) == 1
+    assert not any(hasattr(r, "rate_limit_failed_open") for r in caplog.records)
+    assert [(call["metrics"], call["dimensions"]) for call in calls] == [
+        ({FAILED_CLOSED_METRIC: 1}, {"LimitClass": "auth", "Operation": "check"})
+    ]
+
+
+def test_a_failed_rollover_put_is_refused_by_default(
+    login_limiter: RateLimiter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first-request window that cannot be reopened refuses rather than serving uncounted."""
+    stale = ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "stale"}}, "UpdateItem")
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        """Raise the conditional failure that drives the rollover path."""
+        raise stale
+
+    monkeypatch.setattr(login_limiter, "update", refuse)
+    monkeypatch.setattr(login_limiter, "put", _explode)
+
+    decision = login_limiter.check("198.51.100.111", limit=5, window_seconds=900, now=1_000.0)
+
+    assert decision.allowed is False
+    assert decision.failed_closed is True
+
+
+def test_a_limited_route_refuses_when_the_table_is_unreachable(limiter: RateLimiter, test_client: Any) -> None:
+    """The dependency answers 429 with a short `Retry-After` when it cannot count."""
+    client = test_client(_app(limiter), source_ip="198.51.100.112")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(limiter, "update", _explode)
+        response = client.get("/limited")
+
+    assert response.status_code == 429
+    assert 1 <= int(response.headers["Retry-After"]) <= FAILED_CLOSED_RETRY_SECONDS
+    assert client.get("/limited").status_code == 200, "the refusal must lift once the table answers"
+
+
+def test_a_route_may_opt_into_failing_open(dynamodb_resource: Any, test_client: Any) -> None:
+    """`on_error="open"` serves a route whose counter has no table."""
+    assert dynamodb_resource is not None
+    app = FastAPI()
+    guard = rate_limit(limit=1, window_seconds=60, namespace="search", on_error="open")
+
+    @app.get("/search", dependencies=[Depends(guard)])
+    async def search() -> dict[str, bool]:
+        """Answer once the limiter lets the request through."""
+        return {"ok": True}
+
+    client = test_client(app, source_ip="198.51.100.113")
+
+    assert [client.get("/search").status_code for _ in range(2)] == [200, 200]
+
+
+def test_a_closed_class_refuses_in_the_middleware_while_others_serve(
+    dynamodb_resource: Any, test_client: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without a table a `closed` class answers 429 and an `open` one is still served."""
+    assert dynamodb_resource is not None
+    closed = LimitClass(name="auth", limit=10, window_seconds=60, path_prefixes=["/api/auth"], on_error="closed")
+    guarded = test_client(_middleware_app([closed]), source_ip="198.51.100.114")
+    served = test_client(
+        _middleware_app([LimitClass(name="default", limit=10, window_seconds=60)]), source_ip="198.51.100.114"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
+        assert guarded.post("/api/auth/login").status_code == 429
+        assert served.post("/api/auth/login").status_code == 200
+
+    assert not any(hasattr(r, "rate_limit_exceeded") for r in caplog.records), "an outage is not a spent quota"

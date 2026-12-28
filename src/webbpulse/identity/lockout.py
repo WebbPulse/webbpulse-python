@@ -3,10 +3,15 @@
 Lockout protects one account by delaying the next attempt after consecutive password
 failures, and separately after consecutive second-factor failures; rate limiting, which
 protects the service, lives in `webbpulse.ratelimit`.
+
+Attempts that cannot be read lock the account for `LOCKOUT_UNREADABLE_DELAY`: a store that
+cannot answer reports one `unreadable` attempt rather than an empty history, which would
+read as an account with no failures.
 """
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -14,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from webbpulse.dynamodb import now_iso, ttl_in
 from webbpulse.identity.event_sink import deliver
+from webbpulse.metrics import emit, metrics_enabled_from_env
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.dynamodb import Repository
@@ -24,7 +30,10 @@ __all__ = [
     "LOCKOUT_BASE_DELAY",
     "LOCKOUT_LOOKBACK",
     "LOCKOUT_MAX_DELAY",
+    "LOCKOUT_METRICS_NAMESPACE",
     "LOCKOUT_THRESHOLD",
+    "LOCKOUT_UNREADABLE_DELAY",
+    "LOCKOUT_UNREADABLE_METRIC",
     "LOGIN_ATTEMPTS_TABLE",
     "AttemptOutcome",
     "DynamoLoginAttemptStore",
@@ -39,6 +48,8 @@ __all__ = [
     "new_attempt",
 ]
 
+_log = logging.getLogger(__name__)
+
 LOGIN_ATTEMPTS_TABLE: Final = "login-attempts"
 
 LOCKOUT_THRESHOLD: Final = 5
@@ -49,9 +60,16 @@ LOCKOUT_MAX_DELAY: Final = timedelta(minutes=15)
 
 LOCKOUT_LOOKBACK: Final = timedelta(hours=24)
 
+LOCKOUT_UNREADABLE_DELAY: Final = timedelta(seconds=5)
+
+LOCKOUT_METRICS_NAMESPACE: Final = "WebbPulse/Identity"
+
+LOCKOUT_UNREADABLE_METRIC: Final = "LockoutFailedClosed"
+
 ATTEMPT_TTL: Final = timedelta(days=30)
 
-type AttemptOutcome = Literal["success", "failure", "locked"]
+type AttemptOutcome = Literal["success", "failure", "locked", "unreadable"]
+"""How one attempt ended. `unreadable` is never stored: it stands for a history that could not be read."""
 
 
 def email_key(email: str) -> str:
@@ -121,7 +139,8 @@ class LoginAttemptStore(ABC):
         """Return the most recent attempts for a key, newest first.
 
         Bounded: an account past `limit` consecutive failures is already at the delay cap,
-        so reading further cannot change the answer.
+        so reading further cannot change the answer. A store that cannot read its history
+        answers with one `unreadable` attempt, which `lockout_state` treats as locked.
         """
 
 
@@ -139,8 +158,13 @@ def lockout_state(
     Counts consecutive failures back from the newest, cleared by any success and skipping
     `locked` rows, and doubles the delay past the threshold up to `max_delay`. Attempts older
     than `lookback` are ignored, checked against the clock rather than the table's TTL.
+
+    An `unreadable` attempt anywhere in the list locks for `LOCKOUT_UNREADABLE_DELAY`, because
+    the failures it hides cannot be ruled out.
     """
     moment = now or datetime.now(UTC)
+    if any(attempt.outcome == "unreadable" for attempt in attempts):
+        return LockoutState(failures=0, retry_at=moment + LOCKOUT_UNREADABLE_DELAY)
     horizon = moment - lookback
 
     failures = 0
@@ -239,15 +263,44 @@ class DynamoLoginAttemptStore(LoginAttemptStore):
             deliver("login_attempt_failed", lambda: events.on_login_attempt_failed(attempt))
 
     def recent(self, identity_key: str, *, limit: int = 50) -> list[LoginAttempt]:
-        """Query one key's most recent attempts, newest first."""
+        """Query one key's most recent attempts, newest first.
+
+        Any failure is logged, counted as `LockoutFailedClosed` and answered with one
+        `unreadable` attempt, so the caller locks rather than seeing a clean history.
+        """
         from boto3.dynamodb.conditions import Key  # noqa: PLC0415
 
-        page = self._repo.query(
-            Key("identity_key").eq(identity_key),
-            ascending=False,
-            limit=limit,
+        try:
+            page = self._repo.query(
+                Key("identity_key").eq(identity_key),
+                ascending=False,
+                limit=limit,
+            )
+            return [_attempt_from_item(item) for item in page.items]
+        except Exception as exc:
+            _log.warning(
+                "Could not read login attempts; refusing the attempt.",
+                extra={
+                    "event": "login.lockout_failed_closed",
+                    "lockout_failed_closed": True,
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc),
+                },
+            )
+            _emit_unreadable()
+            return [new_attempt(identity_key, "unreadable")]
+
+
+def _emit_unreadable() -> None:
+    """Emit one `LockoutFailedClosed` count, logging and swallowing any failure to do so."""
+    try:
+        emit(
+            namespace=LOCKOUT_METRICS_NAMESPACE,
+            metrics={LOCKOUT_UNREADABLE_METRIC: 1},
+            enabled=metrics_enabled_from_env(),
         )
-        return [_attempt_from_item(item) for item in page.items]
+    except Exception as exc:
+        _log.warning("Failed to emit the lockout failure metric.", extra={"error_type": type(exc).__name__})
 
 
 def _outcome(value: str) -> AttemptOutcome:

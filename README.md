@@ -77,7 +77,7 @@ its dev dependencies.
 | `webbpulse.listing` | Real list totals without a Scan: `PagedResponse[T]` (`items`, `next_cursor`, `total`, `total_is_lower_bound`, total on the first page only), `ListTotal`, `include_total_query`; `CounterTable` for maintained counter rows changed atomically with the item write, with de-duplication claims, `GetItem` and `BatchGetItem` reads and a version-checked `backfill`; `count_within_budget` over `Repository.count_pages` for a bounded `Select=COUNT` fallback | PLAT-743 |
 | `webbpulse.seed` | Idempotent staging-scale DynamoDB seeding: `Profile`, `EntitySpec` and size distributions, deterministic `generate`, `SeedJob` writers, `run` (one manifest read when current, otherwise only missing items), `purge`, the fail-closed `check_guard`, and `python -m webbpulse.seed --profile module:obj [--dry-run] [--report PATH]` | [Changelog 0.186.0](CHANGELOG.md#01860) |
 | `webbpulse.storage` | `presigned_put`, `PresignedUpload`: a presigned S3 PUT bounded by a signed content type and content length; `presigned_get`, `PresignedDownload`: a presigned S3 GET with optional signed response headers; `UPLOAD_CONTENT_TYPES`, `is_allowed_upload` and `disposition_for` for what an upload may declare and how it is served back | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
-| `webbpulse.ratelimit` | `rate_limit`, `rate_limit_middleware`, `LimitClass`, `classify`, `identity_from_principal`, a fixed window limiter on one DynamoDB table, failing open | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
+| `webbpulse.ratelimit` | `rate_limit`, `rate_limit_middleware`, `LimitClass`, `classify`, `identity_from_principal`, a fixed window limiter on one DynamoDB table, failing closed unless `on_error="open"` | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
 | `webbpulse.email_layout` | `EmailBrand`, `render_email` and the blocks (`Heading`, `Paragraph`, `Button`, `Quote`, `Code`, `BulletList`): one branded, table-based, dark-mode safe email shell with a plain-text alternative, stdlib only | [Branded email shell](https://standupless.dev/w/webbpulse/documents/01M9CKDBQAPW1AJVWM0ZA4T7RC) |
 | `webbpulse.email_cap` | `EmailSendCap`, `EmailCapPolicy`, `EmailCapLimits`: outbound email caps per recipient, per tenant and per app day on the rate limits table, off by default, failing open | [Outbound email send caps](https://standupless.dev/w/webbpulse/documents/01M9CKDB3HGX9XR6QZ9CK7VE1R) |
 | `webbpulse.email_unsubscribe` | `mint_unsubscribe_token`, `read_unsubscribe_token`, `UnsubscribeGrant`, `list_unsubscribe_headers`: signed one-click unsubscribe links bound to the `webbpulse:unsubscribe` audience, so no session or access token decodes as one or vice versa, and the RFC 8058 `List-Unsubscribe` headers | PLAT-208 |
@@ -959,11 +959,16 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
 - **`AWS_LWA_READINESS_CHECK_PATH` must point at a route that does no I/O.** `GET /health`
   from `create_app` is that route. A health check that queries DynamoDB runs on every cold
   start.
-- **The rate limiter fails open.** Every boto3 error is caught, logged at WARNING with
-  `rate_limit_failed_open=True`, counted as `RateLimitFailedOpen` in the `WebbPulse/RateLimit`
-  namespace, and the request is allowed. Watch that metric, because a limiter that has been
-  failing open for a week is otherwise invisible. Anything that must deny on failure is
-  authorisation and does not belong there.
+- **The rate limiter fails closed, and `rate_limit_middleware` opts out.** When the counter
+  cannot be reached, `rate_limit`, `RateLimiter` and `TieredRateLimiter` refuse with a short
+  `Retry-After`, log at WARNING with `rate_limit_failed_closed=True` and count
+  `RateLimitFailedClosed` in the `WebbPulse/RateLimit` namespace. Pass `on_error="open"` where
+  serving uncounted is the lesser harm; that logs `rate_limit_failed_open=True` and counts
+  `RateLimitFailedOpen`. The middleware fronts every route, so its `LimitClass` defaults to
+  `open`: set `on_error="closed"` on a class that guards sign-in. Alarm on both metrics.
+- **Login lockout fails closed.** `DynamoLoginAttemptStore` answers an unreadable history with
+  an `unreadable` attempt, which locks for five seconds and counts `LockoutFailedClosed` in
+  `WebbPulse/Identity`. A store of your own should do the same rather than raise.
 - **CORS cannot allow credentials with a wildcard origin.** `create_app` raises `ValueError`
   when it is asked to, rather than letting the browser reject the response and make a server
   misconfiguration look like a client bug.

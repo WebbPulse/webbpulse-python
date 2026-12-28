@@ -226,7 +226,8 @@ class VelocityCounter(Protocol):
             now: The event's epoch time, or the counter's clock when `None`.
 
         Returns:
-            The decision, with `failed_open` set when the counter could not be reached.
+            The decision, with `failed_open` or `failed_closed` set when the counter could not be
+            reached.
         """
         ...
 
@@ -237,7 +238,7 @@ class SignupVelocityDetector:
     Each sign-up signal in the window is counted once on a `VelocityCounter` shared by every
     org, keyed by the IP or card fingerprint, so evaluate a window holding a sign-up once,
     when the sign-up happens. A sign-up without the attribute is skipped, and a counter that
-    fails open allows rather than suspending on an outage.
+    cannot be reached allows rather than suspending on an outage, whichever way it fails.
     """
 
     def __init__(
@@ -304,7 +305,7 @@ class SignupVelocityDetector:
                 window_seconds=self.window_seconds,
                 now=signal.occurred_at.timestamp(),
             )
-            if not decision.allowed and not decision.failed_open:
+            if not (decision.allowed or decision.failed_open or decision.failed_closed):
                 tripped = True
         if not tripped:
             return Verdict.allow(self.name)
