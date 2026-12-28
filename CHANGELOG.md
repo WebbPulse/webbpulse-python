@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.249.0
+
+### Security
+
+- The trace scrub now also applies its URL rules to `text/html` and `text/plain` bodies, whether inline, base64 or saved as a resource (PLAT-1035). A relative path may open a quoted attribute or a tag's text, so a token in `href="/invites/<token>"` is replaced. HTML character references are read as the characters they stand for, the rest of the markup is kept byte for byte, and a page that is not UTF-8 is read as Latin-1 instead of the trace being dropped. The URL scheme pattern starts only at the beginning of a run, so long encoded strings no longer make it quadratic.
+- Keeping a scrubbed trace no longer fails at teardown when the temporary directory is on another filesystem (PLAT-1029). The move copies when a rename cannot cross filesystems, and a failed move drops the trace with the usual note and leaves no partial file.
+- `IdentityFlows` asks the product's `may_authenticate` hook in the later account steps too, not only at login, refresh and passkey login (PLAT-1020, PLAT-1021). `complete_mfa` and `step_up` refuse a barred account with 401 before spending the code. `request_password_reset` gives the same neutral 200 as an unknown address and sends nothing. `confirm_password_reset` and `confirm_email_change` answer the same `INVALID_LINK` 400 as a dead link, spend the link and write nothing. `change_password` refuses after the current password is proven, and `disable_totp`, `regenerate_recovery_codes`, `request_email_change`, `finish_passkey_registration` and `delete_passkey` refuse a signed-in caller with 401. Steps other than `complete_mfa` and `step_up` judge the account with `email_verified` set to true, so unverified accounts can still reset. Refusals log `account.refused` with the user id and error code.
+
 ## 0.248.0
 
 ### Security
