@@ -5,6 +5,19 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.255.0
+
+### Added
+
+- `OidcTrust` gains optional `required_claims` and `max_lifetime_seconds`. A token that lacks a required claim value, or whose lifetime is longer than the limit, is rejected with reason `claims` or `lifetime` (PLAT-1050).
+
+### Changed
+
+- Breaking: in `webbpulse.e2e.iam_probes`, `probe_wrong_org(foreign_org_id, ...)` is now `probe_org_isolation(own_org_id, foreign_org_id, ...)` and `assert_access_denied` is now `assert_isolated` (PLAT-1054). Every cross-org denial is paired with the same call for the caller's own org, which must succeed, so a role that can do nothing no longer passes as isolated. The probes answer `IsolationProbe` and `PROBE_PURPOSE` is gone.
+- `OidcWorkloadVerifier` waits at most `fetch_deadline_seconds`, 5 by default, for a slow issuer's keys, then raises `WorkloadIdentityUnavailable` (PLAT-974).
+- `OidcWorkloadVerifier` keeps an issuer's last good keys through an outage. By default they verify only until `key_ttl_seconds` old. `outage_grace_seconds`, 0 by default, lets them keep verifying past that, and a key withdrawn during the outage keeps working as long. It is opt-in: a product that sets it needs SEC's review and then Tyler's yes, asked for through the hub (PLAT-974).
+- `OidcWorkloadVerifier` caches at most `max_issuers` issuers, 256 by default, and drops the least recently used one (PLAT-1050).
+
 ## 0.254.0
 
 ### Added
