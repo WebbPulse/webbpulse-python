@@ -449,8 +449,8 @@ def test_issuer_outage_is_unavailable_and_retried_after_the_cooldown() -> None:
     assert verifier.verify(issuer.token(), TRUST).subject == SUBJECT
 
 
-def test_cached_keys_outlive_an_outage_until_they_expire() -> None:
-    """A failed refresh keeps the last good keys through the grace, and not past it."""
+def test_explicit_grace_extends_cached_keys_through_an_outage() -> None:
+    """With a grace set, a failed refresh keeps the last good keys through it, and not past it."""
     issuer = FakeIssuer()
     verifier = issuer.verifier(key_ttl_seconds=600, outage_grace_seconds=300)
     verifier.verify(issuer.token(), TRUST)
@@ -462,13 +462,15 @@ def test_cached_keys_outlive_an_outage_until_they_expire() -> None:
         verifier.verify(issuer.token(), TRUST)
 
 
-def test_no_grace_refuses_as_soon_as_the_keys_are_due() -> None:
-    """A service can opt out of using keys past their lifetime."""
+def test_outage_does_not_extend_cached_keys_by_default() -> None:
+    """Without a grace, keys verify through an outage up to their lifetime and no longer."""
     issuer = FakeIssuer()
-    verifier = issuer.verifier(outage_grace_seconds=0)
+    verifier = issuer.verifier()
     verifier.verify(issuer.token(), TRUST)
     issuer.status = 503
-    issuer.now += 600
+    issuer.now += 599
+    assert verifier.verify(issuer.token(), TRUST).subject == SUBJECT
+    issuer.now += 1
     with pytest.raises(WorkloadIdentityUnavailable):
         verifier.verify(issuer.token(), TRUST)
 
@@ -498,7 +500,7 @@ def test_outage_is_asked_about_once_per_cooldown_while_old_keys_serve() -> None:
         return issuer(request)
 
     client = httpx.Client(transport=httpx.MockTransport(counted))
-    verifier = OidcWorkloadVerifier(client=client, clock=lambda: issuer.now)
+    verifier = OidcWorkloadVerifier(client=client, clock=lambda: issuer.now, outage_grace_seconds=3000)
     verifier.verify(issuer.token(), TRUST)
     asked.clear()
     issuer.status = 503
@@ -514,7 +516,7 @@ def test_outage_is_asked_about_once_per_cooldown_while_old_keys_serve() -> None:
 def test_key_withdrawn_during_an_outage_stops_working_once_the_issuer_answers() -> None:
     """The grace ends with the first good fetch, which replaces every key."""
     issuer = FakeIssuer()
-    verifier = issuer.verifier()
+    verifier = issuer.verifier(outage_grace_seconds=3000)
     old = issuer.token()
     verifier.verify(old, TRUST)
     issuer.status = 503

@@ -93,7 +93,7 @@ DEFAULT_KEY_TTL_SECONDS: Final = 600.0
 
 DEFAULT_COOLDOWN_SECONDS: Final = 30.0
 
-DEFAULT_OUTAGE_GRACE_SECONDS: Final = 3000.0
+DEFAULT_OUTAGE_GRACE_SECONDS: Final = 0.0
 
 DEFAULT_FETCH_DEADLINE_SECONDS: Final = 5.0
 
@@ -482,9 +482,10 @@ class OidcWorkloadVerifier:
     Build one per execution environment and reuse it, since the key cache is on the instance.
     An unknown `kid` or a failing issuer is asked about at most once per cooldown.
 
-    A failed fetch never discards keys. They keep verifying until they are `key_ttl_seconds`
-    plus `outage_grace_seconds` old, and are refused after that. A fetch that succeeds replaces
-    them all, so a key the issuer withdrew stops working as soon as the issuer says so.
+    A failed fetch never discards keys that are still within `key_ttl_seconds`. Past that age
+    they are refused, even while the issuer cannot be asked, unless the service opts in to an
+    `outage_grace_seconds`. A fetch that succeeds replaces them all, so a key the issuer
+    withdrew stops working as soon as the issuer says so.
     """
 
     def __init__(
@@ -505,8 +506,10 @@ class OidcWorkloadVerifier:
             leeway_seconds: The clock difference allowed on `exp`, `nbf` and `iat`.
             key_ttl_seconds: How long fetched keys are used before they are fetched again.
             cooldown_seconds: The least time between two fetches for one issuer.
-            outage_grace_seconds: How long past `key_ttl_seconds` the last fetched keys still
-                verify while the issuer cannot be asked. Zero refuses as soon as they are due.
+            outage_grace_seconds: Opt-in, zero by default. How long past `key_ttl_seconds` the
+                last fetched keys still verify while the issuer cannot be asked. A key withdrawn
+                during an outage keeps working for that much longer, so a product that sets it
+                needs SEC's review and Tyler's yes, asked for through the hub.
             fetch_deadline_seconds: The longest a caller waits for an issuer, discovery and
                 keys together. Keep it well under the request timeout.
             clock: The monotonic clock the cache is measured on.
