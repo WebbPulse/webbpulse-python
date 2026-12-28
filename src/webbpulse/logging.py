@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, TextIO
 
-from webbpulse.url_redaction import REDACTED, redact_urls_in_text
+from webbpulse.url_redaction import REDACTED, redact_urls_in_data, redact_urls_in_text
 
 __all__ = [
     "EXTRA_COLLISION_PREFIX",
@@ -176,6 +176,18 @@ def _trace_context() -> dict[str, str]:
     }
 
 
+def _redacted_str(value: object) -> str:
+    """Render a value JSON has no form for, such as an exception or a URL object, without its secrets.
+
+    Args:
+        value: The value `json.dumps` could not serialize.
+
+    Returns:
+        Its `str`, with every URL in it redacted.
+    """
+    return redact_urls_in_text(str(value))
+
+
 def _request_context() -> dict[str, str]:
     """Return the bound request and user ids, or `{}` when nothing is bound.
 
@@ -191,10 +203,10 @@ class JsonFormatter(logging.Formatter):
     """Render a `LogRecord` as one line of JSON.
 
     The keys match the ones Lambda uses for its own JSON format, including `errorType`,
-    `errorMessage` and `stackTrace` for an exception, so one query reads both. Every absolute
-    URL in the message, the exception and the string `extra` values passes through
-    `webbpulse.url_redaction.redact_url` first, so a token in a URL an error quotes is never
-    written.
+    `errorMessage` and `stackTrace` for an exception, so one query reads both. Every URL
+    in the message, the exception, the stack and the `extra` values, nested ones included,
+    is redacted by `webbpulse.url_redaction` first, so a token in a URL an error quotes is
+    never written.
     """
 
     def __init__(self, *, service: str | None = None, environment: str | None = None) -> None:
@@ -227,16 +239,16 @@ class JsonFormatter(logging.Formatter):
                 payload["errorMessage"] = redact_urls_in_text(str(exc_value))
             payload["stackTrace"] = redact_urls_in_text(self.formatException(record.exc_info)).splitlines()
         if record.stack_info:
-            payload["stackInfo"] = self.formatStack(record.stack_info).splitlines()
+            payload["stackInfo"] = redact_urls_in_text(self.formatStack(record.stack_info)).splitlines()
 
         for key, value in record.__dict__.items():
             if key not in _RESERVED and key not in payload and not key.startswith("_"):
-                payload[key] = redact_urls_in_text(value) if isinstance(value, str) else value
+                payload[key] = redact_urls_in_data(value)
 
         for key, value in _request_context().items():
             payload.setdefault(key, value)
 
-        return json.dumps(payload, default=str, separators=(",", ":"))
+        return json.dumps(payload, default=_redacted_str, separators=(",", ":"))
 
 
 TEXT_LOG_FORMAT: Final = "%(asctime)s %(levelname)-8s %(name)s %(message)s"

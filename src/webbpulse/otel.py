@@ -673,8 +673,10 @@ class TailSamplingSpanProcessor:
         """Count the span as in flight, so a flush knows the trace is not complete yet.
 
         Only resolving a trace at zero open spans is what makes the decision per trace
-        rather than per flush.
+        rather than per flush. The span is also made to redact the URLs in any exception
+        event or error status it records, child spans included.
         """
+        _redact_span_errors(span)
         context = span.get_span_context()
         if context is None:
             return
@@ -1709,7 +1711,7 @@ def _record_attributes(record: logging.LogRecord) -> dict[str, str | bool | int 
 
 
 def _redacted_exception_attributes(exception: BaseException) -> dict[str, str]:
-    """The `exception.*` attributes of a log record, with every absolute URL redacted.
+    """The `exception.*` attributes of a log record, with every URL redacted.
 
     Built here because the SDK writes the raw message and stack trace when it is handed the
     exception itself.
@@ -2290,6 +2292,9 @@ def instrument_fastapi(
             "application construction, before the app starts.",
         )
 
+    from opentelemetry import trace  # noqa: PLC0415
+
+    _redact_errors_on_every_span(trace.get_tracer_provider())
     FastAPIInstrumentor.instrument_app(
         app,
         excluded_urls=excluded_urls if excluded_urls is not None else "health,ready",
@@ -2312,6 +2317,7 @@ _HTTP_URL: Final = "http.url"
 _HTTP_TARGET: Final = "http.target"
 _FASTAPI_TELEMETRY: Final = "fastapi.telemetry"
 _HTTP_ROUTE: Final = "http.route"
+_ERRORS_REDACTED_ATTR: Final = "_webbpulse_errors_redacted"
 _KNOWN_METHODS: Final[frozenset[str]] = frozenset(
     {"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"},
 )
@@ -2334,7 +2340,7 @@ def _scope_text(scope: Mapping[str, Any], key: str) -> str:
 
 
 def _redacted_event_attributes(attributes: Attributes) -> Attributes:
-    """A span event's attributes with every absolute URL in a string value redacted.
+    """A span event's attributes with every URL in a string value redacted.
 
     Args:
         attributes: The event attributes as the caller gave them.
@@ -2354,11 +2360,15 @@ def _redact_span_errors(span: TraceSpan) -> None:
     hook has run, as an `exception` event whose message and stack trace quote whatever the
     exception said, and as an error status whose description does too. An HTTP client's
     error names the URL it called, query and all. Wrapping this span's own `add_event` and
-    `set_status` catches both, since `record_exception` goes through `add_event`.
+    `set_status` catches both, since `record_exception` goes through `add_event`. Wrapping a
+    span a second time does nothing.
 
     Args:
         span: The span to wrap.
     """
+    if getattr(span, _ERRORS_REDACTED_ATTR, None) is True:
+        return
+    setattr(span, _ERRORS_REDACTED_ATTR, True)
     from opentelemetry.trace import Status  # noqa: PLC0415
 
     add_event = span.add_event
@@ -2376,6 +2386,59 @@ def _redact_span_errors(span: TraceSpan) -> None:
 
     span.add_event = redacting_add_event  # type: ignore[method-assign]
     span.set_status = redacting_set_status  # type: ignore[method-assign]
+
+
+class _ErrorRedactingSpanProcessor:
+    """Redacts URLs in the exception events and status of every span, child spans included.
+
+    Structurally a `SpanProcessor` but not a subclass, so this module still imports without
+    the `otel` extra. It exports nothing. `TailSamplingSpanProcessor` does the same itself, so
+    this is for a provider something other than `configure_tracing` installed.
+    """
+
+    def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+        """Wrap the span before the code it covers can fail.
+
+        Args:
+            span: The span that just started.
+            parent_context: The context it started in, unused.
+        """
+        del parent_context
+        _redact_span_errors(span)
+
+    def _on_ending(self, span: Span) -> None:
+        """Called by `Span.end` before `on_end`. Nothing to do."""
+
+    def on_end(self, span: ReadableSpan) -> None:
+        """Called once the span has ended. Nothing to do."""
+
+    def shutdown(self) -> None:
+        """Nothing is held, so there is nothing to release."""
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        """Report success, since nothing is buffered.
+
+        Args:
+            timeout_millis: The flush deadline, unused.
+
+        Returns:
+            Always `True`.
+        """
+        del timeout_millis
+        return True
+
+
+def _redact_errors_on_every_span(provider: object) -> None:
+    """Register `_ErrorRedactingSpanProcessor` on a tracer provider, once.
+
+    Args:
+        provider: The tracer provider. One without `add_span_processor` is left alone.
+    """
+    add_span_processor = getattr(provider, "add_span_processor", None)
+    if not callable(add_span_processor) or getattr(provider, _ERRORS_REDACTED_ATTR, None) is True:
+        return
+    setattr(provider, _ERRORS_REDACTED_ATTR, True)
+    add_span_processor(cast("SpanProcessor", _ErrorRedactingSpanProcessor()))
 
 
 def redact_server_span(span: TraceSpan, scope: MutableMapping[str, Any]) -> None:
@@ -2397,7 +2460,7 @@ def redact_server_span(span: TraceSpan, scope: MutableMapping[str, Any]) -> None
 
     Only attributes already on the span are rewritten, so the semantic convention mode the
     instrumentation chose is preserved. The span's later `exception` events and error status
-    description have every absolute URL in them redacted too.
+    description have every URL in them redacted too.
 
     The scope is also marked so that a FastAPI application mounted under this one does not
     start a second server span through FastAPI's own tracing, which would carry the raw
