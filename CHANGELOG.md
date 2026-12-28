@@ -5,6 +5,25 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.252.0
+
+Includes the breaking change in 0.251.0. A product coming from 0.250.0 or earlier needs the rate-limit table, prefix and role grant described there before it takes this version.
+
+### Changed
+
+- Every password check (login, step-up and password change) and every second-factor check writes a `pending` row to the login attempts before it verifies anything, one extra `PutItem` per attempt (PLAT-1040). Login history shows these rows on the email and MFA keys.
+- Log extras with a credential name are now masked whatever their value (PLAT-1045). That includes the exact names `state`, `code`, `key`, `session` and `auth`, and any name containing `token`, so rename an extra that is safe and must stay readable. The identity purge log's `provider_tokens_revoked` count now logs as `[redacted]`.
+- Starting an OAuth link, or unlinking a provider, for an account that no longer exists answers 401 `OAUTH_ACCOUNT_MISSING` (PLAT-1046).
+
+### Security
+
+- Password change now shares the sign-in lockout, and `POST {prefix}/password` is limited to 10 requests per 15 minutes per address (PLAT-1040). Wrong guesses there can lock the owner's login, as wrong guesses on the login form already could.
+- A failed password or second-factor check whose result cannot be written still counts towards the lockout. If the `pending` row cannot be written, the attempt is refused with a five-second 429 before the credential is checked, and `LockoutFailedClosed` is emitted. A custom attempt store that raises from `recent` now locks for five seconds instead of counting no failures (PLAT-1040).
+- `JsonFormatter` masks values under credential-named keys at any depth, through the new `redact_secrets_in_data`. URL attributes are redacted on every span, including botocore, httpx and requests client spans, so a presigned URL's signature no longer reaches a trace (PLAT-1045).
+- A disabled account can no longer link or unlink an OAuth provider (PLAT-1046). The JSON routes answer 401 with the product hook's code, such as `ACCOUNT_DISABLED`, and a link already under way ends at the callback with `oauth_error` and stores nothing.
+- The e2e trace scrub matches each known secret in its percent-encoded and HTML-escaped spellings too, through the new `secret_spellings` (PLAT-1006).
+- The e2e trace scrub finds credentials in HTML form fields, meta tags, relative links and inline scripts. HTML cut short inside a tag has its unparsed tail replaced by the marker (PLAT-1039).
+
 ## 0.251.0
 
 ### Breaking
