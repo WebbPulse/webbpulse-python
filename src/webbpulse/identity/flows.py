@@ -1884,9 +1884,10 @@ class IdentityFlows:
         logins go too when `IdentityStores.device_grants` is set, and the device requests they
         decided and their failed lookup counters when `IdentityStores.device_codes` is.
 
-        A provider token stored on a link is revoked first, one best-effort attempt per link.
-        A failure there logs and the purge carries on: raising would hold the stream shard for
-        as long as the provider is down, and the deletion matters more than the revoke.
+        A provider token stored on a link is revoked first, best effort, with a bounded retry
+        while the provider is unreachable. A failure there logs and the purge carries on:
+        raising would hold the stream shard for as long as the provider is down, and the
+        deletion matters more than the revoke.
         """
         cleaned = user_id.strip()
         if not cleaned:

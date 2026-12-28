@@ -10,8 +10,10 @@ import base64
 import dataclasses
 import json
 import logging
+import threading
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 
 import webbpulse.identity.oauth as oauth_module
@@ -1093,20 +1095,20 @@ def _seed_apple_link(stores: IdentityStores, *, with_token: bool = True) -> None
 
 
 class RecordingHttp:
-    """An `HttpClient` that records each post and answers with a fixed status, or fails."""
+    """An `HttpClient` that records each post and gives its answers in turn, repeating the last."""
 
-    def __init__(self, *, status: int = 200, error: Exception | None = None) -> None:
-        """Hold the answer to give."""
-        self.status = status
-        self.error = error
+    def __init__(self, *answers: int | Exception) -> None:
+        """Hold the answers to give: a status to answer with, or an error to raise."""
+        self.answers = answers or (200,)
         self.posts: list[tuple[str, dict[str, str]]] = []
 
     def post_form(self, url: str, *, data: Mapping[str, str], headers: Mapping[str, str]) -> HttpResponse:
         """Record the form, then answer or fail."""
+        answer = self.answers[min(len(self.posts), len(self.answers) - 1)]
         self.posts.append((url, dict(data)))
-        if self.error is not None:
-            raise self.error
-        return HttpResponse(status_code=self.status, json_body={"error": "invalid_grant"})
+        if isinstance(answer, Exception):
+            raise answer
+        return HttpResponse(status_code=answer, json_body={"error": "invalid_grant"})
 
     def get_json(self, url: str, *, headers: Mapping[str, str]) -> HttpResponse:
         """Answer every read with nothing, since a purge never makes one."""
@@ -1134,25 +1136,101 @@ def test_the_purge_revokes_a_stored_apple_token_before_deleting_the_link(
 
 
 @pytest.mark.parametrize(
-    "http",
+    ("answer", "attempts"),
     [
-        RecordingHttp(status=400),
-        RecordingHttp(status=500),
-        RecordingHttp(error=ConnectionError("no route")),
+        (400, 1),
+        (429, 1),
+        (ValueError("not a network failure"), 1),
+        (500, 3),
+        (503, 3),
+        (ConnectionError("no route"), 3),
+        (httpx.ConnectError("no route"), 3),
+        (httpx.ReadTimeout("too slow"), 3),
     ],
 )
 def test_a_failed_revoke_does_not_strand_the_deletion(
-    http: RecordingHttp, kms: FakeKms, stores: IdentityStores, monkeypatch: pytest.MonkeyPatch
+    answer: int | Exception,
+    attempts: int,
+    kms: FakeKms,
+    stores: IdentityStores,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A provider refusal or an outage is logged, and every row still goes."""
+    """A refusal is final and an outage is retried, then one warning is logged and every row still goes."""
+    monkeypatch.setattr(oauth_module, "REVOKE_RETRY_BASE_DELAY", 0.0)
+    http = RecordingHttp(answer)
     flows = _apple_flows(kms, stores, monkeypatch, http)
     _seed_apple_link(stores)
 
     result = flows.purge_user(USER_ID)
 
+    assert len(http.posts) == attempts
     assert result.provider_tokens_revoked == 0
     assert result.oauth_links == 1
     assert stores.require_oauth_links().get(APPLE_LINK_KEY) is None
+    events = [getattr(record, "event", "") for record in caplog.records if record.levelno == logging.WARNING]
+    assert events == ["oauth.provider_token_revoke_failed"]
+
+
+@pytest.mark.parametrize("failure", [503, httpx.ConnectTimeout("too slow"), ConnectionError("reset")])
+def test_a_revoke_that_recovers_is_retried_until_it_lands(
+    failure: int | Exception, kms: FakeKms, stores: IdentityStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One transient failure does not leave the person's Apple grant active."""
+    monkeypatch.setattr(oauth_module, "REVOKE_RETRY_BASE_DELAY", 0.0)
+    http = RecordingHttp(failure, 200)
+    flows = _apple_flows(kms, stores, monkeypatch, http)
+    _seed_apple_link(stores)
+
+    result = flows.purge_user(USER_ID)
+
+    assert len(http.posts) == 2
+    assert http.posts[0] == http.posts[1]
+    assert result.provider_tokens_revoked == 1
+    assert result.oauth_links == 1
+
+
+class HangingHttp(RecordingHttp):
+    """An `HttpClient` whose posts never answer until released."""
+
+    def __init__(self) -> None:
+        """Start unreleased."""
+        super().__init__()
+        self.released = threading.Event()
+
+    def post_form(self, url: str, *, data: Mapping[str, str], headers: Mapping[str, str]) -> HttpResponse:
+        """Record the form, then hang."""
+        answer = super().post_form(url, data=data, headers=headers)
+        self.released.wait(30)
+        return answer
+
+
+def test_a_provider_that_never_answers_cannot_hold_the_purge(
+    kms: FakeKms, stores: IdentityStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each attempt is cut off on the wall clock, whatever timeout the HTTP client has."""
+    monkeypatch.setattr(oauth_module, "REVOKE_RETRY_BASE_DELAY", 0.0)
+    monkeypatch.setattr(oauth_module, "REVOKE_ATTEMPT_SECONDS", 0.05)
+    http = HangingHttp()
+    flows = _apple_flows(kms, stores, monkeypatch, http)
+    _seed_apple_link(stores)
+
+    try:
+        result = flows.purge_user(USER_ID)
+    finally:
+        http.released.set()
+
+    assert len(http.posts) == 3
+    assert result.provider_tokens_revoked == 0
+    assert stores.require_oauth_links().get(APPLE_LINK_KEY) is None
+
+
+def test_the_longest_revoke_stays_within_ten_seconds() -> None:
+    """Every attempt timing out, with the longest pauses between them, still fits the limit."""
+    pauses = sum(
+        oauth_module.REVOKE_RETRY_BASE_DELAY * 2**attempt for attempt in range(oauth_module.REVOKE_ATTEMPTS - 1)
+    )
+    assert oauth_module.REVOKE_ATTEMPTS * oauth_module.REVOKE_ATTEMPT_SECONDS + pauses <= 10
 
 
 def test_a_link_without_a_token_purges_with_no_call_to_apple(
