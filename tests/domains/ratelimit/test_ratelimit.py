@@ -6,7 +6,7 @@ import json
 import logging
 import secrets
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
@@ -24,8 +24,12 @@ from webbpulse.ratelimit import (
     FAILED_OPEN_METRIC,
     RATE_LIMIT_METRICS_NAMESPACE,
     LimitClass,
+    PlanLimits,
     RateLimitDecision,
     RateLimiter,
+    RateLimitTableNotConfiguredError,
+    TieredLimits,
+    TieredRateLimiter,
     classify,
     rate_limit,
     rate_limit_headers,
@@ -1361,3 +1365,51 @@ def test_a_closed_class_refuses_in_the_middleware_while_others_serve(
         assert served.post("/api/auth/login").status_code == 200
 
     assert not any(hasattr(r, "rate_limit_exceeded") for r in caplog.records), "an outage is not a spent quota"
+
+
+def _limited_app_builders() -> list[Any]:
+    """Each way an app wires the limiter, as a callable that builds it."""
+    tiers = TieredLimits(resolver=lambda _request: None, plans={"default": PlanLimits()})
+    return [
+        pytest.param(RateLimiter, id="limiter"),
+        pytest.param(lambda: RateLimiter(prefix="svc-production"), id="prefix-only"),
+        pytest.param(lambda: TieredRateLimiter(tiers), id="tiered"),
+        pytest.param(lambda: rate_limit(limit=1, window_seconds=60), id="dependency"),
+        pytest.param(
+            lambda: rate_limit_middleware([LimitClass(name="all", limit=1, window_seconds=60)]), id="middleware"
+        ),
+    ]
+
+
+@pytest.mark.parametrize("build", _limited_app_builders())
+def test_wiring_the_limiter_on_lambda_without_a_table_name_fails(
+    build: Callable[[], object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deployed function that never named the table fails to build, even with a prefix set."""
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-production-api")
+    monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", "svc-production")
+    monkeypatch.delenv("RATE_LIMITS_TABLE", raising=False)
+
+    with pytest.raises(RateLimitTableNotConfiguredError, match="RATE_LIMITS_TABLE"):
+        build()
+
+    monkeypatch.setenv("RATE_LIMITS_TABLE", "svc-production-rate-limits")
+    assert build() is not None
+
+
+def test_the_table_setting_is_the_whole_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`RATE_LIMITS_TABLE` takes no prefix, and an explicit `logical_name` wins over it."""
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-production-api")
+    monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", "svc-production")
+    monkeypatch.setenv("RATE_LIMITS_TABLE", "svc-production-rate-limits")
+
+    assert RateLimiter().table_name == "svc-production-rate-limits"
+    assert RateLimiter(logical_name="other", prefix="svc").table_name == "svc-other"
+
+
+def test_the_table_name_falls_back_to_the_prefix_off_lambda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Local stacks and test suites keep the derived name with no extra setting."""
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    monkeypatch.delenv("RATE_LIMITS_TABLE", raising=False)
+
+    assert RateLimiter(prefix="svc-local").table_name == "svc-local-rate-limits"

@@ -45,6 +45,7 @@ from webbpulse.identity import (
     identity_prefix,
     users_repository,
 )
+from webbpulse.ratelimit import RateLimitTableNotConfiguredError
 from webbpulse.security import hash_password
 from webbpulse.testing import assert_users_repository_contract
 
@@ -426,6 +427,27 @@ def test_build_dynamo_router_mounts_the_discovery_routes(identity_tables: Any, f
     paths = _route_paths(router)
     assert any(path.endswith("/jwks.json") for path in paths)
     assert any("openid-configuration" in path for path in paths)
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_a_deployed_router_needs_the_rate_limits_table_named(
+    environment: str, fake_kms: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Staging fails to start too, though its limits are off, so the gap never reaches production."""
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-api")
+    monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", "svc")
+    monkeypatch.delenv("RATE_LIMITS_TABLE", raising=False)
+    settings = make_settings().model_copy(update={"environment": environment})
+
+    def build() -> object:
+        """The router a product mounts, over its prefixed tables."""
+        return build_dynamo_router(settings, DynamoUsersHooks(prefix="svc"), prefix="svc", kms_client=fake_kms)
+
+    with pytest.raises(RateLimitTableNotConfiguredError, match="RATE_LIMITS_TABLE"):
+        build()
+
+    monkeypatch.setenv("RATE_LIMITS_TABLE", "svc-rate-limits")
+    assert build() is not None
 
 
 def test_build_dynamo_router_accepts_substituted_stores(fake_kms: Any) -> None:

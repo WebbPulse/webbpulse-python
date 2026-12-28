@@ -197,7 +197,9 @@ def build_identity_router(
     The discovery, JWKS, health, OAuth provider and passkey availability routes always
     mount; the flows mount only when their hooks and stores are supplied. `limiter_enabled`
     left as `None` follows the environment convention, so staging mounts the flows with no
-    per-route rate limits and every other environment keeps them. `consent_theme` brands
+    per-route rate limits and every other environment keeps them. Either way a function that
+    mounts the flows must name its `rate-limits` table in `RATE_LIMITS_TABLE`, so staging
+    fails to start before production can refuse every sign-in. `consent_theme` brands
     the built-in OAuth consent screen; `consent_renderer` replaces it. `device_grant_stores`
     backs the device authorization grant and is required when `device_grant_enabled` is on.
     `session_tenant_resolver` wins over `tenant_resolver` and sees the consenting session.
@@ -211,6 +213,10 @@ def build_identity_router(
 
     if limiter_enabled is None:
         limiter_enabled = rate_limits_apply(settings.environment)
+        if hooks is not None:
+            from webbpulse.ratelimit import rate_limit_table_from_env  # noqa: PLC0415
+
+            rate_limit_table_from_env()
 
     if tokens is None:
         if kms_client is None:

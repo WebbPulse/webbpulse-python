@@ -8,6 +8,10 @@ with `rate_limit_failed_open=True` and `RateLimitFailedOpen`. `rate_limit_middle
 its classes and tiers into `open`, since it fronts a whole app; a `LimitClass` guarding a
 security-sensitive path sets `on_error="closed"`.
 
+The table must exist, and be granted to every function that limits requests. On Lambda a
+limiter built with no table named raises `RateLimitTableNotConfiguredError` naming
+`RATE_LIMITS_TABLE`, so a missing table stops the deploy instead of refusing every request.
+
 Three bindings share that counter: `rate_limit` as a per-route FastAPI dependency,
 `rate_limit_middleware` as whole-app ASGI middleware that classifies each request with
 `classify`, and `RateLimiter` called directly for a limit a route decides on itself, such
@@ -23,6 +27,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -47,6 +52,7 @@ __all__ = [
     "FAILED_OPEN_METRIC",
     "RATE_LIMIT_METRICS_NAMESPACE",
     "RATE_LIMIT_TABLE",
+    "RATE_LIMIT_TABLE_ENV",
     "TTL_ATTRIBUTE",
     "Anchor",
     "LimitClass",
@@ -55,6 +61,7 @@ __all__ = [
     "Quota",
     "RateLimitDecision",
     "RateLimitSubject",
+    "RateLimitTableNotConfiguredError",
     "RateLimiter",
     "ScopeLimits",
     "SubjectResolver",
@@ -69,11 +76,13 @@ __all__ = [
     "rate_limit",
     "rate_limit_headers",
     "rate_limit_middleware",
+    "rate_limit_table_from_env",
 ]
 
 _log = logging.getLogger(__name__)
 
 RATE_LIMIT_TABLE: Final = "rate-limits"
+RATE_LIMIT_TABLE_ENV: Final = "RATE_LIMITS_TABLE"
 
 TTL_ATTRIBUTE: Final = "expires_at"
 
@@ -314,6 +323,38 @@ def identity_from_principal(request: Request) -> str:
 _default_principal_identity: Final = principal_identity()
 
 
+class RateLimitTableNotConfiguredError(RuntimeError):
+    """A deployed function wires the rate limiter without naming its table."""
+
+    def __init__(self) -> None:
+        """Build the error, naming the setting to add and what it has to point at."""
+        super().__init__(
+            f"Rate limiting needs a table. Set {RATE_LIMIT_TABLE_ENV} to the full name of this "
+            f"environment's `{RATE_LIMIT_TABLE}` table, and grant the function read and write on it."
+        )
+
+
+def rate_limit_table_from_env() -> str | None:
+    """The physical table name `RATE_LIMITS_TABLE` holds, required on Lambda.
+
+    A table prefix does not count as naming the table: every product sets one for its other
+    tables, so it says nothing about whether this table was created.
+
+    Returns:
+        The configured name, or `None` outside Lambda when the setting is unset, where the
+        limiter falls back to `<prefix>-rate-limits`.
+
+    Raises:
+        RateLimitTableNotConfiguredError: When running on Lambda and the setting is unset.
+    """
+    configured = os.environ.get(RATE_LIMIT_TABLE_ENV, "").strip()
+    if configured:
+        return configured
+    if os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        raise RateLimitTableNotConfiguredError
+    return None
+
+
 class RateLimiter(Repository):
     """Fixed-window counter over the `<prefix>-rate-limits` table.
 
@@ -348,7 +389,16 @@ class RateLimiter(Repository):
         pin every request to one window. `on_error` decides a check whose counter cannot be
         reached: `closed` refuses, and `open` allows, for a limit where serving uncounted
         costs less than refusing.
+
+        The table is the `logical_name` passed in, else the one `RATE_LIMITS_TABLE` names.
+
+        Raises:
+            RateLimitTableNotConfiguredError: When neither names a table on Lambda.
         """
+        if not kwargs.get("logical_name") and self.logical_name == RATE_LIMIT_TABLE:
+            configured = rate_limit_table_from_env()
+            if configured is not None:
+                kwargs |= {"logical_name": configured, "prefix": ""}
         super().__init__(**kwargs)
         self.clock = clock
         self.namespace = namespace

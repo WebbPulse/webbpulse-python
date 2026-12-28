@@ -966,6 +966,9 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
   serving uncounted is the lesser harm; that logs `rate_limit_failed_open=True` and counts
   `RateLimitFailedOpen`. The middleware fronts every route, so its `LimitClass` defaults to
   `open`: set `on_error="closed"` on a class that guards sign-in. Alarm on both metrics.
+- **A deployed limiter must name its table.** On Lambda, building a limiter, or mounting the
+  identity flows, without `RATE_LIMITS_TABLE` raises `RateLimitTableNotConfiguredError`. Set it
+  to the full table name and grant the function read and write. A table prefix is not enough.
 - **Login lockout fails closed.** `DynamoLoginAttemptStore` answers an unreadable history with
   an `unreadable` attempt, which locks for five seconds and counts `LockoutFailedClosed` in
   `WebbPulse/Identity`. A store of your own should do the same rather than raise.
