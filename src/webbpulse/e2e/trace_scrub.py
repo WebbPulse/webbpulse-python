@@ -38,7 +38,9 @@ references in HTML are read as the characters they stand for.
 
 Each value found that way is then also scrubbed wherever else it appears, beside the known
 secrets the caller passes in, including inside bodies inlined as base64, which are decoded
-for it whatever their content type. Cookie attributes such as `Domain` and `Path`, and
+for it whatever their content type. Each is matched in every spelling `secret_spellings`
+names, JSON-escaped, HTML-escaped and percent-encoded in either hex case, so a URL or form
+body that encoded it does not hide it. Cookie attributes such as `Domain` and `Path`, and
 HTTP/2 pseudo-headers such as `:authority`, are never treated as found values, so the host
 stays readable. The result is checked before it is returned: if any secret
 is still present, or any entry could not be read as the format its name promises, the
@@ -61,7 +63,7 @@ import zipfile
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
-from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlencode
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlencode
 
 __all__ = [
     "CREDENTIAL_HEADERS",
@@ -72,6 +74,7 @@ __all__ = [
     "is_credential_key",
     "is_credential_query_param",
     "scrub_trace",
+    "secret_spellings",
 ]
 
 SCRUB_MARKER: Final = "[redacted]"
@@ -163,6 +166,8 @@ _HASH_ROUTE_PREFIXES: Final = ("/", "!/")
 _TRAILING_PUNCTUATION: Final = ".,;:!?)]}"
 
 _BASE64_ENCODING: Final = "base64"
+_URL_SAFE_SETS: Final = ("", "-_.!~*'()")
+_PERCENT_ESCAPE: Final = re.compile(r"%[0-9A-F]{2}")
 
 
 class TraceScrubError(Exception):
@@ -614,20 +619,67 @@ def _header_credentials(value: str) -> list[str]:
     return pieces
 
 
+def _hex_escaped(character: str) -> str:
+    """The character's UTF-8 bytes, each written as an upper-case percent escape."""
+    return "".join(f"%{byte:02X}" for byte in character.encode())
+
+
+def _percent_encoded_everywhere(value: str) -> str:
+    """The value with every character but an ASCII letter or digit percent-encoded, as UTF-8."""
+    return "".join(
+        character if character.isascii() and character.isalnum() else _hex_escaped(character) for character in value
+    )
+
+
+def _url_spellings(value: str) -> set[str]:
+    """The value as URL and form encoders write it, in upper- and lower-case hex."""
+    upper = {quote(value, safe=safe) for safe in _URL_SAFE_SETS}
+    upper |= {quote_plus(value, safe=safe) for safe in _URL_SAFE_SETS}
+    everywhere = _percent_encoded_everywhere(value)
+    upper |= {everywhere, everywhere.replace("%20", "+")}
+    lower = {_PERCENT_ESCAPE.sub(lambda match: match.group().lower(), spelling) for spelling in upper}
+    return upper | lower
+
+
+def secret_spellings(value: str) -> frozenset[str]:
+    """Every spelling of one secret that a trace can carry.
+
+    The forms match the org's e2e artifact scrub, so the two scrubbers agree on what a
+    secret looks like.
+
+    Args:
+        value: The secret. An empty one has no spellings.
+
+    Returns:
+        The value as typed; as JSON escapes it, with and without ASCII escapes; as HTML and
+        XML escape it; and percent-encoded the ways URL and form encoders write it: with
+        `+` or `%20` for a space, with `~` and the other unreserved marks left alone or
+        encoded, and in upper- or lower-case hex.
+    """
+    if not value:
+        return frozenset()
+    escaped = html.escape(value)
+    spellings = {
+        value,
+        json.dumps(value)[1:-1],
+        json.dumps(value, ensure_ascii=False)[1:-1],
+        html.escape(value, quote=False),
+        escaped,
+        escaped.replace("&#x27;", "&#39;"),
+        html.escape(value, quote=False).replace('"', "&quot;"),
+    }
+    return frozenset(spellings | _url_spellings(value))
+
+
 def _known_shapes(secrets: Iterable[str]) -> list[str]:
-    """The secrets as they would appear in parsed text, longest first, so none leaves a fragment."""
-    return sorted({secret for secret in secrets if secret}, key=lambda secret: (-len(secret), secret))
+    """Every spelling of the secrets in parsed text, longest first, so none leaves a fragment."""
+    shapes = {shape for secret in secrets for shape in secret_spellings(secret)}
+    return sorted(shapes, key=lambda shape: (-len(shape), shape))
 
 
 def _byte_needles(secrets: Iterable[str]) -> list[bytes]:
-    """Each secret as raw text and as JSON escapes it, longest first."""
-    shapes = {
-        shape.encode()
-        for value in secrets
-        if value
-        for shape in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
-    }
-    return sorted(shapes, key=lambda shape: (-len(shape), shape))
+    """Every spelling of the secrets as UTF-8 bytes, longest first."""
+    return [shape.encode() for shape in _known_shapes(secrets)]
 
 
 def _decoded_body(node: Mapping[str, JsonValue]) -> bytes | None:
