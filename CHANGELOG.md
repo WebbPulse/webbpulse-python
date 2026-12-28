@@ -5,6 +5,18 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `webbpulse-gh-review --role sec` marks a security review with `Review-Role: sec` and `Reviewed-Head: <sha>` lines (PLAT-1049). It is refused unless `~/.config/webbpulse/review-roles.json` lists the `--agent-id`, so the hub must write that file before this release is installed. Reviews without a role never read it.
+- `webbpulse-gh-review-verify PR -R OWNER/NAME --role sec --commit SHA` exits 0 only when that commit is the head and the latest security review there is an approval. `webbpulse.ops.gh_review_roles.is_role_approval` is the same check in Python. This stops mistakes, not deliberate misuse: the lines are plain text.
+- `GitHubAppClient.list_pull_request_reviews` lists every review of a pull request, and raises rather than answer a partial list.
+
+### Changed
+
+- `webbpulse-gh-review` refuses a body that starts with "SEC review" without `--role sec`, and any body that writes a `Review-Role` or `Reviewed-Head` line itself. A `SEC review: APPROVE at <sha>` approval without those lines still counts if it was submitted before `CUTOVER`.
+
 ## 0.251.0
 
 ### Breaking

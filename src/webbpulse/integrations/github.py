@@ -7,7 +7,7 @@ per installation until shortly before it expires, and makes the handful of calls
 reports through: check runs, commit statuses and issue comments. It also reads an
 installation's own record, the repositories it covers, and the installation a repository
 belongs to. Through an installation it reads repositories, accounts, commits, comparisons,
-pull requests with their commits and files, pull requests by base branch, GitHub native
+pull requests with their commits, files and reviews, pull requests by base branch, GitHub native
 stacks of pull requests, check runs and check suites, deployments and their statuses, issue
 comments, tags and releases, and downloads repository archives and release assets. A pull
 request carries its place in a native stack, and `parse_pull_request_event` reads a
@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Final, Literal, Protocol, Self
+from typing import Any, Final, Literal, Protocol, Self, TypedDict
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -114,6 +114,8 @@ __all__ = [
     "PullRequest",
     "PullRequestEvent",
     "PullRequestFile",
+    "PullRequestReview",
+    "PullRequestReviewUser",
     "PullRequestStack",
     "PullRequestStateFilter",
     "Release",
@@ -622,6 +624,26 @@ class PullRequestFile:
     filename: str
     status: str
     previous_filename: str | None
+
+
+class PullRequestReviewUser(TypedDict):
+    """The account that submitted a review, `<app>[bot]` for an App."""
+
+    login: str
+
+
+class PullRequestReview(TypedDict):
+    """The fields of a pull request review, named and typed as GitHub's REST API answers them.
+
+    `state` is `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`. `user` is
+    None when the account is gone, and `submitted_at` when the review is still pending.
+    """
+
+    user: PullRequestReviewUser | None
+    body: str | None
+    state: str
+    commit_id: str | None
+    submitted_at: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1945,6 +1967,46 @@ class GitHubAppClient:
             )
             for item in self._read_pages(repository, installation_id, suffix, max_pages=max_pages)
         ]
+
+    def list_pull_request_reviews(
+        self,
+        repository: str,
+        number: int | str,
+        *,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        installation_id: int | str | None = None,
+    ) -> list[PullRequestReview]:
+        """Every review of a pull request, oldest first, or an error when any could be missing.
+
+        A caller decides from the latest review, so unlike the other listings this one reads on
+        to an empty page and never answers a partial list.
+
+        Args:
+            repository: The repository, as `owner/name` or its numeric id.
+            number: The pull request number.
+            max_pages: The most pages of 100 to read, the empty last one included.
+            installation_id: The installation to call as, or None to resolve it.
+
+        Returns:
+            The reviews.
+
+        Raises:
+            GitHubError: GitHub refused a page, a page was not a list of reviews, or the
+                listing did not end within `max_pages`.
+        """
+        suffix = f"/pulls/{_identifier(number, 'number')}/reviews"
+        reviews: list[PullRequestReview] = []
+        for page in range(1, max_pages + 1):
+            params = {"per_page": _PAGE_SIZE, "page": page}
+            body = self._read(repository, installation_id, suffix, params=params)
+            if not isinstance(body, list):
+                msg = f"GitHub answered page {page} of the reviews of {repository}#{number} without a list"
+                raise GitHubError(msg)
+            if not body:
+                return reviews
+            reviews.extend(_pull_request_review(item) for item in body)
+        msg = f"the reviews of {repository}#{number} do not end within {max_pages} pages"
+        raise GitHubError(msg)
 
     def list_commit_pull_requests(
         self,
@@ -3343,6 +3405,33 @@ def _pull_request(body: Any) -> PullRequest:
         stack=_pull_request_stack(mapping.get("stack")),
         mergeable_state=_optional_str(mapping.get("mergeable_state")),
         head_repo_full_name=_optional_str(_object(head.get("repo")).get("full_name")),
+    )
+
+
+def _pull_request_review(body: Any) -> PullRequestReview:
+    """Read one listed review, refusing one that lacks a field a decision rests on.
+
+    Args:
+        body: The parsed review object.
+
+    Returns:
+        The review.
+
+    Raises:
+        GitHubError: The review is not an object, or has no state or a malformed user.
+    """
+    mapping = _object(body)
+    user, state = mapping.get("user"), mapping.get("state")
+    login = _object(user).get("login")
+    if not isinstance(state, str) or (user is not None and not isinstance(login, str)):
+        msg = "GitHub answered a pull request review without its state or user"
+        raise GitHubError(msg)
+    return PullRequestReview(
+        user=PullRequestReviewUser(login=login) if isinstance(login, str) else None,
+        body=_optional_str(mapping.get("body")),
+        state=state,
+        commit_id=_optional_str(mapping.get("commit_id")),
+        submitted_at=_optional_str(mapping.get("submitted_at")),
     )
 
 

@@ -471,8 +471,33 @@ This sets only that worktree's `core.hooksPath`, to hook scripts kept in
 after recording the push. Inside an agent session a missing `webbpulse-gh-pre-push` aborts the
 push. `webbpulse-gh-hooks uninstall --worktree <path>` removes the setting again.
 
-This prevents mistakes; it is not a security boundary. An agent can name any id, and any process
-running as the same user can edit the ledger.
+`--role sec` marks a security review (PLAT-1049). It is refused unless
+`~/.config/webbpulse/review-roles.json`, which the hub writes, lists the `--agent-id`:
+
+```json
+{"version": 1, "roles": {"sec": ["a0b1c2"]}, "updated_at": "2026-12-28T00:00:00Z"}
+```
+
+The review body then ends with `Review-Role: sec` and `Reviewed-Head: <sha>`. A body that starts
+with "SEC review" is refused without `--role sec`, and no body may contain those trailer lines
+itself. Reviews without a role never read the roster.
+
+`webbpulse-gh-review-verify` exits `0` only when `--commit` is the pull request's head and the
+latest review by that role there is an approval; a later role review of any other kind, a comment
+included, ends it. Exit `3` means no approval, `1` that it could not be checked:
+
+```bash
+webbpulse-gh-review-verify 395 -R WebbPulse/webbpulse-python --role sec --commit <sha>
+```
+
+`webbpulse.ops.gh_review_roles.is_role_approval` makes the same decision in Python. An approval
+without trailers counts only if it was submitted before `CUTOVER` in that module and its first
+line is exactly `SEC review: APPROVE at <sha>`. A "SEC review" that requested changes or was
+dismissed counts against an approval with or without trailers, whenever it was submitted.
+
+This prevents mistakes; it is not a security boundary. An agent can name any id, any process
+running as the same user can edit the ledger or the roster, the trailers are plain text, and
+anyone who can mint the Reviewer App's token can post them directly.
 
 ## Terraform CLI (`wp-tf`)
 
