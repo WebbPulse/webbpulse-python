@@ -428,7 +428,7 @@ def mask_email(email: str) -> str:
         email: The address.
 
     Returns:
-        `t***@g***.com` for `tyler@gmail.com`, or `***` for anything that is not an address.
+        `j***@g***.com` for `jane@gmail.com`, or `***` for anything that is not an address.
     """
     local, at, domain = email.strip().partition("@")
     host, dot, tld = domain.rpartition(".")

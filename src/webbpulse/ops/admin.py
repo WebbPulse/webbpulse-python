@@ -88,7 +88,7 @@ class TableMissingError(AdminToolError):
 def mask_email(email: str) -> str:
     """Mask an address to its first local and first domain character, keeping the TLD.
 
-    `tyler@gmail.com` becomes `t***@g***.com`. Anything that is not a plain address masks
+    `jane@gmail.com` becomes `j***@g***.com`. Anything that is not a plain address masks
     whole, so the raw value never leaks through a malformed row.
     """
     local, at, domain = str(email).strip().partition("@")
