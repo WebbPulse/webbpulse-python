@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from boto3.dynamodb.conditions import Key
+from moto.dynamodb.responses import DynamoHandler
 
 from webbpulse.billing import metering
 from webbpulse.billing.metering import USAGE_TTL_DAYS, DynamoUsageCounter, Meter, UsageBatch
@@ -45,6 +47,25 @@ def repo(dynamodb_resource: Any) -> Repository:
 def small_items(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let one counter item hold only `LIMIT` batch ids, so a few batches overflow deeply."""
     monkeypatch.setattr(metering, "_MAX_BATCH_IDS", LIMIT)
+
+
+@pytest.fixture
+def atomic_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make moto answer one DynamoDB request at a time, so each write is atomic as DynamoDB's is.
+
+    Moto checks a condition and then writes without a lock, so racing threads can all pass
+    the condition before any of them writes. The lock covers only moto's side: boto3 has
+    already built the request, so a request built wrongly under concurrency still fails.
+    """
+    lock = threading.Lock()
+    call_action = DynamoHandler.call_action
+
+    def locked_call_action(handler: DynamoHandler) -> Any:
+        """Answer one request with no other request in between."""
+        with lock:
+            return call_action(handler)
+
+    monkeypatch.setattr(DynamoHandler, "call_action", locked_call_action)
 
 
 def new_counter(repo: Repository) -> DynamoUsageCounter:
@@ -104,7 +125,7 @@ def test_a_retry_counts_once_at_every_overflow_depth(repo: Repository, fresh_con
     assert run(retrier.window_total(org_id, BYTES.name, NOW)) == BATCHES
 
 
-@pytest.mark.usefixtures("small_items")
+@pytest.mark.usefixtures("small_items", "atomic_requests")
 def test_concurrent_copies_of_a_batch_count_once(repo: Repository) -> None:
     """Containers racing on the same overflowing batch count it exactly once between them."""
     org_id = new_org_id()
