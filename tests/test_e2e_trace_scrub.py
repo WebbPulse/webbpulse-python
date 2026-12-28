@@ -514,6 +514,15 @@ class TestBareUrlTokens:
             ),
             (f"/reset-password/{SEGMENT_TOKEN}", "/reset-password/%5Bredacted%5D"),
             (
+                "https://app.example.invalid/share/Synth3ticShareTok3nAbc12",
+                "https://app.example.invalid/share/%5Bredacted%5D",
+            ),
+            (
+                "https://app.example.invalid/shared/Synth3ticShareTok3nAbc12",
+                "https://app.example.invalid/shared/%5Bredacted%5D",
+            ),
+            ("/api/shared/Synth3ticShareTok3nAbc12/issue", "/api/shared/%5Bredacted%5D/issue"),
+            (
                 f"https://app.example.invalid/#/magic-link/{SEGMENT_TOKEN}",
                 "https://app.example.invalid/#/magic-link/%5Bredacted%5D",
             ),

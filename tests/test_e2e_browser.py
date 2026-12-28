@@ -40,7 +40,7 @@ from webbpulse.e2e.browser import (
     sign_in,
     sign_out,
 )
-from webbpulse.e2e.ephemeral import Credentials, EphemeralUser
+from webbpulse.e2e.ephemeral import Credentials, EphemeralUser, created_passwords
 from webbpulse.e2e.gate import COOKIE_NAMES
 from webbpulse.e2e.journeys import LoginForm
 
@@ -1341,6 +1341,32 @@ class TestTraceKeepsNoGateCookie:
 
 
 HAND_TYPED = "hand-typed-secret-value"
+DIRECT_PASSWORD = "synthetic-Direct-Wiring-9!"
+DIRECT_USER_CASE = f"""
+from webbpulse.e2e.ephemeral import create_ephemeral_user
+
+
+class Created:
+    status_code = 201
+    text = ""
+
+    def json(self):
+        return {{"user_id": "user-1"}}
+
+
+class Client:
+    def with_token(self, token):
+        return self
+
+    def post(self, path, *, json=None):
+        return Created()
+
+
+def test_it(page):
+    create_ephemeral_user(Client(), run_id="run-1", admin_token="admin", password={DIRECT_PASSWORD!r})
+    page.fill("#new-password", {DIRECT_PASSWORD!r})
+    assert False
+"""
 COOKIE_JAR_VALUE = "synthetic-session-cookie-value"
 
 
@@ -1364,6 +1390,19 @@ class TestRegisteredSecrets:
         with zipfile.ZipFile(written) as reader:
             trace = reader.read("trace.trace")
         assert HAND_TYPED.encode() not in trace
+        assert TRACE_REDACTION_MARKER in trace
+
+    def test_a_user_the_case_creates_directly_needs_no_registration(self, pytester: pytest.Pytester) -> None:
+        """A password sent by a direct `create_ephemeral_user` call is scrubbed from the trace."""
+        pytester.makeconftest(TRACE_CONFTEST)
+        pytester.makepyfile(test_direct=DIRECT_USER_CASE)
+        pytester.runpytest_inprocess("-p", "no:cacheprovider").assert_outcomes(failed=1)
+        assert DIRECT_PASSWORD in created_passwords()
+        (written,) = (pytester.path / "artifacts").glob("*-trace.zip")
+        with zipfile.ZipFile(written) as reader:
+            trace = reader.read("trace.trace")
+        assert b"#new-password" in trace
+        assert DIRECT_PASSWORD.encode() not in trace
         assert TRACE_REDACTION_MARKER in trace
 
     def test_a_page_the_plugin_did_not_make_is_refused(self) -> None:

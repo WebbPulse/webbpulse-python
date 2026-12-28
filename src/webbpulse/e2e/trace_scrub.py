@@ -28,7 +28,7 @@ a credential, whatever the value is:
   `/invites?<token>`, unless it is shaped like a name: an in-page anchor such as
   `#comment-3` or a flag such as `?debug` is kept;
 - a path segment that follows a token route such as `invites`, `reset-password`,
-  `verify-email` or `magic-link`, as in `/invites/<token>`, unless it is shaped like a name,
+  `verify-email`, `magic-link` or `shared`, as in `/invites/<token>`, unless it is shaped like a name,
   so `/invites/accept/<token>` keeps `accept`. A hash route such as `#/invites/<token>` is
   read the same way.
 
@@ -142,6 +142,8 @@ _TOKEN_ROUTES: Final = frozenset(
         "activation",
         "magic",
         "magiclink",
+        "share",
+        "shared",
         "unsubscribe",
         "token",
         "tokens",
