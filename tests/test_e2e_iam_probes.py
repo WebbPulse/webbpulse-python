@@ -37,8 +37,8 @@ if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
 
 REGION = "us-east-1"
-OWN = new_org_id()
-FOREIGN = new_org_id()
+OWN = OrgId("01K0000000000000000000000A")
+FOREIGN = OrgId("01K0000000000000000000000B")
 WRAPPED = b"wrapped-kek"
 DENIED = "AccessDeniedException"
 OWN_KEY = f"snapshots/v1/{OWN}/demo/latest.json"
