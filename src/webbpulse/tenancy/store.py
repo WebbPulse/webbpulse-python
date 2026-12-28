@@ -723,6 +723,10 @@ class DynamoOrgDirectory(OrgDirectory):
     async def get_membership(self, org_id: OrgId, user_id: str) -> Membership | None:
         """The user's membership in the org, from the org-scoped item.
 
+        The read is always strongly consistent, because it decides access: a member removed or
+        demoted a moment ago is seen as such by the next call. It costs twice an eventually
+        consistent read.
+
         Args:
             org_id: The org.
             user_id: The user.
@@ -730,7 +734,8 @@ class DynamoOrgDirectory(OrgDirectory):
         Returns:
             The membership, or `None` when the user is not a member.
         """
-        item = await asyncio.to_thread(self.members.get, self._member_key(parse_org_id(org_id), user_id))
+        key = self._member_key(parse_org_id(org_id), user_id)
+        item = await asyncio.to_thread(self.members.get, key, consistent=True)
         return self._membership_from_item(item) if item is not None else None
 
     async def list_members(self, org_id: OrgId) -> Sequence[Membership]:
