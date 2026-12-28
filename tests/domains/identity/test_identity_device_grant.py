@@ -20,6 +20,10 @@ import uvicorn
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from moto import mock_aws
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from starlette.requests import Request
 
 import webbpulse.security as security
@@ -71,6 +75,8 @@ from webbpulse.identity.router import _authorization_subject_resolver, _claims_f
 from webbpulse.identity.scopes import claims_or_api_key
 from webbpulse.identity.storage import CredentialRecord, hash_token
 from webbpulse.identity.tokens import DISCOVERY_PATH
+from webbpulse.otel import instrument_fastapi
+from webbpulse.url_redaction import REDACTED
 
 KEY_A = "arn:aws:kms:us-west-2:111122223333:key/aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa"
 ISSUER = "https://api.staging.example.com/api/auth"
@@ -241,9 +247,42 @@ def harness(fake_kms: Any) -> Harness:
     return Harness(fake_kms)
 
 
+@pytest.fixture
+def span_exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
+    """Install a global tracer provider that exports into memory, and restore the old one after.
+
+    Yields:
+        The exporter every finished span lands in.
+    """
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", provider)
+    yield memory
+    provider.shutdown()
+
+
 def _grant_id(body: dict[str, Any]) -> str:
     """The grant id inside a device refresh token."""
     return str(body["refresh_token"]).removeprefix("wpdr_").split(".", 1)[0]
+
+
+@pytest.mark.parametrize("name", ["user_code", "device_code"])
+def test_the_device_route_exports_no_code_in_its_span(
+    harness: Harness, span_exporter: InMemorySpanExporter, name: str
+) -> None:
+    """A device-login code in the approval page's query is redacted on the exported server span."""
+    app = harness.client.app
+    assert isinstance(app, FastAPI)
+    instrument_fastapi(app, excluded_urls="", flush_per_request=False, flush_on_shutdown=False)
+
+    harness.client.get(harness.url(DEVICE_VERIFY_PATH), params={name: "BCDF-GHJK"}, follow_redirects=False)
+
+    spans = [span for span in span_exporter.get_finished_spans() if span.kind == trace.SpanKind.SERVER]
+    assert len(spans) == 1
+    attributes = spans[0].attributes or {}
+    assert str(attributes["http.url"]).endswith(f"{DEVICE_VERIFY_PATH}?{name}={REDACTED}")
+    assert "BCDF-GHJK" not in spans[0].to_json()
 
 
 class TestUserCodes:
