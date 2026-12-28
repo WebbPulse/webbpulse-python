@@ -16,6 +16,7 @@ import pytest
 
 import webbpulse.identity.passwords as passwords
 import webbpulse.security as security
+from webbpulse.dynamodb import Repository
 from webbpulse.email_layout import DEFAULT_ACCENT, EmailPalette, EmailTheme
 from webbpulse.http import register_error_handlers
 from webbpulse.identity import (
@@ -36,6 +37,7 @@ from webbpulse.identity import (
     AuthenticationRefused,
     BaseIdentityHooks,
     ConfirmationFailed,
+    DynamoIdentityTokenStore,
     EmailMessage,
     EmailSender,
     EmailSendFailed,
@@ -69,9 +71,12 @@ from webbpulse.identity.flows import (
     LoginRejected,
 )
 from webbpulse.identity.storage import CredentialRecord
+from webbpulse.testing import create_table
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Iterator, Mapping
+
+    from webbpulse.identity.storage import IdentityTokenPurpose
 
 cryptography = pytest.importorskip("cryptography")
 fastapi = pytest.importorskip("fastapi")
@@ -667,13 +672,75 @@ def test_the_bare_page_carries_no_token_and_no_empty_query(links: LinkService) -
     assert "?" not in page
 
 
-def test_two_links_for_one_user_are_both_live(links: LinkService) -> None:
-    """Issuing a second link of the same purpose does not revoke the first: both confirm."""
+@pytest.mark.parametrize("purpose", ["reset_password", "verify_email", "change_email"])
+def test_issuing_a_link_revokes_the_earlier_one(links: LinkService, purpose: IdentityTokenPurpose) -> None:
+    """Issuing a second link of a purpose refuses the first, and the second confirms."""
+    first = links.issue(USER_ID, purpose)
+    second = links.issue(USER_ID, purpose)
+
+    with pytest.raises(ConfirmationFailed) as refused:
+        links.confirm(first.token, purpose)
+    assert refused.value.reason == "superseded"
+    assert refused.value.message == CONFIRMATION_FAILED_MESSAGE
+    assert links.confirm(second.token, purpose).user_id == USER_ID
+
+
+def test_a_revoked_link_stays_refused_after_the_newer_one_is_spent(links: LinkService) -> None:
+    """Spending the current link does not bring the one it replaced back."""
     first = links.issue(USER_ID, "reset_password")
     second = links.issue(USER_ID, "reset_password")
+    links.confirm(second.token, "reset_password")
 
-    assert links.confirm(first.token, "reset_password").user_id == USER_ID
-    assert links.confirm(second.token, "reset_password").user_id == USER_ID
+    with pytest.raises(ConfirmationFailed):
+        links.confirm(first.token, "reset_password")
+
+
+def test_issuing_a_link_leaves_other_purposes_and_users_alone(links: LinkService) -> None:
+    """Only the same user's links of the same purpose are revoked."""
+    verify = links.issue(USER_ID, "verify_email")
+    other = links.issue("user-0002", "reset_password")
+    links.issue(USER_ID, "reset_password")
+
+    assert links.confirm(verify.token, "verify_email").user_id == USER_ID
+    assert links.confirm(other.token, "reset_password").user_id == "user-0002"
+
+
+def test_a_link_issued_before_current_links_were_tracked_works_until_replaced(
+    links: LinkService, stores: IdentityStores
+) -> None:
+    """A link stored with no current-link row confirms, and issuing a new one revokes it."""
+    tokens = [new_token(), new_token()]
+    for token in tokens:
+        stores.require_identity_tokens().put(
+            IdentityTokenRecord(
+                token_hash=hash_token(token),
+                purpose="verify_email",
+                user_id=USER_ID,
+                created_at="2026-12-27T00:00:00Z",
+                expires_at=int(time.time()) + 600,
+            )
+        )
+
+    assert links.confirm(tokens[0], "verify_email").user_id == USER_ID
+    links.issue(USER_ID, "verify_email")
+    with pytest.raises(ConfirmationFailed):
+        links.confirm(tokens[1], "verify_email")
+
+
+@pytest.mark.parametrize("purpose", ["reset_password", "verify_email"])
+def test_issuing_a_link_revokes_the_earlier_one_in_dynamodb(
+    dynamodb_resource: Any, settings: IdentitySettings, purpose: IdentityTokenPurpose
+) -> None:
+    """The revocation holds on the real table, which has no user index to find links by."""
+    create_table(dynamodb_resource, "identity-tokens", hash_key="token_hash", ttl_attribute="expires_at")
+    store = DynamoIdentityTokenStore(Repository("identity-tokens", prefix="", region_name="us-west-2"))
+    links = LinkService(settings, store)
+    first = links.issue(USER_ID, purpose)
+    second = links.issue(USER_ID, purpose)
+
+    with pytest.raises(ConfirmationFailed):
+        links.confirm(first.token, purpose)
+    assert links.confirm(second.token, purpose).user_id == USER_ID
 
 
 def test_confirming_a_live_link_returns_the_record_and_marks_it_consumed(

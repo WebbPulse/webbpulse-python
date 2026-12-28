@@ -760,16 +760,16 @@ def test_the_address_binding_kills_old_links_where_the_store_cannot_revoke(
         flows.confirm_verification(stale_verify)
 
 
-def test_a_second_change_link_dies_once_the_first_lands(flows: IdentityFlows, sender: RecordingEmailSender) -> None:
-    """Two pending changes cannot both land: the second link was bound to the address the first replaced."""
+def test_only_the_newest_change_link_can_land(flows: IdentityFlows, sender: RecordingEmailSender) -> None:
+    """Two pending changes cannot both land: asking for the second revokes the first."""
     flows.request_email_change(user_id=USER_ID, new_email=NEW_EMAIL)
     first = token_from(sender, NEW_EMAIL)
     flows.request_email_change(user_id=USER_ID, new_email="third@example.net")
     second = token_from(sender, "third@example.net")
-    flows.confirm_email_change(first)
 
     with pytest.raises(ConfirmationFailed):
-        flows.confirm_email_change(second)
+        flows.confirm_email_change(first)
+    assert flows.confirm_email_change(second) == USER_ID
 
 
 def test_a_reset_link_still_works_when_the_address_has_not_moved(
