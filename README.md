@@ -972,7 +972,11 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
   the identity flows runs the same check, in staging too. Grant `GetItem` and `UpdateItem`.
 - **Login lockout fails closed.** `DynamoLoginAttemptStore` answers an unreadable history with
   an `unreadable` attempt, which locks for five seconds and counts `LockoutFailedClosed` in
-  `WebbPulse/Identity`. A store of your own should do the same rather than raise.
+  `WebbPulse/Identity`. A store of your own should do the same; one that raises from `recent`
+  locks the same way. Every password or code check first writes a `pending` row, which counts
+  as a failure until its outcome is written, so a store that refuses writes refuses the attempt
+  with the same five-second 429 and a failure that cannot be written is still counted. Login,
+  step-up and password change share the account's email key.
 - **CORS cannot allow credentials with a wildcard origin.** `create_app` raises `ValueError`
   when it is asked to, rather than letting the browser reject the response and make a server
   misconfiguration look like a client bug.
