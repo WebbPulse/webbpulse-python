@@ -19,6 +19,7 @@ from webbpulse.identity.workload import (
     AUDIENCE_HEADER,
     AwsWorkload,
     AwsWorkloadVerifier,
+    ClaimValue,
     OidcTrust,
     OidcWorkloadVerifier,
     WorkloadIdentityRejected,
@@ -625,6 +626,130 @@ def test_answer_after_the_deadline_is_kept_for_the_next_caller() -> None:
     assert issuer.key_fetches == 1
 
 
+class ManyIssuers:
+    """Any number of issuers sharing one key, noting which were asked for it."""
+
+    def __init__(self) -> None:
+        """Share the key of one fake issuer."""
+        self.source = FakeIssuer()
+        self.asked: list[str] = []
+        self.stalled: set[str] = set()
+        self.release = threading.Event()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        """Serve discovery and keys under whichever host was asked, unless it is stalled."""
+        host = request.url.host
+        if request.url.path == "/jwks":
+            return self.source(httpx.Request("GET", JWKS_URI))
+        self.asked.append(host)
+        if host in self.stalled:
+            self.release.wait(10)
+            return httpx.Response(503)
+        return httpx.Response(200, json={"issuer": f"https://{host}", "jwks_uri": f"https://{host}/jwks"})
+
+    def exchange(self, verifier: OidcWorkloadVerifier, host: str) -> None:
+        """Verify a good token from one of the issuers."""
+        issuer = f"https://{host}"
+        trust = OidcTrust(issuer=issuer, audience=AUDIENCE, subject=SUBJECT)
+        assert verifier.verify(self.source.token(iss=issuer), trust).issuer == issuer
+
+    def verifier(self, **overrides: Any) -> OidcWorkloadVerifier:
+        """A verifier whose HTTP calls reach only these issuers."""
+        return OidcWorkloadVerifier(client=httpx.Client(transport=httpx.MockTransport(self)), **overrides)
+
+
+def test_least_recently_used_issuer_is_dropped_and_fetched_again() -> None:
+    """The cache keeps to its limit, and dropping an issuer costs one more fetch."""
+    issuers = ManyIssuers()
+    verifier = issuers.verifier(max_issuers=2)
+    for host in ("a.example.com", "b.example.com", "a.example.com", "c.example.com", "a.example.com"):
+        issuers.exchange(verifier, host)
+        assert len(verifier._issuers) <= 2
+    assert issuers.asked == ["a.example.com", "b.example.com", "c.example.com"]
+    issuers.exchange(verifier, "b.example.com")
+    assert issuers.asked[3:] == ["b.example.com"]
+
+
+def test_issuer_being_fetched_is_not_dropped() -> None:
+    """With every place taken by a running fetch, a new issuer is refused instead of asked."""
+    issuers = ManyIssuers()
+    issuers.stalled = {"a.example.com"}
+    verifier = issuers.verifier(max_issuers=1, fetch_deadline_seconds=0.1)
+    try:
+        for host in ("a.example.com", "b.example.com", "a.example.com"):
+            with pytest.raises(WorkloadIdentityUnavailable):
+                issuers.exchange(verifier, host)
+        assert issuers.asked == ["a.example.com"]
+    finally:
+        issuers.release.set()
+    for thread in threading.enumerate():
+        if thread.name == "workload-jwks":
+            thread.join(5)
+    issuers.exchange(verifier, "b.example.com")
+
+
+@pytest.mark.parametrize(
+    ("required", "claims", "accepted"),
+    [
+        ({"repository_id": "42"}, {"repository_id": "42"}, True),
+        ({"repository_id": "42"}, {"repository_id": "43"}, False),
+        ({"repository_id": "42"}, {}, False),
+        ({"repository_id": "42"}, {"repository_id": 42}, False),
+        ({"repository_id": "42"}, {"repository_id": ["42"]}, False),
+        ({"repository_id": "42", "repository_owner_id": "7"}, {"repository_id": "42"}, False),
+        ({"run_attempt": 1}, {"run_attempt": 1}, True),
+        ({"run_attempt": 1}, {"run_attempt": True}, False),
+        ({"protected": True}, {"protected": 1}, False),
+        ({"protected": False}, {}, False),
+    ],
+)
+def test_required_claims_must_match_exactly(
+    required: dict[str, ClaimValue], claims: dict[str, Any], accepted: bool
+) -> None:
+    """A missing claim, another value or another type refuses the token without quoting it."""
+    issuer = FakeIssuer()
+    trust = OidcTrust(issuer=ISSUER, audience=AUDIENCE, subject=SUBJECT, required_claims=required)
+    if accepted:
+        assert issuer.verifier().verify(issuer.token(**claims), trust).subject == SUBJECT
+        return
+    with pytest.raises(WorkloadIdentityRejected) as caught:
+        issuer.verifier().verify(issuer.token(**claims), trust)
+    assert caught.value.reason == "claims"
+    assert "42" not in str(caught.value)
+
+
+def test_required_claims_cannot_be_changed_through_the_callers_map() -> None:
+    """The trust keeps its own copy, and stays hashable."""
+    required: dict[str, ClaimValue] = {"repository_id": "42"}
+    trust = OidcTrust(issuer=ISSUER, audience=AUDIENCE, subject=SUBJECT, required_claims=required)
+    required.clear()
+    assert not trust.accepts_claims({})
+    assert trust in {trust}
+
+
+@pytest.mark.parametrize(("lifetime", "accepted"), [(600, True), (601, False)])
+def test_token_may_not_outlive_the_trusts_limit(lifetime: int, accepted: bool) -> None:
+    """The lifetime runs from `iat` to `exp`, whatever is left of it."""
+    issuer = FakeIssuer()
+    issued = int(time.time()) - 500
+    token = issuer.token(iat=issued, exp=issued + lifetime)
+    trust = OidcTrust(issuer=ISSUER, audience=AUDIENCE, subject=SUBJECT, max_lifetime_seconds=600)
+    if accepted:
+        assert issuer.verifier().verify(token, trust).subject == SUBJECT
+        return
+    with pytest.raises(WorkloadIdentityRejected) as caught:
+        issuer.verifier().verify(token, trust)
+    assert caught.value.reason == "lifetime"
+
+
+def test_token_that_never_expires_is_malformed() -> None:
+    """An infinite `exp` is refused rather than crashing."""
+    issuer = FakeIssuer()
+    with pytest.raises(WorkloadIdentityRejected) as caught:
+        issuer.verifier().verify(issuer.token(exp=float("inf")), TRUST)
+    assert caught.value.reason == "malformed"
+
+
 def test_deeply_nested_answer_is_unavailable() -> None:
     """A document built to exhaust the parser is a failed fetch, not a crash."""
     nested = httpx.MockTransport(lambda _: httpx.Response(200, content=b"[" * 200_000))
@@ -633,9 +758,9 @@ def test_deeply_nested_answer_is_unavailable() -> None:
         verifier.verify(FakeIssuer().token(), TRUST)
 
 
-@pytest.mark.parametrize("overrides", [{"outage_grace_seconds": -1}, {"fetch_deadline_seconds": 0}])
+@pytest.mark.parametrize("overrides", [{"outage_grace_seconds": -1}, {"fetch_deadline_seconds": 0}, {"max_issuers": 0}])
 def test_oidc_verifier_refuses_unusable_settings(overrides: dict[str, float]) -> None:
-    """A negative grace or a deadline nothing could meet fails at construction."""
+    """A negative grace, an impossible deadline or an empty cache fails at construction."""
     with pytest.raises(ValueError, match="must"):
         FakeIssuer().verifier(**overrides)
 
@@ -669,10 +794,11 @@ def test_unusable_discovery_document_is_unavailable(discovery: dict[str, Any]) -
         ("repo:acme/api", "repo:acme/api:ref", False),
         ("repo:acme/api", "REPO:acme/api", False),
         ("repo.acme", "repo-acme", False),
+        ("repo:acme/*:ref:refs/heads/main", "repo:acme/api:environment:x:ref:refs/heads/main", True),
     ],
 )
 def test_subject_pattern(pattern: str, subject: str, expected: bool) -> None:
-    """Only `*` is special, and the whole subject must match."""
+    """Only `*` is special, it crosses separators, and the whole subject must match."""
     trust = OidcTrust(issuer=ISSUER, audience=AUDIENCE, subject=pattern)
     assert trust.accepts_subject(subject) is expected
 
@@ -687,9 +813,15 @@ def test_subject_pattern(pattern: str, subject: str, expected: bool) -> None:
         {"subject": ""},
         {"subject": "*"},
         {"subject": "*:ref:refs/heads/main"},
+        {"required_claims": {"": "42"}},
+        {"required_claims": {"repository_id": " "}},
+        {"required_claims": {"repository_id": None}},
+        {"required_claims": {"repository_id": ["42"]}},
+        {"max_lifetime_seconds": 0},
+        {"max_lifetime_seconds": float("nan")},
     ],
 )
-def test_overbroad_trust_is_refused(overrides: dict[str, str]) -> None:
+def test_overbroad_trust_is_refused(overrides: dict[str, Any]) -> None:
     """A trust that would accept anyone, or an unsafe issuer, cannot be built."""
-    with pytest.raises(ValueError, match=r"issuer|audience|subject"):
+    with pytest.raises(ValueError, match=r"issuer|audience|subject|claims|lifetime"):
         OidcTrust(**{"issuer": ISSUER, "audience": AUDIENCE, "subject": SUBJECT, **overrides})
