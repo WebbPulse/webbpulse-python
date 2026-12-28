@@ -5,6 +5,21 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.250.0
+
+### Changed
+
+- `IdentityFlows` methods for passkey, OAuth and SSO now raise `LoginRejected` instead of `AuthenticationRefused` for a barred account (PLAT-1042). Consumers that catch `AuthenticationRefused` from those flows must catch `LoginRejected`. The passkey routes answer the same 401, message and code as password login where they answered 500, and the OAuth and SSO callbacks send the browser back to the frontend with `oauth_error` or `sso_error` set to the refusal code, such as `ACCOUNT_DISABLED`.
+- TOTP enrol and activate now answer 401 for a barred account and 404 for a deleted one (PLAT-1043). They go through the new `IdentityFlows.begin_totp_enrolment` and `IdentityFlows.activate_totp`, which ask the product's `may_authenticate` hook first. An unverified account can still enrol.
+
+### Fixed
+
+- The identity mailer no longer sends to the `e2e-<run>@e2e.invalid` addresses the e2e suites register (PLAT-972). `SesV2EmailSender.send` returns an empty message id without calling SES and logs `email.ephemeral_skipped` with the purpose, never the address. An empty message id now counts as not sent throughout the identity flows and `CappedEmailSender.send_checked`, so `email.verification_sent` and `password.reset_requested` are no longer logged for a send dropped by the cap or by `RecipientGate`.
+
+### Security
+
+- URL redaction in logs and spans closes five gaps (PLAT-968). `redact_urls_in_text` covers absolute URLs of any scheme, relative URLs with a query or fragment, and a bare path straight after the word `url`. `JsonFormatter` redacts strings nested in dict, list and tuple extras, objects rendered with `str`, and `stackInfo`, through the new public `redact_urls_in_data`. The credential parameter names add `pwd`, `passcode`, `pin`, `nonce`, `SAMLRequest` and `credentials`, and are matched through repeated percent-encoding and behind a client-side route. A mixed-case token with no digit is now recognised, at the cost of also redacting some acronym-heavy identifiers in path segments and query values. Exception events and status descriptions are redacted on every span, including child spans.
+
 ## 0.249.0
 
 ### Security
