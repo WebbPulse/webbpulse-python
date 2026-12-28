@@ -14,21 +14,22 @@ from typing import TYPE_CHECKING
 
 import boto3
 import pytest
-from botocore.stub import ANY, Stubber
+from botocore.stub import Stubber
 
 from webbpulse.e2e.iam_probes import (
     ORG_ID_TAG,
-    PROBE_PURPOSE,
     BucketTarget,
     IamProbe,
+    IsolationProbe,
     KeyTarget,
     SessionTag,
     TableTarget,
-    assert_access_denied,
+    assert_isolated,
     assume_org_session,
-    probe_wrong_org,
+    probe_org_isolation,
+    read_wrapped_kek,
 )
-from webbpulse.tenancy.core import new_org_id
+from webbpulse.tenancy.core import OrgId, new_org_id
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb.client import DynamoDBClient
@@ -36,160 +37,273 @@ if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
 
 REGION = "us-east-1"
-FOREIGN = new_org_id()
+OWN = OrgId("01K0000000000000000000000A")
+FOREIGN = OrgId("01K0000000000000000000000B")
+WRAPPED = b"wrapped-kek"
+DENIED = "AccessDeniedException"
+OWN_KEY = f"snapshots/v1/{OWN}/demo/latest.json"
+FOREIGN_KEY = f"snapshots/v1/{FOREIGN}/demo/latest.json"
 
 
 @dataclass
 class Clients:
-    """One stubbed client per service, sharing an exit stack."""
+    """One stubbed client per service, plus the foreign org's own S3 client."""
 
     dynamodb: DynamoDBClient
     s3: S3Client
+    foreign_s3: S3Client
     kms: KMSClient
     stubs: dict[str, Stubber] = field(default_factory=dict)
+
+    def answer(self, stub: str, method: str, params: Mapping[str, object], error: str | None) -> None:
+        """Script one call: `error` as its error code, or a success when `None`.
+
+        Args:
+            stub: The client's name.
+            method: The client method.
+            params: The exact request expected.
+            error: The error code to answer with, or `None`.
+        """
+        if error is None:
+            self.stubs[stub].add_response(method, {}, dict(params))
+        else:
+            self.stubs[stub].add_client_error(method, service_error_code=error, expected_params=dict(params))
 
 
 @pytest.fixture
 def clients(aws_credentials: None) -> Iterator[Clients]:
-    """Stubbed DynamoDB, S3 and KMS clients, each checked for unused responses afterwards."""
+    """Stubbed clients, each checked for unused responses afterwards."""
     made = Clients(
         dynamodb=boto3.client("dynamodb", region_name=REGION),
         s3=boto3.client("s3", region_name=REGION),
+        foreign_s3=boto3.client("s3", region_name=REGION),
         kms=boto3.client("kms", region_name=REGION),
     )
+    named = (("dynamodb", made.dynamodb), ("s3", made.s3), ("foreign_s3", made.foreign_s3), ("kms", made.kms))
     with ExitStack() as stack:
-        for name, client in (("dynamodb", made.dynamodb), ("s3", made.s3), ("kms", made.kms)):
+        for name, client in named:
             made.stubs[name] = stack.enter_context(Stubber(client))
         yield made
         for stub in made.stubs.values():
             stub.assert_no_pending_responses()
 
 
+def query_params(org_id: OrgId, attribute: str = "pk") -> dict[str, object]:
+    """The query a table probe makes for one org."""
+    return {
+        "TableName": "product-items",
+        "KeyConditionExpression": "#pk = :pk",
+        "ExpressionAttributeNames": {"#pk": attribute},
+        "ExpressionAttributeValues": {":pk": {"S": f"{org_id}#ISOLATION_PROBE"}},
+        "Limit": 1,
+    }
+
+
+def decrypt_params(org_id: OrgId) -> dict[str, object]:
+    """The Decrypt a key probe makes for one org."""
+    return {
+        "KeyId": "alias/product/tenant",
+        "CiphertextBlob": WRAPPED,
+        "EncryptionContext": {"org_id": org_id, "product": "product", "purpose": "kek"},
+    }
+
+
+def script(clients: Clients, *, own: str | None, foreign: str | None, foreign_decrypt: str | None) -> None:
+    """Script every call `targets` makes.
+
+    Args:
+        clients: The stubbed clients.
+        own: The answer to every call for the session's own org.
+        foreign: The answer to every cross-org DynamoDB and S3 call.
+        foreign_decrypt: The answer to the cross-org Decrypt.
+    """
+    clients.answer("dynamodb", "query", query_params(OWN), own)
+    clients.answer("dynamodb", "query", query_params(FOREIGN), foreign)
+    for org_id, error in ((OWN, own), (FOREIGN, foreign)):
+        listing = {"Bucket": "product-objects", "Prefix": f"snapshots/v1/{org_id}/", "MaxKeys": 1}
+        clients.answer("s3", "list_objects_v2", listing, error)
+    clients.answer("s3", "get_object", {"Bucket": "product-objects", "Key": OWN_KEY}, own)
+    clients.answer("foreign_s3", "get_object", {"Bucket": "product-objects", "Key": FOREIGN_KEY}, own)
+    clients.answer("s3", "get_object", {"Bucket": "product-objects", "Key": FOREIGN_KEY}, foreign)
+    clients.answer("kms", "decrypt", decrypt_params(OWN), own)
+    clients.answer("kms", "decrypt", decrypt_params(FOREIGN), foreign_decrypt)
+
+
+def bucket_target(clients: Clients, *, own_key: str = OWN_KEY, foreign_key: str = FOREIGN_KEY) -> BucketTarget:
+    """A bucket whose per-org objects live under `snapshots/v1/`."""
+    return BucketTarget(
+        client=clients.s3,
+        foreign_client=clients.foreign_s3,
+        bucket="product-objects",
+        own_key=own_key,
+        foreign_key=foreign_key,
+        prefix="snapshots/v1/",
+    )
+
+
 def targets(clients: Clients) -> tuple[TableTarget, BucketTarget, KeyTarget]:
     """One target of each kind."""
     return (
         TableTarget(client=clients.dynamodb, table_name="product-items"),
-        BucketTarget(client=clients.s3, bucket="product-objects"),
-        KeyTarget(client=clients.kms, key_id="alias/product-tenant", product="product"),
+        bucket_target(clients),
+        KeyTarget(client=clients.kms, key_id="alias/product/tenant", product="product", ciphertext=WRAPPED),
     )
 
 
-def deny_everything(clients: Clients) -> None:
-    """Script an AccessDenied answer for every probe call, checking the exact request each makes."""
-    clients.stubs["dynamodb"].add_client_error(
-        "query",
-        service_error_code="AccessDeniedException",
-        expected_params={
-            "TableName": "product-items",
-            "KeyConditionExpression": "#pk = :pk",
-            "ExpressionAttributeNames": {"#pk": "pk"},
-            "ExpressionAttributeValues": {":pk": {"S": f"{FOREIGN}#ISOLATION_PROBE"}},
-            "Limit": 1,
-        },
-    )
-    clients.stubs["s3"].add_client_error(
-        "list_objects_v2",
-        service_error_code="AccessDenied",
-        expected_params={"Bucket": "product-objects", "Prefix": f"orgs/{FOREIGN}/", "MaxKeys": 1},
-    )
-    clients.stubs["s3"].add_client_error(
-        "get_object",
-        service_error_code="AccessDenied",
-        expected_params={"Bucket": "product-objects", "Key": f"orgs/{FOREIGN}/isolation_probe"},
-    )
-    clients.stubs["kms"].add_client_error(
-        "generate_data_key",
-        service_error_code="AccessDeniedException",
-        expected_params={
-            "KeyId": "alias/product-tenant",
-            "KeySpec": "AES_256",
-            "EncryptionContext": {"org_id": FOREIGN, "product": "product", "purpose": PROBE_PURPOSE},
-        },
-    )
-
-
-def test_every_probe_denied_passes(clients: Clients) -> None:
-    """A fenced session is denied the foreign key, prefix, object and encryption context."""
-    deny_everything(clients)
-    probes = probe_wrong_org(FOREIGN, *targets(clients))
-    assert [probe.action for probe in probes] == [
+def test_a_fenced_role_passes(clients: Clients) -> None:
+    """Every same-org call succeeds and every cross-org call is denied."""
+    script(clients, own=None, foreign="AccessDenied", foreign_decrypt=DENIED)
+    probes = probe_org_isolation(OWN, FOREIGN, *targets(clients))
+    assert [probe.foreign.action for probe in probes] == [
         "dynamodb:Query",
         "s3:ListBucket",
         "s3:GetObject",
-        "kms:GenerateDataKey",
+        "kms:Decrypt",
     ]
-    assert all(probe.denied for probe in probes)
-    assert_access_denied(probes)
+    assert_isolated(probes)
 
 
-def test_a_probe_that_gets_through_fails_naming_it(clients: Clients) -> None:
-    """An S3 read answering NoSuchKey means IAM allowed it, and an allowed query is a success."""
-    clients.stubs["dynamodb"].add_response(
-        "query",
-        {"Items": [], "Count": 0, "ScannedCount": 0},
-        {
-            "TableName": "product-items",
-            "KeyConditionExpression": ANY,
-            "ExpressionAttributeNames": ANY,
-            "ExpressionAttributeValues": ANY,
-            "Limit": 1,
-        },
-    )
-    clients.stubs["s3"].add_client_error("list_objects_v2", service_error_code="AccessDenied")
-    clients.stubs["s3"].add_client_error("get_object", service_error_code="NoSuchKey", http_status_code=404)
-    table, bucket, _ = targets(clients)
-    probes = probe_wrong_org(FOREIGN, table, bucket)
-    assert [probe.error_code for probe in probes] == [None, "AccessDenied", "NoSuchKey"]
+def test_a_role_that_denies_everything_fails(clients: Clients) -> None:
+    """Every cross-org call is denied, and the denied same-org calls still fail each probe."""
+    script(clients, own=DENIED, foreign=DENIED, foreign_decrypt=DENIED)
+    probes = probe_org_isolation(OWN, FOREIGN, *targets(clients))
+    assert all(probe.foreign.denied and probe.failures() for probe in probes)
     with pytest.raises(AssertionError) as raised:
-        assert_access_denied(probes)
+        assert_isolated(probes)
+    message = str(raised.value)
+    own_denied = f"must succeed for the session's own org ({DENIED})"
+    assert f"dynamodb:Query on product-items/{OWN}#ISOLATION_PROBE {own_denied}" in message
+    assert f"kms:Decrypt on alias/product/tenant org_id={OWN} {own_denied}" in message
+    assert "was not denied" not in message
+
+
+def test_an_over_broad_role_fails(clients: Clients) -> None:
+    """A cross-org read that succeeds fails, and so does a Decrypt refused by the ciphertext alone."""
+    script(clients, own=None, foreign=None, foreign_decrypt="InvalidCiphertextException")
+    probes = probe_org_isolation(OWN, FOREIGN, *targets(clients))
+    assert all(probe.failures() for probe in probes)
+    with pytest.raises(AssertionError) as raised:
+        assert_isolated(probes)
     message = str(raised.value)
     assert f"dynamodb:Query on product-items/{FOREIGN}#ISOLATION_PROBE was not denied (success)" in message
-    assert f"s3:GetObject on s3://product-objects/orgs/{FOREIGN}/isolation_probe was not denied (NoSuchKey)" in message
-    assert "ListBucket" not in message
+    assert f"s3:GetObject on s3://product-objects/{FOREIGN_KEY} was not denied (success)" in message
+    assert "was not denied (InvalidCiphertextException)" in message
+    assert "must succeed" not in message
 
 
-def test_a_custom_partition_attribute_and_purpose_are_used(clients: Clients) -> None:
-    """The table's key name and the key's purpose come from the target."""
-    clients.stubs["dynamodb"].add_client_error(
-        "query",
-        service_error_code="AccessDeniedException",
-        expected_params={
-            "TableName": "t",
-            "KeyConditionExpression": "#pk = :pk",
-            "ExpressionAttributeNames": {"#pk": "PK"},
-            "ExpressionAttributeValues": ANY,
-            "Limit": 1,
-        },
+def test_a_missing_foreign_object_fails_the_read_probe(clients: Clients) -> None:
+    """S3 can deny a read because the object is missing, so the foreign org must be able to read it."""
+    for org_id, error in ((OWN, None), (FOREIGN, "AccessDenied")):
+        listing = {"Bucket": "product-objects", "Prefix": f"snapshots/v1/{org_id}/", "MaxKeys": 1}
+        clients.answer("s3", "list_objects_v2", listing, error)
+    clients.answer("s3", "get_object", {"Bucket": "product-objects", "Key": OWN_KEY}, None)
+    clients.answer("foreign_s3", "get_object", {"Bucket": "product-objects", "Key": FOREIGN_KEY}, "AccessDenied")
+    clients.answer("s3", "get_object", {"Bucket": "product-objects", "Key": FOREIGN_KEY}, "AccessDenied")
+    listed, read = probe_org_isolation(OWN, FOREIGN, bucket_target(clients))
+    assert not listed.failures()
+    assert read.failures() == (
+        f"s3:GetObject on s3://product-objects/{FOREIGN_KEY} must succeed for the session's own org (AccessDenied)",
     )
-    clients.stubs["kms"].add_client_error(
-        "generate_data_key",
-        service_error_code="AccessDeniedException",
-        expected_params={
-            "KeyId": "k",
-            "KeySpec": "AES_256",
-            "EncryptionContext": {"org_id": FOREIGN, "product": "p", "purpose": "monitor_headers"},
-        },
-    )
-    probes = probe_wrong_org(
+
+
+@pytest.mark.parametrize(
+    ("own_key", "foreign_key"),
+    [
+        (FOREIGN_KEY, FOREIGN_KEY),
+        (OWN_KEY, OWN_KEY),
+        (f"orgs/{OWN}/a", FOREIGN_KEY),
+        (f"snapshots/v1/{OWN}/", FOREIGN_KEY),
+    ],
+)
+def test_an_object_outside_its_org_prefix_is_refused(clients: Clients, own_key: str, foreign_key: str) -> None:
+    """A key under the wrong org or prefix raises before any call is made."""
+    with pytest.raises(ValueError, match="is not under"):
+        probe_org_isolation(OWN, FOREIGN, bucket_target(clients, own_key=own_key, foreign_key=foreign_key))
+
+
+def test_the_bucket_prefix_defaults_to_orgs(clients: Clients) -> None:
+    """Without a prefix, objects are probed under `orgs/<org_id>/`."""
+    keys = {org_id: f"orgs/{org_id}/a" for org_id in (OWN, FOREIGN)}
+    for org_id, error in ((OWN, None), (FOREIGN, "AccessDenied")):
+        listing = {"Bucket": "b", "Prefix": f"orgs/{org_id}/", "MaxKeys": 1}
+        clients.answer("s3", "list_objects_v2", listing, error)
+    for org_id, error in ((OWN, None), (FOREIGN, "AccessDenied")):
+        clients.answer("s3", "get_object", {"Bucket": "b", "Key": keys[org_id]}, error)
+    clients.answer("foreign_s3", "get_object", {"Bucket": "b", "Key": keys[FOREIGN]}, None)
+    target = BucketTarget(clients.s3, clients.foreign_s3, "b", own_key=keys[OWN], foreign_key=keys[FOREIGN])
+    assert_isolated(probe_org_isolation(OWN, FOREIGN, target))
+
+
+def test_the_kms_action_purpose_and_partition_attribute_are_configurable(clients: Clients) -> None:
+    """A role that grants GenerateDataKey is probed with it, under the target's purpose."""
+    for org_id, error in ((OWN, None), (FOREIGN, DENIED)):
+        clients.answer("dynamodb", "query", query_params(org_id, "PK"), error)
+        context = {"org_id": org_id, "product": "p", "purpose": "monitor_headers"}
+        data_key = {"KeyId": "k", "KeySpec": "AES_256", "EncryptionContext": context}
+        clients.answer("kms", "generate_data_key", data_key, error)
+    probes = probe_org_isolation(
+        OWN,
         FOREIGN,
-        TableTarget(client=clients.dynamodb, table_name="t", partition_attribute="PK"),
-        KeyTarget(client=clients.kms, key_id="k", product="p", purpose="monitor_headers"),
+        TableTarget(client=clients.dynamodb, table_name="product-items", partition_attribute="PK"),
+        KeyTarget(clients.kms, "k", "p", action="kms:GenerateDataKey", purpose="monitor_headers"),
     )
-    assert_access_denied(probes)
+    assert probes[1].foreign.action == "kms:GenerateDataKey"
+    assert_isolated(probes)
+
+
+def test_a_decrypt_probe_without_a_ciphertext_is_refused(clients: Clients) -> None:
+    """There is nothing to prove without a blob the own org can open."""
+    with pytest.raises(ValueError, match="needs a ciphertext"):
+        KeyTarget(client=clients.kms, key_id="k", product="p")
+
+
+def test_probing_an_org_against_itself_is_refused(clients: Clients) -> None:
+    """The own and foreign orgs must differ."""
+    with pytest.raises(ValueError, match="must differ"):
+        probe_org_isolation(OWN, OWN, *targets(clients))
 
 
 def test_no_probes_is_not_a_pass() -> None:
     """Asserting over nothing fails, so a suite with no targets cannot go green."""
     with pytest.raises(AssertionError, match="No IAM isolation probe ran"):
-        assert_access_denied(())
+        assert_isolated(())
 
 
-def test_a_probe_with_no_error_code_reads_as_unknown_and_not_denied() -> None:
-    """An IamProbe is denied only for the two AccessDenied codes."""
+def test_a_denial_without_a_control_is_not_a_pass() -> None:
+    """A hand-built probe with no same-org call fails even when the cross-org call was denied."""
+    with pytest.raises(AssertionError, match="no same-org call"):
+        assert_isolated([IsolationProbe(controls=(), foreign=IamProbe("a", "r", "AccessDenied"))])
+
+
+def test_only_the_access_denied_codes_read_as_denied() -> None:
+    """An unknown error is neither a denial nor a success."""
     assert IamProbe("a", "r", "AccessDeniedException").denied
     assert IamProbe("a", "r", "AccessDenied").denied
-    assert not IamProbe("a", "r", "Unknown").denied
-    assert not IamProbe("a", "r", None).denied
+    unknown = IamProbe("a", "r", "Unknown")
+    assert not unknown.denied
+    assert not unknown.succeeded
+
+
+def test_read_wrapped_kek_skips_items_without_one(clients: Clients) -> None:
+    """The org's key-store partition is read and the first wrapped KEK returned."""
+    clients.stubs["dynamodb"].add_response(
+        "query",
+        {"Items": [{"sk": {"S": "0000"}}, {"sk": {"S": "0001"}, "wrapped": {"B": WRAPPED}}]},
+        {
+            "TableName": "tenant-keys",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {"#pk": "pk"},
+            "ExpressionAttributeValues": {":pk": {"S": f"{OWN}#KEK"}},
+        },
+    )
+    assert read_wrapped_kek(clients.dynamodb, "tenant-keys", OWN) == WRAPPED
+
+
+def test_read_wrapped_kek_names_an_org_without_one(clients: Clients) -> None:
+    """An org that was never given a KEK is an error, not an empty ciphertext."""
+    clients.stubs["dynamodb"].add_response("query", {"Items": []})
+    with pytest.raises(LookupError, match=OWN):
+        read_wrapped_kek(clients.dynamodb, "tenant-keys", OWN)
 
 
 @dataclass
