@@ -32,6 +32,7 @@ from webbpulse.identity.lockout import (
 from webbpulse.identity.mfa import (
     AMR_PASSWORD,
     PASSKEY_FACTOR,
+    Enrolment,
     MfaChallenge,
     MfaRejected,
     MfaService,
@@ -515,7 +516,7 @@ class IdentityFlows:
         MFA is honoured exactly as it is for a password, and `may_authenticate` is consulted,
         so a second front door cannot reach a disabled account. `amr` records the provider.
         """
-        self._hooks.may_authenticate(user)
+        self._refuse_barred(user)
 
         amr = [AMR_OAUTH, provider]
         challenge = self._challenge_for(user, amr=amr)
@@ -539,7 +540,7 @@ class IdentityFlows:
         `may_authenticate` are honoured as for OAuth. `amr` carries `sso` and the protocol,
         and the access token names the connection in `sso_connection`, through every refresh.
         """
-        self._hooks.may_authenticate(user)
+        self._refuse_barred(user)
 
         amr = list(sso_session_amr(protocol, connection_id))
         challenge = self._challenge_for(user, amr=amr)
@@ -788,7 +789,7 @@ class IdentityFlows:
                 msg,
                 error_code="MFA_TICKET_INVALID",
             )
-        self._hooks.may_authenticate(user)
+        self._refuse_barred(user)
         passkeys.finish_step_up(spent.user_id, challenge_id=challenge_id, credential=credential)
         _log.info(
             "MFA login completed.",
@@ -867,7 +868,7 @@ class IdentityFlows:
         if user is None:
             msg = "No such account."
             raise LoginRejected(msg, error_code="USER_NOT_FOUND", status_code=404)
-        self._hooks.may_authenticate(user)
+        self._refuse_barred(user)
         return service.begin_step_up(user_id)
 
     def step_up_with_passkey(
@@ -892,7 +893,7 @@ class IdentityFlows:
 
             raise PasskeyRejected()
 
-        self._hooks.may_authenticate(user)
+        self._refuse_barred(user)
         from webbpulse.identity.passkeys import AMR_PASSKEY  # noqa: PLC0415
 
         service.finish_step_up(user_id, challenge_id=challenge_id, credential=credential)
@@ -987,6 +988,48 @@ class IdentityFlows:
             return True
         passkeys = self.passkeys
         return passkeys is not None and bool(passkeys.list_passkeys(user_id))
+
+    def begin_totp_enrolment(self, *, user_id: str, account_name: str) -> Enrolment:
+        """Begin TOTP enrolment for a signed-in caller, returning the seed exactly once.
+
+        `may_authenticate` is consulted, so a disabled account cannot grow a second factor
+        while a valid token is still in hand. An unverified account may still enrol.
+
+        Args:
+            user_id: The caller's `sub`.
+            account_name: The label an authenticator app shows for the account.
+
+        Returns:
+            The plaintext seed and its provisioning URI.
+
+        Raises:
+            LoginRejected: The account is gone, or the hook refused it.
+            MfaRejected: MFA is not configured, or a factor is already active.
+        """
+        service = self._require_mfa()
+        self._refuse_barred_id(user_id)
+        return service.begin_enrolment(user_id, account_name=account_name)
+
+    def activate_totp(self, *, user_id: str, code: str) -> RecoveryCodeSet:
+        """Activate a pending TOTP factor with its first code, returning the recovery codes.
+
+        `may_authenticate` is consulted again, so an account disabled since the enrolment
+        began cannot finish it.
+
+        Args:
+            user_id: The caller's `sub`.
+            code: The first code from the authenticator app.
+
+        Returns:
+            The recovery codes, in plaintext exactly once.
+
+        Raises:
+            LoginRejected: The account is gone, or the hook refused it.
+            MfaRejected: MFA is not configured, nothing is pending, or the code is wrong.
+        """
+        service = self._require_mfa()
+        self._refuse_barred_id(user_id)
+        return service.confirm_enrolment(user_id, code)
 
     def disable_totp(
         self,
@@ -2379,7 +2422,7 @@ class IdentityFlows:
         if user is None:
             msg = "No such account."
             raise LoginRejected(msg, error_code="USER_NOT_FOUND", status_code=404)
-        self._hooks.may_authenticate(user)
+        self._refuse_barred(user)
         email = str(user.get("email", "")).strip()
         return service.begin_registration(
             user_id,
@@ -2463,7 +2506,7 @@ class IdentityFlows:
 
             raise PasskeyRejected()
 
-        self._hooks.may_authenticate(user)
+        self._refuse_barred(user)
 
         if not result.user_verified and self.mfa is not None:
             challenge = self._challenge_for(user, amr=result.amr, passkey_factor=False)

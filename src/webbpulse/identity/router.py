@@ -1368,9 +1368,11 @@ def _mount_mfa(
         claims = _claims_from_request(request, tokens)
         account = claims.get("email", "") or subject
         try:
-            enrolment = await run_sync(lambda: flows.mfa.begin_enrolment(subject, account_name=account))
+            enrolment = await run_sync(lambda: flows.begin_totp_enrolment(user_id=subject, account_name=account))
         except MfaRejected as exc:
             return _mfa_refused(request, exc)
+        except LoginRejected as exc:
+            return rejected(request, exc)
         return JSONResponse(
             {
                 "secret": enrolment.secret,
@@ -1389,9 +1391,11 @@ def _mount_mfa(
         except LoginRejected as exc:
             return rejected(request, exc)
         try:
-            codes = await run_sync(lambda: flows.mfa.confirm_enrolment(subject, str(payload.get("code", ""))))
+            codes = await run_sync(lambda: flows.activate_totp(user_id=subject, code=str(payload.get("code", ""))))
         except MfaRejected as exc:
             return _mfa_refused(request, exc)
+        except LoginRejected as exc:
+            return rejected(request, exc)
         return JSONResponse({"activated": True, "recovery_codes": codes.codes})
 
     @router.post(
@@ -1898,9 +1902,14 @@ IDENTITY_ROUTE_RESPONSES: Final[dict[tuple[str, str], dict[int, str]]] = {
         403: "The challenge is no longer open",
         429: "Too many attempts from this address, or the account is locked",
     },
-    ("POST", TOTP_ENROL_PATH): {401: "No bearer token was presented", 429: "Too many enrolment attempts"},
+    ("POST", TOTP_ENROL_PATH): {
+        401: "No bearer token was presented, or the account may not sign in",
+        404: "No such account",
+        429: "Too many enrolment attempts",
+    },
     ("POST", TOTP_ACTIVATE_PATH): {
-        401: "No bearer token was presented, or the code was refused",
+        401: "No bearer token was presented, the code was refused, or the account may not sign in",
+        404: "No such account",
         429: "Too many attempts from this address",
     },
     ("POST", TOTP_DISABLE_PATH): {

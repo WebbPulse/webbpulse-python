@@ -2475,3 +2475,81 @@ def test_a_disabled_account_cannot_step_up_or_change_its_factors(
     assert factor is not None and factor.is_active
     hooks.refuse = ""
     calls[operation]()
+
+
+def _bearer(client: TestClient) -> dict[str, str]:
+    """Sign in with the seeded password and return the `Authorization` header."""
+    login = client.post(f"{prefix()}{LOGIN_PATH}", json={"email": EMAIL, "password": PASSWORD})
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+def test_a_disabled_account_cannot_begin_totp_enrolment(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """A live token on a barred account gets login's refusal, and no seed is stored."""
+    seed_account(hooks, stores)
+    auth = _bearer(client)
+    hooks.refuse = "This account is disabled."
+
+    refused = client.post(f"{prefix()}{TOTP_ENROL_PATH}", headers=auth, json={})
+
+    assert refused.status_code == 401
+    assert refused.json()["error_code"] == "ACCOUNT_DISABLED"
+    assert refused.json()["message"] == "This account is disabled."
+    assert "secret" not in refused.json()
+    assert stores.require_totp_factors().get(USER_ID) is None
+
+
+def test_a_disabled_account_cannot_activate_a_pending_totp_factor(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """An account barred after enrolment began keeps an inactive factor and gets no codes."""
+    seed_account(hooks, stores)
+    auth = _bearer(client)
+    seed = client.post(f"{prefix()}{TOTP_ENROL_PATH}", headers=auth, json={}).json()["secret"]
+    hooks.refuse = "This account is disabled."
+
+    refused = client.post(f"{prefix()}{TOTP_ACTIVATE_PATH}", headers=auth, json={"code": code_now(seed)})
+
+    assert refused.status_code == 401
+    assert refused.json()["error_code"] == "ACCOUNT_DISABLED"
+    assert "recovery_codes" not in refused.json()
+    factor = stores.require_totp_factors().get(USER_ID)
+    assert factor is not None and not factor.is_active
+
+
+def test_an_unverified_account_can_still_enrol_totp(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook that refuses only unverified addresses does not block either enrolment step."""
+    seed_account(hooks, stores, email_verified=False)
+    auth = _bearer(client)
+
+    def verified_only(user: Mapping[str, Any]) -> None:
+        """Refuse an account whose address is not confirmed."""
+        if not user.get("email_verified"):
+            msg = "Verify your email."
+            raise AuthenticationRefused(msg, error_code="EMAIL_NOT_VERIFIED")
+
+    monkeypatch.setattr(hooks, "may_authenticate", verified_only)
+
+    enrolled = client.post(f"{prefix()}{TOTP_ENROL_PATH}", headers=auth, json={})
+    assert enrolled.status_code == 200, enrolled.text
+    activated = client.post(
+        f"{prefix()}{TOTP_ACTIVATE_PATH}", headers=auth, json={"code": code_now(enrolled.json()["secret"])}
+    )
+    assert activated.status_code == 200, activated.text
+
+
+def test_a_deleted_account_cannot_enrol_totp(client: TestClient, hooks: FakeHooks, stores: IdentityStores) -> None:
+    """A live token whose account is gone answers 404 and stores nothing."""
+    seed_account(hooks, stores)
+    auth = _bearer(client)
+    hooks.users.clear()
+
+    refused = client.post(f"{prefix()}{TOTP_ENROL_PATH}", headers=auth, json={})
+
+    assert refused.status_code == 404
+    assert refused.json()["error_code"] == "USER_NOT_FOUND"
+    assert stores.require_totp_factors().get(USER_ID) is None
