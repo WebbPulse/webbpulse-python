@@ -354,3 +354,57 @@ def test_build_email_sender_builds_a_client_when_none_is_given(monkeypatch: pyte
     assert sender is not None
     sender.send(message())
     assert len(client.requests) == 1
+
+
+EPHEMERAL = "e2e-run-123@e2e.invalid"
+
+
+@pytest.mark.parametrize(
+    "purpose", ["verify_email", "reset_password", "change_email", "email_changed", "password_changed", "invite"]
+)
+def test_ses_is_never_called_for_an_ephemeral_recipient(purpose: str, caplog: pytest.LogCaptureFixture) -> None:
+    """Every kind of mail to an e2e address is skipped, logged once and without the address."""
+    client = CapturingSesClient()
+
+    with caplog.at_level(logging.INFO, logger="webbpulse.identity.email"):
+        sent = SesV2EmailSender(client, from_address="noreply@example.com").send(
+            message(to=f" {EPHEMERAL.upper()} ", purpose=purpose)
+        )
+
+    assert sent == ""
+    assert client.requests == []
+    assert [(getattr(r, "event", ""), getattr(r, "purpose", "")) for r in caplog.records] == [
+        ("email.ephemeral_skipped", purpose)
+    ]
+    assert all("e2e.invalid" not in repr(vars(record)).lower() for record in caplog.records)
+
+
+@pytest.mark.parametrize("address", ["owner@example.com", "e2e-run@example.com", "e2e-run@e2e.invalid.example.com"])
+def test_an_address_that_only_resembles_an_ephemeral_one_is_sent(address: str) -> None:
+    """Only the exact reserved shape is skipped, so no deliverable address loses its mail."""
+    client = CapturingSesClient()
+
+    assert SesV2EmailSender(client, from_address="noreply@example.com").send(message(to=address)) == "msg-1"
+    assert client.requests[0]["Destination"] == {"ToAddresses": [address]}
+
+
+def test_deliver_answers_false_for_an_ephemeral_recipient() -> None:
+    """A skipped send is not reported to the caller as delivered."""
+    sender = SesV2EmailSender(CapturingSesClient(), from_address="noreply@example.com")
+
+    assert deliver(sender, message(to=EPHEMERAL), event="invite") is False
+
+
+def test_a_capped_sender_reports_a_skipped_send_as_not_sent(rate_limit_table: Any) -> None:
+    """`send_checked` allows the send under the cap but does not claim it went out."""
+    assert rate_limit_table is not None
+    client = CapturingSesClient()
+    policy = EmailCapPolicy(standard=EmailCapLimits(per_recipient=1))
+    cap = EmailSendCap(policy, prefix="", region_name="us-west-2", metrics_enabled=False)
+    sender = CappedEmailSender(SesV2EmailSender(client, from_address="noreply@example.com"), cap)
+
+    result = sender.send_checked(message(to=EPHEMERAL))
+
+    assert result.decision.allowed is True
+    assert (result.sent, result.message_id) == (False, "")
+    assert client.requests == []

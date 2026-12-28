@@ -37,6 +37,7 @@ from webbpulse.identity import (
     BaseIdentityHooks,
     ConfirmationFailed,
     EmailMessage,
+    EmailSender,
     EmailSendFailed,
     IdentitySettings,
     IdentityStores,
@@ -1652,7 +1653,7 @@ def verification_required_flows(
     hooks: FakeHooks,
     stores: IdentityStores,
     attempts: InMemoryLoginAttemptStore,
-    sender: RecordingEmailSender,
+    sender: EmailSender,
 ) -> IdentityFlows:
     """Identity flows that refuse a session until the address is confirmed."""
     settings = make_settings(email_verification_required=True)
@@ -2029,3 +2030,89 @@ def test_an_unverified_account_can_reset_where_login_demands_verification(
     flows.request_password_reset(EMAIL)
 
     assert flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD) == USER_ID
+
+
+EPHEMERAL_EMAIL = "e2e-run-123@e2e.invalid"
+
+
+@pytest.mark.parametrize("purpose", ["verify_email", "registration_notice"])
+def test_registering_an_ephemeral_address_answers_403_and_never_calls_ses(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    caplog: pytest.LogCaptureFixture,
+    purpose: str,
+) -> None:
+    """A new and a taken e2e address both get the ordinary refusal, one skip event and no send."""
+    if purpose == "registration_notice":
+        seed_account(hooks, stores, email=EPHEMERAL_EMAIL)
+    ses = CapturingSesClient()
+    app = FastAPI()
+    register_error_handlers(app, error_codes=True)
+    app.include_router(
+        build_identity_router(
+            make_settings(email_verification_required=True),
+            hooks,
+            stores,
+            kms_client=kms,
+            attempts=attempts,
+            email_sender=SesV2EmailSender(ses, from_address="no-reply@example.com"),
+            limiter_enabled=False,
+        )
+    )
+    with caplog.at_level("INFO"), TestClient(app, base_url="https://api.example.com") as client:
+        response = client.post(f"{prefix()}/register", json={"email": EPHEMERAL_EMAIL, "password": PASSWORD})
+
+    assert response.status_code == 403
+    assert response.json()["error_code"] == "EMAIL_VERIFICATION_REQUIRED"
+    assert ses.requests == []
+    events = _logged_events(caplog)
+    assert "email.ephemeral_skipped" in events
+    assert "email.verification_sent" not in events
+    assert "email.send_failed" not in events
+    skips = [record for record in caplog.records if getattr(record, "event", "") == "email.ephemeral_skipped"]
+    assert [getattr(record, "purpose", "") for record in skips] == [purpose]
+    assert all(EPHEMERAL_EMAIL not in repr(record.__dict__) for record in skips)
+
+
+def test_a_reset_for_an_ephemeral_address_never_calls_ses(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reset mail is skipped and not recorded as one that went out."""
+    seed_account(hooks, stores, email=EPHEMERAL_EMAIL)
+    ses = CapturingSesClient()
+    sender = SesV2EmailSender(ses, from_address="no-reply@example.com")
+    flows = verification_required_flows(kms, hooks, stores, attempts, sender)
+
+    with caplog.at_level("INFO"):
+        flows.request_password_reset(EPHEMERAL_EMAIL)
+
+    assert ses.requests == []
+    events = _logged_events(caplog)
+    assert "email.ephemeral_skipped" in events
+    assert "password.reset_requested" not in events
+
+
+def test_an_ordinary_registration_still_reaches_ses(
+    kms: FakeKms,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    attempts: InMemoryLoginAttemptStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A real address is mailed and its sent event is logged."""
+    ses = CapturingSesClient()
+    sender = SesV2EmailSender(ses, from_address="no-reply@example.com")
+    flows = verification_required_flows(kms, hooks, stores, attempts, sender)
+
+    with caplog.at_level("INFO"):
+        refusal = register_refusal(flows)
+
+    assert refusal[1] == "EMAIL_VERIFICATION_REQUIRED"
+    assert len(ses.requests) == 1
+    assert "email.verification_sent" in _logged_events(caplog)

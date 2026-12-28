@@ -26,6 +26,7 @@ from webbpulse.email_layout import (
     Paragraph,
     render_email,
 )
+from webbpulse.identity.ephemeral_sweep import is_ephemeral_email
 
 if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.email_cap import EmailCapDecision, EmailCategory, EmailSendCap
@@ -173,9 +174,10 @@ class EmailSender(ABC):
 
     @abstractmethod
     def send(self, message: EmailMessage) -> str:
-        """Send one message and return a provider message id.
+        """Send one message and return a provider message id, or an empty string when skipped.
 
-        Raises `EmailSendFailed` when the provider refuses. The id is for the log line only.
+        Raises `EmailSendFailed` when the provider refuses. An empty id tells the caller no
+        mail went out, so it must not record one; the id is otherwise for the log line only.
         """
 
 
@@ -219,6 +221,10 @@ class SesV2EmailSender(EmailSender):
 
     Takes a client rather than building one, so no AWS call happens at import. The
     configuration set is omitted from the call when unset, since a missing one fails a send.
+
+    A recipient `is_ephemeral_email` matches is skipped before the call. The address is on
+    a reserved domain that can never receive mail, so SES would either refuse it or accept it
+    and count a hard bounce against the account.
     """
 
     def __init__(
@@ -249,7 +255,23 @@ class SesV2EmailSender(EmailSender):
         )
 
     def send(self, message: EmailMessage) -> str:
-        """Send one message through SES v2 and return its `MessageId`."""
+        """Send one message through SES v2, unless its recipient is an ephemeral e2e address.
+
+        Args:
+            message: The rendered message.
+
+        Returns:
+            The SES `MessageId`, or an empty string when the recipient is skipped.
+
+        Raises:
+            EmailSendFailed: When SES refuses the message or the client raises.
+        """
+        if is_ephemeral_email(message.to):
+            _log.info(
+                "Email recipient is an ephemeral e2e address; send skipped.",
+                extra={"event": "email.ephemeral_skipped", "purpose": message.tags.get("purpose", "unknown")},
+            )
+            return ""
         request: dict[str, Any] = {
             "FromEmailAddress": self._from,
             "Destination": {"ToAddresses": [message.to]},
@@ -306,7 +328,10 @@ class EmailCapExceeded(EmailSendFailed):
 
 @dataclass(frozen=True, slots=True)
 class EmailSendResult:
-    """What `CappedEmailSender.send_checked` did: `sent`, the provider id, and the decision."""
+    """What `CappedEmailSender.send_checked` did: `sent`, the provider id, and the decision.
+
+    `sent` is false for a capped send and for one the wrapped sender skipped.
+    """
 
     sent: bool
     message_id: str
@@ -379,7 +404,8 @@ class CappedEmailSender(EmailSender):
             if self.raise_on_cap:
                 raise EmailCapExceeded(decision)
             return EmailSendResult(sent=False, message_id="", decision=decision)
-        return EmailSendResult(sent=True, message_id=self.sender.send(message), decision=decision)
+        message_id = self.sender.send(message)
+        return EmailSendResult(sent=bool(message_id), message_id=message_id, decision=decision)
 
 
 class RecordingEmailSender(EmailSender):
