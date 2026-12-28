@@ -13,8 +13,11 @@ must be at least the `standard` ones, so a notification storm can never exhaust 
 allowance a locked out user needs.
 
 A capped send logs a structured WARNING with `event="email.capped"` and emits an
-`EmailCapped` count. A DynamoDB failure fails open, logs `email_cap_failed_open=True` and
-emits `EmailCapFailedOpen`. Nothing here raises into a request.
+`EmailCapped` count. A DynamoDB failure refuses the send, since the cap is what stops a
+flood of reset and verification mail: it logs `email_cap_failed_closed=True` and emits
+`EmailCapFailedClosed`. A cap built with `on_error="open"` sends instead, logs
+`email_cap_failed_open=True` and emits `EmailCapFailedOpen`. `check` never raises. On Lambda
+a cap whose table is missing or not granted raises when it is built.
 """
 
 from __future__ import annotations
@@ -29,11 +32,12 @@ from typing import Any, Final, Literal
 
 from webbpulse.dynamodb import ConditionFailed, Repository, TransactionCanceled, retry_transaction
 from webbpulse.metrics import emit, metrics_enabled_from_env
-from webbpulse.ratelimit import RATE_LIMIT_TABLE, TTL_ATTRIBUTE
+from webbpulse.ratelimit import RATE_LIMIT_TABLE, TTL_ATTRIBUTE, OnError, verify_rate_limit_table
 
 __all__ = [
     "DAY_SECONDS",
     "EMAIL_CAPPED_METRIC",
+    "EMAIL_CAP_FAILED_CLOSED_METRIC",
     "EMAIL_CAP_FAILED_OPEN_METRIC",
     "EMAIL_METRICS_NAMESPACE",
     "CapScope",
@@ -54,6 +58,8 @@ EMAIL_METRICS_NAMESPACE: Final = "WebbPulse/Email"
 EMAIL_CAPPED_METRIC: Final = "EmailCapped"
 
 EMAIL_CAP_FAILED_OPEN_METRIC: Final = "EmailCapFailedOpen"
+
+EMAIL_CAP_FAILED_CLOSED_METRIC: Final = "EmailCapFailedClosed"
 
 _TTL_GRACE_SECONDS: Final = 60
 
@@ -122,6 +128,15 @@ class EmailCapPolicy:
                 )
                 raise ValueError(msg)
 
+    @property
+    def counts_anything(self) -> bool:
+        """Whether any limit is on, so `check` ever reaches DynamoDB."""
+        return any(
+            limit is not None
+            for limits in (self.standard, self.transactional)
+            for limit in (limits.per_recipient, limits.per_tenant, limits.daily)
+        )
+
     def limits_for(self, category: EmailCategory) -> EmailCapLimits:
         """The limits for one category."""
         return self.transactional if category == "transactional" else self.standard
@@ -132,8 +147,9 @@ class EmailCapDecision:
     """The outcome of one cap check.
 
     `allowed` is the answer. `exceeded` names the counters at their limit when a send is
-    refused, `failed_open` is set when DynamoDB failed and the send was allowed anyway, and
-    `counted` is False when no counter was on for the category.
+    refused. When DynamoDB failed, `failed_closed` marks a send refused for that and
+    `failed_open` one allowed anyway. `counted` is False when no counter was on for the
+    category.
     """
 
     allowed: bool
@@ -141,6 +157,7 @@ class EmailCapDecision:
     exceeded: tuple[CapScope, ...] = ()
     failed_open: bool = False
     counted: bool = True
+    failed_closed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,18 +195,29 @@ class EmailSendCap(Repository):
         namespace: str = "email",
         metrics_namespace: str = EMAIL_METRICS_NAMESPACE,
         metrics_enabled: bool | None = None,
+        on_error: OnError = "closed",
         **kwargs: Any,
     ) -> None:
         """Bind the cap to a policy and a key namespace.
 
         `metrics_enabled=None` gates the metrics on `metrics_enabled_from_env()` at emit time.
-        The remaining keyword arguments are `Repository`'s.
+        `on_error` decides a send that cannot be counted: `closed` refuses it, and `open`
+        sends it, for mail where a missed message costs more than an uncapped one. The
+        remaining keyword arguments are `Repository`'s.
+
+        Raises:
+            RateLimitTableUnavailableError: On Lambda, when any limit is on and no table
+                prefix is set, or the cap fails closed and its table is missing or not
+                granted.
         """
         super().__init__(**kwargs)
         self.policy = policy or EmailCapPolicy()
         self.namespace = namespace
         self.metrics_namespace = metrics_namespace
         self.metrics_enabled = metrics_enabled
+        self.on_error: OnError = on_error
+        if self.policy.counts_anything:
+            verify_rate_limit_table(self, on_error=on_error)
 
     def check(
         self,
@@ -203,8 +231,9 @@ class EmailSendCap(Repository):
         """Count one send to `recipient` for `tenant` and decide whether it may go.
 
         `tenant` is whatever the app partitions by, such as a workspace id, and `purpose`
-        only labels the log line. A refused send is not counted, and a DynamoDB failure
-        allows the send with `failed_open` set.
+        only labels the log line. A refused send is not counted. A DynamoDB failure
+        refuses the send with `failed_closed` set, or allows it with `failed_open` set on a
+        cap built with `on_error="open"`.
         """
         current = time.time() if now is None else now
         counters = self._counters(recipient, tenant=tenant, category=category, now=current)
@@ -214,7 +243,7 @@ class EmailSendCap(Repository):
         try:
             exceeded = self._count(counters)
         except Exception as exc:
-            return self._failed_open(category, exc)
+            return self._failed_check(category, exc)
 
         if not exceeded:
             return EmailCapDecision(allowed=True, category=category)
@@ -252,8 +281,8 @@ class EmailSendCap(Repository):
         """Apply every increment in one write and return the scopes that were at their limit.
 
         A transaction cancelled only by contention is retried with bounded backoff first.
-        Raises anything other than a failed condition, which the caller turns into a fail
-        open.
+        Raises anything other than a failed condition, which the caller answers by
+        `on_error`.
         """
         if len(counters) == 1:
             counter = counters[0]
@@ -310,20 +339,22 @@ class EmailSendCap(Repository):
             {"Namespace": self.namespace, "Category": category, "Scope": exceeded[0]},
         )
 
-    def _failed_open(self, category: EmailCategory, exc: BaseException) -> EmailCapDecision:
-        """Log the fail-open WARNING, emit its metric, and allow the send."""
+    def _failed_check(self, category: EmailCategory, exc: BaseException) -> EmailCapDecision:
+        """Log the WARNING, emit the metric, and refuse or allow the send by `on_error`."""
+        closed = self.on_error == "closed"
         _log.warning(
-            "Email cap check failed; allowing the send.",
+            "Email cap check failed; refusing the send." if closed else "Email cap check failed; allowing the send.",
             extra={
-                "email_cap_failed_open": True,
+                "email_cap_failed_closed" if closed else "email_cap_failed_open": True,
                 "email_cap_namespace": self.namespace,
                 "email_category": category,
                 "error_type": type(exc).__name__,
                 "error_message": str(exc),
             },
         )
-        self._emit(EMAIL_CAP_FAILED_OPEN_METRIC, {"Namespace": self.namespace, "Category": category})
-        return EmailCapDecision(allowed=True, category=category, failed_open=True)
+        metric = EMAIL_CAP_FAILED_CLOSED_METRIC if closed else EMAIL_CAP_FAILED_OPEN_METRIC
+        self._emit(metric, {"Namespace": self.namespace, "Category": category})
+        return EmailCapDecision(allowed=not closed, category=category, failed_open=not closed, failed_closed=closed)
 
 
 def _window(now: float, window_seconds: int) -> tuple[int, int]:

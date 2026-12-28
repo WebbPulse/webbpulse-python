@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from webbpulse import ratelimit
+from webbpulse.dynamodb import Repository
 from webbpulse.identity.api_keys import is_api_key
 from webbpulse.messages import rate_limited
 from webbpulse.ratelimit import (
@@ -27,7 +28,7 @@ from webbpulse.ratelimit import (
     PlanLimits,
     RateLimitDecision,
     RateLimiter,
-    RateLimitTableNotConfiguredError,
+    RateLimitTableUnavailableError,
     TieredLimits,
     TieredRateLimiter,
     classify,
@@ -1372,44 +1373,142 @@ def _limited_app_builders() -> list[Any]:
     tiers = TieredLimits(resolver=lambda _request: None, plans={"default": PlanLimits()})
     return [
         pytest.param(RateLimiter, id="limiter"),
-        pytest.param(lambda: RateLimiter(prefix="svc-production"), id="prefix-only"),
         pytest.param(lambda: TieredRateLimiter(tiers), id="tiered"),
         pytest.param(lambda: rate_limit(limit=1, window_seconds=60), id="dependency"),
         pytest.param(
-            lambda: rate_limit_middleware([LimitClass(name="all", limit=1, window_seconds=60)]), id="middleware"
+            lambda: rate_limit_middleware([LimitClass(name="all", limit=1, window_seconds=60, on_error="closed")]),
+            id="middleware",
         ),
     ]
 
 
+def _deployed(monkeypatch: pytest.MonkeyPatch, prefix: str | None = "svc-production") -> None:
+    """Run as a deployed function that has verified no table yet."""
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-production-api")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+    if prefix is None:
+        monkeypatch.delenv("DYNAMODB_TABLE_PREFIX", raising=False)
+    else:
+        monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", prefix)
+    monkeypatch.setattr(ratelimit, "_probed_tables", set())
+
+
+def _fake_reads(monkeypatch: pytest.MonkeyPatch, error_code: str | None = None) -> list[str]:
+    """Answer every table read with nothing, or with `error_code`, recording the tables read."""
+    reads: list[str] = []
+
+    def fake_get(self: Repository, key: Any, *, consistent: bool = False) -> None:
+        """Record the read, then fail or find nothing."""
+        del key, consistent
+        reads.append(self.table_name)
+        if error_code is not None:
+            raise ClientError({"Error": {"Code": error_code, "Message": "no"}}, "GetItem")
+
+    monkeypatch.setattr(Repository, "get", fake_get)
+    return reads
+
+
+@pytest.mark.parametrize("code", ["ResourceNotFoundException", "AccessDeniedException"])
 @pytest.mark.parametrize("build", _limited_app_builders())
-def test_wiring_the_limiter_on_lambda_without_a_table_name_fails(
+def test_a_deployed_limiter_with_an_unusable_table_fails_to_build(
+    build: Callable[[], object], code: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing table and a missing grant each stop the function, on every attempt to build."""
+    _deployed(monkeypatch)
+    _fake_reads(monkeypatch, code)
+
+    for _ in range(2):
+        with pytest.raises(RateLimitTableUnavailableError, match=f"svc-production-rate-limits.*{code}"):
+            build()
+
+
+@pytest.mark.parametrize("build", _limited_app_builders())
+def test_a_deployed_limiter_without_a_table_prefix_fails_to_build(
     build: Callable[[], object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A deployed function that never named the table fails to build, even with a prefix set."""
-    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-production-api")
-    monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", "svc-production")
-    monkeypatch.delenv("RATE_LIMITS_TABLE", raising=False)
+    """With no prefix the name is the bare `rate-limits`, so the error names the setting."""
+    _deployed(monkeypatch, prefix=None)
+    reads = _fake_reads(monkeypatch)
 
-    with pytest.raises(RateLimitTableNotConfiguredError, match="RATE_LIMITS_TABLE"):
+    with pytest.raises(RateLimitTableUnavailableError, match="DYNAMODB_TABLE_PREFIX"):
         build()
+    assert reads == []
 
-    monkeypatch.setenv("RATE_LIMITS_TABLE", "svc-production-rate-limits")
+
+@pytest.mark.parametrize("build", _limited_app_builders())
+def test_a_deployed_limiter_reads_its_table_once(build: Callable[[], object], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A usable table builds, and later limiters in the process do not read it again."""
+    _deployed(monkeypatch)
+    reads = _fake_reads(monkeypatch)
+
     assert build() is not None
+    assert build() is not None
+    assert reads == ["svc-production-rate-limits"]
 
 
-def test_the_table_setting_is_the_whole_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`RATE_LIMITS_TABLE` takes no prefix, and an explicit `logical_name` wins over it."""
-    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-production-api")
-    monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", "svc-production")
-    monkeypatch.setenv("RATE_LIMITS_TABLE", "svc-production-rate-limits")
+def test_the_startup_read_fits_the_real_key_schema(
+    dynamodb_resource: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Against a table keyed as the limiter writes it, the read succeeds rather than going unverified."""
+    dynamodb_resource.create_table(
+        TableName="svc-production-rate-limits",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    _deployed(monkeypatch)
 
-    assert RateLimiter().table_name == "svc-production-rate-limits"
-    assert RateLimiter(logical_name="other", prefix="svc").table_name == "svc-other"
+    with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
+        limiter = RateLimiter(region_name="us-west-2")
+
+    assert caplog.records == []
+    assert limiter.check("198.51.100.99", limit=1, window_seconds=60).allowed is True
 
 
-def test_the_table_name_falls_back_to_the_prefix_off_lambda(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Local stacks and test suites keep the derived name with no extra setting."""
+def test_a_passing_error_does_not_stop_the_function(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A throttled startup read is logged, and each check then fails closed by itself."""
+    _deployed(monkeypatch)
+    _fake_reads(monkeypatch, "ProvisionedThroughputExceededException")
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
+        assert RateLimiter() is not None
+
+    assert any(getattr(r, "event", None) == "rate_limit.table_unverified" for r in caplog.records)
+
+
+def test_a_limiter_that_fails_open_does_not_need_its_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing table costs an open limiter nothing, so it does not stop the function."""
+    _deployed(monkeypatch)
+    reads = _fake_reads(monkeypatch, "ResourceNotFoundException")
+
+    assert RateLimiter(on_error="open") is not None
+    assert reads == []
+
+
+def test_nothing_is_verified_outside_lambda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Local stacks and test suites build a limiter with no prefix and no table."""
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
-    monkeypatch.delenv("RATE_LIMITS_TABLE", raising=False)
+    monkeypatch.delenv("DYNAMODB_TABLE_PREFIX", raising=False)
+    reads = _fake_reads(monkeypatch, "ResourceNotFoundException")
 
-    assert RateLimiter(prefix="svc-local").table_name == "svc-local-rate-limits"
+    assert RateLimiter().table_name == "rate-limits"
+    assert reads == []
+
+
+def test_the_middleware_reports_every_failed_open_check(
+    dynamodb_resource: Any, test_client: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each request served uncounted logs the structured warning and emits `RateLimitFailedOpen`."""
+    assert dynamodb_resource is not None
+    calls = _capture_emits(monkeypatch)
+    client = test_client(
+        _middleware_app([LimitClass(name="default", limit=1, window_seconds=60)]), source_ip="198.51.100.73"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
+        assert [client.post("/api/auth/login").status_code for _ in range(2)] == [200, 200]
+
+    assert len([r for r in caplog.records if getattr(r, "rate_limit_failed_open", None) is True]) == 2
+    assert [call["metrics"] for call in calls] == [{FAILED_OPEN_METRIC: 1}] * 2

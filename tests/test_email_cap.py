@@ -7,11 +7,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 
-from webbpulse import email_cap
+from webbpulse import email_cap, ratelimit
 from webbpulse.dynamodb import TRANSACTION_RETRY_ATTEMPTS, TransactionCanceled
 from webbpulse.email_cap import (
     DAY_SECONDS,
+    EMAIL_CAP_FAILED_CLOSED_METRIC,
     EMAIL_CAP_FAILED_OPEN_METRIC,
     EMAIL_CAPPED_METRIC,
     EMAIL_METRICS_NAMESPACE,
@@ -208,12 +210,67 @@ def test_a_capped_send_logs_and_emits(
     [EmailCapLimits(per_recipient=1), EmailCapLimits(per_recipient=1, daily=5)],
     ids=["update", "transaction"],
 )
-def test_a_dynamodb_failure_fails_open(
+def test_a_dynamodb_failure_refuses_the_send(
     limits: EmailCapLimits, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Either write path failing allows the send, logs the fail open, and emits its metric."""
+    """Either write path failing refuses the send, logs it, and emits its metric."""
     calls = _capture_emits(monkeypatch)
     cap = _cap(EmailCapPolicy(standard=limits))
+    monkeypatch.setattr(cap, "update", _explode)
+    monkeypatch.setattr(cap, "transact_write", _explode)
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.email_cap"):
+        decision = cap.check("alice@example.com", now=NOW)
+
+    assert decision.allowed is False
+    assert decision.failed_closed is True
+    assert decision.failed_open is False
+    assert any(getattr(r, "email_cap_failed_closed", False) for r in caplog.records)
+    assert [call["metrics"] for call in calls] == [{EMAIL_CAP_FAILED_CLOSED_METRIC: 1}]
+
+
+@pytest.mark.parametrize("purpose", ["reset_password", "verify_email"])
+def test_uncountable_identity_mail_is_not_sent(purpose: str, dynamodb_resource: Any) -> None:
+    """With the counters gone, reset and verification mail stops rather than going out uncapped."""
+    assert dynamodb_resource is not None
+    inner = RecordingEmailSender()
+    cap = _cap(EmailCapPolicy(transactional=EmailCapLimits(per_recipient=5)))
+
+    result = CappedEmailSender(inner, cap).send_checked(_message(purpose=purpose))
+
+    assert result.sent is False
+    assert result.decision.category == "transactional"
+    assert inner.sent == []
+
+
+@pytest.mark.parametrize("code", ["ResourceNotFoundException", "AccessDeniedException"])
+def test_a_deployed_cap_needs_a_usable_table_once_a_limit_is_on(code: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployed cap with a limit fails to build with no usable table; one that caps nothing builds."""
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-api")
+    monkeypatch.setattr(ratelimit, "_probed_tables", set())
+
+    def denied(*args: Any, **kwargs: Any) -> None:
+        """Refuse the startup read."""
+        raise ClientError({"Error": {"Code": code, "Message": "no"}}, "GetItem")
+
+    monkeypatch.setattr(EmailSendCap, "get", denied)
+
+    assert EmailSendCap(prefix="svc") is not None
+    with pytest.raises(ratelimit.RateLimitTableUnavailableError, match="svc-rate-limits"):
+        EmailSendCap(EmailCapPolicy(standard=EmailCapLimits(daily=1)), prefix="svc")
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [EmailCapLimits(per_recipient=1), EmailCapLimits(per_recipient=1, daily=5)],
+    ids=["update", "transaction"],
+)
+def test_a_cap_may_opt_into_failing_open(
+    limits: EmailCapLimits, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`on_error="open"` allows the send, logs the fail open, and emits its metric."""
+    calls = _capture_emits(monkeypatch)
+    cap = _cap(EmailCapPolicy(standard=limits), on_error="open")
     monkeypatch.setattr(cap, "update", _explode)
     monkeypatch.setattr(cap, "transact_write", _explode)
 
@@ -249,14 +306,14 @@ def _conflicting(cap: EmailSendCap, monkeypatch: pytest.MonkeyPatch, conflicts: 
 def test_a_conflicted_transaction_is_retried_and_counted(
     rate_limit_table: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Contention on the counters is retried, so the send is counted rather than failing open."""
+    """Contention on the counters is retried, so the send is counted rather than failing."""
     cap = _cap(EmailCapPolicy(standard=EmailCapLimits(per_recipient=1, daily=5)))
     sends = _conflicting(cap, monkeypatch, conflicts=1)
 
     decision = cap.check("alice@example.com", now=NOW)
 
     assert decision.allowed is True
-    assert decision.failed_open is False
+    assert decision.failed_closed is False
     assert len(sends) == 2
     assert len(rate_limit_table.scan()["Items"]) == 2
 
@@ -264,23 +321,24 @@ def test_a_conflicted_transaction_is_retried_and_counted(
 def test_persistent_contention_is_retried_a_bounded_number_of_times(
     rate_limit_table: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Contention that outlasts the retries fails open like any other DynamoDB failure."""
+    """Contention that outlasts the retries refuses the send like any other DynamoDB failure."""
     assert rate_limit_table is not None
     cap = _cap(EmailCapPolicy(standard=EmailCapLimits(per_recipient=1, daily=5)))
     sends = _conflicting(cap, monkeypatch, conflicts=100)
 
     decision = cap.check("alice@example.com", now=NOW)
 
-    assert decision.failed_open is True
+    assert decision.failed_closed is True
     assert len(sends) == TRANSACTION_RETRY_ATTEMPTS
 
 
-def test_a_missing_table_fails_open(dynamodb_resource: Any) -> None:
-    """With no table at all, the send still goes."""
+def test_a_missing_table_refuses_the_send(dynamodb_resource: Any) -> None:
+    """With no table at all, nothing is sent."""
     assert dynamodb_resource is not None
     decision = _cap(EmailCapPolicy(standard=EmailCapLimits(daily=1))).check("alice@example.com", now=NOW)
 
-    assert decision.failed_open is True
+    assert decision.allowed is False
+    assert decision.failed_closed is True
 
 
 def test_a_failing_emitter_never_raises(rate_limit_table: Any, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,8 +9,9 @@ its classes and tiers into `open`, since it fronts a whole app; a `LimitClass` g
 security-sensitive path sets `on_error="closed"`.
 
 The table must exist, and be granted to every function that limits requests. On Lambda a
-limiter built with no table named raises `RateLimitTableNotConfiguredError` naming
-`RATE_LIMITS_TABLE`, so a missing table stops the deploy instead of refusing every request.
+limiter raises `RateLimitTableUnavailableError` when it is built with no table prefix, and
+the first one that fails closed reads the table once, raising when it is missing or not
+granted. The function then fails to start instead of refusing every request.
 
 Three bindings share that counter: `rate_limit` as a per-route FastAPI dependency,
 `rate_limit_middleware` as whole-app ASGI middleware that classifies each request with
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
-from webbpulse.dynamodb import ConditionFailed, Repository
+from webbpulse.dynamodb import TABLE_PREFIX_ENV, ConditionFailed, Repository
 from webbpulse.messages import rate_limited
 from webbpulse.metrics import emit, metrics_enabled_from_env
 
@@ -52,7 +53,6 @@ __all__ = [
     "FAILED_OPEN_METRIC",
     "RATE_LIMIT_METRICS_NAMESPACE",
     "RATE_LIMIT_TABLE",
-    "RATE_LIMIT_TABLE_ENV",
     "TTL_ATTRIBUTE",
     "Anchor",
     "LimitClass",
@@ -61,7 +61,7 @@ __all__ = [
     "Quota",
     "RateLimitDecision",
     "RateLimitSubject",
-    "RateLimitTableNotConfiguredError",
+    "RateLimitTableUnavailableError",
     "RateLimiter",
     "ScopeLimits",
     "SubjectResolver",
@@ -76,13 +76,13 @@ __all__ = [
     "rate_limit",
     "rate_limit_headers",
     "rate_limit_middleware",
-    "rate_limit_table_from_env",
+    "require_rate_limit_table",
+    "verify_rate_limit_table",
 ]
 
 _log = logging.getLogger(__name__)
 
 RATE_LIMIT_TABLE: Final = "rate-limits"
-RATE_LIMIT_TABLE_ENV: Final = "RATE_LIMITS_TABLE"
 
 TTL_ATTRIBUTE: Final = "expires_at"
 
@@ -323,36 +323,83 @@ def identity_from_principal(request: Request) -> str:
 _default_principal_identity: Final = principal_identity()
 
 
-class RateLimitTableNotConfiguredError(RuntimeError):
-    """A deployed function wires the rate limiter without naming its table."""
-
-    def __init__(self) -> None:
-        """Build the error, naming the setting to add and what it has to point at."""
-        super().__init__(
-            f"Rate limiting needs a table. Set {RATE_LIMIT_TABLE_ENV} to the full name of this "
-            f"environment's `{RATE_LIMIT_TABLE}` table, and grant the function read and write on it."
-        )
+class RateLimitTableUnavailableError(RuntimeError):
+    """A deployed function wires the rate limiter with no table it can use."""
 
 
-def rate_limit_table_from_env() -> str | None:
-    """The physical table name `RATE_LIMITS_TABLE` holds, required on Lambda.
+_SENTINEL_KEY: Final = "startup-check"
+_UNUSABLE_TABLE_CODES: Final = frozenset({"ResourceNotFoundException", "AccessDeniedException"})
+_probed_tables: set[str] = set()
 
-    A table prefix does not count as naming the table: every product sets one for its other
-    tables, so it says nothing about whether this table was created.
 
-    Returns:
-        The configured name, or `None` outside Lambda when the setting is unset, where the
-        limiter falls back to `<prefix>-rate-limits`.
+def _client_error_code(exc: BaseException) -> str:
+    """The AWS error code a botocore `ClientError` carries, or an empty string."""
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    return str(error.get("Code", "")) if isinstance(error, dict) else ""
+
+
+def _on_lambda() -> bool:
+    """Whether this process is a deployed function, rather than a local stack or a test run."""
+    return bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+
+
+def verify_rate_limit_table(repository: Repository, *, on_error: OnError) -> None:
+    """Fail now when a deployed function counts in a table it can never use.
+
+    Does nothing outside Lambda. The table is read once per process, with a `GetItem` on a
+    sentinel key, because limiter grants allow that and not `DescribeTable`. An error that
+    may pass, such as a throttle, is logged and left to each check's own `on_error`.
+
+    Args:
+        repository: The limiter or cap, bound to the table it counts in.
+        on_error: What it does when it cannot count. Only `closed` reads the table, since a
+            missing one refuses everything there and nothing under `open`.
 
     Raises:
-        RateLimitTableNotConfiguredError: When running on Lambda and the setting is unset.
+        RateLimitTableUnavailableError: When no table prefix is set, or when the table is
+            missing or not granted.
     """
-    configured = os.environ.get(RATE_LIMIT_TABLE_ENV, "").strip()
-    if configured:
-        return configured
-    if os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
-        raise RateLimitTableNotConfiguredError
-    return None
+    if not _on_lambda():
+        return
+    table = repository.table_name
+    if table == RATE_LIMIT_TABLE:
+        msg = (
+            f"Rate limiting has no table prefix. Set {TABLE_PREFIX_ENV} so requests are counted "
+            f"in this environment's `<prefix>-{RATE_LIMIT_TABLE}` table."
+        )
+        raise RateLimitTableUnavailableError(msg)
+    if on_error == "open" or table in _probed_tables:
+        return
+    try:
+        repository.get({"pk": _SENTINEL_KEY})
+    except Exception as exc:
+        code = _client_error_code(exc)
+        if code in _UNUSABLE_TABLE_CODES:
+            msg = (
+                f"Rate limiting cannot use the table {table} ({code}). Create it and grant this "
+                "function read and write on it."
+            )
+            raise RateLimitTableUnavailableError(msg) from exc
+        _log.warning(
+            "Could not verify the rate limit table at startup.",
+            extra={"event": "rate_limit.table_unverified", "table": table, "error_type": type(exc).__name__},
+        )
+    _probed_tables.add(table)
+
+
+def require_rate_limit_table() -> None:
+    """Fail now if this deployed function could not count against its `rate-limits` table.
+
+    For an app that will limit requests in production but has its limits off here, so the
+    gap stops staging instead. Does nothing outside Lambda.
+
+    Raises:
+        RateLimitTableUnavailableError: When no table prefix is set, or the table is missing
+            or not granted.
+    """
+    if _on_lambda():
+        RateLimiter()
 
 
 class RateLimiter(Repository):
@@ -390,15 +437,10 @@ class RateLimiter(Repository):
         reached: `closed` refuses, and `open` allows, for a limit where serving uncounted
         costs less than refusing.
 
-        The table is the `logical_name` passed in, else the one `RATE_LIMITS_TABLE` names.
-
         Raises:
-            RateLimitTableNotConfiguredError: When neither names a table on Lambda.
+            RateLimitTableUnavailableError: On Lambda, when no table prefix is set, or when
+                this limiter fails closed and its table is missing or not granted.
         """
-        if not kwargs.get("logical_name") and self.logical_name == RATE_LIMIT_TABLE:
-            configured = rate_limit_table_from_env()
-            if configured is not None:
-                kwargs |= {"logical_name": configured, "prefix": ""}
         super().__init__(**kwargs)
         self.clock = clock
         self.namespace = namespace
@@ -407,6 +449,7 @@ class RateLimiter(Repository):
         self.metrics_namespace = metrics_namespace
         self.metrics_enabled = metrics_enabled
         self.on_error: OnError = on_error
+        verify_rate_limit_table(self, on_error=on_error)
 
     def _key(self, identity: str, window_start: int | None = None) -> str:
         """The partition key for one identity in this namespace.

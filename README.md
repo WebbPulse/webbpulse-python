@@ -79,7 +79,7 @@ its dev dependencies.
 | `webbpulse.storage` | `presigned_put`, `PresignedUpload`: a presigned S3 PUT bounded by a signed content type and content length; `presigned_get`, `PresignedDownload`: a presigned S3 GET with optional signed response headers; `UPLOAD_CONTENT_TYPES`, `is_allowed_upload` and `disposition_for` for what an upload may declare and how it is served back | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
 | `webbpulse.ratelimit` | `rate_limit`, `rate_limit_middleware`, `LimitClass`, `classify`, `identity_from_principal`, a fixed window limiter on one DynamoDB table, failing closed unless `on_error="open"` | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
 | `webbpulse.email_layout` | `EmailBrand`, `render_email` and the blocks (`Heading`, `Paragraph`, `Button`, `Quote`, `Code`, `BulletList`): one branded, table-based, dark-mode safe email shell with a plain-text alternative, stdlib only | [Branded email shell](https://standupless.dev/w/webbpulse/documents/01M9CKDBQAPW1AJVWM0ZA4T7RC) |
-| `webbpulse.email_cap` | `EmailSendCap`, `EmailCapPolicy`, `EmailCapLimits`: outbound email caps per recipient, per tenant and per app day on the rate limits table, off by default, failing open | [Outbound email send caps](https://standupless.dev/w/webbpulse/documents/01M9CKDB3HGX9XR6QZ9CK7VE1R) |
+| `webbpulse.email_cap` | `EmailSendCap`, `EmailCapPolicy`, `EmailCapLimits`: outbound email caps per recipient, per tenant and per app day on the rate limits table, off by default, failing closed unless `on_error="open"` | [Outbound email send caps](https://standupless.dev/w/webbpulse/documents/01M9CKDB3HGX9XR6QZ9CK7VE1R) |
 | `webbpulse.email_unsubscribe` | `mint_unsubscribe_token`, `read_unsubscribe_token`, `UnsubscribeGrant`, `list_unsubscribe_headers`: signed one-click unsubscribe links bound to the `webbpulse:unsubscribe` audience, so no session or access token decodes as one or vice versa, and the RFC 8058 `List-Unsubscribe` headers | PLAT-208 |
 | `webbpulse.audit` | `AuditRecorder`, `AuditCatalogue`, `DynamoAuditLogStore`, `InMemoryAuditLogStore`, `audit_csv`: an append-only tenant audit log with secret scrubbing, tenant-scoped cursors and a formula-safe CSV export | [Tenant audit log](https://standupless.dev/w/webbpulse/documents/01M9CKD7MVQAGW8YDXB9MNE86T) |
 | `webbpulse.security` | `hash_password`, `verify_password`, `needs_rehash`, `create_token`, `decode_token`, `bearer_claims` | [Passwords and JWTs](https://standupless.dev/w/webbpulse/documents/01M9CKDQ4Y95DYWXW3B5WQZ50Z) |
@@ -966,9 +966,10 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
   serving uncounted is the lesser harm; that logs `rate_limit_failed_open=True` and counts
   `RateLimitFailedOpen`. The middleware fronts every route, so its `LimitClass` defaults to
   `open`: set `on_error="closed"` on a class that guards sign-in. Alarm on both metrics.
-- **A deployed limiter must name its table.** On Lambda, building a limiter, or mounting the
-  identity flows, without `RATE_LIMITS_TABLE` raises `RateLimitTableNotConfiguredError`. Set it
-  to the full table name and grant the function read and write. A table prefix is not enough.
+- **A deployed limiter needs its table.** On Lambda a limiter raises
+  `RateLimitTableUnavailableError` with no `DYNAMODB_TABLE_PREFIX`, and the first one that fails
+  closed reads `<prefix>-rate-limits` once and raises when it is missing or not granted. Mounting
+  the identity flows runs the same check, in staging too. Grant `GetItem` and `UpdateItem`.
 - **Login lockout fails closed.** `DynamoLoginAttemptStore` answers an unreadable history with
   an `unreadable` attempt, which locks for five seconds and counts `LockoutFailedClosed` in
   `WebbPulse/Identity`. A store of your own should do the same rather than raise.

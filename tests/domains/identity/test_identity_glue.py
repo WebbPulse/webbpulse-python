@@ -10,9 +10,11 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from webbpulse import ratelimit
 from webbpulse.dynamodb import Repository
 from webbpulse.identity import (
     ACCOUNT_DISABLED,
@@ -45,7 +47,6 @@ from webbpulse.identity import (
     identity_prefix,
     users_repository,
 )
-from webbpulse.ratelimit import RateLimitTableNotConfiguredError
 from webbpulse.security import hash_password
 from webbpulse.testing import assert_users_repository_contract
 
@@ -430,23 +431,33 @@ def test_build_dynamo_router_mounts_the_discovery_routes(identity_tables: Any, f
 
 
 @pytest.mark.parametrize("environment", ["staging", "production"])
-def test_a_deployed_router_needs_the_rate_limits_table_named(
-    environment: str, fake_kms: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("code", ["ResourceNotFoundException", "AccessDeniedException"])
+def test_a_deployed_router_needs_a_usable_rate_limits_table(
+    environment: str, code: str, fake_kms: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Staging fails to start too, though its limits are off, so the gap never reaches production."""
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-api")
     monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", "svc")
-    monkeypatch.delenv("RATE_LIMITS_TABLE", raising=False)
+    monkeypatch.setattr(ratelimit, "_probed_tables", set())
     settings = make_settings().model_copy(update={"environment": environment})
+    error: ClientError | None = ClientError({"Error": {"Code": code, "Message": "no"}}, "GetItem")
+
+    def fake_get(self: Repository, key: Any, *, consistent: bool = False) -> None:
+        """Fail the read while `error` is set."""
+        del self, key, consistent
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(Repository, "get", fake_get)
 
     def build() -> object:
         """The router a product mounts, over its prefixed tables."""
         return build_dynamo_router(settings, DynamoUsersHooks(prefix="svc"), prefix="svc", kms_client=fake_kms)
 
-    with pytest.raises(RateLimitTableNotConfiguredError, match="RATE_LIMITS_TABLE"):
+    with pytest.raises(ratelimit.RateLimitTableUnavailableError, match="svc-rate-limits"):
         build()
 
-    monkeypatch.setenv("RATE_LIMITS_TABLE", "svc-rate-limits")
+    error = None
     assert build() is not None
 
 
