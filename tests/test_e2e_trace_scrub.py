@@ -851,6 +851,87 @@ class TestTextBodies:
         assert written == f"found a[href={quote}/invites/%5Bredacted%5D{quote}]"
 
 
+class TestHtmlCredentials:
+    """A credential an HTML body carries only in a form field, a relative link or a script is replaced."""
+
+    FAKE = "FAKE-value-123"
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            pytest.param(f'<input type="hidden" name="csrf_token" value="{FAKE}">', id="hidden-field"),
+            pytest.param(f'<a href="invites/{FAKE}">Join</a>', id="relative-route"),
+            pytest.param(f'<a href="?token={FAKE}">Go</a>', id="relative-query"),
+            pytest.param(f'<script>{{"url":"\\/invites\\/{FAKE}"}}</script>', id="script-url"),
+            pytest.param(f'<script>{{"access_token":"{FAKE}"}}</script>', id="script-field"),
+            pytest.param(f"<script>window.__STATE__ = {{accessToken: '{FAKE}', n: 1}};</script>", id="script-js"),
+            pytest.param(f'<meta name="csrf-token" content="{FAKE}">', id="meta"),
+            pytest.param(f'<input type="password" value="{FAKE}">', id="password-input"),
+            pytest.param('<input name="api_key" value="FAKE&#45;value&#45;123">', id="character-references"),
+            pytest.param(f'<img srcset="/a.png 1x, /invites/{FAKE} 2x">', id="srcset"),
+        ],
+    )
+    def test_each_form_is_scrubbed(self, tmp_path: pathlib.Path, page: str) -> None:
+        """The value is gone from the page, which keeps the rest of its markup."""
+        body = f"<html><body><p>Hello</p>{page}</body></html>".encode()
+        written = scrub_resource_body(tmp_path, body, "text/html")
+        assert self.FAKE.encode() not in written
+        assert b"FAKE&#45;value" not in written
+        assert written.startswith(b"<html><body><p>Hello</p>")
+        assert b"[redacted]" in written or b"%5Bredacted%5D" in written
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            pytest.param(f'<p>x</p><input name="csrf_token" value="{FAKE}', id="open-quote"),
+            pytest.param(f"<p>x</p><input name=csrf_token value={FAKE}", id="open-tag"),
+            pytest.param(f'<p>x</p><input name="csrf_token" value="{FAKE}>rest', id="quote-swallows-close"),
+            pytest.param(f'<p>x</p><script>{{"access_token":"{FAKE}"', id="open-script"),
+        ],
+    )
+    def test_a_truncated_body_is_never_left_unscrubbed(self, tmp_path: pathlib.Path, page: str) -> None:
+        """A body cut short inside a tag or a script still loses the value, and the text before it is kept."""
+        written = scrub_resource_body(tmp_path, page.encode(), "text/html")
+        assert self.FAKE.encode() not in written
+        assert written.startswith(b"<p>x</p>")
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            pytest.param(
+                "<input name='csrf_token' value='Ab1' required>",
+                '<input name="csrf_token" value="[redacted]" required>',
+                id="short-field",
+            ),
+            pytest.param(
+                '<a href="invites/Zz9">Join</a>', '<a href="invites/%5Bredacted%5D">Join</a>', id="short-route"
+            ),
+            pytest.param(
+                '<script>{"access_token":"FAKE\\u002dvalue\\u002d123"}</script>',
+                "<script>[redacted]</script>",
+                id="escaped-script",
+            ),
+        ],
+    )
+    def test_a_value_the_known_pass_cannot_match_is_replaced_in_place(
+        self, tmp_path: pathlib.Path, page: str, expected: str
+    ) -> None:
+        """A short value, or one spelled with escapes, is replaced where it sits."""
+        assert scrub_resource_body(tmp_path, page.encode(), "text/html") == expected.encode()
+
+    def test_ordinary_fields_links_and_scripts_are_kept_byte_for_byte(self, tmp_path: pathlib.Path) -> None:
+        """A page without credentials comes back exactly as it was."""
+        body = (
+            b'<form action="/search"><input name="q" value="synthetic query text">'
+            b'<input type="hidden" name="page" value="2"></form>'
+            b'<a href="docs/getting-started?lang=en#install">Docs</a>'
+            b'<meta name="description" content="An ordinary page description">'
+            b'<script>{"title":"Ordinary title value","path":"\\/docs\\/intro"}</script>'
+            b"<script>window.config = {theme: 'dark-mode-theme', retries: 3};</script>"
+        )
+        assert scrub_resource_body(tmp_path, body, "text/html") == body
+
+
 class TestHostKept:
     """Values that are no secret are never remembered, so the host stays readable."""
 
