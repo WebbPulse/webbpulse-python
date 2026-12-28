@@ -491,6 +491,165 @@ class TestUrlCredentials:
         assert scrub_one_url(tmp_path, url) == url
 
 
+BARE_TOKEN = "FAKEINVITE1234synthetic"
+SEGMENT_TOKEN = "FAKEPATHTOKEN5678synthetic"
+
+
+class TestBareUrlTokens:
+    """A token carried bare in a fragment, query or path segment is replaced, not only `name=value` ones."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (f"https://app.example.invalid/invites#{BARE_TOKEN}", "https://app.example.invalid/invites#%5Bredacted%5D"),
+            (f"/invites#{BARE_TOKEN}", "/invites#%5Bredacted%5D"),
+            (f"https://app.example.invalid/join?{BARE_TOKEN}", "https://app.example.invalid/join?%5Bredacted%5D"),
+            (
+                f"https://app.example.invalid/invites/{SEGMENT_TOKEN}",
+                "https://app.example.invalid/invites/%5Bredacted%5D",
+            ),
+            (
+                f"https://app.example.invalid/invites/accept/{SEGMENT_TOKEN}?lang=en",
+                "https://app.example.invalid/invites/accept/%5Bredacted%5D?lang=en",
+            ),
+            (f"/reset-password/{SEGMENT_TOKEN}", "/reset-password/%5Bredacted%5D"),
+            (
+                "https://app.example.invalid/share/Synth3ticShareTok3nAbc12",
+                "https://app.example.invalid/share/%5Bredacted%5D",
+            ),
+            (
+                "https://app.example.invalid/shared/Synth3ticShareTok3nAbc12",
+                "https://app.example.invalid/shared/%5Bredacted%5D",
+            ),
+            ("/api/shared/Synth3ticShareTok3nAbc12/issue", "/api/shared/%5Bredacted%5D/issue"),
+            (
+                f"https://app.example.invalid/#/magic-link/{SEGMENT_TOKEN}",
+                "https://app.example.invalid/#/magic-link/%5Bredacted%5D",
+            ),
+        ],
+    )
+    def test_a_bare_token_is_replaced_and_the_route_kept(self, tmp_path: pathlib.Path, url: str, expected: str) -> None:
+        """The token goes, the fragment marker and the rest of the URL stay."""
+        assert scrub_one_url(tmp_path, url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://app.example.invalid/docs#comment-3",
+            "https://app.example.invalid/docs#Getting-started",
+            "https://app.example.invalid/list?debug",
+            "https://app.example.invalid/invites/pending",
+            "https://app.example.invalid/teams/01MAWY5TXMNF7FMCF1WKSH8G5R/issues",
+            "https://app.example.invalid/#/settings/profile",
+        ],
+    )
+    def test_anchors_flags_and_ordinary_routes_are_kept(self, tmp_path: pathlib.Path, url: str) -> None:
+        """A name-shaped fragment or query piece, and a segment after no token route, are not tokens."""
+        assert scrub_one_url(tmp_path, url) == url
+
+    def test_a_bare_token_is_scrubbed_everywhere_a_trace_carries_it(self, tmp_path: pathlib.Path) -> None:
+        """Referrer headers, console messages and nested JSON all lose the token, and it is reported."""
+        fragment_link = f"https://app.example.invalid/invites#{BARE_TOKEN}"
+        segment_link = f"https://app.example.invalid/invites/{SEGMENT_TOKEN}"
+        events = jsonl(
+            {"type": "before", "method": "goto", "params": {"url": fragment_link}},
+            {
+                "type": "console",
+                "messageType": "log",
+                "text": f"opened {fragment_link} then /invites/{SEGMENT_TOKEN}",
+                "args": [{"preview": f"{segment_link}", "value": f"/invites#{BARE_TOKEN}"}],
+                "location": {"url": fragment_link, "lineNumber": 1},
+            },
+            {"type": "log", "message": f"the invite {BARE_TOKEN} and {SEGMENT_TOKEN} were accepted"},
+        )
+        network = {
+            "type": "resource-snapshot",
+            "snapshot": {
+                "request": {
+                    "url": "https://api.example.invalid/v1/invites/accept",
+                    "headers": [
+                        {"name": "Referer", "value": fragment_link},
+                        {"name": "Referer", "value": segment_link},
+                    ],
+                },
+                "response": {
+                    "status": 200,
+                    "headers": [{"name": "Location", "value": f"/invites#{BARE_TOKEN}"}],
+                    "content": {"mimeType": "text/plain", "text": "ok"},
+                    "_meta": {"links": [{"next": {"href": f"/invites/{SEGMENT_TOKEN}"}}, {"self": fragment_link}]},
+                },
+            },
+        }
+        source = write_trace(tmp_path / "raw.zip", {"trace.trace": events, "trace.network": jsonl(network)})
+        found = scrub_trace(source, tmp_path / "out.zip")
+        out = read_trace(tmp_path / "out.zip")
+        for raw in out.values():
+            assert BARE_TOKEN.encode() not in raw
+            assert SEGMENT_TOKEN.encode() not in raw
+        assert {BARE_TOKEN, SEGMENT_TOKEN} <= found
+        snapshot = json.loads(out["trace.network"])["snapshot"]
+        assert [header["value"] for header in snapshot["request"]["headers"]] == [
+            "https://app.example.invalid/invites#%5Bredacted%5D",
+            "https://app.example.invalid/invites/%5Bredacted%5D",
+        ]
+        assert snapshot["request"]["url"] == "https://api.example.invalid/v1/invites/accept"
+        console = [json.loads(line) for line in out["trace.trace"].splitlines()][1]
+        assert console["location"]["url"] == "https://app.example.invalid/invites#%5Bredacted%5D"
+        assert console["text"] == (
+            "opened https://app.example.invalid/invites#%5Bredacted%5D then /invites/%5Bredacted%5D"
+        )
+
+
+MFA_TICKET = "synthetic-mfa-ticket-value-1"
+MINTED_KEY = "wptf_synthetic0123456789abcdef"
+
+
+class TestChallengeTicketsAndMintedKeys:
+    """A second-factor ticket and a minted API key in a JSON body are replaced by their field name."""
+
+    @pytest.mark.parametrize("name", ["mfa_ticket", "mfaTicket", "MFA-Ticket", "pending_mfa_ticket"])
+    def test_an_mfa_ticket_field_is_a_credential(self, name: str) -> None:
+        """The login challenge's ticket is matched in any case and with any separators."""
+        assert is_credential_key(name)
+
+    def test_a_ticket_and_a_minted_key_are_scrubbed_and_ordinary_keys_kept(self, tmp_path: pathlib.Path) -> None:
+        """Bodies lose the ticket and the key; an issue key and a sort key stay readable."""
+        challenge = json.dumps({"mfa_required": True, "mfa_ticket": MFA_TICKET}).encode()
+        created = json.dumps(
+            {"id": "key-1", "key": MINTED_KEY, "issue": {"key": "PLAT-1028"}, "sort": {"key": "created_at"}}
+        )
+        events = jsonl({"type": "log", "message": f"ticket {MFA_TICKET} key {MINTED_KEY}"})
+        network = {
+            "snapshot": {
+                "request": {"url": "https://api.example.invalid/auth/login"},
+                "response": {"content": {"mimeType": "application/json", "_sha1": RESPONSE_BODY}},
+            }
+        }
+        inline = {
+            "snapshot": {
+                "request": {"url": "https://api.example.invalid/api-keys"},
+                "response": {"content": {"mimeType": "application/json", "text": created}},
+            }
+        }
+        source = write_trace(
+            tmp_path / "raw.zip",
+            {"trace.trace": events, "trace.network": jsonl(network, inline), f"resources/{RESPONSE_BODY}": challenge},
+        )
+        found = scrub_trace(source, tmp_path / "out.zip")
+        out = read_trace(tmp_path / "out.zip")
+        for raw in out.values():
+            assert MFA_TICKET.encode() not in raw
+            assert MINTED_KEY.encode() not in raw
+        assert {MFA_TICKET, MINTED_KEY} <= found
+        body = json.loads(json.loads(out["trace.network"].splitlines()[1])["snapshot"]["response"]["content"]["text"])
+        assert body == {
+            "id": "key-1",
+            "key": SCRUB_MARKER,
+            "issue": {"key": "PLAT-1028"},
+            "sort": {"key": "created_at"},
+        }
+
+
 class TestNonJsonBodies:
     """Bodies that are neither JSON nor a form still lose every known and found value."""
 

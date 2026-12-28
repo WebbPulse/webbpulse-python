@@ -14,16 +14,23 @@ a credential, whatever the value is:
   context's cookie calls and a storage state;
 - every `localStorage` and `sessionStorage` value in a storage state;
 - every JSON field whose key names a credential, such as `access_token`, `refreshToken`,
-  `id_token`, `token`, `password` or `client_secret`, matched case-insensitively at any
-  depth, in the trace events, in inline bodies and in the JSON or form bodies saved as
-  resources;
+  `id_token`, `token`, `password`, `client_secret` or `mfa_ticket`, matched
+  case-insensitively at any depth, and a `key` field whose value looks like a minted key,
+  in the trace events, in inline bodies and in the JSON or form bodies saved as resources;
 - the value of a password input in a DOM snapshot;
 - the value of every URL query or fragment parameter that names a credential, such as
   `token`, `access_token`, `code` (and `state` beside it), `password`, `signature`, `sig`,
   `key`, `X-Amz-Signature` or `X-Amz-Credential`, in every URL the trace's JSON holds:
   request and page URLs, `Referer`, a network entry's `queryString`, and `Location` and
   `Content-Location` headers even when relative. Magic-link, password-reset and OAuth
-  callback URLs carry their token this way. Form bodies follow the same names.
+  callback URLs carry their token this way. Form bodies follow the same names;
+- a bare query or fragment piece with no `=`, such as the token in `/invites#<token>` or
+  `/invites?<token>`, unless it is shaped like a name: an in-page anchor such as
+  `#comment-3` or a flag such as `?debug` is kept;
+- a path segment that follows a token route such as `invites`, `reset-password`,
+  `verify-email`, `magic-link` or `shared`, as in `/invites/<token>`, unless it is shaped like a name,
+  so `/invites/accept/<token>` keeps `accept`. A hash route such as `#/invites/<token>` is
+  read the same way.
 
 Each value found that way is then also scrubbed wherever else it appears, beside the known
 secrets the caller passes in, including inside bodies inlined as base64, which are decoded
@@ -49,7 +56,7 @@ import zipfile
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
-from urllib.parse import parse_qsl, quote, unquote_plus, urlencode
+from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlencode
 
 __all__ = [
     "CREDENTIAL_HEADERS",
@@ -97,7 +104,9 @@ _CREDENTIAL_KEYS: Final = frozenset(
 _COOKIE_ATTRIBUTES: Final = frozenset(
     {"domain", "path", "expires", "maxage", "samesite", "priority", "partitioned", "secure", "httponly"}
 )
-_CREDENTIAL_SUFFIXES: Final = ("token", "secret", "password", "passwd", "apikey", "cookie")
+_CREDENTIAL_SUFFIXES: Final = ("token", "secret", "password", "passwd", "apikey", "cookie", "mfaticket")
+_KEY_FIELD: Final = "key"
+_MIN_MINTED_KEY_LENGTH: Final = 16
 _STORAGE_KEYS: Final = frozenset({"localstorage", "sessionstorage"})
 _SNAPSHOT_VALUE_KEYS: Final = ("value", "__playwright_value_")
 _JSON_LINES_SUFFIXES: Final = (".trace", ".network")
@@ -110,7 +119,39 @@ _QUERY_CREDENTIAL_KEYS: Final = frozenset(
 _PAIRED_WITH_CODE: Final = "state"
 _LOCATION_HEADERS: Final = frozenset({"location", "content-location"})
 _QUERY_STRING_KEY: Final = "querystring"
-_URL_IN_TEXT: Final = re.compile(r"[a-z][a-z0-9+.\-]*://[^\s\"'<>]+", re.IGNORECASE)
+_URL_IN_TEXT: Final = re.compile(r"(?:[a-z][a-z0-9+.\-]*://|(?<![^\s(=])/)[^\s\"'<>]+", re.IGNORECASE)
+_NAME_SHAPE: Final = re.compile(r"[A-Za-z][a-z]{0,23}(?:[-_.](?:[a-z]{1,24}|[0-9]{1,20}))*")
+_TOKEN_ROUTES: Final = frozenset(
+    {
+        "invite",
+        "invites",
+        "invitation",
+        "invitations",
+        "accept",
+        "join",
+        "reset",
+        "resetpassword",
+        "passwordreset",
+        "verify",
+        "verifyemail",
+        "verification",
+        "confirm",
+        "confirmemail",
+        "confirmation",
+        "activate",
+        "activation",
+        "magic",
+        "magiclink",
+        "share",
+        "shared",
+        "unsubscribe",
+        "token",
+        "tokens",
+    }
+)
+_HASH_ROUTE_PREFIXES: Final = ("/", "!/")
+_TRAILING_PUNCTUATION: Final = ".,;:!?)]}"
+
 _BASE64_ENCODING: Final = "base64"
 
 
@@ -134,7 +175,8 @@ def is_credential_key(name: str) -> bool:
 
     Returns:
         True for a credential name such as `password`, `token` or `client_secret`, and any
-        name ending in token, secret, password, apikey or cookie.
+        name ending in token, secret, password, apikey, cookie or mfaticket, such as
+        `mfa_ticket`.
     """
     key = _normalised(name)
     return key in _CREDENTIAL_KEYS or key.endswith(_CREDENTIAL_SUFFIXES)
@@ -157,6 +199,19 @@ def is_credential_query_param(name: str, *, beside_code: bool = False) -> bool:
     if beside_code and key == _PAIRED_WITH_CODE:
         return True
     return key in _QUERY_CREDENTIAL_KEYS or is_credential_key(name)
+
+
+def _looks_like_minted_key(value: JsonValue) -> bool:
+    """Whether a `key` field's value is shaped like a minted API key rather than a name or an issue key.
+
+    A minted key is at least `_MIN_MINTED_KEY_LENGTH` characters with no whitespace and both
+    letters and digits, so `PLAT-1028`, `created_at` or `theme` stay readable.
+    """
+    if not isinstance(value, str) or len(value) < _MIN_MINTED_KEY_LENGTH:
+        return False
+    if any(char.isspace() for char in value):
+        return False
+    return any(char.isalpha() for char in value) and any(char.isdigit() for char in value)
 
 
 def is_credential_header(name: str) -> bool:
@@ -243,15 +298,13 @@ class _Scrubber:
         return node
 
     def _scrub_urls_in_text(self, text: str) -> str:
-        """Scrub a string that is a path with a query or fragment, or holds absolute URLs."""
-        if text.startswith("/") and ("?" in text or "#" in text):
-            return self.scrub_url(text)
-        if "://" not in text:
+        """Scrub every absolute URL and every path a string holds, wherever in it they sit."""
+        if "/" not in text:
             return text
         return _URL_IN_TEXT.sub(lambda match: self.scrub_url(match.group(0)), text)
 
     def scrub_url(self, url: str) -> str:
-        """Replace the value of every credential parameter in a URL's query and fragment.
+        """Replace every credential a URL carries in its path, query and fragment.
 
         Everything else in the URL is kept byte for byte, so a scrubbed page URL still names
         the same route and still matches the same URL elsewhere in the trace.
@@ -260,27 +313,69 @@ class _Scrubber:
             url: An absolute or relative URL.
 
         Returns:
-            The URL with each credential parameter's value replaced by the encoded marker.
+            The URL with each credential parameter's value, each bare token in its query or
+            fragment and each token segment of its path replaced by the encoded marker.
         """
         base, hash_mark, fragment = url.partition("#")
         path, question_mark, query = base.partition("?")
+        path = self._scrub_path(path)
         if question_mark:
             query = self._scrub_query(query)
-        if hash_mark and "=" in fragment:
-            fragment = self._scrub_query(fragment)
+        if hash_mark:
+            fragment = self._scrub_fragment(fragment)
         return f"{path}{question_mark}{query}{hash_mark}{fragment}"
 
+    def _redact_url_piece(self, piece: str, *, plus_is_space: bool) -> str:
+        """Remember one credential piece of a URL in every shape it may take, returning the encoded marker."""
+        decoded = unquote_plus(piece) if plus_is_space else unquote(piece)
+        for shape in (piece, decoded):
+            self.remember(shape)
+            self.remember(shape.rstrip(_TRAILING_PUNCTUATION))
+        return quote(self.marker, safe="")
+
+    def _scrub_path(self, path: str) -> str:
+        """Replace each segment of a URL path that follows a token route and is not shaped like a name."""
+        start = 0
+        scheme_end = path.find("://")
+        if scheme_end != -1:
+            start = path.find("/", scheme_end + 3)
+            if start == -1:
+                return path
+        kept: list[str] = []
+        previous = ""
+        for segment in path[start:].split("/"):
+            after_token_route = _normalised(unquote(previous)) in _TOKEN_ROUTES
+            if after_token_route and segment and not _NAME_SHAPE.fullmatch(segment):
+                kept.append(self._redact_url_piece(segment, plus_is_space=False))
+            else:
+                kept.append(segment)
+            previous = segment
+        return path[:start] + "/".join(kept)
+
+    def _scrub_fragment(self, fragment: str) -> str:
+        """Scrub a URL fragment as a hash route when it is one, and as a query otherwise."""
+        prefix = "!" if fragment.startswith("!/") else ""
+        if not fragment.startswith(_HASH_ROUTE_PREFIXES):
+            return self._scrub_query(fragment)
+        route, question_mark, query = fragment.removeprefix(prefix).partition("?")
+        if question_mark:
+            query = self._scrub_query(query)
+        return f"{prefix}{self._scrub_path(route)}{question_mark}{query}"
+
     def _scrub_query(self, query: str) -> str:
-        """Replace the credential values in one `name=value&...` string, keeping its encoding."""
+        """Replace the credentials in one `name=value&...` string, keeping its encoding.
+
+        A piece with no `=` is a bare value, such as an invite token carried as the whole
+        fragment, and is replaced unless it is shaped like a name.
+        """
         pairs = [segment.partition("=") for segment in query.split("&")]
         beside_code = any(_normalised(unquote_plus(name)) == "code" for name, _, _ in pairs)
-        encoded_marker = quote(self.marker, safe="")
         kept: list[str] = []
         for name, equals, value in pairs:
             if equals and value and is_credential_query_param(unquote_plus(name), beside_code=beside_code):
-                self.remember(value)
-                self.remember(unquote_plus(value))
-                kept.append(f"{name}{equals}{encoded_marker}")
+                kept.append(f"{name}{equals}{self._redact_url_piece(value, plus_is_space=True)}")
+            elif not equals and name and not _NAME_SHAPE.fullmatch(name):
+                kept.append(self._redact_url_piece(name, plus_is_space=True))
             else:
                 kept.append(f"{name}{equals}{value}")
         return "&".join(kept)
@@ -342,7 +437,7 @@ class _Scrubber:
             return {name: self._scrub_header(name, item) for name, item in value.items()}
         if lowered == _QUERY_STRING_KEY and isinstance(value, list):
             return self._scrub_query_string(value)
-        if is_credential_key(key):
+        if is_credential_key(key) or (lowered == _KEY_FIELD and _looks_like_minted_key(value)):
             return self.redact(value)
         return self.walk(value)
 

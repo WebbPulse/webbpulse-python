@@ -48,6 +48,7 @@ __all__ = [
     "TokenClient",
     "attempt_ephemeral_user",
     "create_ephemeral_user",
+    "created_passwords",
     "delete_ephemeral_user",
     "describe_delete_failure",
     "describe_error_body",
@@ -89,6 +90,7 @@ GATEWAY_RETRY_DELAYS: Final[tuple[float, ...]] = (1.0, 2.0, 4.0)
 DETAIL_LIMIT: Final = 10
 
 _ALPHABET: Final = string.ascii_letters + string.digits
+_created_passwords: set[str] = set()
 
 
 class TokenClient(Protocol):
@@ -326,6 +328,19 @@ def _retry_gateway_403(
     return response
 
 
+def created_passwords() -> frozenset[str]:
+    """Every password this process has sent to the ephemeral-user route.
+
+    The `context` fixture scrubs each of them from a failed case's trace, so a user a case
+    creates by calling `create_ephemeral_user` or `attempt_ephemeral_user` directly is
+    covered as well as the run's own login user.
+
+    Returns:
+        The passwords, generated or given, including any whose creation then failed.
+    """
+    return frozenset(_created_passwords)
+
+
 def create_ephemeral_user(
     client: TokenClient,
     *,
@@ -384,6 +399,7 @@ def attempt_ephemeral_user(
     """
     secret = password if password is not None else generate_password()
     mask_in_runner_log(secret)
+    _created_passwords.add(secret)
     email = ephemeral_email(run_id)
     body: dict[str, Any] = {"email": email, "password": secret, "attributes": dict(attributes or {})}
     if not verified:
