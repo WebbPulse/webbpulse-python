@@ -63,6 +63,7 @@ SENSITIVE_QUERY_NAMES: Final[frozenset[str]] = frozenset(
         "code_verifier",
         "credential",
         "credentials",
+        "device_code",
         "id_token",
         "jwt",
         "key",
@@ -86,6 +87,7 @@ SENSITIVE_QUERY_NAMES: Final[frozenset[str]] = frozenset(
         "state",
         "ticket",
         "token",
+        "user_code",
         "x-goog-signature",
     }
 )

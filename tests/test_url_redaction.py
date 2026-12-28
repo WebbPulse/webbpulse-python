@@ -544,6 +544,8 @@ def test_redact_urls_in_data_keeps_other_values() -> None:
         "nonce",
         "SAMLRequest",
         "credentials",
+        "device_code",
+        "user_code",
         "%74oken",
         "%2574oken",
         "%252574oken",
