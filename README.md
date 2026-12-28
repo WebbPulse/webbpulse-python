@@ -449,15 +449,16 @@ from 0.207.0, which names no agent, compares the session instead. An approval wi
 `--agent-id` is refused with exit `3`.
 
 An agent names itself with `WEBBPULSE_AGENT_ID` on every command that opens or pushes a pull
-request, because Claude Code gives a subagent's shell no id of its own. Without it the ledger
-records the session alone, and then no agent in that session may approve the pull request:
+request, because Claude Code gives a subagent's shell no id of its own. A script that pushes or
+opens a pull request needs it in its environment too:
 
 ```bash
 WEBBPULSE_AGENT_ID=a0b1c2 webbpulse-gh pr create --fill
 WEBBPULSE_AGENT_ID=a0b1c2 git push origin HEAD:tw/my-branch
 ```
 
-Inside an agent session a `WEBBPULSE_AGENT_ID` that is set but blank or malformed is refused.
+Inside an agent session both commands are refused, and nothing is recorded, while
+`WEBBPULSE_AGENT_ID` is unset, blank or malformed. Outside one, neither is affected.
 Install `webbpulse-gh-pre-push` as git's `pre-push` hook in each agent worktree so every push
 is recorded under the branch it actually updates, over HTTPS or SSH; it aborts a push it cannot
 record:
@@ -1000,7 +1001,11 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
   the identity flows runs the same check, in staging too. Grant `GetItem` and `UpdateItem`.
 - **Login lockout fails closed.** `DynamoLoginAttemptStore` answers an unreadable history with
   an `unreadable` attempt, which locks for five seconds and counts `LockoutFailedClosed` in
-  `WebbPulse/Identity`. A store of your own should do the same rather than raise.
+  `WebbPulse/Identity`. A store of your own should do the same; one that raises from `recent`
+  locks the same way. Every password or code check first writes a `pending` row, which counts
+  as a failure until its outcome is written, so a store that refuses writes refuses the attempt
+  with the same five-second 429 and a failure that cannot be written is still counted. Login,
+  step-up and password change share the account's email key.
 - **CORS cannot allow credentials with a wildcard origin.** `create_app` raises `ValueError`
   when it is asked to, rather than letting the browser reject the response and make a server
   misconfiguration look like a client bug.

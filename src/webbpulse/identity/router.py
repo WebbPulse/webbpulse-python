@@ -56,6 +56,7 @@ __all__ = [
     "LOGIN_TOTP_PATH",
     "LOGOUT_ALL_PATH",
     "LOGOUT_PATH",
+    "PASSWORD_CHANGE_IP_LIMIT",
     "PASSWORD_PATH",
     "RECOVERY_CODES_PATH",
     "REFRESH_PATH",
@@ -119,6 +120,7 @@ LOGIN_IP_LIMIT: Final = (20, 900)
 LOGIN_EMAIL_LIMIT: Final = (10, 900)
 REFRESH_IP_LIMIT: Final = (120, 900)
 REGISTER_IP_LIMIT: Final = (5, 3600)
+PASSWORD_CHANGE_IP_LIMIT: Final = (10, 900)
 
 RESET_EMAIL_LIMIT: Final = (3, 3600)
 RESET_IP_LIMIT: Final = (10, 3600)
@@ -837,7 +839,10 @@ def _mount_flows(
             return rejected(request, exc)
         return set_refresh_cookie(JSONResponse(success_body(result)), result.refresh_token)
 
-    @router.post(f"{prefix}{PASSWORD_PATH}")
+    @router.post(
+        f"{prefix}{PASSWORD_PATH}",
+        dependencies=limits(("password-change", PASSWORD_CHANGE_IP_LIMIT, "ip")),
+    )
     async def change_password(request: _FastAPIRequest, payload: dict[str, Any] = Body(...)) -> JSONResponse:
         """Change the caller's password, taking the subject from the verified claims."""
         subject = _subject_from_request(request, tokens)
@@ -850,7 +855,7 @@ def _mount_flows(
                     status_code=401,
                 ),
             )
-        ip, _ = context(request)
+        ip, user_agent = context(request)
         session_id = _session_from_request(request, tokens)
         try:
             await run_sync(
@@ -859,6 +864,7 @@ def _mount_flows(
                     current_password=str(payload.get("current_password", "")),
                     new_password=str(payload.get("new_password", "")),
                     ip=ip,
+                    user_agent=user_agent,
                     keep_family_id=session_id,
                     family_ids=_string_list(payload.get("family_ids")),
                 )
@@ -1898,7 +1904,10 @@ IDENTITY_ROUTE_RESPONSES: Final[dict[tuple[str, str], dict[int, str]]] = {
         409: "Another account claimed the address since the request",
         429: "Too many attempts from this address",
     },
-    ("POST", PASSWORD_PATH): {401: "The current password was refused"},
+    ("POST", PASSWORD_PATH): {
+        401: "The current password was refused",
+        429: "Too many attempts from this address, or the account is locked",
+    },
     ("POST", VERIFY_REQUEST_PATH): {429: "Too many verification requests"},
     ("POST", VERIFY_CONFIRM_PATH): {400: "The link is unknown, expired or already used"},
     ("POST", RESET_REQUEST_PATH): {429: "Too many reset requests"},

@@ -54,6 +54,7 @@ from webbpulse.identity.oauth_server_storage import ConsentRecord, DynamoConsent
 from webbpulse.identity.router import (
     LOGIN_EMAIL_LIMIT,
     LOGIN_IP_LIMIT,
+    PASSWORD_CHANGE_IP_LIMIT,
     REFRESH_IP_LIMIT,
     REFRESH_PATH,
     REGISTER_IP_LIMIT,
@@ -707,14 +708,14 @@ def test_login_records_success_and_failure(
     stores: IdentityStores,
     attempts: InMemoryLoginAttemptStore,
 ) -> None:
-    """Each login writes an attempt row under both the email key and the IP key."""
+    """Each login writes its outcome under both keys, and a `pending` row first under the email key."""
     seed_account(hooks, stores)
     with pytest.raises(LoginRejected):
         flows.login(email=EMAIL, password=OTHER_PASSWORD, ip="203.0.113.9")
     flows.login(email=EMAIL, password=PASSWORD, ip="203.0.113.9")
 
     by_email = attempts.recent(email_key(EMAIL))
-    assert [row.outcome for row in by_email] == ["success", "failure"]
+    assert [row.outcome for row in by_email] == ["success", "pending", "failure", "pending"]
     assert [row.outcome for row in attempts.recent(ip_key("203.0.113.9"))] == [
         "success",
         "failure",
@@ -1849,6 +1850,50 @@ def test_a_rate_limited_login_answers_429_with_retry_after(
         response = limited.post("/api/auth/login", json={"email": EMAIL, "password": PASSWORD})
     assert response.status_code == 429
     assert response.headers["Retry-After"] == "42"
+
+
+def test_password_change_is_rate_limited_by_address(kms: FakeKms, hooks: FakeHooks, stores: IdentityStores) -> None:
+    """The password change route carries an address limit, answering 429 before the token is read."""
+
+    class AlwaysLimited:
+        """A rate limiter that refuses every request."""
+
+        def __init__(self) -> None:
+            """Start with no checks seen."""
+            self.limits: list[int] = []
+
+        def check(self, identity: str, *, limit: int, window_seconds: int) -> RateLimitDecision:
+            """Return a decision refusing the request with a 42 second reset."""
+            self.limits.append(limit)
+            return RateLimitDecision(
+                allowed=False,
+                limit=limit,
+                remaining=0,
+                reset_after=42,
+                window_seconds=window_seconds,
+                failed_open=False,
+            )
+
+    settings = make_settings()
+    app = FastAPI()
+    register_error_handlers(app, error_codes=True)
+
+    limiter = AlwaysLimited()
+    original = ratelimit.RateLimiter
+    ratelimit.RateLimiter = lambda **_: limiter  # type: ignore[assignment, misc]
+    try:
+        app.include_router(build_identity_router(settings, hooks, stores, kms_client=kms))
+    finally:
+        ratelimit.RateLimiter = original  # type: ignore[misc]
+
+    with TestClient(app, base_url="https://api.example.com") as limited:
+        response = limited.post(
+            "/api/auth/password", json={"current_password": PASSWORD, "new_password": "a new one entirely"}
+        )
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "42"
+    assert PASSWORD_CHANGE_IP_LIMIT == (10, 900)
+    assert limiter.limits == [PASSWORD_CHANGE_IP_LIMIT[0]]
 
 
 def test_the_documents_still_answer_when_the_flows_are_mounted(

@@ -29,6 +29,7 @@ from webbpulse.e2e.trace_scrub import (
     is_credential_key,
     is_credential_query_param,
     scrub_trace,
+    secret_spellings,
 )
 
 ACCESS = "synthetic-access-token-value"
@@ -278,6 +279,78 @@ class TestKnownValues:
         source = write_trace(tmp_path / "raw.zip", {"trace.trace": jsonl({"type": "log", "message": "hello"})})
         scrub_trace(source, tmp_path / "out.zip", {""})
         assert json.loads(read_trace(tmp_path / "out.zip")["trace.trace"]) == {"type": "log", "message": "hello"}
+
+
+class TestEncodedSpellings:
+    """A known value is replaced in every spelling a URL, a form body or markup gives it."""
+
+    TILDE = "synthetic~cloudfront~value"
+    RESERVED = "synthetic P@ss/w0rd&more=1?#"
+
+    @pytest.mark.parametrize("spelling", ["synthetic%7Ecloudfront%7Evalue", "synthetic%7ecloudfront%7evalue"])
+    def test_a_tilde_written_as_an_escape_is_scrubbed_from_events_and_opaque_entries(
+        self, tmp_path: pathlib.Path, spelling: str
+    ) -> None:
+        """The `%7E` form of a CloudFront value is gone from parsed text and from raw bytes."""
+        entries = {
+            "trace.trace": jsonl({"type": "before", "params": {"url": f"https://app.example.invalid/p?x={spelling}"}}),
+            "screencast/frame.bin": b"\x00" + spelling.encode() + b"\x01",
+        }
+        source = write_trace(tmp_path / "raw.zip", entries)
+        scrub_trace(source, tmp_path / "out.zip", {self.TILDE})
+        out = read_trace(tmp_path / "out.zip")
+        assert json.loads(out["trace.trace"])["params"]["url"] == f"https://app.example.invalid/p?x={SCRUB_MARKER}"
+        assert out["screencast/frame.bin"] == b"\x00" + SCRUB_MARKER.encode() + b"\x01"
+
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "synthetic%20P%40ss%2Fw0rd%26more%3D1%3F%23",
+            "synthetic+P%40ss%2Fw0rd%26more%3D1%3F%23",
+            "synthetic+p%40ss%2fw0rd%26more%3d1%3f%23",
+        ],
+    )
+    def test_a_password_with_reserved_characters_is_scrubbed_from_a_url_and_a_form_body(
+        self, tmp_path: pathlib.Path, spelling: str
+    ) -> None:
+        """A password percent-encoded in a URL and in a saved form body is replaced in both."""
+        network = {
+            "type": "resource-snapshot",
+            "snapshot": {
+                "request": {
+                    "method": "POST",
+                    "url": f"https://app.example.invalid/next?p={spelling}",
+                    "headers": [],
+                    "postData": {"mimeType": "application/x-www-form-urlencoded", "_file": "resources/form.bin"},
+                },
+                "response": {"status": 200, "headers": [], "content": {"mimeType": "text/plain"}},
+            },
+        }
+        entries = {
+            "trace.network": jsonl(network),
+            "resources/form.bin": f"user=someone&secret={spelling}".encode(),
+        }
+        source = write_trace(tmp_path / "raw.zip", entries)
+        scrub_trace(source, tmp_path / "out.zip", {self.RESERVED})
+        out = read_trace(tmp_path / "out.zip")
+        url = json.loads(out["trace.network"])["snapshot"]["request"]["url"]
+        assert url == f"https://app.example.invalid/next?p={SCRUB_MARKER}"
+        assert spelling.encode() not in out["resources/form.bin"]
+        assert b"user=someone" in out["resources/form.bin"]
+
+    def test_the_spellings_cover_escapes_in_both_cases_and_markup(self) -> None:
+        """Upper- and lower-case hex, a `+` for a space, and HTML escapes are all named."""
+        spellings = secret_spellings('synthetic "a b"~&')
+        assert {
+            'synthetic "a b"~&',
+            "synthetic%20%22a%20b%22~%26",
+            "synthetic+%22a+b%22~%26",
+            "synthetic%20%22a%20b%22%7E%26",
+            "synthetic%20%22a%20b%22%7e%26",
+            "synthetic &quot;a b&quot;~&amp;",
+            'synthetic \\"a b\\"~&',
+        } <= spellings
+        assert secret_spellings("") == frozenset()
 
 
 class TestFailsClosed:
@@ -776,6 +849,87 @@ class TestTextBodies:
         """A quoted attribute inside free text is read as a path."""
         written = scrub_one_url(tmp_path, f"found a[href={quote}/invites/{PATH_TOKEN}{quote}]")
         assert written == f"found a[href={quote}/invites/%5Bredacted%5D{quote}]"
+
+
+class TestHtmlCredentials:
+    """A credential an HTML body carries only in a form field, a relative link or a script is replaced."""
+
+    FAKE = "FAKE-value-123"
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            pytest.param(f'<input type="hidden" name="csrf_token" value="{FAKE}">', id="hidden-field"),
+            pytest.param(f'<a href="invites/{FAKE}">Join</a>', id="relative-route"),
+            pytest.param(f'<a href="?token={FAKE}">Go</a>', id="relative-query"),
+            pytest.param(f'<script>{{"url":"\\/invites\\/{FAKE}"}}</script>', id="script-url"),
+            pytest.param(f'<script>{{"access_token":"{FAKE}"}}</script>', id="script-field"),
+            pytest.param(f"<script>window.__STATE__ = {{accessToken: '{FAKE}', n: 1}};</script>", id="script-js"),
+            pytest.param(f'<meta name="csrf-token" content="{FAKE}">', id="meta"),
+            pytest.param(f'<input type="password" value="{FAKE}">', id="password-input"),
+            pytest.param('<input name="api_key" value="FAKE&#45;value&#45;123">', id="character-references"),
+            pytest.param(f'<img srcset="/a.png 1x, /invites/{FAKE} 2x">', id="srcset"),
+        ],
+    )
+    def test_each_form_is_scrubbed(self, tmp_path: pathlib.Path, page: str) -> None:
+        """The value is gone from the page, which keeps the rest of its markup."""
+        body = f"<html><body><p>Hello</p>{page}</body></html>".encode()
+        written = scrub_resource_body(tmp_path, body, "text/html")
+        assert self.FAKE.encode() not in written
+        assert b"FAKE&#45;value" not in written
+        assert written.startswith(b"<html><body><p>Hello</p>")
+        assert b"[redacted]" in written or b"%5Bredacted%5D" in written
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            pytest.param(f'<p>x</p><input name="csrf_token" value="{FAKE}', id="open-quote"),
+            pytest.param(f"<p>x</p><input name=csrf_token value={FAKE}", id="open-tag"),
+            pytest.param(f'<p>x</p><input name="csrf_token" value="{FAKE}>rest', id="quote-swallows-close"),
+            pytest.param(f'<p>x</p><script>{{"access_token":"{FAKE}"', id="open-script"),
+        ],
+    )
+    def test_a_truncated_body_is_never_left_unscrubbed(self, tmp_path: pathlib.Path, page: str) -> None:
+        """A body cut short inside a tag or a script still loses the value, and the text before it is kept."""
+        written = scrub_resource_body(tmp_path, page.encode(), "text/html")
+        assert self.FAKE.encode() not in written
+        assert written.startswith(b"<p>x</p>")
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            pytest.param(
+                "<input name='csrf_token' value='Ab1' required>",
+                '<input name="csrf_token" value="[redacted]" required>',
+                id="short-field",
+            ),
+            pytest.param(
+                '<a href="invites/Zz9">Join</a>', '<a href="invites/%5Bredacted%5D">Join</a>', id="short-route"
+            ),
+            pytest.param(
+                '<script>{"access_token":"FAKE\\u002dvalue\\u002d123"}</script>',
+                "<script>[redacted]</script>",
+                id="escaped-script",
+            ),
+        ],
+    )
+    def test_a_value_the_known_pass_cannot_match_is_replaced_in_place(
+        self, tmp_path: pathlib.Path, page: str, expected: str
+    ) -> None:
+        """A short value, or one spelled with escapes, is replaced where it sits."""
+        assert scrub_resource_body(tmp_path, page.encode(), "text/html") == expected.encode()
+
+    def test_ordinary_fields_links_and_scripts_are_kept_byte_for_byte(self, tmp_path: pathlib.Path) -> None:
+        """A page without credentials comes back exactly as it was."""
+        body = (
+            b'<form action="/search"><input name="q" value="synthetic query text">'
+            b'<input type="hidden" name="page" value="2"></form>'
+            b'<a href="docs/getting-started?lang=en#install">Docs</a>'
+            b'<meta name="description" content="An ordinary page description">'
+            b'<script>{"title":"Ordinary title value","path":"\\/docs\\/intro"}</script>'
+            b"<script>window.config = {theme: 'dark-mode-theme', retries: 3};</script>"
+        )
+        assert scrub_resource_body(tmp_path, body, "text/html") == body
 
 
 class TestHostKept:
