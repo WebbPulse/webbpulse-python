@@ -34,7 +34,13 @@ a credential, whatever the value is:
 
 The URL rules also run over HTML and plain text bodies, inline or saved as resources, where
 a path counts wherever it opens a quoted attribute, a tag's text or a word. Character
-references in HTML are read as the characters they stand for.
+references in HTML are read as the characters they stand for. An HTML body is also parsed:
+the value of a form field or meta tag whose name or id names a credential, and of a
+password input, is replaced; every URL attribute is read with the URL rules, relative ones
+included; and an inline script, JSON or a JavaScript object literal, has its credential
+fields and URLs read with the JSON rules. A tag or script whose credential is too short to
+scrub everywhere, or spelled in a form the known-value pass does not match, is rewritten in
+place, and a body cut short inside a tag has that tail replaced by the marker.
 
 Each value found that way is then also scrubbed wherever else it appears, beside the known
 secrets the caller passes in, including inside bodies inlined as base64, which are decoded
@@ -55,13 +61,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import html
 import json
 import pathlib
 import re
 import zipfile
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from typing import Final
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlencode
 
@@ -168,6 +176,18 @@ _TRAILING_PUNCTUATION: Final = ".,;:!?)]}"
 _BASE64_ENCODING: Final = "base64"
 _URL_SAFE_SETS: Final = ("", "-_.!~*'()")
 _PERCENT_ESCAPE: Final = re.compile(r"%[0-9A-F]{2}")
+_URL_ATTRIBUTES: Final = frozenset(
+    {"href", "src", "action", "formaction", "data", "poster", "cite", "ping", "background"}
+)
+_SRCSET_ATTRIBUTES: Final = frozenset({"srcset", "imagesrcset"})
+_FIELD_NAME_ATTRIBUTES: Final = ("name", "id")
+_FIELD_VALUE_ATTRIBUTES: Final = ("value", "content")
+_REFRESH_URL: Final = re.compile(r"url\s*=\s*['\"]?([^'\"]+)", re.IGNORECASE)
+_SCRIPT_STRING_PAIRS: Final = (
+    re.compile(r"""["']?([A-Za-z_$][\w$-]*)["']?\s*:\s*"((?:[^"\\]|\\.)*)["]"""),
+    re.compile(r"""["']?([A-Za-z_$][\w$-]*)["']?\s*:\s*'((?:[^'\\]|\\.)*)[']"""),
+)
+_SCRIPT_ESCAPE: Final = re.compile(r"\\(.)")
 
 
 class TraceScrubError(Exception):
@@ -258,6 +278,166 @@ def _is_scrubbed_mime(mime: str) -> bool:
     return _is_structured_mime(mime) or any(kind in lowered for kind in (*_HTML_MIMES, _PLAIN_TEXT_MIME))
 
 
+def _is_credential_field(name: str) -> bool:
+    """Whether a form field, meta tag or script key with this name carries a credential."""
+    return is_credential_key(name) or is_credential_query_param(name)
+
+
+def _script_string(raw: str) -> str:
+    """A JavaScript string literal's body with its backslash escapes read."""
+    try:
+        decoded = json.loads(f'"{raw}"')
+    except ValueError:
+        return _SCRIPT_ESCAPE.sub(lambda match: match.group(1), raw)
+    return decoded if isinstance(decoded, str) else raw
+
+
+def _left_for_the_known_pass(raw: str, values: Iterable[str]) -> bool:
+    """Whether the known-value pass will replace every value where `raw` holds it.
+
+    It will when each value is long enough to be remembered and `raw` spells it in one of
+    the forms that pass matches. A short value, or one written with references or escapes
+    that pass does not know, must be replaced in place instead.
+    """
+    return all(
+        len(value) >= MIN_DISCOVERED_LENGTH and any(spelling in raw for spelling in secret_spellings(value))
+        for value in values
+    )
+
+
+class _HtmlCredentialFinder(HTMLParser):
+    """Reads an HTML body as a browser would and remembers every credential it carries.
+
+    It finds the value of a form field or meta tag whose name or id names a credential, or
+    of a password input; every credential in a URL attribute, relative ones included; and
+    every credential field or URL in an inline script, whether the script is JSON or a
+    JavaScript object literal. What it finds is remembered on the scrubber, so the
+    known-value pass replaces it wherever the trace holds it. A tag or script whose
+    credential that pass could not replace is queued in `rewrites` to be replaced in place.
+    """
+
+    def __init__(self, scrubber: _Scrubber) -> None:
+        """Start a finder that remembers credentials on `scrubber`.
+
+        Args:
+            scrubber: The scrubber whose found values collect what this reads.
+        """
+        super().__init__(convert_charrefs=True)
+        self._scrubber = scrubber
+        self._in_script = False
+        self._script: list[str] = []
+        self.rewrites: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Remember the credentials one tag's attributes carry.
+
+        Args:
+            tag: The tag name, lower-cased.
+            attrs: Its attributes, names lower-cased and values with references read.
+        """
+        self._read_tag(tag, attrs, closing=">")
+        if tag == "script":
+            self._in_script = True
+            self._script = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Read a self-closing tag's attributes like any other tag's.
+
+        Args:
+            tag: The tag name, lower-cased.
+            attrs: Its attributes.
+        """
+        self._read_tag(tag, attrs, closing=" />")
+
+    def handle_data(self, data: str) -> None:
+        """Collect an inline script's text, which is read whole when the script ends.
+
+        Args:
+            data: A run of text between tags.
+        """
+        if self._in_script:
+            self._script.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        """Read the script that just ended.
+
+        Args:
+            tag: The tag name, lower-cased.
+        """
+        if tag == "script" and self._in_script:
+            self._in_script = False
+            self._read_script("".join(self._script))
+
+    def close(self) -> None:
+        """Finish the body, reading a script that the end of the body cut short."""
+        super().close()
+        if self._in_script:
+            self.handle_endtag("script")
+
+    def _read_tag(self, tag: str, attrs: list[tuple[str, str | None]], *, closing: str) -> None:
+        """Remember one tag's credentials, queueing it to be rebuilt when they need it.
+
+        A rebuilt tag keeps every attribute, with each credential replaced by the marker.
+        """
+        values = {name: value for name, value in attrs if value is not None}
+        credential_field = values.get("type", "").lower() == "password" or any(
+            _is_credential_field(values.get(attribute, "")) for attribute in _FIELD_NAME_ATTRIBUTES
+        )
+        refresh = values.get("http-equiv", "").lower() == "refresh"
+        noted: list[str] = []
+        rebuilt: list[str] = []
+        for name, value in attrs:
+            if value is None:
+                rebuilt.append(f" {name}")
+                continue
+            with self._scrubber.noting() as pieces:
+                scrubbed = self._scrub_attribute(name, value, credential_field=credential_field, refresh=refresh)
+            noted.extend(pieces)
+            rebuilt.append(f' {name}="{html.escape(scrubbed)}"')
+        raw = self.get_starttag_text() or ""
+        if noted and not _left_for_the_known_pass(raw, noted):
+            self.rewrites[raw] = f"<{tag}{''.join(rebuilt)}{closing}"
+
+    def _scrub_attribute(self, name: str, value: str, *, credential_field: bool, refresh: bool) -> str:
+        """One attribute's value with its credentials replaced, remembering each of them."""
+        if credential_field and name in _FIELD_VALUE_ATTRIBUTES and value:
+            return str(self._scrubber.redact(value))
+        if name in _URL_ATTRIBUTES:
+            return self._scrubber.scrub_url(value.strip())
+        if name in _SRCSET_ATTRIBUTES:
+            return ", ".join(
+                " ".join([self._scrubber.scrub_url(url), *rest])
+                for url, *rest in (candidate.split() or [""] for candidate in value.split(","))
+            )
+        found = _REFRESH_URL.search(value) if refresh and name == "content" else None
+        if found:
+            return value.replace(found.group(1), self._scrubber.scrub_url(found.group(1).strip()))
+        return value
+
+    def _read_script(self, script: str) -> None:
+        """Remember every credential field and URL in one inline script, queueing it when it needs replacing."""
+        if not script.strip():
+            return
+        with self._scrubber.noting() as noted:
+            start, end = script.find("{"), script.rfind("}")
+            for candidate in (script.strip(), script[start : end + 1] if 0 <= start < end else ""):
+                try:
+                    parsed: JsonValue = json.loads(candidate)
+                except ValueError:
+                    continue
+                self._scrubber.walk(parsed)
+                break
+            for pattern in _SCRIPT_STRING_PAIRS:
+                for match in pattern.finditer(script):
+                    value = _script_string(match.group(2))
+                    if _is_credential_field(match.group(1)) and value:
+                        self._scrubber.redact(value)
+                    else:
+                        self._scrubber.walk(value)
+        if noted and not _left_for_the_known_pass(script, noted):
+            self.rewrites[script] = self._scrubber.marker
+
+
 @dataclass
 class _Scrubber:
     """Walks parsed trace content, replacing credentials and remembering what it replaced."""
@@ -265,11 +445,29 @@ class _Scrubber:
     marker: str = SCRUB_MARKER
     found: set[str] = field(default_factory=set)
     mimes: dict[str, str] = field(default_factory=dict)
+    _noted: list[str] | None = field(default=None, init=False, repr=False)
 
     def remember(self, value: str) -> None:
         """Keep a replaced value long enough to be worth scrubbing everywhere else too."""
+        if self._noted is not None and value and value != self.marker:
+            self._noted.append(value)
         if len(value) >= MIN_DISCOVERED_LENGTH and value != self.marker:
             self.found.add(value)
+
+    @contextlib.contextmanager
+    def noting(self) -> Iterator[list[str]]:
+        """Collect every value remembered inside the block, whatever its length.
+
+        Yields:
+            The list the values are added to, filled once the block ends.
+        """
+        outer, self._noted = self._noted, []
+        try:
+            yield self._noted
+        finally:
+            noted, self._noted = self._noted, outer
+            if outer is not None:
+                outer.extend(noted)
 
     def redact(self, value: JsonValue) -> JsonValue:
         """The marker in place of a scalar credential, or a container walked for its own.
@@ -337,10 +535,40 @@ class _Scrubber:
         are written as references is not rewritten here, but its credential is remembered, so
         the known-value pass replaces it.
         """
+        text = self._read_html(text)
         self._scrub_urls_in_text(html.unescape(text))
         pieces = _HTML_DELIMITER_REFERENCE.split(text)
         pieces[::2] = [_URL_IN_TEXT.sub(self._scrub_html_url, piece) for piece in pieces[::2]]
         return "".join(pieces)
+
+    def _read_html(self, text: str) -> str:
+        """Remember every credential an HTML body carries, and cut off markup it cannot read.
+
+        A body cut short inside a tag leaves that tag unparsed, so its attributes could hold
+        a credential no rule saw. That tail is replaced by the marker rather than kept.
+
+        Returns:
+            The body, with an unreadable tail replaced.
+
+        Raises:
+            TraceScrubError: The parser could not read the body.
+        """
+        finder = _HtmlCredentialFinder(self)
+        try:
+            finder.feed(text)
+            tail = finder.rawdata
+            finder.close()
+        except (AssertionError, ValueError) as error:
+            msg = "an HTML body could not be parsed"
+            raise TraceScrubError(msg) from error
+        for raw, replacement in finder.rewrites.items():
+            text = text.replace(raw, replacement)
+        if not tail.startswith("<"):
+            return text
+        if not text.endswith(tail):
+            msg = "an HTML body could not be parsed to its end"
+            raise TraceScrubError(msg)
+        return text[: len(text) - len(tail)] + self.marker
 
     def _scrub_html_url(self, match: re.Match[str]) -> str:
         """Scrub one URL as HTML writes it, keeping it byte for byte when it holds no credential."""
@@ -373,6 +601,8 @@ class _Scrubber:
     def _redact_url_piece(self, piece: str, *, plus_is_space: bool) -> str:
         """Remember one credential piece of a URL in every shape it may take, returning the encoded marker."""
         decoded = unquote_plus(piece) if plus_is_space else unquote(piece)
+        if decoded == self.marker:
+            return piece
         for shape in (piece, decoded):
             self.remember(shape)
             self.remember(shape.rstrip(_TRAILING_PUNCTUATION))
