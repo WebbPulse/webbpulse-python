@@ -25,6 +25,7 @@ from webbpulse.identity import (
     BaseIdentityHooks,
     ConfirmationFailed,
     EmailChangeHooks,
+    EmailSender,
     IdentitySettings,
     IdentityStores,
     InMemoryCredentialStore,
@@ -32,6 +33,7 @@ from webbpulse.identity import (
     InMemoryLoginAttemptStore,
     InMemoryRefreshTokenStore,
     RecordingEmailSender,
+    SesV2EmailSender,
     TokenService,
     build_identity_router,
     identity_prefix,
@@ -238,7 +240,7 @@ def sender() -> RecordingEmailSender:
     return RecordingEmailSender()
 
 
-def build_flows(kms: FakeKms, hooks: FakeHooks, stores: IdentityStores, sender: RecordingEmailSender) -> IdentityFlows:
+def build_flows(kms: FakeKms, hooks: FakeHooks, stores: IdentityStores, sender: EmailSender) -> IdentityFlows:
     """Identity flows wired to the fakes, with the recording email sender attached."""
     settings = make_settings()
     return IdentityFlows(
@@ -375,6 +377,30 @@ def test_requesting_an_email_change_mails_the_new_address_and_changes_nothing(
     assert sender.last_for(EMAIL) is None
     assert hooks.users[USER_ID]["email"] == EMAIL
     assert hooks.changes == []
+
+
+def test_an_email_change_to_an_ephemeral_address_never_calls_ses(
+    kms: FakeKms, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """The change request succeeds as usual while the mail to the e2e address is skipped."""
+    requests: list[dict[str, Any]] = []
+
+    class RecordingSesClient:
+        """Records each SES request, so the test can prove none was made."""
+
+        def send_email(self, **kwargs: Any) -> Any:
+            """Record the request and return a fixed message id."""
+            requests.append(kwargs)
+            return {"MessageId": "msg-1"}
+
+    sender = SesV2EmailSender(RecordingSesClient(), from_address="no-reply@example.com")
+    flows = build_flows(kms, hooks, stores, sender)
+
+    flows.request_email_change(user_id=USER_ID, new_email="e2e-run-123@e2e.invalid")
+    assert requests == []
+
+    flows.request_email_change(user_id=USER_ID, new_email=NEW_EMAIL)
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(

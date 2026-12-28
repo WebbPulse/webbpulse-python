@@ -2214,7 +2214,9 @@ class IdentityFlows:
             best_effort: Whether a failure is logged and tolerated rather than reported.
 
         Returns:
-            `True` when the message was sent, `False` when a best-effort send failed.
+            `True` when the message was sent, `False` when a best-effort send failed or the
+            sender skipped the recipient. A skip is not a failure: it is neither reported nor
+            counted, so the flow answers as it does for a sent message.
 
         Raises:
             LoginRejected: `EMAIL_UNAVAILABLE` with status 503 when a reported send fails.
@@ -2224,7 +2226,7 @@ class IdentityFlows:
         assert self._email is not None
         purpose = message.tags.get("purpose", "unknown")
         try:
-            self._email.send(message)
+            message_id = self._email.send(message)
         except EmailSendFailed as exc:
             self._count_send_failure(purpose)
             if not best_effort:
@@ -2245,7 +2247,7 @@ class IdentityFlows:
                 },
             )
             return False
-        return True
+        return bool(message_id)
 
     def _count_send_failure(self, purpose: str) -> None:
         """Emit one `IdentityEmailSendFailed` count, logging and swallowing any failure.
