@@ -10,9 +10,11 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from webbpulse import ratelimit
 from webbpulse.dynamodb import Repository
 from webbpulse.identity import (
     ACCOUNT_DISABLED,
@@ -428,6 +430,37 @@ def test_build_dynamo_router_mounts_the_discovery_routes(identity_tables: Any, f
     assert any("openid-configuration" in path for path in paths)
 
 
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("code", ["ResourceNotFoundException", "AccessDeniedException"])
+def test_a_deployed_router_needs_a_usable_rate_limits_table(
+    environment: str, code: str, fake_kms: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Staging fails to start too, though its limits are off, so the gap never reaches production."""
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "svc-api")
+    monkeypatch.setenv("DYNAMODB_TABLE_PREFIX", "svc")
+    monkeypatch.setattr(ratelimit, "_probed_tables", set())
+    settings = make_settings().model_copy(update={"environment": environment})
+    error: ClientError | None = ClientError({"Error": {"Code": code, "Message": "no"}}, "GetItem")
+
+    def fake_get(self: Repository, key: Any, *, consistent: bool = False) -> None:
+        """Fail the read while `error` is set."""
+        del self, key, consistent
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(Repository, "get", fake_get)
+
+    def build() -> object:
+        """The router a product mounts, over its prefixed tables."""
+        return build_dynamo_router(settings, DynamoUsersHooks(prefix="svc"), prefix="svc", kms_client=fake_kms)
+
+    with pytest.raises(ratelimit.RateLimitTableUnavailableError, match="svc-rate-limits"):
+        build()
+
+    error = None
+    assert build() is not None
+
+
 def test_build_dynamo_router_accepts_substituted_stores(fake_kms: Any) -> None:
     """A test passes in-memory stores, so the router needs no table at all."""
     router = build_dynamo_router(
@@ -539,6 +572,7 @@ def test_the_glue_stores_write_without_a_sink_by_default(identity_tables: Any) -
     assert tokens.get("t1") == _refresh_token()
 
 
+@pytest.mark.usefixtures("rate_limit_table")
 def test_build_dynamo_router_hands_the_sink_to_the_stores_it_builds(
     identity_tables: Any, fake_kms: Any, users: DynamoUsersRepository[User]
 ) -> None:

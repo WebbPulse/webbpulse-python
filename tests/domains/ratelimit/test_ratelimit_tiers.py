@@ -276,6 +276,7 @@ def test_check_key_fails_open(
     """A table failure allows the request, logs the fail-open WARNING and emits the metric."""
     assert rate_limit_table is not None
     limiter = _limiter()
+    monkeypatch.setattr(limiter, "on_error", "open")
     emitted: list[dict[str, Any]] = []
     monkeypatch.setattr(ratelimit, "emit", lambda **kwargs: emitted.append(kwargs))
     monkeypatch.setattr(limiter, "metrics_enabled", True)
@@ -293,6 +294,26 @@ def test_check_key_fails_open(
     assert decision.failed_open is True
     assert any(getattr(record, "rate_limit_failed_open", False) for record in caplog.records)
     assert emitted[0]["dimensions"] == {"LimitClass": "tier", "Operation": "check"}
+
+
+def test_check_key_is_refused_by_default_when_it_cannot_count(
+    rate_limit_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tiered limiter built without `on_error` refuses a key it cannot count."""
+    assert rate_limit_table is not None
+    limiter = _limiter()
+
+    def explode(*args: Any, **kwargs: Any) -> Any:
+        """Raise in place of a DynamoDB call."""
+        msg = "table gone"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(limiter, "update", explode)
+
+    decision = limiter.check_key("user", "u1", Quota(per_minute=1), now=NOW)
+
+    assert decision.allowed is False
+    assert decision.failed_closed is True
 
 
 def test_check_subject_counts_reads_and_writes_separately(rate_limit_table: Any) -> None:

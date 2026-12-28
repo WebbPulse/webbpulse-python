@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +29,7 @@ from webbpulse.identity import (
     RefreshTokenRecord,
     email_key,
     ip_key,
+    lockout_state,
 )
 from webbpulse.identity import storage as identity_storage
 
@@ -414,6 +416,25 @@ def test_a_failed_attempt_write_reports_nothing() -> None:
     with pytest.raises(ClientError):
         store.record(LoginAttempt(identity_key="k", attempted_at="2026-12-10T00:00:01Z", outcome="failure"))
     assert sink.events == []
+
+
+@pytest.mark.usefixtures("dynamodb_resource")
+def test_unreadable_attempts_lock_the_account_and_emit_a_metric(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing table reads as a short lock, never as a history with no failures."""
+    monkeypatch.setenv("TESTING", "")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    store = DynamoLoginAttemptStore(_repo(LOGIN_ATTEMPTS_TABLE))
+
+    state = lockout_state(store.recent(email_key("a@example.test")))
+
+    assert state.locked is True
+    assert 0 < state.retry_after_seconds() <= 5
+    document = json.loads(capsys.readouterr().out.strip())
+    assert document["LockoutFailedClosed"] == 1.0
+    assert document["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "WebbPulse/Identity"
+    assert "a@example.test" not in json.dumps(document)
 
 
 @pytest.mark.usefixtures("attempt_table")

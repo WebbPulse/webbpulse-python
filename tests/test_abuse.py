@@ -213,6 +213,22 @@ def test_signup_velocity_allows_when_the_counter_fails_open() -> None:
     assert run(detector.evaluate(new_org_id(), window(signup()))).action == "allow"
 
 
+def test_signup_velocity_allows_when_a_closed_limiter_cannot_count(
+    limiter: RateLimiter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default `RateLimiter` refuses on an outage, and that refusal never suspends an org."""
+
+    def explode(*args: Any, **kwargs: Any) -> Any:
+        """Raise in place of the DynamoDB update."""
+        msg = "table gone"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(limiter, "update", explode)
+    detector = SignupVelocityDetector(limiter, key="ip", limit=1, window_seconds=60)
+
+    assert run(detector.evaluate(new_org_id(), window(signup()))).action == "allow"
+
+
 def test_signup_velocity_refuses_a_bad_threshold_or_an_allow_action() -> None:
     """A limit or window below one, or a trip that allows, is a programming error."""
     counter = FakeCounter(RateLimitDecision(allowed=True, limit=1, remaining=1, reset_after=1, window_seconds=60))

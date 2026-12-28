@@ -1023,6 +1023,7 @@ def test_an_empty_batch_is_answered_with_no_failures(events_client: tuple[TestCl
     assert client.post(DEFAULT_EVENTS_PATH, json=[]).json() == {"batchItemFailures": []}
 
 
+@pytest.mark.usefixtures("rate_limit_table")
 def test_the_auth_routes_are_untouched(events_client: tuple[TestClient, IdentityStores]) -> None:
     """Mounting the stream route leaves the `/api/auth` prefix and its documents alone."""
     client, _ = events_client
