@@ -5,6 +5,22 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.253.0
+
+### Changed
+
+- In an agent session (`CLAUDE_CODE_SESSION_ID` set), `webbpulse-gh pr create` and the `webbpulse-gh-pre-push` hook now refuse to run when `WEBBPULSE_AGENT_ID` is unset, and record nothing (PLAT-1048). A script that pushes or opens pull requests must export it. Outside an agent session nothing changes.
+- An hourly usage counter item in `DynamoUsageCounter` now holds at most 256 batch ids; further batches go to overflow items next to it, so a busy counter no longer hits DynamoDB's item size limit (PLAT-955). Rolling back below 0.253.0 after an hour overflows can undercount or double-count that hour, or make `hourly_totals` raise.
+- `window_total` and reads of the open hour now use a consistent `Query`, so a role that calls `window_total` needs `dynamodb:Query` on the usage table (PLAT-955).
+
+### Fixed
+
+- `Repository.put`, `update` and `delete` could send a wrong value in a write condition when several threads shared one DynamoDB client, so a condition that should have refused a write could let it through (PLAT-1060). A retried usage batch could be counted twice. Each condition is now built on its own.
+
+### Security
+
+- `user_code` and `device_code` are now redacted in URLs, spans and logs, and masked as log field names (PLAT-1051). Until now the device sign-in page's URL carried the user code into traces.
+
 ## 0.252.0
 
 Includes the breaking change in 0.251.0. A product coming from 0.250.0 or earlier needs the rate-limit table, prefix and role grant described there before it takes this version.
