@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.254.0
+
+### Added
+
+- `ApiKeyView` gains an optional `created_by`, so the shared API key list, create and rotate answers name who created each key (PLAT-1067). A rotated key names whoever asked for the rotation. Only callers who may already list a tenant's keys see it.
+
+### Security
+
+- `DynamoOrgDirectory.get_membership` now always reads consistently, so a removed member or a changed role takes effect on the next request (PLAT-1064). The call uses twice the read capacity. `orgs_for_user` stays eventually consistent and must not be used to authorize.
+
 ## 0.253.0
 
 ### Changed
