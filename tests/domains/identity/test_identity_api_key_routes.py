@@ -487,13 +487,15 @@ def test_every_answer_names_the_recorded_creator(store: InMemoryApiKeyStore) -> 
     }
 
 
-def test_a_key_with_no_recorded_creator_is_listed_with_null(store: InMemoryApiKeyStore) -> None:
+def test_a_key_someone_makes_for_themselves_names_them(store: InMemoryApiKeyStore) -> None:
     client = build(store)
     made = create(client).json()
     (listed,) = client.get("/api-keys", headers=ADMIN).json()["items"]
 
-    assert made["created_by"] is None
-    assert listed["created_by"] is None
+    (record,) = store.list_for_tenant("t1")
+    assert record.created_by is None
+    assert made["created_by"] == "alice"
+    assert listed["created_by"] == "alice"
 
 
 def test_a_view_saved_before_the_creator_was_shown_still_loads(store: InMemoryApiKeyStore) -> None:
