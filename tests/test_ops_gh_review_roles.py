@@ -90,7 +90,9 @@ def test_a_marked_approval_at_the_head_counts() -> None:
         pytest.param(_review(f"SEC review: APPROVE at {HEAD}"), id="unmarked, submitted after the cutover"),
         pytest.param(_review(LEGACY, at=CUTOVER), id="unmarked, submitted at the cutover"),
         pytest.param(_review(commit=OTHER), id="on another commit"),
-        pytest.param(_review(f"ok\n\nReview-Role: sec\nReviewed-Head: {OTHER}"), id="trailer names another commit"),
+        pytest.param(
+            _review(f"ok\n\nReview-Role: sec\nReviewed-Head: {OTHER}"), id="rebased, trailer names the old head"
+        ),
         pytest.param(_review(login="webbpulse-agent[bot]"), id="another account"),
         pytest.param(_review(f"{MARKED}\nReview-Role: sec"), id="duplicate role trailer"),
         pytest.param(_review(f"{MARKED}\nReviewed-Head: {HEAD}"), id="duplicate head trailer"),
@@ -98,7 +100,7 @@ def test_a_marked_approval_at_the_head_counts() -> None:
         pytest.param(_review(f"ok\n\nReview-Role: plat\nReviewed-Head: {HEAD}"), id="another role"),
         pytest.param(_review("ok\n\nReview-Role: sec"), id="no head trailer"),
         pytest.param(_review(f"{LEGACY}\n\nReview-Role: plat", at=BEFORE), id="legacy line with another role"),
-        pytest.param(_review(LEGACY.replace(HEAD, OTHER), at=BEFORE), id="legacy line names another commit"),
+        pytest.param(_review(LEGACY.replace(HEAD, OTHER), at=BEFORE), id="rebased, legacy line names the old head"),
         pytest.param(_review(f"SEC review: APPROVE at {HEAD} (scope: ci.yml)", at=BEFORE), id="legacy line has more"),
         pytest.param(_review(LEGACY, at=BEFORE, commit=OTHER), id="legacy approval on another commit"),
         pytest.param(_review(state="COMMENTED"), id="a comment"),
@@ -148,6 +150,25 @@ def test_a_later_rejection_or_dismissal_voids_an_approval(
     voiding = _review(body, state=state, at=BEFORE + delay)
     assert not _approved(approval, voiding)
     assert not _approved(voiding, approval)
+
+
+@pytest.mark.parametrize("state", ["CHANGES_REQUESTED", "DISMISSED"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"SEC review: REQUEST CHANGES at {OTHER}",
+        f"SEC review: blocked\n\nReview-Role: sec\nReviewed-Head: {OTHER}",
+        f"This leaks a token.\n\nReview-Role: sec\nReviewed-Head: {OTHER}",
+    ],
+)
+def test_a_rejection_moved_to_the_head_by_a_rebase_still_voids(state: str, body: str) -> None:
+    """A rejection needs only its `commit_id` at the head, even when its body names an older commit.
+
+    Args:
+        state: The rejection's state.
+        body: The rejection's text.
+    """
+    assert not _approved(_review(at=BEFORE), _review(body, state=state, at=AFTER))
 
 
 def test_a_rejection_of_another_commit_does_not_void_an_approval() -> None:

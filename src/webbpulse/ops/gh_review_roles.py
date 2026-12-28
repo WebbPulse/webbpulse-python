@@ -302,15 +302,17 @@ def _is_role_review(review: PullRequestReview, role: str, head_sha: str) -> bool
         head_sha: The commit.
 
     Returns:
-        True for a review with exactly the two trailers `role_trailers` writes. For security,
-        True too for requested changes or a dismissal under the `SEC review` prefix, whenever
-        submitted, and for a review without trailers submitted before `CUTOVER` whose first
-        line approves this commit.
+        True for a review with exactly the two trailers `role_trailers` writes. True too for
+        requested changes or a dismissal that names the role in a trailer or, for security,
+        opens with `SEC review`, whichever commit its body names. For security, True as well
+        for a review without trailers submitted before `CUTOVER` whose first line approves
+        this commit.
     """
     body = review["body"] or ""
-    if role == "sec" and review["state"] in VOIDING_STATES and _has_sec_prefix(body):
-        return True
     lines = body.splitlines()
+    names_role = f"{REVIEW_ROLE_TRAILER}: {role}" in lines or (role == "sec" and _has_sec_prefix(body))
+    if review["state"] in VOIDING_STATES and names_role:
+        return True
     trailers = [line for line in lines if TRAILER_PATTERN.match(line)]
     if trailers:
         return sorted(trailers) == sorted(role_trailers(role, head_sha).splitlines())
@@ -327,11 +329,17 @@ def is_role_approval(reviews: Sequence[PullRequestReview], *, role: ReviewRole, 
     Only reviews by `webbpulse-reviewer[bot]` whose `commit_id` is `head_sha` are considered. One
     speaks for the role when its body has exactly one `Review-Role` line naming the role and one
     `Reviewed-Head` line naming `head_sha`. A review submitted before `CUTOVER` may instead open
-    with exactly `SEC review: APPROVE at <head_sha>`, and counts whenever this is asked. A
-    `SEC review` that requested changes or was dismissed counts against the approval with or
-    without trailers, before or after `CUTOVER`. The latest of these by `submitted_at` decides,
-    so later requested changes, a dismissal or a role comment ends an approval. Reviews that
-    cannot be ordered are never an approval.
+    with exactly `SEC review: APPROVE at <head_sha>`, and counts whenever this is asked.
+
+    The sha in the body is the proof of what was reviewed. When GitHub rebases a stacked pull
+    request it moves an existing review's `commit_id` to the new head and keeps it approved, so
+    `commit_id` alone shows nothing and an approval needs both to be `head_sha`.
+
+    Requested changes or a dismissal need only `commit_id` to be `head_sha`, whichever sha the
+    body names and whenever submitted, when a trailer names the role or the body opens with
+    `SEC review`. The latest of all these by `submitted_at` decides, so later requested changes,
+    a dismissal or a role comment ends an approval. Reviews that cannot be ordered are never an
+    approval.
 
     This stops mistakes, not deliberate misuse. The trailer is plain text, anyone who can mint
     the Reviewer App's token can post it directly, agent ids are self-reported, and the roster
