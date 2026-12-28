@@ -460,7 +460,7 @@ def _mount_mfa_passkey(
 
 PASSKEY_ROUTE_RESPONSES: Final[dict[tuple[str, str], dict[int, str]]] = {
     ("POST", PASSKEY_REGISTER_OPTIONS_PATH): {
-        401: "No bearer token was presented",
+        401: "No bearer token was presented, or the account may not sign in",
         404: "No such account",
         429: "Too many registration attempts from this address",
     },
@@ -476,7 +476,7 @@ PASSKEY_ROUTE_RESPONSES: Final[dict[tuple[str, str], dict[int, str]]] = {
         429: "Too many attempts from this address",
     },
     ("POST", LOGIN_PASSKEY_VERIFY_PATH): {
-        401: "The assertion was refused",
+        401: "The assertion was refused, or the account may not sign in",
         403: "Passwordless sign in is closed on this deployment",
         429: "Too many attempts from this address",
     },
@@ -487,12 +487,12 @@ PASSKEY_ROUTE_RESPONSES: Final[dict[tuple[str, str], dict[int, str]]] = {
         429: "Too many attempts from this address",
     },
     ("POST", LOGIN_MFA_PASSKEY_VERIFY_PATH): {
-        401: "The MFA ticket or the assertion was refused",
+        401: "The MFA ticket or the assertion was refused, or the account may not sign in",
         403: "Passkeys cannot complete sign in on this deployment",
         429: "Too many attempts from this address",
     },
     ("POST", STEP_UP_PASSKEY_OPTIONS_PATH): {
-        401: "No bearer token was presented",
+        401: "No bearer token was presented, or the account may not sign in",
         404: "No passkey is registered on this account, or no such account",
         429: "Too many attempts from this address",
         501: "Passkeys are not configured on this deployment",

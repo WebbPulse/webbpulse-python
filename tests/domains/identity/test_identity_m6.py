@@ -62,7 +62,7 @@ from webbpulse.identity import (
 )
 from webbpulse.identity import totp as totp_module
 from webbpulse.identity.crypto import SecretMasterKeyCipher
-from webbpulse.identity.flows import PASSWORD_CREDENTIAL_TYPE, IdentityFlows, MfaChallengeRequired
+from webbpulse.identity.flows import PASSWORD_CREDENTIAL_TYPE, IdentityFlows, LoginRejected, MfaChallengeRequired
 from webbpulse.identity.mfa import MfaChallenge
 from webbpulse.identity.oauth import (
     AMR_OAUTH,
@@ -1290,8 +1290,9 @@ def test_an_oauth_login_respects_may_authenticate(hooks: FakeHooks, stores: Iden
     flows = IdentityFlows(settings, hooks, stores, TokenService(settings, kms), kms_client=kms)
     user = hooks.add(EMAIL, email_verified=True)
 
-    with pytest.raises(AuthenticationRefused):
+    with pytest.raises(LoginRejected) as caught:
         flows.issue_for_oauth(user, provider=GOOGLE_PROVIDER)
+    assert caught.value.error_code == "ACCOUNT_DISABLED"
 
 
 def _totp_now(seed: str) -> str:
@@ -1959,6 +1960,19 @@ def test_a_login_completes_in_the_browser_that_started_it(link_client: Any, hook
     assert any(c.startswith(f'{OAUTH_LINK_BINDING_COOKIE}=""') for c in cookies)
     assert response.headers.get_list("cache-control") == ["no-store"]
     assert response.headers.get_list("pragma") == ["no-cache"]
+
+
+def test_a_disabled_account_is_sent_back_with_its_refusal_code(link_client: Any, hooks: FakeHooks) -> None:
+    """The callback redirects with `ACCOUNT_DISABLED` and starts no session."""
+    settings = make_settings()
+    state = _link_github_then_start_login(link_client, hooks)
+    hooks.refuse = "This account is disabled."
+
+    response = link_client.get(f"{identity_prefix(settings)}/oauth/callback?state={state}&code=abc")
+
+    assert response.status_code == 303
+    assert parse_qs(urlsplit(response.headers["location"]).query)["oauth_error"] == ["ACCOUNT_DISABLED"]
+    assert not any(c.startswith(f"{settings.cookie_name}=") for c in response.headers.get_list("set-cookie"))
 
 
 def test_an_mfa_ticket_travels_in_the_fragment_not_the_query(

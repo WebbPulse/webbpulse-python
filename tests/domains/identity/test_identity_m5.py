@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import struct
@@ -960,7 +961,7 @@ class TestFlowRules:
         challenge = flows.begin_passkey_login()
         credential = authenticator.assertion(_challenge_of(challenge.options))
         hooks.refuse = "This account is disabled."
-        with pytest.raises(AuthenticationRefused):
+        with pytest.raises(LoginRejected):
             flows.login_with_passkey(challenge_id=challenge.challenge_id, credential=credential)
 
     def test_passwordless_off_refuses_both_login_legs(
@@ -1928,7 +1929,7 @@ class TestStepUpFlows:
         challenge = flows.begin_passkey_step_up(user_id=USER_ID)
         assertion = authenticator.assertion(_challenge_of(challenge.options))
         hooks.refuse = "This account is closed."
-        with pytest.raises(AuthenticationRefused):
+        with pytest.raises(LoginRejected):
             flows.step_up_with_passkey(
                 user_id=USER_ID,
                 session_id="session-1",
@@ -2340,7 +2341,7 @@ class TestPasskeySecondFactor:
         ticket = _password_challenge(flows).ticket
         hooks.refuse = "Disabled."
 
-        with pytest.raises(AuthenticationRefused):
+        with pytest.raises(LoginRejected):
             _answer_with_passkey(flows, ticket, authenticator)
 
     def test_a_passkey_first_factor_is_not_offered_again(
@@ -2697,3 +2698,99 @@ def test_a_disabled_account_cannot_delete_a_passkey(
         flows.delete_passkey(user_id=USER_ID, credential_id=record.credential_id)
 
     assert [row.credential_id for row in flows.list_passkeys(user_id=USER_ID)] == [record.credential_id]
+
+
+def _assert_refused_as_disabled(response: Any, caplog: pytest.LogCaptureFixture) -> None:
+    """Assert login's own 401 for a barred account, with no session and no error log."""
+    assert response.status_code == 401, response.text
+    assert response.json()["error_code"] == "ACCOUNT_DISABLED"
+    assert response.json()["message"] == "This account is disabled."
+    assert "access_token" not in response.json()
+    assert "set-cookie" not in response.headers
+    assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+def test_passkey_login_answers_401_for_a_disabled_account(
+    client: TestClient,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    passkeys: PasskeyService,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A valid assertion for a barred account is a 401 with the hook's code, not a 500."""
+    seed_account(hooks, stores)
+    authenticator, _ = enrol_passkey(passkeys)
+    options = client.post(f"{prefix()}{LOGIN_PASSKEY_OPTIONS_PATH}", json={}).json()
+    assertion = authenticator.assertion(options["publicKey"]["challenge"])
+    hooks.refuse = "This account is disabled."
+
+    response = client.post(
+        f"{prefix()}{LOGIN_PASSKEY_VERIFY_PATH}",
+        json={"challenge_id": options["challenge_id"], "credential": assertion},
+    )
+
+    _assert_refused_as_disabled(response, caplog)
+
+
+@pytest.mark.parametrize("path", [PASSKEY_REGISTER_OPTIONS_PATH, STEP_UP_PASSKEY_OPTIONS_PATH])
+def test_passkey_options_answer_401_for_a_disabled_account(
+    path: str,
+    client: TestClient,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A live token on a barred account cannot start a registration or a step-up."""
+    seed_account(hooks, stores)
+    token = _password_login(client)
+    _enrol_authenticator_over_http(client, token)
+    client.cookies.clear()
+    hooks.refuse = "This account is disabled."
+
+    response = client.post(f"{prefix()}{path}", headers={"Authorization": f"Bearer {token}"}, json={})
+
+    _assert_refused_as_disabled(response, caplog)
+
+
+def test_passkey_step_up_answers_401_for_a_disabled_account(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An account barred after the options were issued gets no fresher token."""
+    seed_account(hooks, stores)
+    token = _password_login(client)
+    auth = {"Authorization": f"Bearer {token}"}
+    authenticator = _enrol_authenticator_over_http(client, token)
+    options = client.post(f"{prefix()}{STEP_UP_PASSKEY_OPTIONS_PATH}", headers=auth, json={}).json()
+    assertion = authenticator.assertion(options["publicKey"]["challenge"])
+    hooks.refuse = "This account is disabled."
+
+    response = client.post(
+        f"{prefix()}{STEP_UP_PATH}",
+        headers=auth,
+        json={"challenge_id": options["challenge_id"], "credential": assertion},
+    )
+
+    _assert_refused_as_disabled(response, caplog)
+
+
+def test_mfa_passkey_answers_401_for_a_disabled_account(
+    hooks: FakeHooks, stores: IdentityStores, kms: FakeKms, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An account barred between the two login legs gets login's refusal and no session."""
+    seed_account(hooks, stores)
+    flows = _second_factor_flows(hooks, stores, kms)
+    assert flows.passkeys is not None
+    authenticator, _ = enrol_passkey(flows.passkeys)
+    with _second_factor_client(hooks, stores, kms, enabled=True) as client:
+        login = client.post(f"{prefix()}{LOGIN_PATH}", json={"email": EMAIL, "password": PASSWORD}).json()
+        ticket = login["mfa_ticket"]
+        options = client.post(f"{prefix()}{LOGIN_MFA_PASSKEY_OPTIONS_PATH}", json={"mfa_ticket": ticket}).json()
+        assertion = authenticator.assertion(options["publicKey"]["challenge"])
+        hooks.refuse = "This account is disabled."
+
+        response = client.post(
+            f"{prefix()}{LOGIN_MFA_PASSKEY_VERIFY_PATH}",
+            json={"mfa_ticket": ticket, "challenge_id": options["challenge_id"], "credential": assertion},
+        )
+
+    _assert_refused_as_disabled(response, caplog)

@@ -26,6 +26,7 @@ import webbpulse.security as security
 from webbpulse.identity import (
     AMR_SSO,
     SSO_CONNECTION_CLAIM,
+    AuthenticationRefused,
     BaseIdentityHooks,
     DnsPythonTxtResolver,
     DomainVerificationUnavailable,
@@ -1110,6 +1111,28 @@ def test_a_refused_resolution_redirects_with_its_code(client: TestClient, provid
     )
     assert response.status_code == 303
     assert response.headers["location"] == f"{FRONTEND}/home?sso_error=SSO_DOMAIN_NOT_VERIFIED"
+
+
+def test_a_disabled_account_is_sent_back_with_its_refusal_code(
+    client: TestClient, provider: FakeOidcProvider, hooks: FakeHooks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The callback redirects with `ACCOUNT_DISABLED` and starts no session."""
+
+    def refuse(user: Mapping[str, Any]) -> None:
+        """Refuse every account as disabled."""
+        msg = "This account is disabled."
+        raise AuthenticationRefused(msg, error_code="ACCOUNT_DISABLED")
+
+    params = start_through_the_route(client, provider)
+    monkeypatch.setattr(hooks, "may_authenticate", refuse)
+    response = client.get(
+        f"{PREFIX}/sso/oidc/{CONNECTION_ID}/callback",
+        params={"state": params["state"], "code": "code-1", "iss": IDP_ISSUER},
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == f"{FRONTEND}/home?sso_error=ACCOUNT_DISABLED"
+    cookie_name = make_settings().cookie_name
+    assert not any(c.startswith(f"{cookie_name}=") for c in response.headers.get_list("set-cookie"))
 
 
 def test_the_start_route_answers_404_json_for_an_unknown_address(client: TestClient) -> None:
