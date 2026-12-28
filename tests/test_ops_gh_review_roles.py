@@ -299,6 +299,15 @@ def test_verify_succeeds_on_an_approval_at_the_head_with_the_agent_token() -> No
     assert {request.headers["Authorization"] for request in github.requests} == {f"Bearer {TOKEN}"}
 
 
+def test_a_legacy_approval_may_name_the_pull_request_it_is_stacked_on() -> None:
+    """The stack note is accepted with the full head sha, and with nothing less."""
+    line = f"SEC review: APPROVE at {HEAD} (stacked on #120)"
+    assert _approved(_review(f"{line}\n\nNo findings.", at=BEFORE))
+    assert not _approved(_review(line.replace(HEAD, OTHER), at=BEFORE))
+    assert not _approved(_review(line.replace(HEAD, HEAD[:12]), at=BEFORE))
+    assert not _approved(_review(f"{line} (scope: ci.yml)", at=BEFORE))
+
+
 def test_verify_after_the_cutover_accepts_a_legacy_approval_submitted_before_it() -> None:
     """The submission time decides, not the time of the check."""
     assert CUTOVER.timestamp() < NOW
@@ -322,6 +331,18 @@ def test_verify_refuses_without_an_approval() -> None:
     assert out == ""
     assert len(err.splitlines()) == 1
     assert "no current sec approval" in err
+
+
+@pytest.mark.parametrize("agent", ["a1", "someone-else", ""])
+def test_verify_ignores_the_agent_id(agent: str) -> None:
+    """The calling agent's id neither grants nor withholds an approval.
+
+    Args:
+        agent: The id passed.
+    """
+    argv = [str(NUMBER), "-R", REPO, "--role", "sec", "--commit", HEAD, "--agent-id", agent]
+    assert _verify(GitHub(reviews=[_review()]), *argv)[0] == EXIT_OK
+    assert _verify(GitHub(), *argv)[0] == EXIT_NOT_APPROVED
 
 
 def test_verify_refuses_a_commit_that_is_not_the_head() -> None:

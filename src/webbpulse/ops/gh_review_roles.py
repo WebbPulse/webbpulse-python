@@ -18,6 +18,9 @@ token, never the Reviewer App's:
 
     webbpulse-gh-review-verify 395 -R WebbPulse/webbpulse-python --role sec --commit <sha>
 
+Its optional `--agent-id` names the calling agent for local command hooks that require one. It is
+never read, so it cannot change the answer.
+
 This stops mistakes, not deliberate misuse. The trailer is plain text, anyone who can mint the
 Reviewer App's token can post it directly, agent ids are self-reported, and the roster is a file
 the user can edit.
@@ -87,10 +90,11 @@ __all__ = [
 ReviewRole = Literal["sec"]
 """The roles a review can be marked with."""
 
-CUTOVER: Final = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+CUTOVER: Final = datetime(2027, 1, 4, tzinfo=UTC)
 """When `SEC review: APPROVE at <sha>` approvals without trailers stop counting, by submission time.
 
-The release sets it to its own release time. An approval submitted earlier counts for good.
+It falls after the planned install, so approvals written while the old tool is still in use count.
+An approval submitted earlier counts for good.
 """
 
 PROG: Final = "webbpulse-gh-review-verify"
@@ -105,7 +109,7 @@ VOIDING_STATES: Final = frozenset({"CHANGES_REQUESTED", "DISMISSED"})
 REPOSITORY_PATTERN: Final = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 COMMIT_PATTERN: Final = re.compile(r"^[0-9a-f]{40}$")
 TRAILER_PATTERN: Final = re.compile(rf"^\W*({REVIEW_ROLE_TRAILER}|{REVIEWED_HEAD_TRAILER})\W*:", re.IGNORECASE)
-LEGACY_APPROVAL_PATTERN: Final = re.compile(r"SEC review: APPROVE at ([0-9a-f]{40})")
+LEGACY_APPROVAL_PATTERN: Final = re.compile(r"SEC review: APPROVE at ([0-9a-f]{40})(?: \(stacked on #[0-9]+\))?")
 SEC_PREFIX: Final = "sec review"
 PREFIX_MARKUP: Final = "*#> \t"
 
@@ -329,7 +333,9 @@ def is_role_approval(reviews: Sequence[PullRequestReview], *, role: ReviewRole, 
     Only reviews by `webbpulse-reviewer[bot]` whose `commit_id` is `head_sha` are considered. One
     speaks for the role when its body has exactly one `Review-Role` line naming the role and one
     `Reviewed-Head` line naming `head_sha`. A review submitted before `CUTOVER` may instead open
-    with exactly `SEC review: APPROVE at <head_sha>`, and counts whenever this is asked.
+    with exactly `SEC review: APPROVE at <head_sha>`, optionally followed by ` (stacked on #<n>)`,
+    and counts whenever this is asked. Any other text on that line, such as a scope that limits
+    the approval, is not a role approval.
 
     The sha in the body is the proof of what was reviewed. When GitHub rebases a stacked pull
     request it moves an existing review's `commit_id` to the new head and keeps it approved, so
@@ -386,6 +392,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--role", required=True, choices=REVIEW_ROLES, help="the role whose approval is needed")
     parser.add_argument(
         "--commit", required=True, type=commit_argument, help="the commit it must be for, which must be the head"
+    )
+    parser.add_argument(
+        "--agent-id", default=None, help="the calling agent's id, for local command hooks; does not affect the result"
     )
     return parser
 

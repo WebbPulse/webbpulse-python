@@ -490,9 +490,12 @@ included, ends it. Exit `3` means no approval, `1` that it could not be checked:
 webbpulse-gh-review-verify 395 -R WebbPulse/webbpulse-python --role sec --commit <sha>
 ```
 
+An optional `--agent-id` satisfies local command hooks that require one; it does not affect the
+result.
+
 `webbpulse.ops.gh_review_roles.is_role_approval` makes the same decision in Python. An approval
 without trailers counts only if it was submitted before `CUTOVER` in that module and its first
-line is exactly `SEC review: APPROVE at <sha>`. A "SEC review" that requested changes or was
+line is exactly `SEC review: APPROVE at <sha>`, optionally followed by ` (stacked on #<n>)`. A "SEC review" that requested changes or was
 dismissed counts against an approval with or without trailers, whenever it was submitted.
 
 This prevents mistakes; it is not a security boundary. An agent can name any id, any process
