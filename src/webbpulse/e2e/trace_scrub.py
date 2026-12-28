@@ -32,6 +32,10 @@ a credential, whatever the value is:
   so `/invites/accept/<token>` keeps `accept`. A hash route such as `#/invites/<token>` is
   read the same way.
 
+The URL rules also run over HTML and plain text bodies, inline or saved as resources, where
+a path counts wherever it opens a quoted attribute, a tag's text or a word. Character
+references in HTML are read as the characters they stand for.
+
 Each value found that way is then also scrubbed wherever else it appears, beside the known
 secrets the caller passes in, including inside bodies inlined as base64, which are decoded
 for it whatever their content type. Cookie attributes such as `Domain` and `Path`, and
@@ -49,6 +53,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import json
 import pathlib
 import re
@@ -112,6 +117,8 @@ _SNAPSHOT_VALUE_KEYS: Final = ("value", "__playwright_value_")
 _JSON_LINES_SUFFIXES: Final = (".trace", ".network")
 _JSON_SUFFIXES: Final = (".json", ".stacks")
 _FORM_MIME: Final = "application/x-www-form-urlencoded"
+_HTML_MIMES: Final = ("text/html", "application/xhtml+xml")
+_PLAIN_TEXT_MIME: Final = "text/plain"
 _NON_ALNUM: Final = re.compile(r"[^a-z0-9]")
 _QUERY_CREDENTIAL_KEYS: Final = frozenset(
     {"code", "codeverifier", "key", "sig", "signature", "xamzsignature", "xamzcredential"}
@@ -119,7 +126,10 @@ _QUERY_CREDENTIAL_KEYS: Final = frozenset(
 _PAIRED_WITH_CODE: Final = "state"
 _LOCATION_HEADERS: Final = frozenset({"location", "content-location"})
 _QUERY_STRING_KEY: Final = "querystring"
-_URL_IN_TEXT: Final = re.compile(r"(?:[a-z][a-z0-9+.\-]*://|(?<![^\s(=])/)[^\s\"'<>]+", re.IGNORECASE)
+_URL_IN_TEXT: Final = re.compile(r"(?:(?<![a-z0-9+.\-])[a-z0-9+.\-]+://|(?<![^\s(=\"'>])/)[^\s\"'<>]+", re.IGNORECASE)
+_HTML_DELIMITER_REFERENCE: Final = re.compile(
+    r"(&(?:quot|apos|lt|gt|nbsp|#0*(?:9|10|13|32|34|39|60|62)|#x0*(?:9|a|d|20|22|27|3c|3e));)", re.IGNORECASE
+)
 _NAME_SHAPE: Final = re.compile(r"[A-Za-z][a-z]{0,23}(?:[-_.](?:[a-z]{1,24}|[0-9]{1,20}))*")
 _TOKEN_ROUTES: Final = frozenset(
     {
@@ -231,6 +241,18 @@ def is_credential_header(name: str) -> bool:
     return lowered in CREDENTIAL_HEADERS or bool(_HEADER_HINT.search(lowered)) or is_credential_key(lowered)
 
 
+def _is_structured_mime(mime: str) -> bool:
+    """Whether a body of this content type is JSON or a form, and so must decode as UTF-8."""
+    lowered = mime.lower()
+    return "json" in lowered or _FORM_MIME in lowered
+
+
+def _is_scrubbed_mime(mime: str) -> bool:
+    """Whether a body of this content type is scrubbed by its content, not only for known values."""
+    lowered = mime.lower()
+    return _is_structured_mime(mime) or any(kind in lowered for kind in (*_HTML_MIMES, _PLAIN_TEXT_MIME))
+
+
 @dataclass
 class _Scrubber:
     """Walks parsed trace content, replacing credentials and remembering what it replaced."""
@@ -302,6 +324,24 @@ class _Scrubber:
         if "/" not in text:
             return text
         return _URL_IN_TEXT.sub(lambda match: self.scrub_url(match.group(0)), text)
+
+    def _scrub_html(self, text: str) -> str:
+        """Scrub every URL an HTML body holds, reading character references as a browser would.
+
+        The markup is kept as it was apart from the URLs that change. A URL whose own slashes
+        are written as references is not rewritten here, but its credential is remembered, so
+        the known-value pass replaces it.
+        """
+        self._scrub_urls_in_text(html.unescape(text))
+        pieces = _HTML_DELIMITER_REFERENCE.split(text)
+        pieces[::2] = [_URL_IN_TEXT.sub(self._scrub_html_url, piece) for piece in pieces[::2]]
+        return "".join(pieces)
+
+    def _scrub_html_url(self, match: re.Match[str]) -> str:
+        """Scrub one URL as HTML writes it, keeping it byte for byte when it holds no credential."""
+        url = html.unescape(match.group(0))
+        scrubbed = self.scrub_url(url)
+        return match.group(0) if scrubbed == url else html.escape(scrubbed)
 
     def scrub_url(self, url: str) -> str:
         """Replace every credential a URL carries in its path, query and fragment.
@@ -464,22 +504,49 @@ class _Scrubber:
         """Scrub a body carried inline in a network entry, decoding it first if it is base64.
 
         Raises:
-            TraceScrubError: The body is base64 that does not decode to text, or a JSON body
-                that does not parse.
+            TraceScrubError: The body is base64 that does not decode, or a JSON or form body
+                that is not text or does not parse.
         """
         if not base64_encoded:
             return self.scrub_body_text(text, mime)
-        try:
-            decoded = base64.b64decode(text, validate=True).decode("utf-8")
-        except (binascii.Error, UnicodeDecodeError) as error:
-            if "json" in mime.lower() or _FORM_MIME in mime.lower():
-                msg = f"a base64 body declared as {mime} does not decode to text"
-                raise TraceScrubError(msg) from error
+        if not _is_scrubbed_mime(mime):
             return text
-        scrubbed = self.scrub_body_text(decoded, mime)
+        try:
+            decoded = base64.b64decode(text, validate=True)
+            scrubbed = self.scrub_body_bytes(decoded, mime)
+        except (binascii.Error, UnicodeDecodeError) as error:
+            msg = f"a base64 body declared as {mime} does not decode to text"
+            raise TraceScrubError(msg) from error
         if scrubbed == decoded:
             return text
-        return base64.b64encode(scrubbed.encode()).decode()
+        return base64.b64encode(scrubbed).decode()
+
+    def scrub_body_bytes(self, raw: bytes, mime: str) -> bytes:
+        """Scrub one body as it was sent, by its content type.
+
+        An HTML or plain text body that is not UTF-8 is read as Latin-1, which maps every byte
+        to one character, so a page in an older encoding is scrubbed rather than refused.
+
+        Args:
+            raw: The body's bytes.
+            mime: Its content type.
+
+        Returns:
+            The scrubbed body in the encoding it was read in.
+
+        Raises:
+            UnicodeDecodeError: A body of any other type is not UTF-8.
+            TraceScrubError: The body says it is JSON and does not parse.
+        """
+        encoding = "utf-8"
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            if _is_structured_mime(mime):
+                raise
+            encoding = "latin-1"
+            text = raw.decode(encoding)
+        return self.scrub_body_text(text, mime).encode(encoding, "xmlcharrefreplace")
 
     def scrub_body_text(self, text: str, mime: str) -> str:
         """Scrub one request or response body by its content type.
@@ -490,7 +557,8 @@ class _Scrubber:
 
         Returns:
             The body with every credential field replaced. A JSON body is parsed and written
-            back, and a form body is parsed and encoded back.
+            back, a form body is parsed and encoded back, and an HTML or plain text body has
+            the credentials in its URLs replaced in place.
 
         Raises:
             TraceScrubError: The body says it is JSON and does not parse.
@@ -509,6 +577,10 @@ class _Scrubber:
             pairs = parse_qsl(text, keep_blank_values=True)
             beside_code = any(_normalised(key) == "code" for key, _ in pairs)
             return urlencode([(key, self._form_value(key, value, beside_code=beside_code)) for key, value in pairs])
+        if any(html_mime in lowered for html_mime in _HTML_MIMES):
+            return self._scrub_html(text)
+        if _PLAIN_TEXT_MIME in lowered:
+            return self._scrub_urls_in_text(text)
         return text
 
     def _form_value(self, key: str, value: str, *, beside_code: bool) -> str:
@@ -671,15 +743,13 @@ def _scrub_resource(entry: _Entry, scrubber: _Scrubber) -> None:
     if entry.documents is not None or not entry.info.filename.startswith("resources/"):
         return
     mime = scrubber.mimes.get(entry.info.filename.removeprefix("resources/"), "")
-    if _FORM_MIME not in mime.lower() and "json" not in mime.lower():
+    if not _is_scrubbed_mime(mime):
         return
     try:
-        text = entry.raw.decode("utf-8")
+        entry.raw = scrubber.scrub_body_bytes(entry.raw, mime)
     except UnicodeDecodeError as error:
         msg = f"the trace entry {entry.info.filename} is declared as {mime} and is not text"
         raise TraceScrubError(msg) from error
-    try:
-        entry.raw = scrubber.scrub_body_text(text, mime).encode()
     except TraceScrubError as error:
         msg = f"the trace entry {entry.info.filename} is declared as {mime} and does not parse"
         raise TraceScrubError(msg) from error

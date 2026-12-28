@@ -688,6 +688,96 @@ class TestNonJsonBodies:
         assert base64.b64decode(content["text"]) == b"echo [redacted]"
 
 
+PATH_TOKEN = "Zz9-synthetic-path-token"
+
+
+def scrub_resource_body(tmp_path: pathlib.Path, body: bytes, mime: str) -> bytes:
+    """Scrub a trace whose only secret-bearing entry is a saved response body, and return that body."""
+    name = "resources/page0000000000000000000000000000000000000"
+    network = {"snapshot": {"response": {"content": {"mimeType": mime, "_file": name}}}}
+    source = write_trace(tmp_path / "raw.zip", {"trace.network": jsonl(network), name: body})
+    scrub_trace(source, tmp_path / "out.zip")
+    return read_trace(tmp_path / "out.zip")[name]
+
+
+class TestTextBodies:
+    """A token that appears only in an HTML or plain text body is found there and replaced."""
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            pytest.param(
+                f'<a href="https://app.example.invalid/invites/{PATH_TOKEN}">Join</a>',
+                '<a href="https://app.example.invalid/invites/%5Bredacted%5D">Join</a>',
+                id="absolute",
+            ),
+            pytest.param(
+                f'<a href="/invites/{PATH_TOKEN}">Join</a>', '<a href="/invites/%5Bredacted%5D">Join</a>', id="double"
+            ),
+            pytest.param(
+                f"<a href='/invites/{PATH_TOKEN}'>Join</a>", "<a href='/invites/%5Bredacted%5D'>Join</a>", id="single"
+            ),
+            pytest.param(f"<p>/invites/{PATH_TOKEN}</p>", "<p>/invites/%5Bredacted%5D</p>", id="tag-text"),
+            pytest.param(
+                '<a href="/cb?next=1&amp;code=Zz9&amp;state=Yy8">Go</a>',
+                '<a href="/cb?next=1&amp;code=%5Bredacted%5D&amp;state=%5Bredacted%5D">Go</a>',
+                id="escaped-ampersands",
+            ),
+            pytest.param(
+                f'<div data-props="{{&quot;url&quot;:&quot;/invites/{PATH_TOKEN}&quot;,&quot;n&quot;:1}}"></div>',
+                '<div data-props="{&quot;url&quot;:&quot;/invites/%5Bredacted%5D&quot;,&quot;n&quot;:1}"></div>',
+                id="escaped-quotes",
+            ),
+            pytest.param(
+                f'<a href="&#x2F;invites&#x2F;{PATH_TOKEN}">Join</a>',
+                '<a href="&#x2F;invites&#x2F;[redacted]">Join</a>',
+                id="escaped-slashes",
+            ),
+        ],
+    )
+    def test_an_html_resource_loses_the_token_and_keeps_its_markup(
+        self, tmp_path: pathlib.Path, before: str, after: str
+    ) -> None:
+        """Only the credential changes, however the page wrote the URL around it."""
+        assert scrub_resource_body(tmp_path, before.encode(), "text/html; charset=utf-8") == after.encode()
+
+    def test_a_plain_text_resource_is_scrubbed(self, tmp_path: pathlib.Path) -> None:
+        """A text body's links are scrubbed too."""
+        body = f"Join at https://app.example.invalid/invites/{PATH_TOKEN} today".encode()
+        expected = b"Join at https://app.example.invalid/invites/%5Bredacted%5D today"
+        assert scrub_resource_body(tmp_path, body, "text/plain") == expected
+
+    def test_a_page_without_credentials_is_kept_byte_for_byte(self, tmp_path: pathlib.Path) -> None:
+        """Ordinary links, references and closing tags are untouched."""
+        body = b'<a href="/invites/accept?a=1&amp;b=2#top">A &lt; B &copy;</a><br/><img src="/logo.svg">'
+        assert scrub_resource_body(tmp_path, body, "text/html") == body
+
+    def test_a_page_that_is_not_utf8_is_scrubbed_and_not_refused(self, tmp_path: pathlib.Path) -> None:
+        """An older encoding keeps its bytes and still loses the token."""
+        body = b'<p>caf\xe9</p><a href="/invites/' + PATH_TOKEN.encode() + b'">Join</a>'
+        expected = b'<p>caf\xe9</p><a href="/invites/%5Bredacted%5D">Join</a>'
+        assert scrub_resource_body(tmp_path, body, "text/html") == expected
+
+    @pytest.mark.parametrize("encoded", [False, True])
+    def test_an_inline_html_body_is_scrubbed(self, tmp_path: pathlib.Path, encoded: bool) -> None:
+        """A body carried in the network log is scrubbed as text and as base64."""
+        page = f'<a href="/invites/{PATH_TOKEN}">Join</a>'
+        content = {"mimeType": "text/html", "text": page}
+        if encoded:
+            content |= {"encoding": "base64", "text": base64.b64encode(page.encode()).decode()}
+        source = write_trace(tmp_path / "raw.zip", {"trace.network": jsonl({"content": content})})
+        scrub_trace(source, tmp_path / "out.zip")
+        text = json.loads(read_trace(tmp_path / "out.zip")["trace.network"])["content"]["text"]
+        written = base64.b64decode(text).decode() if encoded else text
+        assert written == '<a href="/invites/%5Bredacted%5D">Join</a>'
+
+    @pytest.mark.parametrize("quote", ['"', "'"])
+    def test_a_quoted_path_in_an_event_string_is_replaced(self, tmp_path: pathlib.Path, quote: str) -> None:
+        """A quoted attribute inside free text is read as a path."""
+        written = scrub_one_url(tmp_path, f"found a[href={quote}/invites/{PATH_TOKEN}{quote}]")
+        assert written == f"found a[href={quote}/invites/%5Bredacted%5D{quote}]"
+
+
 class TestHostKept:
     """Values that are no secret are never remembered, so the host stays readable."""
 
