@@ -265,6 +265,23 @@ def test_create_org_writes_org_slug_membership_and_mirror(stores: Stores) -> Non
     assert run(stores.directory.get_org(new_org_id())) is None
 
 
+def test_get_membership_reads_consistently(stores: Stores) -> None:
+    """The read that decides access asks DynamoDB for a strongly consistent answer."""
+    org = make_org(stores, "alpha")
+    requests: list[dict[str, Any]] = []
+
+    def record(params: dict[str, Any], **_: Any) -> None:
+        """Keep the parameters of one GetItem call."""
+        requests.append(dict(params))
+
+    stores.members_repo.table.meta.client.meta.events.register("provide-client-params.dynamodb.GetItem", record)
+
+    assert run(stores.directory.get_membership(org.org_id, "owner-1")) is not None
+
+    member_reads = [request for request in requests if request["TableName"] == MEMBERS_TABLE]
+    assert [request["ConsistentRead"] for request in member_reads] == [True]
+
+
 def test_create_org_validates_its_input(stores: Stores) -> None:
     """A bad slug, an empty name and a missing owner are refused."""
     with pytest.raises(ValueError):
