@@ -132,11 +132,11 @@ def test_nothing_is_recorded_without_a_session(ledger: AuthorshipLedger) -> None
     assert not ledger.path.exists()
 
 
-def test_pr_create_without_an_agent_id_records_the_session_alone(ledger: AuthorshipLedger) -> None:
-    """With no `WEBBPULSE_AGENT_ID` a `pr create` still records the session, with no agent."""
+def test_pr_create_without_an_agent_id_records_nothing(ledger: AuthorshipLedger) -> None:
+    """With no `WEBBPULSE_AGENT_ID` no line is written that would lock the whole session out of approving."""
     args = ["pr", "create", "--head", "tw/plat-795-reviewer"]
     assert record_authorship(args, SESSION_ONLY, git=Git(), ledger=ledger) is None
-    assert ledger.authors("WebbPulse/webbpulse-python", "tw/plat-795-reviewer") == {Author(SESSION, None)}
+    assert not ledger.path.exists()
 
 
 def test_a_credential_request_without_an_agent_id_records_nothing(ledger: AuthorshipLedger) -> None:
@@ -166,9 +166,18 @@ def test_pr_create_with_a_set_but_invalid_agent_id_is_refused(value: str) -> Non
     assert refusal is not None
     assert AGENT_VARIABLE in refusal
     assert authorship_refusal(["pr", "create", "--fill"], ENV) is None
-    assert authorship_refusal(["pr", "create", "--fill"], SESSION_ONLY) is None
     assert authorship_refusal(["pr", "create", "--fill"], {AGENT_VARIABLE: value}) is None
     assert authorship_refusal(["auth", "git-credential", "get"], invalid) is None
+
+
+def test_pr_create_with_no_agent_id_is_refused_only_in_an_agent_session() -> None:
+    """An unset `WEBBPULSE_AGENT_ID` refuses an agent's `pr create`, not the owner's or another command."""
+    refusal = authorship_refusal(["pr", "create", "--fill"], SESSION_ONLY)
+    assert refusal is not None
+    assert f"{AGENT_VARIABLE} is unset" in refusal
+    assert authorship_refusal(["pr", "create", "--fill"], {}) is None
+    assert authorship_refusal(["pr", "view", "1"], SESSION_ONLY) is None
+    assert authorship_refusal(["auth", "git-credential", "get"], SESSION_ONLY) is None
 
 
 def test_an_unknown_checkout_is_reported_not_recorded(ledger: AuthorshipLedger) -> None:
@@ -306,10 +315,12 @@ def test_a_push_of_several_branches_records_each(ledger: AuthorshipLedger) -> No
     assert ledger.authors("WebbPulse/webbpulse-python", "tw/b") == {AUTHOR}
 
 
-def test_a_push_without_an_agent_id_records_the_session_alone(ledger: AuthorshipLedger) -> None:
-    """An unnamed agent's push goes through and is recorded against its session with no agent."""
-    assert _pre_push(ledger, _push_line("tw/x"), environ=SESSION_ONLY) == (0, "")
-    assert ledger.authors("WebbPulse/webbpulse-python", "tw/x") == {Author(SESSION, None)}
+def test_a_push_without_an_agent_id_is_refused(ledger: AuthorshipLedger) -> None:
+    """An unnamed agent's push is aborted, told to set its id, and leaves no session-wide line."""
+    code, err = _pre_push(ledger, _push_line("tw/x"), environ=SESSION_ONLY)
+    assert code == 1
+    assert f"{AGENT_VARIABLE} is unset" in err
+    assert not ledger.path.exists()
 
 
 def test_a_push_with_a_blank_agent_id_is_refused(ledger: AuthorshipLedger) -> None:
@@ -438,8 +449,11 @@ def test_webbpulse_gh_records_a_push_before_it_runs_gh(ledger: AuthorshipLedger)
     assert ledger.authors("WebbPulse/webbpulse-python", "tw/plat-795-reviewer") == {AUTHOR}
 
 
-def test_webbpulse_gh_refuses_pr_create_with_a_blank_agent_id_before_minting(ledger: AuthorshipLedger) -> None:
-    """Inside an agent session `pr create` with a blank agent id never obtains a token or starts `gh`."""
+@pytest.mark.parametrize("environ", [SESSION_ONLY, {**SESSION_ONLY, AGENT_VARIABLE: ""}], ids=["unset", "blank"])
+def test_webbpulse_gh_refuses_pr_create_without_an_agent_id_before_minting(
+    ledger: AuthorshipLedger, environ: Mapping[str, str]
+) -> None:
+    """Inside an agent session `pr create` with no usable agent id never obtains a token or starts `gh`."""
 
     def obtain(**_: object) -> InstallationToken:
         """Fail the test if a token is requested.
@@ -458,7 +472,7 @@ def test_webbpulse_gh_refuses_pr_create_with_a_blank_agent_id_before_minting(led
         patch.setattr(gh_module, "obtain_token", obtain)
         code = gh_main(
             ["pr", "create", "--fill"],
-            environ={**SESSION_ONLY, AGENT_VARIABLE: ""},
+            environ=environ,
             stderr=err,
             clock=lambda: NOW,
             which=lambda _: "/opt/bin/gh",
