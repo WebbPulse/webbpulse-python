@@ -21,9 +21,11 @@ from webbpulse.identity.hooks import (
     merge_session_payload,
 )
 from webbpulse.identity.lockout import (
+    LOCKOUT_UNREADABLE_DELAY,
     LockoutState,
     LoginAttemptStore,
     email_key,
+    emit_failed_closed,
     ip_key,
     lockout_state,
     mfa_key,
@@ -955,8 +957,7 @@ class IdentityFlows:
                 status_code=503,
             )
 
-        email = _normalise_email(str(user.get("email", "")))
-        identity = email_key(email) if email else f"user#{user_id}"
+        identity = _password_identity(user, user_id)
         self._refuse_when_locked(identity, ip=ip, user_agent=user_agent, now=moment, purpose="step_up")
         self._check_password(identity, user, password, ip=ip, user_agent=user_agent, purpose="step_up")
 
@@ -1172,18 +1173,28 @@ class IdentityFlows:
         current_password: str,
         new_password: str,
         ip: str = "",
+        user_agent: str = "",
         keep_family_id: str = "",
         family_ids: list[str] | None = None,
+        now: datetime | None = None,
     ) -> int:
         """Change a signed-in user's password and revoke their other sessions.
 
         Requires the current password, because a token proves the session and not the person.
+        The current password is checked under the same lockout key as login and step-up, so a
+        stolen token cannot guess it faster than a sign-in form could, and a wrong one counts
+        toward the account's lockout.
         `keep_family_id` spares the caller's own family. `family_ids` names the families to
         revoke, for the same reason `logout_all` takes them: a store whose table carries no
         user index cannot enumerate them, and then nothing but the named families is revoked.
         Returns the number of records revoked. An account `may_authenticate` bars is refused
         once the current password is proven, as login refuses it.
         """
+        user = self._hooks.load_user_by_id(user_id)
+        identity = _password_identity(user, user_id)
+        moment = now or datetime.now(UTC)
+        self._refuse_when_locked(identity, ip=ip, user_agent=user_agent, now=moment, purpose="password_change")
+        self._reserve(identity, user_id=user_id, ip=ip, user_agent=user_agent, purpose="password_change")
         credential = self._stores.require_credentials().get(user_id, PASSWORD_CREDENTIAL_TYPE)
         presented = normalise_password(current_password)
 
@@ -1191,12 +1202,17 @@ class IdentityFlows:
 
         if credential is None or not credential.secret:
             equalise_password_timing(presented)
-            msg = "Your current password is not correct."
-            raise LoginRejected(msg, error_code="INVALID_CREDENTIALS")
-        if not verify_password(presented, credential.secret):
-            msg = "Your current password is not correct."
-            raise LoginRejected(msg, error_code="INVALID_CREDENTIALS")
-        user = self._hooks.load_user_by_id(user_id)
+        if credential is None or not credential.secret or not verify_password(presented, credential.secret):
+            self._fail(
+                identity,
+                ip=ip,
+                user_agent=user_agent,
+                user_id=user_id,
+                reason="wrong_current_password",
+                message="Your current password is not correct.",
+                purpose="password_change",
+            )
+        self._record(identity, "success", user_id=user_id, ip=ip, user_agent=user_agent)
         if user is None:
             raise LoginRejected()
         self._refuse_barred(user, address_proven=True)
@@ -2657,18 +2673,56 @@ class IdentityFlows:
         return self._sessions.revoke_all_for_user(user_id, except_family_id=keep_family_id)
 
     def _lockout_state(self, identity: str, *, now: datetime) -> LockoutState:
-        """The lockout state for an identity, or an empty one when attempts are unreadable."""
+        """The lockout state for an identity, locked for `LOCKOUT_UNREADABLE_DELAY` when unreadable.
+
+        A store that raises from `recent`, rather than answering an `unreadable` attempt as the
+        contract asks, is treated the same way: the failures it hides cannot be ruled out.
+        """
         if self._attempts is None:
             return LockoutState(failures=0)
         try:
             recent = self._attempts.recent(identity)
-        except Exception:  # pragma: no cover
+        except Exception as exc:
             _log.warning(
-                "Could not read login attempts; proceeding without lockout.",
-                extra={"event": "login.lockout_read_failed"},
+                "Could not read login attempts; refusing the attempt.",
+                extra={
+                    "event": "login.lockout_failed_closed",
+                    "lockout_failed_closed": True,
+                    "error_type": type(exc).__name__,
+                },
             )
-            return LockoutState(failures=0)
+            emit_failed_closed()
+            return LockoutState(failures=0, retry_at=now + LOCKOUT_UNREADABLE_DELAY)
         return lockout_state(recent, now=now)
+
+    def _reserve(self, identity: str, *, user_id: str = "", ip: str, user_agent: str, purpose: str) -> None:
+        """Write a `pending` row for an attempt before its credential is checked.
+
+        The row counts as a failure until a later `failure` or `success` row resolves it, so a
+        failure whose own row cannot be written is still counted. When the `pending` row itself
+        cannot be written the attempt is refused with `RateLimited` before anything is checked,
+        and no answer about the credential is given.
+
+        Raises:
+            RateLimited: The store refused the write.
+        """
+        if self._attempts is None:
+            return
+        try:
+            self._attempts.record(
+                new_attempt(identity, "pending", user_id=user_id, ip=ip, user_agent=_device_class(user_agent))
+            )
+        except Exception as exc:
+            _log.warning(
+                "Could not record an attempt before checking it; refusing the attempt.",
+                extra={
+                    "event": f"{purpose}.lockout_failed_closed",
+                    "lockout_failed_closed": True,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            emit_failed_closed()
+            raise RateLimited(int(LOCKOUT_UNREADABLE_DELAY.total_seconds())) from exc
 
     def _record(
         self,
@@ -2737,6 +2791,7 @@ class IdentityFlows:
         """
         identity = mfa_key(user_id)
         self._refuse_when_locked(identity, ip=ip, user_agent=user_agent, now=now or datetime.now(UTC), purpose=purpose)
+        self._reserve(identity, user_id=user_id, ip=ip, user_agent=user_agent, purpose=purpose)
         try:
             method = service.verify_challenge(user_id, code)
         except MfaRejected:
@@ -2770,7 +2825,13 @@ class IdentityFlows:
         and records the attempt under `identity`, so a failure here counts toward the same
         lockout whichever route it came through. Every refusal raises the same
         `LoginRejected` that login gives a wrong password. Returns the verified user.
+
+        A `pending` row is written under `identity` before anything is checked, and a store
+        that refuses it refuses the attempt with `RateLimited`.
         """
+        self._reserve(
+            identity, user_id=_user_id(user) if user is not None else "", ip=ip, user_agent=user_agent, purpose=purpose
+        )
         presented = normalise_password(password)
         credential = None
         if user is not None:
@@ -2959,3 +3020,13 @@ def _purge_device_codes(codes: Any, user_id: str) -> int:
     from webbpulse.identity.device_grant import DEVICE_USER_CODE_FAILURE_LIMIT  # noqa: PLC0415
 
     return int(codes.delete_all_for_user(user_id, window=DEVICE_USER_CODE_FAILURE_LIMIT[1]))
+
+
+def _password_identity(user: Mapping[str, Any] | None, user_id: str) -> str:
+    """The lockout key a signed-in user's password is checked under.
+
+    The email key login uses, so login, step-up and password change share one count, or a
+    `user#` key when the user has no address.
+    """
+    email = _normalise_email(str(user.get("email", ""))) if user is not None else ""
+    return email_key(email) if email else f"user#{user_id}"

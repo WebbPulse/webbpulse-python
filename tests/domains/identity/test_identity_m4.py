@@ -75,9 +75,11 @@ from webbpulse.identity.lockout import (
     LOCKOUT_UNREADABLE_DELAY,
     LOGIN_ATTEMPTS_TABLE,
     DynamoLoginAttemptStore,
+    LoginAttempt,
     email_key,
     lockout_state,
     mfa_key,
+    new_attempt,
 )
 from webbpulse.identity.mfa import (
     AMR_MFA,
@@ -2200,7 +2202,7 @@ def test_a_user_with_mfa_and_no_password_is_refused_as_a_wrong_password(
 
     assert caught.value.status_code == 401
     assert caught.value.error_code == "INVALID_CREDENTIALS"
-    assert [row.outcome for row in attempts.recent(email_key(EMAIL))] == ["failure"]
+    assert [row.outcome for row in attempts.recent(email_key(EMAIL))] == ["failure", "pending"]
 
 
 def test_a_user_with_neither_password_nor_mfa_gets_mfa_not_configured(flows: IdentityFlows, hooks: FakeHooks) -> None:
@@ -2433,7 +2435,7 @@ def test_a_password_failure_and_an_mfa_failure_are_counted_apart(
     with pytest.raises(MfaRejected):
         flows.step_up(user_id=USER_ID, session_id="session-1", code=code_now(seed, offset=-5))
 
-    assert [row.outcome for row in attempts.recent(mfa_key(USER_ID))] == ["failure"]
+    assert [row.outcome for row in attempts.recent(mfa_key(USER_ID))] == ["failure", "pending"]
     assert attempts.recent(email_key(EMAIL)) == []
 
 
@@ -2590,3 +2592,164 @@ def test_a_deleted_account_cannot_enrol_totp(client: TestClient, hooks: FakeHook
     assert refused.status_code == 404
     assert refused.json()["error_code"] == "USER_NOT_FOUND"
     assert stores.require_totp_factors().get(USER_ID) is None
+
+
+WRONG_PASSWORD = "not the password at all"
+
+
+class _FailureWritesRefused(InMemoryLoginAttemptStore):
+    """An attempt store that reads normally but refuses to write `failure` rows."""
+
+    def record(self, attempt: LoginAttempt) -> None:
+        """Refuse a `failure` row, keeping every other row.
+
+        Raises:
+            RuntimeError: For every `failure` row.
+        """
+        if attempt.outcome == "failure":
+            msg = "throttled"
+            raise RuntimeError(msg)
+        super().record(attempt)
+
+
+class _WritesRefused(InMemoryLoginAttemptStore):
+    """An attempt store that reads normally but refuses every write."""
+
+    def record(self, attempt: LoginAttempt) -> None:
+        """Refuse the write.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        msg = f"throttled {attempt.outcome}"
+        raise RuntimeError(msg)
+
+
+class _ReadsRaise(InMemoryLoginAttemptStore):
+    """A custom attempt store that raises from `recent` instead of answering `unreadable`."""
+
+    def recent(self, identity_key: str, *, limit: int = 50) -> list[LoginAttempt]:
+        """Raise, as a store that ignores the contract would.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        msg = f"cannot read {identity_key} {limit}"
+        raise RuntimeError(msg)
+
+
+def _flows_with(
+    attempts: InMemoryLoginAttemptStore, hooks: FakeHooks, stores: IdentityStores, kms: FakeKms
+) -> IdentityFlows:
+    """Identity flows over the fakes with a chosen attempt store."""
+    settings = make_settings()
+    return IdentityFlows(settings, hooks, stores, TokenService(settings, kms), attempts=attempts, kms_client=kms)
+
+
+def test_wrong_current_passwords_on_password_change_lock_it_and_login(
+    flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """Five wrong current passwords lock password change, and login shares the count."""
+    seed_account(hooks, stores)
+    for _ in range(5):
+        with pytest.raises(LoginRejected) as refused:
+            flows.change_password(user_id=USER_ID, current_password=WRONG_PASSWORD, new_password="a new one entirely")
+        assert refused.value.error_code == "INVALID_CREDENTIALS"
+
+    with pytest.raises(RateLimited) as locked:
+        flows.change_password(user_id=USER_ID, current_password=PASSWORD, new_password="a new one entirely")
+    with pytest.raises(RateLimited):
+        flows.login(email=EMAIL, password=PASSWORD)
+
+    assert locked.value.status_code == 429
+    assert locked.value.retry_after >= 1
+
+
+def test_a_correct_current_password_clears_the_count(
+    flows: IdentityFlows, hooks: FakeHooks, stores: IdentityStores, attempts: InMemoryLoginAttemptStore
+) -> None:
+    """A successful password change records a success, which clears earlier failures."""
+    seed_account(hooks, stores)
+    for _ in range(3):
+        with pytest.raises(LoginRejected):
+            flows.change_password(user_id=USER_ID, current_password=WRONG_PASSWORD, new_password="a new one entirely")
+
+    flows.change_password(user_id=USER_ID, current_password=PASSWORD, new_password="a new one entirely")
+
+    assert lockout_state(attempts.recent(email_key(EMAIL))).failures == 0
+
+
+def test_wrong_passwords_are_stopped_when_failures_cannot_be_written(
+    hooks: FakeHooks, stores: IdentityStores, kms: FakeKms
+) -> None:
+    """With failure writes refused and reads working, five wrong passwords still lock login."""
+    flows = _flows_with(_FailureWritesRefused(), hooks, stores, kms)
+    seed_account(hooks, stores)
+    for _ in range(5):
+        with pytest.raises(LoginRejected) as refused:
+            flows.login(email=EMAIL, password=WRONG_PASSWORD)
+        assert refused.value.status_code == 401
+
+    with pytest.raises(RateLimited):
+        flows.login(email=EMAIL, password=PASSWORD)
+
+
+def test_an_attempt_that_cannot_be_recorded_is_refused_before_checking(
+    hooks: FakeHooks, stores: IdentityStores, kms: FakeKms, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With every write refused, login, step-up, password change and a code are each a short 429."""
+    flows = _flows_with(_WritesRefused(), hooks, stores, kms)
+    seed_account(hooks, stores)
+    assert flows.mfa is not None
+    seed, _ = enrol(flows.mfa)
+
+    with caplog.at_level(logging.WARNING, logger="webbpulse.identity.flows"):
+        with pytest.raises(RateLimited) as by_login:
+            flows.login(email=EMAIL, password=PASSWORD)
+        with pytest.raises(RateLimited):
+            flows.step_up_with_password(user_id=USER_ID, session_id="session-1", password=PASSWORD)
+        with pytest.raises(RateLimited):
+            flows.change_password(user_id=USER_ID, current_password=PASSWORD, new_password="a new one entirely")
+        with pytest.raises(RateLimited):
+            flows.step_up(user_id=USER_ID, session_id="session-1", code=code_now(seed, offset=1))
+
+    assert by_login.value.retry_after == LOCKOUT_UNREADABLE_DELAY.total_seconds()
+    assert sum(getattr(r, "lockout_failed_closed", False) for r in caplog.records) == 4
+    assert stores.require_credentials().get(USER_ID, PASSWORD_CREDENTIAL_TYPE) is not None
+
+
+def test_a_custom_store_that_raises_from_recent_locks(hooks: FakeHooks, stores: IdentityStores, kms: FakeKms) -> None:
+    """A store that raises from `recent` refuses correct credentials with a short retry."""
+    flows = _flows_with(_ReadsRaise(), hooks, stores, kms)
+    seed_account(hooks, stores)
+
+    with pytest.raises(RateLimited) as by_login:
+        flows.login(email=EMAIL, password=PASSWORD)
+    with pytest.raises(RateLimited):
+        flows.change_password(user_id=USER_ID, current_password=PASSWORD, new_password="a new one entirely")
+
+    assert by_login.value.retry_after == LOCKOUT_UNREADABLE_DELAY.total_seconds()
+
+
+def test_a_pending_row_resolved_by_a_failure_counts_once() -> None:
+    """Each wrong attempt writes a `pending` and a `failure` row, and counts as one failure."""
+    rows = [new_attempt("email#a@example.com", outcome) for outcome in ("pending", "failure") * 4]
+
+    assert lockout_state(list(reversed(rows))).failures == 4
+
+
+def test_an_unresolved_pending_row_counts_as_a_failure() -> None:
+    """Five `pending` rows with no outcome written lock the account."""
+    rows = [new_attempt("email#a@example.com", "pending") for _ in range(5)]
+
+    state = lockout_state(rows)
+
+    assert state.failures == 5
+    assert state.locked
+
+
+def test_a_success_clears_pending_rows_before_it() -> None:
+    """A success newer than an unresolved `pending` row clears the count."""
+    rows = [new_attempt("email#a@example.com", outcome) for outcome in ("pending", "pending", "success")]
+
+    assert lockout_state(list(reversed(rows))).failures == 0

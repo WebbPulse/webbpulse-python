@@ -7,6 +7,10 @@ protects the service, lives in `webbpulse.ratelimit`.
 Attempts that cannot be read lock the account for `LOCKOUT_UNREADABLE_DELAY`: a store that
 cannot answer reports one `unreadable` attempt rather than an empty history, which would
 read as an account with no failures.
+
+A password or code is checked only after a `pending` row for it is written, so an attempt
+whose outcome cannot be recorded has already been counted. A `pending` row counts as a
+failure until a newer `failure` or `success` row resolves it.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ __all__ = [
     "LoginAttempt",
     "LoginAttemptStore",
     "email_key",
+    "emit_failed_closed",
     "ip_key",
     "lockout_state",
     "mfa_key",
@@ -68,8 +73,12 @@ LOCKOUT_UNREADABLE_METRIC: Final = "LockoutFailedClosed"
 
 ATTEMPT_TTL: Final = timedelta(days=30)
 
-type AttemptOutcome = Literal["success", "failure", "locked", "unreadable"]
-"""How one attempt ended. `unreadable` is never stored: it stands for a history that could not be read."""
+type AttemptOutcome = Literal["success", "failure", "locked", "pending", "unreadable"]
+"""How one attempt ended.
+
+`pending` is written before the credential is checked and stands for an attempt not yet
+resolved. `unreadable` is never stored: it stands for a history that could not be read.
+"""
 
 
 def email_key(email: str) -> str:
@@ -156,7 +165,9 @@ def lockout_state(
     """Compute the delay in force from one account's recent attempts, newest first.
 
     Counts consecutive failures back from the newest, cleared by any success and skipping
-    `locked` rows, and doubles the delay past the threshold up to `max_delay`. Attempts older
+    `locked` rows, and doubles the delay past the threshold up to `max_delay`. A `pending`
+    row counts as a failure unless a newer `failure` row already resolved it, so an attempt
+    whose failure could not be written still counts once. Attempts older
     than `lookback` are ignored, checked against the clock rather than the table's TTL.
 
     An `unreadable` attempt anywhere in the list locks for `LOCKOUT_UNREADABLE_DELAY`, because
@@ -169,6 +180,7 @@ def lockout_state(
 
     failures = 0
     newest_failure: datetime | None = None
+    resolved = False
     for attempt in attempts:
         parsed = _parse(attempt.attempted_at)
         if parsed is None or parsed < horizon:
@@ -177,6 +189,10 @@ def lockout_state(
             break
         if attempt.outcome == "locked":
             continue
+        if attempt.outcome == "pending" and resolved:
+            resolved = False
+            continue
+        resolved = attempt.outcome == "failure"
         failures += 1
         if newest_failure is None:
             newest_failure = parsed
@@ -287,12 +303,15 @@ class DynamoLoginAttemptStore(LoginAttemptStore):
                     "error_message": str(exc),
                 },
             )
-            _emit_unreadable()
+            emit_failed_closed()
             return [new_attempt(identity_key, "unreadable")]
 
 
-def _emit_unreadable() -> None:
-    """Emit one `LockoutFailedClosed` count, logging and swallowing any failure to do so."""
+def emit_failed_closed() -> None:
+    """Emit one `LockoutFailedClosed` count, logging and swallowing any failure to do so.
+
+    Counted wherever lockout refuses an attempt because its state could not be read or written.
+    """
     try:
         emit(
             namespace=LOCKOUT_METRICS_NAMESPACE,
@@ -312,6 +331,8 @@ def _outcome(value: str) -> AttemptOutcome:
         return "success"
     if value == "locked":
         return "locked"
+    if value == "pending":
+        return "pending"
     return "failure"
 
 
