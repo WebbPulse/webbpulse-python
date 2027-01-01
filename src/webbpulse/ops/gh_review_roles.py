@@ -90,10 +90,10 @@ __all__ = [
 ReviewRole = Literal["sec"]
 """The roles a review can be marked with."""
 
-CUTOVER: Final = datetime(2027, 1, 4, tzinfo=UTC)
+CUTOVER: Final = datetime(2026, 12, 28, 4, 40, tzinfo=UTC)
 """When `SEC review: APPROVE at <sha>` approvals without trailers stop counting, by submission time.
 
-It falls after the planned install, so approvals written while the old tool is still in use count.
+It is the moment the new tool and its role roster were installed, so approvals written with the old tool count.
 An approval submitted earlier counts for good.
 """
 
