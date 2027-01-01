@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.257.0
+
+### Added
+
+- `SesV2EmailSender`, `SesV2EmailSender.from_settings` and `build_email_sender` take a `from_name`, sent beside the from address as `Product <no-reply@...>` (PLAT-1024). It is quoted and encoded as needed, a line break or control character is refused, and an `email_from` that already has a name is left alone.
+
+### Changed
+
+- `from_settings` and `build_email_sender` show the settings' `product_name` by default, so every consumer that builds its sender from `IdentitySettings` sends named mail with no change. Pass `from_name=""` to keep the bare address. Settings with no `product_name`, and direct `SesV2EmailSender(...)` calls, still send the bare address until they pass a name.
+
 ## 0.256.0
 
 ### Added

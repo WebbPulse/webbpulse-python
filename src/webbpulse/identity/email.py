@@ -9,11 +9,13 @@ the HTML and plain-text parts from the same content.
 from __future__ import annotations
 
 import logging
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from email.utils import formataddr, parseaddr
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from webbpulse.email_layout import (
     DEFAULT_ACCENT,
@@ -67,6 +69,9 @@ TRANSACTIONAL_PURPOSES: Final[frozenset[str]] = frozenset(
     {"verify_email", "reset_password", "password_changed", "registration_notice", "change_email", "email_changed"}
 )
 """The `purpose` tags `CappedEmailSender` counts as transactional, besides any `mfa` prefix."""
+
+_UNSAFE_NAME_CATEGORIES: Final[frozenset[str]] = frozenset({"Cc", "Zl", "Zp"})
+"""The Unicode categories a from name may not hold: control characters and line separators."""
 
 RESERVED_HEADER_NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -165,6 +170,32 @@ def _check_header(name: str, value: str) -> None:
         raise ValueError(msg)
 
 
+def _from_header(address: str, name: str) -> str:
+    """Build the From header value for one sender.
+
+    The name is quoted when it holds characters an address header reserves, and sent as an
+    RFC 2047 encoded word when it is not ASCII, which SES requires of a display name.
+
+    Args:
+        address: The verified from address, bare or already carrying a name.
+        name: The name shown beside it; blank for none.
+
+    Returns:
+        `address` unchanged when `name` is blank or the address already carries a name,
+        and otherwise both as one header value.
+
+    Raises:
+        ValueError: When the name holds a line break or another control character.
+    """
+    if any(unicodedata.category(ch) in _UNSAFE_NAME_CATEGORIES for ch in name):
+        msg = "An email from name must not contain a line break or control character."
+        raise ValueError(msg)
+    existing, bare = parseaddr(address)
+    if existing or not name.strip():
+        return address
+    return formataddr((name.strip(), bare or address))
+
+
 class EmailSender(ABC):
     """Send one message: the whole seam.
 
@@ -205,6 +236,16 @@ class EmailSenderSettings(Protocol):
         ...
 
 
+@runtime_checkable
+class _NamedProduct(Protocol):
+    """Settings that also name the product, as `IdentitySettings` does."""
+
+    @property
+    def product_name(self) -> str:
+        """The product's name as a person reads it; empty when unset."""
+        ...
+
+
 class SesV2Client(Protocol):
     """The one SES v2 call this module makes, as a structural type.
 
@@ -233,8 +274,21 @@ class SesV2EmailSender(EmailSender):
         *,
         from_address: str,
         configuration_set: str | None = None,
+        from_name: str = "",
     ) -> None:
-        """Bind the sender to a client, a verified from address and an optional config set."""
+        """Bind the sender to a client, a verified from address and an optional config set.
+
+        Args:
+            client: The SES v2 client every send goes through.
+            from_address: The verified address mail is sent from.
+            configuration_set: The SES configuration set to name, or `None` for none.
+            from_name: The name shown beside the address, such as the product's. Blank
+                sends the address as given, and so does an address that already has a name.
+
+        Raises:
+            ValueError: When the address is empty or the name holds a line break or
+                control character.
+        """
         if not from_address:
             msg = (
                 "SesV2EmailSender needs a from_address. It is `IdentitySettings.email_from`, "
@@ -242,16 +296,31 @@ class SesV2EmailSender(EmailSender):
             )
             raise ValueError(msg)
         self._client = client
-        self._from = from_address
+        self._from = _from_header(from_address, from_name)
         self._configuration_set = configuration_set or None
 
     @classmethod
-    def from_settings(cls, settings: EmailSenderSettings, client: SesV2Client) -> SesV2EmailSender:
-        """Build one from the settings fields that already name the address and config set."""
+    def from_settings(
+        cls, settings: EmailSenderSettings, client: SesV2Client, *, from_name: str | None = None
+    ) -> SesV2EmailSender:
+        """Build one from the settings fields that already name the address and config set.
+
+        Args:
+            settings: Names the from address and the optional SES configuration set.
+            client: The SES v2 client every send goes through.
+            from_name: The name shown beside the address. `None` uses the settings'
+                `product_name` when they have one; an empty string sends the bare address.
+
+        Returns:
+            The sender.
+        """
+        if from_name is None:
+            from_name = settings.product_name if isinstance(settings, _NamedProduct) else ""
         return cls(
             client,
             from_address=settings.email_from,
             configuration_set=settings.ses_configuration_set,
+            from_name=from_name,
         )
 
     def send(self, message: EmailMessage) -> str:
@@ -520,6 +589,7 @@ def build_email_sender(
     cap: EmailSendCap | None = None,
     verified_recipients: Callable[[], AbstractSet[str]] | None = None,
     region_name: str | None = None,
+    from_name: str | None = None,
 ) -> EmailSender | None:
     """Compose the product's sender: SES v2, then a send cap, then a recipient gate.
 
@@ -533,6 +603,8 @@ def build_email_sender(
         cap: Wraps the sender in a `CappedEmailSender` when given.
         verified_recipients: Wraps the sender in a `RecipientGate` when given.
         region_name: The region for a client built here; `None` lets boto3 resolve it.
+        from_name: The name shown beside the from address. `None` uses the settings'
+            `product_name` when they have one; an empty string sends the bare address.
 
     Returns:
         The composed sender, or `None` when `settings.email_from` is empty.
@@ -543,7 +615,7 @@ def build_email_sender(
         import boto3  # noqa: PLC0415
 
         client = boto3.client("sesv2", region_name=region_name)
-    sender: EmailSender = SesV2EmailSender.from_settings(settings, client)
+    sender: EmailSender = SesV2EmailSender.from_settings(settings, client, from_name=from_name)
     if cap is not None:
         sender = CappedEmailSender(sender, cap)
     if verified_recipients is not None:
