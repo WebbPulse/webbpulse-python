@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.258.0
+
+### Added
+
+- The browser helpers in `webbpulse.e2e` recognise API calls a web app makes on its own host, under `<web base URL>/api`, as well as on the API host (PLAT-1121). This covers `FailedRequests`, `ConsoleErrors`, `ReadOnlyRouteGuard` and `page_budget_request_filter`, and the shared fixtures pass the web base URL already. Nothing else on the web host counts as an API call.
+- `ReadOnlyRouteGuard.for_api` and `api_host_filter` take an optional `web_base_url`. `ReadOnlyRouteGuard.base_urls` lists every base to intercept. Code that builds a guard itself must pass `web_base_url` before its web app calls a same-origin API, or writes there are not blocked.
+
+### Changed
+
+- `webbpulse.e2e.page_budget.EnvironmentLike` also requires `web_base_url`.
+
 ## 0.257.0
 
 ### Added

@@ -436,6 +436,17 @@ def test_api_host_filter_keeps_api_calls_and_drops_preflights_and_other_hosts() 
     assert include("GET", f"{API}/home")
     assert not include("OPTIONS", f"{API}/home")
     assert not include("GET", "https://app.example.test/assets/index.js")
+    assert not include("GET", "https://app.example.test/api/home")
+
+
+def test_api_host_filter_keeps_same_origin_api_calls() -> None:
+    """With the web app's base URL, its `/api` calls count and nothing else on its host does."""
+    include = api_host_filter("https://api.example.test", "https://app.example.test/")
+    assert include("GET", f"{API}/home")
+    assert include("GET", "https://app.example.test/api/home")
+    assert not include("OPTIONS", "https://app.example.test/api/home")
+    assert not include("GET", "https://app.example.test/api-docs")
+    assert not include("GET", "https://app.example.test/assets/index.js")
 
 
 @dataclass
@@ -824,7 +835,9 @@ def test_page_budget_fixture_takes_the_file_and_product_overrides(
 
         @pytest.fixture(scope="session")
         def e2e_env():
-            return types.SimpleNamespace(api_base_url="https://api.example.test", is_local=False)
+            return types.SimpleNamespace(
+                api_base_url="https://api.example.test", web_base_url="https://app.example.test", is_local=False
+            )
 
 
         @pytest.fixture(scope="session")

@@ -65,6 +65,7 @@ pytest_plugins = ["pytester"]
 pytestmark = pytest.mark.usefixtures("e2e_environment_isolated")
 
 API = "https://api.staging.example.invalid"
+WEB = "https://www.example.invalid"
 
 ENVIRONMENT = """
 import os
@@ -315,6 +316,32 @@ class TestFailedRequests:
         failures = FailedRequests(api_base_url=API)
         failures.record(f"{API}/api/builds", 502)
         assert failures.summary() == f"502 {API}/api/builds"
+
+    def test_a_same_origin_api_failure_is_recorded(self) -> None:
+        """A call the web app makes to its own host's `/api` is this product's API."""
+        failures = FailedRequests(api_base_url=API, web_base_url=WEB)
+        failures.record(f"{WEB}/api/builds", 500)
+        assert failures.summary() == f"500 {WEB}/api/builds"
+
+    @pytest.mark.parametrize("path", ["/api-docs", "/assets/index.js", "/"])
+    def test_other_paths_on_the_web_host_are_ignored(self, path: str) -> None:
+        """Only `/api` on the web host is the API."""
+        failures = FailedRequests(api_base_url=API, web_base_url=WEB)
+        failures.record(f"{WEB}{path}", 404)
+        assert not failures
+
+    def test_a_same_origin_refresh_refusal_still_counts(self) -> None:
+        """The session probe belongs on the API host, which holds the refresh cookie."""
+        failures = FailedRequests(api_base_url=API, web_base_url=WEB)
+        failures.record(f"{WEB}/api/auth/refresh", 401)
+        assert failures
+
+    @pytest.mark.parametrize(("path", "counted"), [("/api/me", False), ("/me", True)])
+    def test_the_console_guard_exemption_covers_same_origin_calls(self, path: str, counted: bool) -> None:
+        """The console's copy of an exempt same-origin refusal is exempt, and a page's own is not."""
+        errors = ConsoleErrors(api_base_url=API, web_base_url=WEB, ignore_guard_statuses=True)
+        errors.record("Failed to load resource: the server responded with a status of 401 ()", f"{WEB}{path}")
+        assert bool(errors) is counted
 
 
 class TestArtifactNaming:

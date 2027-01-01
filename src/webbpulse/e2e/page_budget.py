@@ -57,6 +57,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
+from .client import is_under_base_url, same_origin_api_base_url
+
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, BrowserContext, Page
 
@@ -881,19 +883,21 @@ def network_profile(environ: Mapping[str, str] | None = None, *, name: str = NET
     raise ValueError(msg)
 
 
-def api_host_filter(api_base_url: str) -> RequestFilter:
-    """A request filter that keeps calls to the API's host and drops CORS preflights.
+def api_host_filter(api_base_url: str, web_base_url: str = "") -> RequestFilter:
+    """A request filter that keeps calls to the API and drops CORS preflights.
 
     Args:
-        api_base_url: The API's base URL.
+        api_base_url: The API's base URL. Every request to its host is kept.
+        web_base_url: The web app's base URL. Requests under its `/api` are kept too.
 
     Returns:
         The filter.
     """
     host = urlsplit(api_base_url).hostname or ""
+    same_origin_base = same_origin_api_base_url(web_base_url)
 
     def is_api_call(method: str, url: str) -> bool:
-        """Whether the request went to the API host and is not a preflight.
+        """Whether the request went to the API and is not a preflight.
 
         Args:
             method: The HTTP method.
@@ -902,7 +906,9 @@ def api_host_filter(api_base_url: str) -> RequestFilter:
         Returns:
             True when the request is an API call to record.
         """
-        return method != "OPTIONS" and urlsplit(url).hostname == host
+        if method == "OPTIONS":
+            return False
+        return urlsplit(url).hostname == host or is_under_base_url(url, same_origin_base)
 
     return is_api_call
 
@@ -1193,6 +1199,11 @@ class EnvironmentLike(Protocol):
         """The API's base URL."""
         ...
 
+    @property
+    def web_base_url(self) -> str:
+        """The web app's base URL, or an empty string when the product has none."""
+        ...
+
 
 @dataclass(frozen=True)
 class PageBudgetHarness:
@@ -1347,7 +1358,7 @@ def page_budget_templater() -> Templater:
 
 @pytest.fixture(scope="session")
 def page_budget_request_filter(e2e_env: EnvironmentLike) -> RequestFilter:
-    """Which requests count as API calls: the API host's, preflights aside. Override to narrow.
+    """Which requests count as API calls, on either host and preflights aside. Override to narrow.
 
     Args:
         e2e_env: The run's environment.
@@ -1355,7 +1366,7 @@ def page_budget_request_filter(e2e_env: EnvironmentLike) -> RequestFilter:
     Returns:
         The request filter.
     """
-    return api_host_filter(e2e_env.api_base_url)
+    return api_host_filter(e2e_env.api_base_url, e2e_env.web_base_url)
 
 
 @pytest.fixture(scope="session")
