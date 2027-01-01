@@ -21,6 +21,7 @@ __all__ = [
     "conflict",
     "extract_mentions",
     "forbidden",
+    "monthly_limit_reached",
     "not_found",
     "rate_limited",
     "refusal",
@@ -129,6 +130,21 @@ def rate_limited(*, retry_after: int | None = None, scope: str | None = None) ->
     if retry_after == 1:
         return f"{subject} Try again in 1 second."
     return f"{subject} Try again in {retry_after} seconds."
+
+
+def monthly_limit_reached(*, limit: int, retry_after: int) -> str:
+    """The 429 sentence for a spent monthly quota, naming the quota and the days until it resets.
+
+    Args:
+        limit: The month's quota.
+        retry_after: The seconds until the month ends.
+
+    Returns:
+        The sentence, with the wait rounded up to whole days.
+    """
+    days = -(-retry_after // 86_400)
+    wait = "1 day" if days <= 1 else f"{days} days"
+    return f"This month's limit of {limit:,} requests is used up. It resets within {wait}."
 
 
 MENTION_PATTERN: Final = re.compile(r"(?<![\w@/])@([A-Za-z0-9][A-Za-z0-9_-]{0,38})\b")

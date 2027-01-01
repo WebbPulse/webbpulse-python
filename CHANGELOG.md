@@ -5,6 +5,15 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.259.0
+
+### Added
+
+- `webbpulse.ratelimit.Quota` gains `per_month`, a cap over the UTC calendar month that costs no extra write (PLAT-1119). A quota sets `per_day` or `per_month`, not both. Raising the quota lifts a monthly refusal on the next request.
+- `RateLimitSubject` gains `multiplier`, 1 by default, which scales the tenant's `per_month` only, for a pool priced per seat. `Quota.scaled(multiplier)` does the same for a direct `check_key` call.
+- `RateLimitDecision.window` is `"minute"`, `"day"` or `"month"` for a tiered quota, so a product can answer a spent month differently from a burst. The `Rate limit exceeded.` log carries it as `rate_limit_window`.
+- `webbpulse.messages.monthly_limit_reached` is the 429 sentence `default_renderer` uses for a spent month. `Retry-After` is then the time left in the month, so a client must cap how long it sleeps.
+
 ## 0.258.0
 
 ### Added
