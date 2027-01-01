@@ -9,6 +9,8 @@ the HTML and plain-text parts from the same content.
 from __future__ import annotations
 
 import logging
+import random
+import time
 import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -37,6 +39,7 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = [
     "RESERVED_HEADER_NAMES",
     "TRANSACTIONAL_PURPOSES",
+    "BoundedSesClient",
     "CappedEmailSender",
     "EmailCapExceeded",
     "EmailMessage",
@@ -50,8 +53,10 @@ __all__ = [
     "SesV2Client",
     "SesV2EmailSender",
     "build_email_sender",
+    "build_ses_client",
     "deliver",
     "email_brand",
+    "is_safe_to_resend",
     "render_branded",
     "render_email_change",
     "render_email_changed",
@@ -90,6 +95,35 @@ RESERVED_HEADER_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 """Lowercased header names `EmailMessage.headers` refuses, since the sender or SES owns them."""
+
+SES_CONNECT_TIMEOUT: Final[float] = 2.0
+"""Seconds a `build_ses_client` client waits for each address SES resolves to."""
+
+SES_READ_TIMEOUT: Final[float] = 8.0
+"""Seconds a `build_ses_client` client waits for SES to answer a request it has sent."""
+
+SES_MAX_ATTEMPTS: Final = 3
+"""The most times `BoundedSesClient` tries one message."""
+
+SES_RETRY_WINDOW: Final[float] = 4.0
+"""Seconds after the first try began in which `BoundedSesClient` may start another."""
+
+SES_RETRY_BASE_DELAY: Final[float] = 0.25
+"""Seconds the first retry waits at most; each later one doubles it."""
+
+SES_IDLE_LIMIT: Final[float] = 5.0
+"""Seconds without a send after which `BoundedSesClient` opens a new connection."""
+
+_RESENDABLE_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "ConnectTimeoutError",
+        "EndpointConnectionError",
+        "Throttling",
+        "ThrottlingException",
+        "TooManyRequestsException",
+    }
+)
+"""The error codes and botocore exception names that prove SES did not take the message."""
 
 
 class EmailSendFailed(Exception):
@@ -255,6 +289,106 @@ class SesV2Client(Protocol):
     def send_email(self, **kwargs: Any) -> Any:
         """Send one message through SES v2."""
         ...
+
+
+class _ClosableSesClient(SesV2Client, Protocol):
+    """An SES v2 client whose pooled connections can be dropped, as a boto3 client's can."""
+
+    def close(self) -> None:
+        """Close the pooled connections; the next call opens new ones."""
+        ...
+
+
+class BoundedSesClient:
+    """An SES v2 client that retries only a send SES certainly did not take.
+
+    botocore's own retries also repeat a send whose answer was lost, which can deliver the
+    message twice, so the client given here should have them off. `build_ses_client` builds
+    that pair.
+
+    A connection left idle is dropped before the next send. A paused Lambda can wake holding
+    one that SES has already closed, and a send on it fails in a way that cannot be told from
+    a lost answer.
+    """
+
+    def __init__(
+        self,
+        client: _ClosableSesClient,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        """Wrap a client.
+
+        Args:
+            client: The SES v2 client, with its own retries off.
+            sleep: Waits between tries.
+            clock: Reads the time in seconds. It has to keep running while a Lambda is paused.
+        """
+        self._client = client
+        self._sleep = sleep
+        self._clock = clock
+        self._last_used: float | None = None
+
+    def send_email(self, **kwargs: Any) -> Any:
+        """Send one message, trying again only when `is_safe_to_resend` allows it.
+
+        Args:
+            **kwargs: The SES v2 `SendEmail` request.
+
+        Returns:
+            The SES response.
+
+        Raises:
+            Exception: The client's last error, once it is not safe to resend or the tries or
+                the retry window have run out.
+        """
+        started = self._clock()
+        if self._last_used is not None and started - self._last_used >= SES_IDLE_LIMIT:
+            self._client.close()
+        attempt = 1
+        while True:
+            try:
+                return self._client.send_email(**kwargs)
+            except Exception as exc:
+                if attempt >= SES_MAX_ATTEMPTS or not is_safe_to_resend(exc):
+                    raise
+                delay = SES_RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1)
+                if self._clock() + delay - started >= SES_RETRY_WINDOW:
+                    raise
+            finally:
+                self._last_used = self._clock()
+            self._sleep(delay)
+            attempt += 1
+
+
+def build_ses_client(region_name: str | None = None) -> SesV2Client:
+    """Build an SES v2 client that gives up well before a 29 second function is stopped.
+
+    boto3's defaults wait 60 seconds to connect and 60 for an answer, and then try again, so
+    a stalled send outlives the function and no error is ever handled. This one waits
+    `SES_CONNECT_TIMEOUT` for each address and `SES_READ_TIMEOUT` for the answer. No try
+    starts more than `SES_RETRY_WINDOW` after the first, so a stalled send gives up after
+    about 14 seconds, plus one connect wait for each further address SES resolves to.
+
+    A timed out answer is never retried, because SES may already have taken the message and a
+    second try could deliver it twice. See `BoundedSesClient`.
+
+    Args:
+        region_name: The region; `None` lets boto3 resolve it.
+
+    Returns:
+        The client, for `SesV2EmailSender` or `build_email_sender`.
+    """
+    import boto3  # noqa: PLC0415
+    from botocore.config import Config  # noqa: PLC0415
+
+    config = Config(
+        connect_timeout=SES_CONNECT_TIMEOUT,
+        read_timeout=SES_READ_TIMEOUT,
+        retries={"total_max_attempts": 1, "mode": "standard"},
+    )
+    return BoundedSesClient(boto3.client("sesv2", region_name=region_name, config=config))
 
 
 class SesV2EmailSender(EmailSender):
@@ -599,7 +733,8 @@ def build_email_sender(
 
     Args:
         settings: Names the from address and the optional SES configuration set.
-        client: An SES v2 client; built with boto3 on the call when omitted, never at import.
+        client: An SES v2 client; `build_ses_client` builds one on the call when omitted,
+            never at import.
         cap: Wraps the sender in a `CappedEmailSender` when given.
         verified_recipients: Wraps the sender in a `RecipientGate` when given.
         region_name: The region for a client built here; `None` lets boto3 resolve it.
@@ -612,9 +747,7 @@ def build_email_sender(
     if not settings.email_from:
         return None
     if client is None:
-        import boto3  # noqa: PLC0415
-
-        client = boto3.client("sesv2", region_name=region_name)
+        client = build_ses_client(region_name)
     sender: EmailSender = SesV2EmailSender.from_settings(settings, client, from_name=from_name)
     if cap is not None:
         sender = CappedEmailSender(sender, cap)
@@ -685,6 +818,22 @@ def _not_delivered(
     if error_code is not None:
         extra["error_code"] = error_code
     _log.log(level, "An email was not delivered.", extra=extra)
+
+
+def is_safe_to_resend(exc: BaseException) -> bool:
+    """Whether a failed send is worth repeating and cannot deliver the message twice.
+
+    True for throttling and for a connection that was never made. False for a refusal that
+    would only be repeated, and for a lost or late answer and a server error, after which SES
+    may already have taken the message.
+
+    Args:
+        exc: The client's error, or the `EmailSendFailed` wrapping it.
+
+    Returns:
+        True when the same message may be sent again.
+    """
+    return _error_code(exc) in _RESENDABLE_CODES
 
 
 def _error_code(exc: BaseException) -> str:

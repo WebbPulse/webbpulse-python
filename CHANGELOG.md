@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.260.0
+
+### Added
+
+- `build_ses_client` builds an SES v2 client that gives up after about 14 seconds, so a stalled send raises inside a 29 second function instead of being stopped with it (PLAT-1123). It waits 2 seconds to connect and 8 for an answer, and makes at most 3 tries in the first 4 seconds. Products that call `boto3.client("sesv2")` for mail should use it instead.
+- `is_safe_to_resend` says whether a failed send can be repeated without delivering it twice: yes for throttling and a connection that was never made, no for anything else. It reads an `EmailSendFailed` or the client's own error.
+
+### Changed
+
+- `build_email_sender` uses `build_ses_client` when it is given no client. A lost answer or a server error is no longer retried, because SES may already have taken the message. It now fails the send, where boto3 used to try again.
+
 ## 0.259.0
 
 ### Added
