@@ -23,6 +23,8 @@ from webbpulse.identity.scopes import FORBIDDEN_ERROR_CODE, claims_or_api_key, r
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from webbpulse.http import ErrorEnvelope
+
 NOW = 1_800_000_000
 MAX_AGE = 300
 CHALLENGE = (
@@ -41,10 +43,12 @@ def header_claims(request: Request) -> AuthorizerClaims:
     return AuthorizerClaims(claims)
 
 
-def app_with(guard: Callable[..., Any], **handlers: Any) -> TestClient:
+def app_with(
+    guard: Callable[..., Any], *, error_codes: bool = True, error_envelope: ErrorEnvelope | None = None
+) -> TestClient:
     """A one-route app behind `guard`, with the package's error envelope installed."""
     app = FastAPI()
-    register_error_handlers(app, **({"error_codes": True} | handlers))
+    register_error_handlers(app, error_codes=error_codes, error_envelope=error_envelope)
 
     @app.post("/danger")
     def danger(claims: AuthorizerClaims = Depends(guard)) -> dict[str, Any]:
