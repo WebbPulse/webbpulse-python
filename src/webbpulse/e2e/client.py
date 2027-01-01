@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 if TYPE_CHECKING:
     import httpx
@@ -28,6 +28,7 @@ __all__ = [
     "DEFAULT_PER_MINUTE",
     "READ_ONLY_SIGNED_IN_MARKER",
     "SAFE_METHODS",
+    "SAME_ORIGIN_API_PATH",
     "E2EClient",
     "Pacer",
     "RateLimitExhausted",
@@ -36,8 +37,10 @@ __all__ = [
     "TokenSource",
     "carries_error_envelope",
     "is_expired_credential",
+    "is_under_base_url",
     "recorded_path",
     "retry_delay",
+    "same_origin_api_base_url",
 ]
 
 DEFAULT_PER_MINUTE = 10
@@ -49,6 +52,35 @@ GATE_HEADER = "x-origin-verify"
 GATEWAY_FORBIDDEN_BODY = "Forbidden"
 SAFE_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 READ_ONLY_SIGNED_IN_MARKER = "e2e_signed_in_read_only"
+SAME_ORIGIN_API_PATH: Final = "/api"
+"""The path a web app's own host serves the API under when it does so at all."""
+
+
+def same_origin_api_base_url(web_base_url: str) -> str:
+    """The base a web app calls its API on when its own host serves it.
+
+    Args:
+        web_base_url: The web app's base URL, or an empty string for a product without one.
+
+    Returns:
+        The base URL with `SAME_ORIGIN_API_PATH` added, or an empty string when there is no
+        web app.
+    """
+    return f"{web_base_url.rstrip('/')}{SAME_ORIGIN_API_PATH}" if web_base_url else ""
+
+
+def is_under_base_url(url: str, base_url: str) -> bool:
+    """Whether a URL is a base URL or anything under it.
+
+    Args:
+        url: The URL to judge.
+        base_url: The base, without a trailing slash. An empty base holds nothing.
+
+    Returns:
+        True when the base is the whole URL or is followed by a path or a query, so
+        `/api-docs` is not under `/api`.
+    """
+    return bool(base_url) and (url == base_url or url.startswith((f"{base_url}/", f"{base_url}?")))
 
 
 class TokenSource(Protocol):

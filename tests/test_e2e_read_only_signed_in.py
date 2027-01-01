@@ -357,6 +357,37 @@ class TestRouteGuard:
         assert not guard.matches("https://www.example.invalid/api/things")
         assert not guard.matches("https://api.example.invalid.evil/api/things")
 
+    @pytest.mark.parametrize(
+        ("url", "guarded"),
+        [
+            ("https://api.example.invalid/api/things", True),
+            ("https://www.example.invalid/api/things", True),
+            ("https://www.example.invalid/api?x=1", True),
+            ("https://www.example.invalid/api-docs", False),
+            ("https://www.example.invalid/login", False),
+        ],
+    )
+    def test_matches_the_api_on_the_web_app_s_own_host(self, url: str, guarded: bool) -> None:
+        """With the web base URL, its `/api` is guarded and its pages are not."""
+        guard = ReadOnlyRouteGuard.for_api("https://api.example.invalid", "https://www.example.invalid/")
+        assert guard.matches(url) is guarded
+
+    def test_a_same_origin_write_is_aborted(self) -> None:
+        """A write on the web app's own host is refused as it is on the API host."""
+        guard = ReadOnlyRouteGuard.for_api("https://api.example.invalid", "https://www.example.invalid")
+        route = FakeRoute(FakeRequest("POST", "https://www.example.invalid/api/things"))
+        guard(route)
+        assert route.outcome == "aborted:blockedbyclient"
+
+    def test_base_urls_leave_out_a_missing_web_app(self) -> None:
+        """Without a web base URL there is one base, never an empty one that matches everything."""
+        api = "https://api.example.invalid"
+        assert ReadOnlyRouteGuard.for_api(api).base_urls == (api,)
+        assert ReadOnlyRouteGuard.for_api(api, "https://www.example.invalid").base_urls == (
+            api,
+            "https://www.example.invalid/api",
+        )
+
 
 BROWSER_CONFTEST = """
 import os

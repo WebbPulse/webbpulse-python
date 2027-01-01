@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from .client import READ_ONLY_SIGNED_IN_MARKER, SAFE_METHODS
+from .client import READ_ONLY_SIGNED_IN_MARKER, SAFE_METHODS, is_under_base_url, same_origin_api_base_url
 from .ephemeral import created_passwords
 from .gate import GateCookies
 from .identity import DEFAULT_LOGIN_PATH, DEFAULT_REFRESH_PATH
@@ -297,9 +297,13 @@ class ConsoleErrors:
     unconditionally, through `is_session_probe`, because it is correct on a signed-in
     journey's first load too. A report-only CSP violation is exempt the same way, through
     `is_report_only_csp_violation`. Every other console error still counts.
+
+    `web_base_url` is the web app's own base URL. When it is set, calls under its `/api` are
+    this product's API too.
     """
 
     api_base_url: str = ""
+    web_base_url: str = ""
     ignore_guard_statuses: bool = False
     messages: list[str] = field(default_factory=list)
 
@@ -355,7 +359,9 @@ class ConsoleErrors:
         target = url if url else _url_in(message)
         if target is None:
             return True
-        return bool(self.api_base_url) and target.startswith(self.api_base_url)
+        if self.api_base_url and target.startswith(self.api_base_url):
+            return True
+        return is_under_base_url(target, same_origin_api_base_url(self.web_base_url))
 
     def clear(self) -> None:
         """Forget everything recorded so far, between navigations in one test."""
@@ -378,15 +384,20 @@ class FailedRequests:
     the 401 and 403 the app is meant to provoke are not counted as failures. The shared auth
     client's cold-load session probe is exempt whatever that flag says, through
     `is_session_probe`.
+
+    `web_base_url` is the web app's own base URL. When it is set, responses under its `/api`
+    are recorded too, and nothing else on that host is.
     """
 
     api_base_url: str
+    web_base_url: str = ""
     ignore_guard_statuses: bool = False
     entries: list[tuple[str, int]] = field(default_factory=list)
 
     def record(self, url: str, status: int) -> None:
         """Record one API response, honouring both exemptions."""
-        if not url.startswith(self.api_base_url):
+        same_origin = is_under_base_url(url, same_origin_api_base_url(self.web_base_url))
+        if not same_origin and not url.startswith(self.api_base_url):
             return
         if status < 400:
             return
@@ -454,18 +465,21 @@ class ReadOnlyRouteGuard:
 
     GET, HEAD and OPTIONS pass, and so does a POST to one of `token_paths`, which are the
     login and refresh routes the UI needs to hold a session. Every other request to the API
-    origin is aborted before it leaves the browser.
+    is aborted before it leaves the browser. `same_origin_api_base_url` is the base the web
+    app's own host serves the API on, and is empty when it serves none.
     """
 
     api_base_url: str
     token_paths: frozenset[str]
+    same_origin_api_base_url: str = ""
 
     @classmethod
-    def for_api(cls, api_base_url: str) -> ReadOnlyRouteGuard:
+    def for_api(cls, api_base_url: str, web_base_url: str = "") -> ReadOnlyRouteGuard:
         """The guard for one API, allowing its identity login and refresh POSTs.
 
         Args:
             api_base_url: The API origin, with any path prefix the routes sit under.
+            web_base_url: The web app's base URL, whose `/api` is then guarded too.
 
         Returns:
             The guard.
@@ -474,7 +488,13 @@ class ReadOnlyRouteGuard:
         return cls(
             api_base_url=api_base_url.rstrip("/"),
             token_paths=frozenset({prefix + DEFAULT_LOGIN_PATH, prefix + DEFAULT_REFRESH_PATH}),
+            same_origin_api_base_url=same_origin_api_base_url(web_base_url),
         )
+
+    @property
+    def base_urls(self) -> tuple[str, ...]:
+        """Every base URL the guarded API is served on, for a caller that intercepts by URL."""
+        return tuple(base for base in (self.api_base_url, self.same_origin_api_base_url) if base)
 
     def matches(self, url: str) -> bool:
         """Whether a request URL is on the guarded API.
@@ -483,9 +503,9 @@ class ReadOnlyRouteGuard:
             url: The request URL.
 
         Returns:
-            True for the API base URL and anything under it.
+            True for either base the API is served on and anything under it.
         """
-        return url == self.api_base_url or url.startswith((f"{self.api_base_url}/", f"{self.api_base_url}?"))
+        return any(is_under_base_url(url, base) for base in self.base_urls)
 
     def allows(self, method: str, url: str) -> bool:
         """Whether one request may reach the API.
@@ -554,7 +574,7 @@ def context(
     if gate_cookies is not None:
         instance.add_cookies(gate_cookies.as_playwright_cookies())
     if guarded:
-        guard = ReadOnlyRouteGuard.for_api(e2e_env.api_base_url)
+        guard = ReadOnlyRouteGuard.for_api(e2e_env.api_base_url, e2e_env.web_base_url)
         instance.route(guard.matches, guard)
         setattr(instance, GUARD_ATTRIBUTE, guard)
     setattr(instance, TYPED_PASSWORDS_ATTRIBUTE, set())
@@ -907,13 +927,13 @@ def _url_in(text: str) -> str | None:
 @pytest.fixture
 def console_errors(e2e_env: Any) -> ConsoleErrors:
     """Collector for console errors and uncaught page errors on the test's page."""
-    return ConsoleErrors(api_base_url=e2e_env.api_base_url)
+    return ConsoleErrors(api_base_url=e2e_env.api_base_url, web_base_url=e2e_env.web_base_url)
 
 
 @pytest.fixture
 def failed_requests(e2e_env: Any) -> FailedRequests:
     """Collector for API responses of 400 or above on the test's page."""
-    return FailedRequests(api_base_url=e2e_env.api_base_url)
+    return FailedRequests(api_base_url=e2e_env.api_base_url, web_base_url=e2e_env.web_base_url)
 
 
 @pytest.fixture(scope="session")
