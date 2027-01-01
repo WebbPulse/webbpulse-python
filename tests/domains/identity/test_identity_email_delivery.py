@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from email.header import decode_header, make_header
+from email.utils import parseaddr
 from typing import Any
 
 import boto3
@@ -76,6 +78,13 @@ class Settings:
 
     email_from: str
     ses_configuration_set: str | None = None
+
+
+@dataclass(frozen=True)
+class NamedSettings(Settings):
+    """Sender settings that also name the product, as `IdentitySettings` does."""
+
+    product_name: str = ""
 
 
 def message(to: str = ADDRESS, reply_to: tuple[str, ...] = (), purpose: str = "price_alert") -> EmailMessage:
@@ -408,3 +417,67 @@ def test_a_capped_sender_reports_a_skipped_send_as_not_sent(rate_limit_table: An
     assert result.decision.allowed is True
     assert (result.sent, result.message_id) == (False, "")
     assert client.requests == []
+
+
+@pytest.mark.parametrize(
+    ("name", "address", "expected"),
+    [
+        ("Example", "no-reply@example.com", "Example <no-reply@example.com>"),
+        ("  Example  ", "no-reply@example.com", "Example <no-reply@example.com>"),
+        ("Example, Inc.", "no-reply@example.com", '"Example, Inc." <no-reply@example.com>'),
+        ('The "Best" App', "no-reply@example.com", '"The \\"Best\\" App" <no-reply@example.com>'),
+        ("", "no-reply@example.com", "no-reply@example.com"),
+        ("   ", "no-reply@example.com", "no-reply@example.com"),
+        ("Example", "Alerts <alerts@example.com>", "Alerts <alerts@example.com>"),
+        ("Example", "<no-reply@example.com>", "Example <no-reply@example.com>"),
+    ],
+)
+def test_the_from_name_is_shown_beside_the_address(name: str, address: str, expected: str) -> None:
+    """A name is quoted as needed, left off when blank, and never wrapped round another."""
+    client = CapturingSesClient()
+
+    SesV2EmailSender(client, from_address=address, from_name=name).send(message())
+
+    assert client.requests[0]["FromEmailAddress"] == expected
+
+
+def test_a_non_ascii_from_name_is_sent_as_an_encoded_word() -> None:
+    """SES takes only ASCII in a from header, so the name is encoded and reads back whole."""
+    client = CapturingSesClient()
+
+    SesV2EmailSender(client, from_address="no-reply@example.com", from_name="Café Ünïted").send(message())
+
+    header = client.requests[0]["FromEmailAddress"]
+    assert header.isascii()
+    encoded, address = parseaddr(header)
+    assert str(make_header(decode_header(encoded))) == "Café Ünïted"
+    assert address == "no-reply@example.com"
+
+
+@pytest.mark.parametrize("bad", ["Example\r\nBcc: x@example.com", "Example\n", "Exam\x00ple", "Exam\u2028ple"])
+def test_a_from_name_with_a_line_break_is_refused(bad: str) -> None:
+    """A name that could start another header raises, even when the address has its own name."""
+    with pytest.raises(ValueError, match="from name"):
+        SesV2EmailSender(CapturingSesClient(), from_address="no-reply@example.com", from_name=bad)
+    with pytest.raises(ValueError, match="from name"):
+        SesV2EmailSender(CapturingSesClient(), from_address="Alerts <alerts@example.com>", from_name=bad)
+
+
+@pytest.mark.parametrize(
+    ("from_name", "expected"),
+    [
+        (None, "Example <no-reply@example.com>"),
+        ("Example Alerts", "Example Alerts <no-reply@example.com>"),
+        ("", "no-reply@example.com"),
+    ],
+)
+def test_build_email_sender_names_the_product_unless_told_otherwise(from_name: str | None, expected: str) -> None:
+    """Settings with a `product_name` name the sender, and `from_name` overrides or clears it."""
+    client = CapturingSesClient()
+    settings = NamedSettings("no-reply@example.com", product_name="Example")
+
+    sender = build_email_sender(settings, client=client, from_name=from_name)
+
+    assert sender is not None
+    sender.send(message())
+    assert client.requests[0]["FromEmailAddress"] == expected
