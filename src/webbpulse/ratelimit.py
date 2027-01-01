@@ -20,7 +20,7 @@ as counting only failed logins.
 
 `TieredLimits` adds keyed limits by token, user and tenant on plan tiers. An app-supplied
 resolver names the keys and the plan, and `TieredRateLimiter` counts each key with one
-conditional `UpdateItem` holding its minute and daily counters together.
+conditional `UpdateItem` holding its minute counter together with its daily or monthly one.
 """
 
 from __future__ import annotations
@@ -33,12 +33,13 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 from webbpulse.dynamodb import TABLE_PREFIX_ENV, ConditionFailed, Repository
-from webbpulse.messages import rate_limited
+from webbpulse.messages import monthly_limit_reached, rate_limited
 from webbpulse.metrics import emit, metrics_enabled_from_env
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -56,6 +57,7 @@ __all__ = [
     "TTL_ATTRIBUTE",
     "Anchor",
     "LimitClass",
+    "LimitWindow",
     "OnError",
     "PlanLimits",
     "Quota",
@@ -109,6 +111,9 @@ DEFAULT_EXEMPT_PREFIXES: Final[tuple[str, ...]] = ("/docs", "/redoc")
 
 type Anchor = Literal["clock", "first_request"]
 
+type LimitWindow = Literal["minute", "day", "month"]
+"""The window of a tiered `Quota` a decision reports on."""
+
 type FailOpenOperation = Literal["check", "clear"]
 
 type OnError = Literal["closed", "open"]
@@ -116,7 +121,13 @@ type OnError = Literal["closed", "open"]
 
 
 class RateLimitDecision:
-    """The outcome of one limiter check."""
+    """The outcome of one limiter check.
+
+    `window` names the tiered quota window that `limit`, `remaining` and `reset_after` describe.
+    On a refusal it is the one that was spent, so a product can answer `"month"` differently
+    from a burst. It is `None` for a limit that is not a tiered quota, and when the check could
+    not count, since then no window is known to be spent.
+    """
 
     __slots__ = (
         "allowed",
@@ -126,6 +137,7 @@ class RateLimitDecision:
         "limit_name",
         "remaining",
         "reset_after",
+        "window",
         "window_seconds",
     )
 
@@ -140,6 +152,7 @@ class RateLimitDecision:
         failed_open: bool = False,
         failed_closed: bool = False,
         limit_name: str = "default",
+        window: LimitWindow | None = None,
     ) -> None:
         """Record one limiter outcome and the quota state that produced it.
 
@@ -154,12 +167,13 @@ class RateLimitDecision:
         self.failed_open = failed_open
         self.failed_closed = failed_closed
         self.limit_name = limit_name
+        self.window = window
 
     def __repr__(self) -> str:
         """Summarise the decision and its quota counters."""
         return (
             f"RateLimitDecision(allowed={self.allowed}, limit={self.limit}, "
-            f"remaining={self.remaining}, reset_after={self.reset_after}, "
+            f"remaining={self.remaining}, reset_after={self.reset_after}, window={self.window}, "
             f"failed_open={self.failed_open}, failed_closed={self.failed_closed})"
         )
 
@@ -677,19 +691,53 @@ SCOPES: Final[tuple[Scope, ...]] = ("token", "user", "tenant")
 
 @dataclass(frozen=True, slots=True)
 class Quota:
-    """A requests-per-minute cap plus an optional daily quota for one counter."""
+    """A requests-per-minute cap plus an optional daily or monthly quota for one counter.
+
+    `per_month` counts over the UTC calendar month. A quota sets `per_day` or `per_month`,
+    not both, because the longer window shares the minute's item and so its one write.
+    """
 
     per_minute: int
     per_day: int | None = None
+    per_month: int | None = None
 
     def __post_init__(self) -> None:
-        """Refuse a cap that is not a positive integer."""
+        """Refuse a cap that is not a positive integer, or both longer windows at once.
+
+        Raises:
+            ValueError: When a cap is below 1, or `per_day` and `per_month` are both set.
+        """
         if self.per_minute < 1:
             msg = "Quota.per_minute must be at least 1."
             raise ValueError(msg)
         if self.per_day is not None and self.per_day < 1:
             msg = "Quota.per_day must be at least 1 when set."
             raise ValueError(msg)
+        if self.per_month is not None and self.per_month < 1:
+            msg = "Quota.per_month must be at least 1 when set."
+            raise ValueError(msg)
+        if self.per_day is not None and self.per_month is not None:
+            msg = "Quota takes per_day or per_month, not both."
+            raise ValueError(msg)
+
+    def scaled(self, multiplier: int) -> Quota:
+        """This quota with `per_month` multiplied, and every other cap as it is.
+
+        Args:
+            multiplier: How many times over the monthly quota applies, such as a seat count.
+
+        Returns:
+            The scaled quota, or this one when there is nothing to scale.
+
+        Raises:
+            ValueError: When `multiplier` is below 1.
+        """
+        if multiplier < 1:
+            msg = "A quota multiplier must be at least 1."
+            raise ValueError(msg)
+        if self.per_month is None or multiplier == 1:
+            return self
+        return replace(self, per_month=self.per_month * multiplier)
 
 
 @dataclass(frozen=True, slots=True)
@@ -737,12 +785,29 @@ class RateLimitSubject:
 
     `token` is an API key or token id, never its secret. Each key that is set and has a quota
     in the plan costs one write, so set only the keys the plan limits.
+
+    `multiplier` scales the tenant's `per_month` and nothing else, so a plan priced per seat
+    passes its seat count and the seats share one pool. The token and user quotas stay as the
+    plan states them, because more seats do not entitle one person or key to more. Minute and
+    daily caps are never scaled. A multiplier below 1 raises `ValueError`, and a resolver that
+    raises leaves the request on the per-IP classes, so pass at least 1 for an empty tenant.
     """
 
     plan: str
     tenant: str | None = None
     user: str | None = None
     token: str | None = None
+    multiplier: int = 1
+
+    def __post_init__(self) -> None:
+        """Refuse a multiplier that is not a positive integer.
+
+        Raises:
+            ValueError: When `multiplier` is below 1.
+        """
+        if self.multiplier < 1:
+            msg = "RateLimitSubject.multiplier must be at least 1."
+            raise ValueError(msg)
 
     def key_for(self, scope: Scope) -> str | None:
         """The key for `scope`, or `None` when the resolver did not name one."""
@@ -796,9 +861,46 @@ class TieredLimits:
         return "read" if method.upper() in {m.upper() for m in self.read_methods} else "write"
 
 
+@dataclass(frozen=True, slots=True)
+class _LongWindow:
+    """The day or month a quota's longer counter covers, and where that counter lives."""
+
+    name: LimitWindow
+    start: int
+    end: int
+    cap: int | None
+    key_suffix: str
+    attribute_suffix: str
+
+    @property
+    def seconds(self) -> int:
+        """The window's length."""
+        return self.end - self.start
+
+
+def _long_window(quota: Quota, now: float) -> _LongWindow:
+    """The longer window `quota` counts in at `now`: its UTC month, or otherwise the UTC day.
+
+    A month's key is marked as one. On the first of a month the day starts at the same second,
+    and sharing that item would give the month's count the day's TTL.
+    """
+    if quota.per_month is None:
+        day = int(math.floor(now / _DAY_SECONDS) * _DAY_SECONDS)
+        return _LongWindow("day", day, day + _DAY_SECONDS, quota.per_day, str(day), "d")
+    first = datetime.fromtimestamp(now, UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    following = first.replace(year=first.year + first.month // 12, month=first.month % 12 + 1)
+    start = int(first.timestamp())
+    return _LongWindow("month", start, int(following.timestamp()), quota.per_month, f"month-{start}", "month")
+
+
 @dataclass(slots=True)
 class _LeaseState:
-    """What one container knows about one counter in the current minute."""
+    """What one container knows about one counter in the current minute.
+
+    `quota` is the monthly quota the rest was decided under, and `None` for any other.
+    `credit` is how many counts this container added to the month within its cap but has not
+    served, so later requests can use them instead of counting again.
+    """
 
     minute: int
     written_minute: int | None = None
@@ -806,17 +908,21 @@ class _LeaseState:
     served: int = 0
     previous_served: int = 0
     minute_remaining: int = 0
-    day_remaining: int | None = None
+    long_remaining: int | None = None
+    quota: Quota | None = None
+    credit: int = 0
     blocked_until: float = 0.0
     blocked_limit: int = 0
-    blocked_window: int = _MINUTE_SECONDS
+    blocked_window: LimitWindow = "minute"
+    blocked_window_seconds: int = _MINUTE_SECONDS
 
 
 class TieredRateLimiter(RateLimiter):
-    """Keyed minute and daily counters over the `<prefix>-rate-limits` table.
+    """Keyed minute and daily or monthly counters over the `<prefix>-rate-limits` table.
 
-    One item per key per UTC day holds, for each counter, the minute count, the minute it
-    belongs to and the day count, so a minute cap and a daily quota cost one conditional
+    One item per key per UTC day, or per UTC month under a `per_month` quota, holds for each
+    counter the minute count, the minute it belongs to and the day's or month's count. A
+    minute cap and the longer quota therefore cost one conditional
     `UpdateItem` together. The first request of a minute resets the minute count with the
     complementary condition, which the in-process state predicts, so a second call happens
     only when another container rolled the minute first.
@@ -824,8 +930,17 @@ class TieredRateLimiter(RateLimiter):
     A hot key claims a lease of up to `max_lease` counts in one write and serves the rest
     from memory within that minute. A lease is at most one `lease_divisor`th of the local
     rate and of what remains, so it shrinks to 1 near the cap and never lets more through
-    than the cap. A key refused for the minute or the day is refused from memory until the
+    than the cap. A key refused for the minute, day or month is refused from memory until the
     window ends, so a caller hammering past a refusal costs no writes.
+
+    Under a `per_month` quota that memory lasts only while the quota is unchanged. A raised
+    quota or multiplier is checked against the table on the next request, and the month's
+    count so far carries over. Leased requests held under the old quota are dropped when it is
+    lowered and kept when it is raised. Counts a container claimed for the month but did not
+    serve, whether left from a lease or refused by the minute cap, are used by its later
+    requests; those it still holds when it stops or the month ends are lost, so the month can
+    serve slightly less than its cap and never more. `on_error="open"` is the exception: a
+    request served while the table cannot be reached is not counted.
     """
 
     def __init__(
@@ -869,6 +984,8 @@ class TieredRateLimiter(RateLimiter):
             if selected is None:
                 continue
             counter, quota = selected
+            if scope == "tenant":
+                quota = quota.scaled(subject.multiplier)
             decision = self.check_key(scope, key, quota, counter=counter, now=now)
             if not decision.allowed:
                 return decision
@@ -892,36 +1009,40 @@ class TieredRateLimiter(RateLimiter):
         """Count one request against `key`'s `counter` under `quota`, and decide.
 
         Usable directly for a per-route cap such as a search limit. Any failure
-        to count is decided by `on_error`, as for every other limiter check.
+        to count is decided by `on_error`, as for every other limiter check. Apply a
+        multiplier here with `quota.scaled(...)`.
         """
         current = self.clock() if now is None else now
         minute = int(math.floor(current / _MINUTE_SECONDS) * _MINUTE_SECONDS)
-        day = int(math.floor(current / _DAY_SECONDS) * _DAY_SECONDS)
-        pk = f"{self.namespace}#{scope}#{key}#{day}"
+        window = _long_window(quota, current)
+        pk = f"{self.namespace}#{scope}#{key}#{window.key_suffix}"
         name = f"{scope}-{counter}"
         cache_key = (pk, counter)
 
         with self._lock:
-            state = self._touch(cache_key, minute)
+            state = self._touch(cache_key, minute, quota)
             if state is not None and state.blocked_until > current:
-                return RateLimitDecision(
-                    allowed=False,
-                    limit=state.blocked_limit,
-                    remaining=0,
-                    reset_after=max(math.ceil(state.blocked_until - current), 0),
-                    window_seconds=state.blocked_window,
-                    limit_name=name,
-                )
+                return self._refused(state, name, current)
             if state is not None and state.tokens > 0:
                 state.tokens -= 1
                 state.served += 1
-                return self._allowed(state, quota, name, current, minute, day)
-            lease = self._lease_size(state, quota)
+                return self._allowed(state, quota, window, name, current, minute)
+            lease = self._lease_size(state, quota, window)
             same_minute = state is not None and state.written_minute is not None and state.written_minute >= minute
+            credit = 0
+            if state is not None:
+                credit = min(state.credit, lease)
+                state.credit -= credit
 
+        claimed = lease - credit
         try:
-            attributes = self._claim(pk, counter, lease, minute, day + _DAY_SECONDS, same_minute=same_minute)
+            attributes = self._claim(pk, counter, lease, claimed, minute, window, same_minute=same_minute)
         except Exception as exc:
+            if credit:
+                with self._lock:
+                    state = self._touch(cache_key, minute, quota)
+                    if state is not None:
+                        state.credit += credit
             return self._failed_check(
                 exc,
                 limit=quota.per_minute,
@@ -930,46 +1051,53 @@ class TieredRateLimiter(RateLimiter):
             )
 
         minute_count = int(attributes.get(f"{counter}_m", lease))
-        day_count = int(attributes.get(f"{counter}_d", lease))
-        granted = min(lease, quota.per_minute - (minute_count - lease))
-        if quota.per_day is not None:
-            granted = min(granted, quota.per_day - (day_count - lease))
-        granted = max(granted, 0)
+        long_count = int(attributes.get(f"{counter}_{window.attribute_suffix}", lease))
+        usable = lease
+        if window.cap is not None:
+            usable = credit + max(min(claimed, window.cap - (long_count - claimed)), 0)
+        granted = max(min(usable, quota.per_minute - (minute_count - lease)), 0)
 
         with self._lock:
-            state = self._touch(cache_key, minute)
+            state = self._touch(cache_key, minute, quota)
             if state is None:
-                state = _LeaseState(minute=minute)
+                state = _LeaseState(minute=minute, quota=quota if window.name == "month" else None)
                 self._store(cache_key, state)
             state.written_minute = minute
             state.served += 1
             state.minute_remaining = max(quota.per_minute - minute_count, 0)
-            state.day_remaining = None if quota.per_day is None else max(quota.per_day - day_count, 0)
+            state.long_remaining = None if window.cap is None else max(window.cap - long_count, 0)
+            if window.name == "month":
+                state.credit += usable - granted
             if granted >= 1:
                 state.tokens += granted - 1
-                return self._allowed(state, quota, name, current, minute, day)
-            day_spent = quota.per_day is not None and day_count - lease >= quota.per_day
-            if day_spent:
-                assert quota.per_day is not None
-                state.blocked_until = float(day + _DAY_SECONDS)
-                state.blocked_limit = quota.per_day
-                state.blocked_window = _DAY_SECONDS
+                return self._allowed(state, quota, window, name, current, minute)
+            self._drop_tokens(state)
+            if window.cap is not None and usable == 0:
+                state.blocked_until = float(window.end)
+                state.blocked_limit = window.cap
+                state.blocked_window = window.name
+                state.blocked_window_seconds = window.seconds
             else:
                 state.blocked_until = float(minute + _MINUTE_SECONDS)
                 state.blocked_limit = quota.per_minute
-                state.blocked_window = _MINUTE_SECONDS
-            state.tokens = 0
-            return RateLimitDecision(
-                allowed=False,
-                limit=state.blocked_limit,
-                remaining=0,
-                reset_after=max(math.ceil(state.blocked_until - current), 0),
-                window_seconds=state.blocked_window,
-                limit_name=name,
-            )
+                state.blocked_window = "minute"
+                state.blocked_window_seconds = _MINUTE_SECONDS
+            return self._refused(state, name, current)
 
-    def _touch(self, cache_key: tuple[str, str], minute: int) -> _LeaseState | None:
-        """The cached state for `cache_key`, rolled forward to `minute`. Hold the lock."""
+    def _refused(self, state: _LeaseState, name: str, now: float) -> RateLimitDecision:
+        """The refusal `state` remembers."""
+        return RateLimitDecision(
+            allowed=False,
+            limit=state.blocked_limit,
+            remaining=0,
+            reset_after=max(math.ceil(state.blocked_until - now), 0),
+            window_seconds=state.blocked_window_seconds,
+            limit_name=name,
+            window=state.blocked_window,
+        )
+
+    def _touch(self, cache_key: tuple[str, str], minute: int, quota: Quota) -> _LeaseState | None:
+        """The cached state for `cache_key`, rolled forward to `minute` and `quota`. Hold the lock."""
         state = self._cache.get(cache_key)
         if state is None:
             return None
@@ -977,9 +1105,32 @@ class TieredRateLimiter(RateLimiter):
         if state.minute != minute:
             state.previous_served = state.served if state.minute == minute - _MINUTE_SECONDS else 0
             state.served = 0
-            state.tokens = 0
+            self._drop_tokens(state)
             state.minute = minute
+        if state.quota is not None and state.quota != quota:
+            self._adopt(state, state.quota, quota)
         return state
+
+    def _drop_tokens(self, state: _LeaseState) -> None:
+        """End the current lease, keeping what it claimed of a month as credit. Hold the lock."""
+        if state.quota is not None:
+            state.credit += state.tokens
+        state.tokens = 0
+
+    def _adopt(self, state: _LeaseState, previous: Quota, quota: Quota) -> None:
+        """Re-open `state` under a changed monthly quota. Hold the lock.
+
+        The refusal is forgotten, so the next write decides again. Claimed counts were within
+        the old cap, so they stand under a higher one and are dropped under a lower one.
+        """
+        change = (quota.per_month or 0) - (previous.per_month or 0)
+        self._drop_tokens(state)
+        if change < 0:
+            state.credit = 0
+        state.minute_remaining = max(state.minute_remaining + quota.per_minute - previous.per_minute, 0)
+        state.long_remaining = max((state.long_remaining or 0) + change, 0)
+        state.blocked_until = 0.0
+        state.quota = quota
 
     def _store(self, cache_key: tuple[str, str], state: _LeaseState) -> None:
         """Insert `state`, evicting the least recently used entry past `cache_size`. Hold the lock."""
@@ -987,7 +1138,7 @@ class TieredRateLimiter(RateLimiter):
         while len(self._cache) > self.cache_size:
             self._cache.popitem(last=False)
 
-    def _lease_size(self, state: _LeaseState | None, quota: Quota) -> int:
+    def _lease_size(self, state: _LeaseState | None, quota: Quota, window: _LongWindow) -> int:
         """How many counts to claim in this write: 1 for a cold key, more for a hot one."""
         if self.tiers.max_lease <= 1 or state is None:
             return 1
@@ -998,8 +1149,8 @@ class TieredRateLimiter(RateLimiter):
             max(state.served, state.previous_served) // divisor,
             minute_remaining // divisor,
         ]
-        if quota.per_day is not None and state.day_remaining is not None:
-            bounds.append(state.day_remaining // divisor)
+        if window.cap is not None and state.long_remaining is not None:
+            bounds.append(state.long_remaining // divisor)
         return max(1, min(bounds))
 
     def _claim(
@@ -1007,12 +1158,13 @@ class TieredRateLimiter(RateLimiter):
         pk: str,
         counter: str,
         lease: int,
+        claimed: int,
         minute: int,
-        expires: int,
+        window: _LongWindow,
         *,
         same_minute: bool,
     ) -> dict[str, Any]:
-        """Add `lease` to the minute and day counts in one conditional `UpdateItem`.
+        """Add `lease` to the minute and `claimed` to the day or month in one conditional `UpdateItem`.
 
         The count path holds when the stored minute is this one or later; the rollover path
         holds when it is earlier or absent, and resets the minute count. The two conditions
@@ -1022,16 +1174,16 @@ class TieredRateLimiter(RateLimiter):
         names = {
             "#m": f"{counter}_m",
             "#w": f"{counter}_w",
-            "#d": f"{counter}_d",
+            "#l": f"{counter}_{window.attribute_suffix}",
             "#ttl": TTL_ATTRIBUTE,
         }
-        values = {":n": lease, ":minute": minute, ":ttl": expires + _TTL_GRACE_SECONDS}
+        values = {":n": lease, ":l": claimed, ":minute": minute, ":ttl": window.end + _TTL_GRACE_SECONDS}
         count_path = (
-            "ADD #m :n, #d :n SET #ttl = if_not_exists(#ttl, :ttl)",
+            "ADD #m :n, #l :l SET #ttl = if_not_exists(#ttl, :ttl)",
             "#w >= :minute",
         )
         rollover_path = (
-            "SET #m = :n, #w = :minute, #ttl = if_not_exists(#ttl, :ttl) ADD #d :n",
+            "SET #m = :n, #w = :minute, #ttl = if_not_exists(#ttl, :ttl) ADD #l :l",
             "attribute_not_exists(#w) OR #w < :minute",
         )
         first, second = (count_path, rollover_path) if same_minute else (rollover_path, count_path)
@@ -1056,25 +1208,28 @@ class TieredRateLimiter(RateLimiter):
         self,
         state: _LeaseState,
         quota: Quota,
+        window: _LongWindow,
         name: str,
         now: float,
         minute: int,
-        day: int,
     ) -> RateLimitDecision:
-        """An allowing decision reporting whichever of the minute and day quotas is tighter."""
-        minute_left = state.minute_remaining + state.tokens
-        limit, window, left, reset_at = quota.per_minute, _MINUTE_SECONDS, minute_left, minute + _MINUTE_SECONDS
-        if quota.per_day is not None and state.day_remaining is not None:
-            day_left = state.day_remaining + state.tokens
-            if day_left < minute_left:
-                limit, window, left, reset_at = quota.per_day, _DAY_SECONDS, day_left, day + _DAY_SECONDS
+        """An allowing decision reporting whichever of the minute and longer quotas is tighter."""
+        reported: LimitWindow = "minute"
+        left = state.minute_remaining + state.tokens
+        limit, seconds, reset_at = quota.per_minute, _MINUTE_SECONDS, minute + _MINUTE_SECONDS
+        if window.cap is not None and state.long_remaining is not None:
+            long_left = state.long_remaining + state.tokens + state.credit
+            if long_left < left:
+                reported, left = window.name, long_left
+                limit, seconds, reset_at = window.cap, window.seconds, window.end
         return RateLimitDecision(
             allowed=True,
             limit=limit,
             remaining=max(left, 0),
             reset_after=max(math.ceil(reset_at - now), 0),
-            window_seconds=window,
+            window_seconds=seconds,
             limit_name=name,
+            window=reported,
         )
 
 
@@ -1134,14 +1289,22 @@ def default_renderer(decision: RateLimitDecision) -> Response:
     """The package's own 429: the detailed error envelope plus the RateLimit headers.
 
     The sentence comes from `webbpulse.messages.rate_limited`, carrying the same
-    `reset_after` the `Retry-After` header does so the copy names a real number.
+    `reset_after` the `Retry-After` header does so the copy names a real number. A spent
+    monthly quota is named as one instead, by `webbpulse.messages.monthly_limit_reached`. Its
+    `Retry-After` is the true wait, which can be weeks, so a client must cap how long it sleeps.
     """
     from starlette.responses import JSONResponse  # noqa: PLC0415
+
+    detail = (
+        monthly_limit_reached(limit=decision.limit, retry_after=decision.reset_after)
+        if decision.window == "month"
+        else rate_limited(retry_after=decision.reset_after)
+    )
 
     headers = {**rate_limit_headers(decision), "Retry-After": str(decision.reset_after)}
     return JSONResponse(
         status_code=429,
-        content={"detail": rate_limited(retry_after=decision.reset_after)},
+        content={"detail": detail},
         headers=headers,
     )
 
@@ -1278,6 +1441,8 @@ def rate_limit_middleware(
                 "rate_limit_class": class_name,
                 "rate_limit_reset_after": decision.reset_after,
             }
+            if decision.window is not None:
+                extra["rate_limit_window"] = decision.window
             if plan_name is not None:
                 extra["rate_limit_plan"] = plan_name
             if not decision.failed_closed:

@@ -13,6 +13,7 @@ from webbpulse.messages import (
     STATUS_MESSAGES,
     conflict,
     forbidden,
+    monthly_limit_reached,
     not_found,
     rate_limited,
     refusal,
@@ -95,3 +96,14 @@ def test_the_rate_limiter_refuses_with_the_catalogue_sentence() -> None:
     from webbpulse.identity.flows import RateLimited  # noqa: PLC0415
 
     assert RateLimited(30).args[0] == rate_limited(scope="failed attempts")
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "wait"),
+    [(1, "1 day"), (86_400, "1 day"), (86_401, "2 days"), (31 * 86_400, "31 days")],
+)
+def test_a_spent_month_names_the_quota_and_the_days_left(retry_after: int, wait: str) -> None:
+    """The monthly sentence groups the quota's digits and rounds the wait up to whole days."""
+    assert monthly_limit_reached(limit=50_000, retry_after=retry_after) == (
+        f"This month's limit of 50,000 requests is used up. It resets within {wait}."
+    )

@@ -1179,6 +1179,9 @@ app.include_router(build_identity_router(settings, hooks, stores, tokens=tokens)
   serving uncounted is the lesser harm; that logs `rate_limit_failed_open=True` and counts
   `RateLimitFailedOpen`. The middleware fronts every route, so its `LimitClass` defaults to
   `open`: set `on_error="closed"` on a class that guards sign-in. Alarm on both metrics.
+- **A spent monthly quota answers a `Retry-After` of up to 31 days.** With `Quota(per_month=...)`
+  the refusal has `decision.window == "month"`; render it apart from a burst, and never sleep on
+  the header uncapped. `RateLimitSubject(multiplier=seats)` scales the tenant's month only.
 - **A deployed limiter needs its table.** On Lambda a limiter raises
   `RateLimitTableUnavailableError` with no `DYNAMODB_TABLE_PREFIX`, and the first one that fails
   closed reads `<prefix>-rate-limits` once and raises when it is missing or not granted. Mounting
