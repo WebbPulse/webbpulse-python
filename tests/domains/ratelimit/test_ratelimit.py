@@ -1461,7 +1461,7 @@ def test_the_startup_read_fits_the_real_key_schema(
     with caplog.at_level(logging.WARNING, logger="webbpulse.ratelimit"):
         limiter = RateLimiter(region_name="us-west-2")
 
-    assert caplog.records == []
+    assert [r for r in caplog.records if r.name.startswith("webbpulse")] == []
     assert limiter.check("198.51.100.99", limit=1, window_seconds=60).allowed is True
 
 

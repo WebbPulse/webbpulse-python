@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import warnings
+from uuid import uuid4
 
 import pytest
 
 from webbpulse.dynamodb import TABLE_PREFIX_ENV, PrefixedTableNameWarning, Repository, table_name
+
+
+@pytest.fixture
+def unseen_prefix() -> str:
+    """A prefix no earlier test resolved, because the warning fires once per process for each pair."""
+    return f"staging-{uuid4().hex}"
 
 
 def test_logical_name_takes_prefix_without_warning() -> None:
@@ -23,21 +30,21 @@ def test_empty_prefix_leaves_physical_name_without_warning() -> None:
         assert table_name("acme-staging-directory", "") == "acme-staging-directory"
 
 
-def test_already_prefixed_name_still_resolves_and_warns() -> None:
+def test_already_prefixed_name_still_resolves_and_warns(unseen_prefix: str) -> None:
     """A name that starts with the prefix keeps the `<prefix>-<logical>` rule and warns."""
     with pytest.warns(PrefixedTableNameWarning) as record:
-        assert table_name("acme-staging-flags", "acme-staging") == "acme-staging-acme-staging-flags"
+        assert table_name(f"{unseen_prefix}-flags", unseen_prefix) == f"{unseen_prefix}-{unseen_prefix}-flags"
     assert len(record) == 1
     message = str(record[0].message)
-    assert "'acme-staging-acme-staging-flags'" in message
+    assert f"'{unseen_prefix}-{unseen_prefix}-flags'" in message
     assert 'prefix=""' in message
 
 
-def test_already_prefixed_name_warns_once_per_pair() -> None:
+def test_already_prefixed_name_warns_once_per_pair(unseen_prefix: str) -> None:
     """Resolving the same doubled name repeatedly warns once, not once per call."""
     with pytest.warns(PrefixedTableNameWarning) as record:
         for _ in range(3):
-            table_name("once-staging-keys", "once-staging")
+            table_name(f"{unseen_prefix}-keys", unseen_prefix)
     assert len(record) == 1
 
 
@@ -48,9 +55,11 @@ def test_name_sharing_only_the_prefix_text_does_not_warn() -> None:
         assert table_name("acmeflags", "acme") == "acme-acmeflags"
 
 
-def test_repository_with_physical_name_under_env_prefix_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_repository_with_physical_name_under_env_prefix_warns(
+    monkeypatch: pytest.MonkeyPatch, unseen_prefix: str
+) -> None:
     """A `Repository` given a physical name while `DYNAMODB_TABLE_PREFIX` is set warns."""
-    monkeypatch.setenv(TABLE_PREFIX_ENV, "repo-staging")
+    monkeypatch.setenv(TABLE_PREFIX_ENV, unseen_prefix)
     with pytest.warns(PrefixedTableNameWarning):
-        repository = Repository("repo-staging-directory")
-    assert repository.table_name == "repo-staging-repo-staging-directory"
+        repository = Repository(f"{unseen_prefix}-directory")
+    assert repository.table_name == f"{unseen_prefix}-{unseen_prefix}-directory"

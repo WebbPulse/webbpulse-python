@@ -8,9 +8,49 @@ package is one typed and tested implementation of each, so a service imports the
 maintaining them. Nothing here runs an AWS call at import time, and the optional dependencies
 sit behind extras, so a service installs only the surface it uses.
 
+It is a library, with some operator and agent command line tools, for the people and agents
+building WebbPulse products. It needs Python 3.13 or later, is published only to the private
+WebbPulse CodeArtifact repository, and is under the
+[PolyForm Strict License 1.0.0](LICENSE).
+
+- [Install](#install) and [extras](#extras)
+- [Module map](#module-map) and [console scripts](#console-scripts)
+- [Local development](#local-development), [tests and CI](#tests-and-ci) and [releasing](#releasing)
+- Guides: [wiring a FastAPI domain Lambda](#wiring-a-fastapi-domain-lambda),
+  [GitHub App client](#github-app-client), [Stripe](#stripe), [step-up gate](#step-up-gate),
+  [session payload](#session-payload), [page-load budget](#page-load-budget),
+  [product hooks](#hooks-a-consuming-project-implements) and [gotchas](#gotchas)
+
 ## Install
 
-From the WebbPulse CodeArtifact repository:
+Products install it with uv. Name the CodeArtifact index in the product's `pyproject.toml` and
+point the package at it, so everything else still comes from PyPI. `<domain-owner>` is the
+`--domain-owner` value in the pip command below:
+
+```toml
+[project]
+dependencies = ["webbpulse[fastapi,dynamodb,otel]>=<version>"]
+
+[[tool.uv.index]]
+name = "codeartifact"
+url = "https://aws@webbpulse-<domain-owner>.d.codeartifact.us-west-2.amazonaws.com/pypi/python/simple/"
+explicit = true
+
+[tool.uv.sources]
+webbpulse = { index = "codeartifact" }
+```
+
+uv authenticates through the `keyring` CLI with the `keyrings.codeartifact` backend, which uses
+your AWS credentials:
+
+```bash
+uv tool install keyring --with keyrings.codeartifact
+export UV_KEYRING_PROVIDER=subprocess
+export PYTHON_KEYRING_BACKEND=keyrings.codeartifact.CodeArtifactBackend
+uv sync
+```
+
+With pip, log in to the repository first:
 
 ```bash
 aws codeartifact login --tool pip \
@@ -20,16 +60,10 @@ aws codeartifact login --tool pip \
 pip install "webbpulse[fastapi,dynamodb,otel]"
 ```
 
-For local work on the package itself, uv owns the environment from `pyproject.toml` and the
-committed `uv.lock`, and CI runs these same commands:
+To install the command line tools on their own, use the `uv tool install` command under
+[GitHub token CLI](#github-token-cli-webbpulse-gh-token).
 
-```bash
-uv sync --locked
-source .venv/bin/activate
-ruff check src tests && ruff format --check src tests
-mypy
-python -m pytest -n 4 --cov=webbpulse
-```
+### Extras
 
 The base install carries only `pydantic` and `pydantic-settings`. Everything else is opt-in:
 
@@ -40,8 +74,7 @@ The base install carries only `pydantic` and `pydantic-settings`. Everything els
 | `otel` | the OpenTelemetry SDK, the OTLP HTTP exporter, the FastAPI and botocore instrumentations | `webbpulse.otel` |
 | `aws-otel` | botocore and the OTLP/HTTP exporter | the SigV4 signed X-Ray exporter |
 | `security` | `PyJWT`, `bcrypt` | `webbpulse.security` |
-| `identity` | `PyJWT[crypto]`, `fastapi` | `webbpulse.tenancy` | The org model shared by every product: `Org`, `Membership`, `OrgContext`, the role matrix and `require_permission`, `partition_key` and the org-keyed `OrgScopedRepository`, `DynamoOrgDirectory` and `DynamoWebhookEventStore` with their `TableSpec` builders, and the FastAPI `org_context_dependency`, `require_org_permission` and `scoped_session_dependency`. `tenancy/core.py` imports only the standard library and pydantic so it can be vendored | PLAT-242 |
-| `webbpulse.identity` |
+| `identity` | `PyJWT[crypto]`, `bcrypt`, `fastapi` | `webbpulse.identity`; its DynamoDB stores also need `dynamodb` |
 | `oauth` | `httpx` | OAuth sign-in, on top of `identity` |
 | `safe-http` | `httpx`, `fastapi`, `starlette` | `webbpulse.http.safe_client`, the SSRF-safe client for user-supplied URLs |
 | `sso` | `httpx`, `dnspython`, `PyJWT[crypto]` | Per-tenant OIDC single sign-on and DNS domain verification, on top of `identity` |
@@ -52,6 +85,10 @@ The base install carries only `pydantic` and `pydantic-settings`. Everything els
 | `tenancy` | `boto3`, `botocore`, `fastapi`, `starlette`, `PyJWT[crypto]` | `webbpulse.tenancy.store` and `webbpulse.tenancy.fastapi`; `webbpulse.tenancy.core` needs only the base install |
 | `passkeys` | `webauthn` | `webbpulse.identity.passkeys`, only when `passkeys_enabled` |
 | `testing` | `moto`, `pytest`, `httpx2` | `webbpulse.testing` |
+| `e2e` | `httpx`, `boto3`, `pytest`, `pytest-xdist`, `playwright`, `cryptography` | `webbpulse.e2e` |
+| `status-page` | `boto3`, `botocore` | `webbpulse.status_page` |
+| `gh-token` | `boto3`, `botocore`, `httpx`, `PyJWT[crypto]`, `keyring` | `webbpulse-gh`, `webbpulse-gh-token` and `webbpulse-gh-review` |
+| `tf` | `httpx`, `boto3`, `botocore`, `keyring` | `wp-tf` |
 
 A typical service installs `webbpulse[fastapi,dynamodb,otel]` at runtime and adds `testing` in
 its dev dependencies.
@@ -68,12 +105,15 @@ its dev dependencies.
 | `webbpulse.otel` | `configure_tracing`, `instrument_fastapi`, `TailSamplingSpanProcessor`: tracing with errors always sampled | [Tracing](https://standupless.dev/w/webbpulse/documents/01M9CKDRWJNZ1VG2Y3NF65E5V1), [Tracing: sampling and the Lambda flush](https://standupless.dev/w/webbpulse/documents/01M9CKDR96KMC66403HTPHNA77) |
 | `webbpulse.http` | `create_app`, `mount_all`, `health_router` with `deployed_commit`, `RequestIdMiddleware`, `user_id_dependency`, the shared error envelope, `verify_hmac_signature`, `CursorPage` with `cursor_page`, `encode_cursor` and `decode_cursor`, and `conditional_response`, `not_modified_response` and `weak_etag` for ETag and 304 polling | [HTTP: the app factory and the error envelope](https://standupless.dev/w/webbpulse/documents/01M9CKDDM2KWQ5ZKAQCT1W7PRC), [Error handlers for DynamoDB and custom exceptions](https://standupless.dev/w/webbpulse/documents/01M9CKDCBDE53920SB2MZ04S6Y) |
 | `webbpulse.http.safe_client` | `safe_client` and `async_safe_client`, `httpx` clients for user-supplied URLs that refuse non-public addresses, pin each connection to the checked address, re-check every redirect hop and cap body size and wall clock time; `vet_url`, `resolve_public`, `is_public_address`, `PinnedAddressTransport`, and `classify` with the `ErrorCategory` a sender stores | PLAT-168 |
+| `webbpulse.http.retry` | `send_with_retry`, `RetryPolicy`, `parse_retry_after`: a rate-limit-aware retry loop for outbound HTTP calls | |
+| `webbpulse.http.webhook_signature` | `GitHubSignatureMiddleware`: checks `X-Hub-Signature-256` over the raw body before a GitHub webhook route sees it | |
 | `webbpulse.composition` | `Domain`, `DomainRegistry`, `build_domain_app`, `domain_entrypoint`, `configure_tracing`, `check_secrets`, `local_authorizer`, `scope_for`: the domain registry and the one builder both composition roots go through | [Composition](https://standupless.dev/w/webbpulse/documents/01M9CKD8CNDN45X6QE1RD57GHS) |
 | `webbpulse.events` | `stream_consumer_app`, `register_stream_consumer`, `events_path`: the one route a DynamoDB Streams or SQS consumer serves behind the Web Adapter; `EventEnvelope`, `enqueue`, `deserialize_image` and `source_table` on the producing side | [Stream and queue consumers](https://standupless.dev/w/webbpulse/documents/01M9CKDCZAHJ9DRM2ECJPD4ZZW) |
 | `webbpulse.events.webhooks` | `WebhookDispatcher`, `WebhookSender`, `RetryPolicy`, `signature_headers`: signed outbound webhooks with jittered retries and a dead-letter hook | [Outbound webhooks](https://standupless.dev/w/webbpulse/documents/01M9CKDSE2JZPNVQBN4Z9RR4K4) |
 | `webbpulse.messages` | `STATUS_MESSAGES`, `refusal`, `forbidden`, `unauthenticated`, `rate_limited`: the user-facing sentence each refusal renders; `extract_mentions` for `@handle` mentions in Markdown | [Error handlers for DynamoDB and custom exceptions](https://standupless.dev/w/webbpulse/documents/01M9CKDCBDE53920SB2MZ04S6Y) |
 | `webbpulse.pagination` | First page first: `PageResult` (items and `next_cursor`), `PageSource`, and `iter_all(source, reason=...)`, the one way to fetch every page, whose `reason` must be a `FullFetchReason`; `AsyncPageSource` and `aiter_all` are the async twins | PLAT-698, PLAT-723 |
 | `webbpulse.dynamodb` | `Repository` with `set_attributes`, `remove_attributes` and `get_many`, `Page`, `encode_start_key` and `decode_start_key`, `query_pages`, `scan_pages` and `page_source` for `iter_all`, `count_pages` for a bounded count, `table_name`, `ttl_at`, `ttl_in`, `encode_numbers`, `new_ulid`, `IdempotencyStore`, and the `DynamoError` family, whose `ConditionFailed` every conditional write raises | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
+| `webbpulse.dynamodb.bundle` | `RepositoryRegistry`, `RepositorySpec`, `RepositoryBundle`: repositories declared once and built on first access, so a process loads only the data layer its routes use and asking for any other raises `RepositoryNotInBundle` | |
 | `webbpulse.listing` | Real list totals without a Scan: `PagedResponse[T]` (`items`, `next_cursor`, `total`, `total_is_lower_bound`, total on the first page only), `ListTotal`, `include_total_query`; `CounterTable` for maintained counter rows changed atomically with the item write, with de-duplication claims, `GetItem` and `BatchGetItem` reads and a version-checked `backfill`; `count_within_budget` over `Repository.count_pages` for a bounded `Select=COUNT` fallback | PLAT-743 |
 | `webbpulse.seed` | Idempotent staging-scale DynamoDB seeding: `Profile`, `EntitySpec` and size distributions, deterministic `generate`, `SeedJob` writers, `run` (one manifest read when current, otherwise only missing items), `purge`, the fail-closed `check_guard`, and `python -m webbpulse.seed --profile module:obj [--dry-run] [--report PATH]` | [Changelog 0.186.0](CHANGELOG.md#01860) |
 | `webbpulse.storage` | `presigned_put`, `PresignedUpload`: a presigned S3 PUT bounded by a signed content type and content length; `presigned_get`, `PresignedDownload`: a presigned S3 GET with optional signed response headers; `UPLOAD_CONTENT_TYPES`, `is_allowed_upload` and `disposition_for` for what an upload may declare and how it is served back | [Data access and rate limiting](https://standupless.dev/w/webbpulse/documents/01M9CKD9NQ351ECD852TZJE0K9) |
@@ -83,25 +123,102 @@ its dev dependencies.
 | `webbpulse.email_unsubscribe` | `mint_unsubscribe_token`, `read_unsubscribe_token`, `UnsubscribeGrant`, `list_unsubscribe_headers`: signed one-click unsubscribe links bound to the `webbpulse:unsubscribe` audience, so no session or access token decodes as one or vice versa, and the RFC 8058 `List-Unsubscribe` headers | PLAT-208 |
 | `webbpulse.audit` | `AuditRecorder`, `AuditCatalogue`, `DynamoAuditLogStore`, `InMemoryAuditLogStore`, `audit_csv`: an append-only tenant audit log with secret scrubbing, tenant-scoped cursors and a formula-safe CSV export | [Tenant audit log](https://standupless.dev/w/webbpulse/documents/01M9CKD7MVQAGW8YDXB9MNE86T) |
 | `webbpulse.security` | `hash_password`, `verify_password`, `needs_rehash`, `create_token`, `decode_token`, `bearer_claims` | [Passwords and JWTs](https://standupless.dev/w/webbpulse/documents/01M9CKDQ4Y95DYWXW3B5WQZ50Z) |
-| `webbpulse.jose` | `jwk`, `build_jwks`, `build_discovery_document`, `kid_for_der`, `rsa_public_numbers`, `b64url`, `JWKS_PATH`, `DISCOVERY_PATH`: the JWK, JWKS and OIDC discovery builders with only the standard library, for a cold-start-sensitive issuer that must not import `webbpulse.identity`, boto3 or FastAPI; vendorable as one file. `jwk` and `KmsSigner` take an explicit `kid` | [Changelog 0.194.0](CHANGELOG.md#01940) |
+| `webbpulse.jose` | `jwk`, `build_jwks`, `build_discovery_document`, `kid_for_der`, `rsa_public_numbers`, `b64url`, `JWKS_PATH`, `DISCOVERY_PATH`: the JWK, JWKS and OIDC discovery builders with only the standard library, for a cold-start-sensitive issuer that must not import `webbpulse.identity`, boto3 or FastAPI; vendorable as one file. `jwk` and `webbpulse.identity.tokens.KmsSigner` take an explicit `kid` | [Changelog 0.194.0](CHANGELOG.md#01940) |
+| `webbpulse.tenancy` | The org model shared by every product: `Org`, `Membership`, `OrgContext`, the role matrix and `require_permission`, `partition_key` and the org-keyed `OrgScopedRepository`, `DynamoOrgDirectory` and `DynamoWebhookEventStore` with their `TableSpec` builders, and the FastAPI `org_context_dependency`, `require_org_permission` and `scoped_session_dependency`. `tenancy/core.py` imports only the standard library and pydantic so it can be vendored | PLAT-242 |
+| `webbpulse.tenancy.sealed` | `seal` and `open_`, with `seal_secret` and `seal_object`: AES-256-GCM envelopes bound to one org, with data keys from a `KeyProvider`. `webbpulse.tenancy.kms` has `SharedKmsKeyProvider`, which wraps data keys with one shared KMS key; `webbpulse.tenancy.crypto` has `PooledKeyProvider`, one key-encryption key per org that can be shredded | |
+| `webbpulse.tenancy.lifecycle` | `provision_org_key` and `delete_org`: an org's encryption key from creation to shredding | |
+| `webbpulse.tenancy.export` | `TenantExporter`, `S3ExportStore`, `ExportSource`: a queued whole-tenant export to a zip in S3 behind a short-lived link | |
 | `webbpulse.identity` | App-managed identity: password, session, email link, TOTP, OAuth and passkey flows, plus a KMS-backed `TokenService` and a JWKS | [`webbpulse.identity`](https://standupless.dev/w/webbpulse/documents/01M9CKDM1KMTVRNY0YPB1WYM0V), [The WebbPulse unified identity standard](https://standupless.dev/w/webbpulse/documents/01M9CKDKCAACG99CP0Q6H3HX6P) |
-| `webbpulse.identity.sso` | `SsoService`, `SsoConnection`, `SsoHooks`, `OidcSsoClient`, `PublicUrlGuard` and the DNS TXT domain verification helpers: per-tenant OIDC and SAML single sign-on issuing sessions whose `amr` carries `sso` | [Single sign-on](https://standupless.dev/w/webbpulse/documents/01M9CKDJRJTMST83049BH2S1FW) |
+| `webbpulse.identity.sso` | `SsoService`, `SsoConnection`, `SsoHooks`: per-tenant OIDC and SAML single sign-on issuing sessions whose `amr` carries `sso`. `OidcSsoClient` and `PublicUrlGuard` are in `webbpulse.identity.sso_oidc`, the SAML client in `webbpulse.identity.sso_saml` and the DNS TXT helpers in `webbpulse.identity.domain_verification` | [Single sign-on](https://standupless.dev/w/webbpulse/documents/01M9CKDJRJTMST83049BH2S1FW) |
 | `webbpulse.identity.scim` | `build_scim_router`, `ScimService`, `ScimHooks`, `mint_scim_token`: SCIM 2.0 user and group provisioning for Okta and Entra ID, with per-tenant bearer tokens | [SCIM provisioning](https://standupless.dev/w/webbpulse/documents/01M9CKDJ6T44ZMJRFAV22S5N7Y) |
 | `webbpulse.identity.oauth_server` | An OAuth 2.1 authorization server for hosting a remote MCP server: discovery, PKCE code grant, dynamic registration, consent | [Identity: the OAuth 2.1 authorization server](https://standupless.dev/w/webbpulse/documents/01M9CKDNA69CXKX9YJ10SDVT0D) |
 | `webbpulse.identity.workload` | `AwsWorkloadVerifier`, `OidcWorkloadVerifier` and `OidcTrust`: prove which workload is calling from a signed STS request or an OIDC token, with no stored key | [Gotchas](#gotchas) |
+| `webbpulse.identity.device_grant` | `DeviceGrantService`, `build_device_grant_router`: the OAuth device authorization grant (RFC 8628), so a CLI can sign a person in | |
+| `webbpulse.identity.share_tokens` | `mint_share_token`, `verify_share_token`, `claims_or_credential`: bearer tokens for public read-only links, stored as hashes, each granting only its stored capability | |
+| `webbpulse.identity.desktop_handoff` | `DesktopHandoffService`, `DesktopRedirectPolicy`, `ChromeExtensionRedirectPolicy`: hands a browser session to a desktop app or Chrome extension with a single-use PKCE code | |
+| `webbpulse.identity.local_signer` | `LocalSigner`, and `LocalAuthorizerMiddleware` in `webbpulse.identity.local_authorizer`: in-process stand-ins for KMS signing and the API Gateway JWT authorizer on a local stack | |
+| `webbpulse.identity.ephemeral_routes` | Admin-only routes that create, sweep and delete throwaway e2e login users | |
+| `webbpulse.device_login` | `DeviceLoginClient`: the CLI side of the device grant, keeping its tokens in the OS keyring | |
 | `webbpulse.integrations.github` | `GitHubAppClient`: the App JWT, cached installation tokens, check runs, commit statuses, issue comments, releases, deployments and installation reads, with an optional per-call hook for metering; `load_github_app_settings` for the standard `GITHUB_*` keys; `convert_manifest_code` for the App manifest flow; `GitHubUserAccess`, which proves from the install's user authorization `code` which installations a user can reach | [GitHub App client](#github-app-client) |
 | `webbpulse.integrations.github_install` | Multi-tenant GitHub App installs: a signed single-redeem install `state`, `InstallationStore` binding an installation to one org, and `github_install_router` (install start, a setup callback that binds only an installation GitHub lists for the installing user through the OAuth `code`, signed webhook ingress) that hands `(org_id, event)` to `GitHubInstallHooks` and drops unknown, revoked or suspended installations; it needs the `github`, `fastapi` and `tenancy` extras | |
 | `webbpulse.integrations.stripe` | `load_stripe_settings` for the standard `STRIPE_*` keys; `stripe_client` for a `stripe.StripeClient`; `verify_webhook_event` and `claim_webhook_event` for a verified, exactly-once webhook receiver; `StripeGateway` for checkout, portal, one customer per owner, seats and cancel on delete | [Stripe](#stripe), [Stripe billing gateway](https://standupless.dev/w/webbpulse/documents/01M9CKDQQ7FCRR5C38BN927Q7Z) |
+| `webbpulse.integrations.stripe_sync` | `SubscriptionSync`: one Stripe customer per billing owner, Checkout for a price, and the owner's stored subscription kept in step from verified webhooks; the product supplies a `BillingOwnerStore` | |
 | `webbpulse.billing` | `PlanCatalogue`, `Entitlements` and the frontend's `BillingSummary` (with `is_free`) in the vendorable `billing/core.py`; `BillingService` for Checkout, the portal, comp grants and verified, out-of-order-safe Stripe webhook plan sync that keeps the `METERED` list; `load_billing_stripe_settings` reads the Stripe secrets from SSM SecureStrings. `webbpulse.billing.fastapi` adds `billing_router` and `require_entitled` (402); it needs the `tenancy` extra, and Stripe calls need `stripe` | [Shared multi-tenant interface](https://standupless.dev/w/webbpulse/documents/01M9CXXND7YSGM5B902176N6F0) |
+| `webbpulse.billing.metering` | `UsageAggregator`, `DynamoUsageCounter`, `require_quota`, `reserve_quota` and the handlers that report usage to Stripe meters: batched usage counters, a ledger and quotas. `webbpulse.billing.usage` has `CounterUsageReader`, which fills `BillingSummary.usage` | |
 | `webbpulse.abuse` | The `Detector` protocol over an org's `SignalWindow`, answering a `Verdict` (allow, flag or suspend) with a reason; `SignupVelocityDetector` per IP or card fingerprint on a `RateLimiter`, and `WebhookFloodDetector`; `SuspensionService` suspends and unsuspends through the org directory with a `webbpulse.audit` event (merge `ABUSE_AUDIT_ACTIONS` into the catalogue) and an `OrgSuspended` EMF count to alarm on. `webbpulse.abuse.fastapi` adds `abuse_admin_router` for operator suspend and unsuspend; it needs the `tenancy` extra | [Shared multi-tenant interface](https://standupless.dev/w/webbpulse/documents/01M9CXXND7YSGM5B902176N6F0) |
 | `webbpulse.lambda_entry` | `run_uvicorn`, `is_lambda`, `resolve_port`: the AWS Lambda Web Adapter entrypoint, with no Mangum and no handler | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
 | `webbpulse.testing` | Pytest fixtures: `test_client`, `create_table`, `rate_limit_table`, `make_request_context_headers`, `FakeKms`, `FakeIdempotencyStore`, `FakePresigner`, `FakeQueue`, `FakeWebhookSender`, `FakeStripeGateway`, `sign_stripe_payload`; `assert_entrypoint_isolation` for the per-domain image check; `assert_audit_log_contract` for any `AuditLogStore`; `primary_keys_only` (or `enforce_primary_keys`) makes moto refuse a key that is not exactly the table's primary key, as DynamoDB does; `count_dynamodb_reads` (or the `dynamodb_reads` fixture) counts a block's DynamoDB reads and `assert_at_most(n)` gates N+1 reads | [Packaging: the Lambda entrypoint and the container image](https://standupless.dev/w/webbpulse/documents/01M9CKDNZJ70T852DFQG5NMR2P) |
 | `webbpulse.e2e` | A pytest plugin and generic post-deploy suite: route cut, coverage, reachability, identity, frontend and hygiene against a real stage | [End to end tests: the `webbpulse.e2e` plugin](https://standupless.dev/w/webbpulse/documents/01M9CKDADKB8D2BRGPVF0V9ZZS) |
+| `webbpulse.e2e.isolation` | `check_app_isolation`, `run_isolation`: calls every route as one org with another org's ids and expects a refusal. `webbpulse.isolation_markers` has `isolation_public` and `isolation_exempt`, which mark a route as not org-scoped without importing pytest | |
+| `webbpulse.e2e.iam_probes` | `probe_org_isolation`, `assume_org_session`: checks that a session tagged for one org cannot reach another org's data through IAM | |
+| `webbpulse.e2e.page_budget` | `PageBudgetHarness`: page-load measurements for a staging e2e case | [Page-load budget](#page-load-budget) |
+| `webbpulse.status_page` | A Lambda that renders a status page to S3 from CloudWatch alarms and operator incidents, deployed by the `status-page` Terraform module; the handler is `webbpulse.status_page.handler.handler` | |
 | `webbpulse.ops.config` | The `webbpulse-config` console script: operators set keys in the `<prefix>/app` secret and the `/<prefix>/config` parameter | [Operator config CLI](#operator-config-cli) |
 | `webbpulse.ops.gh` | The `webbpulse-gh` console script: runs `gh` with the App token, failing closed when no usable token can be obtained, plus its own `stack` command (`webbpulse.ops.gh_stack`) for native stacked pull requests | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
 | `webbpulse.ops.gh_token` | The `webbpulse-gh-token` console script: mints a short-lived WebbPulse Agent GitHub App installation token for an agent session | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
+| `webbpulse.ops.gh_review` | The `webbpulse-gh-review` and `webbpulse-gh-review-verify` (`webbpulse.ops.gh_review_roles`) console scripts: submit and check pull request reviews as the WebbPulse Reviewer App | [Reviewing](#reviewing-as-the-reviewer-app-webbpulse-gh-review) |
+| `webbpulse.ops.gh_authorship` | The ledger of which agent opened or pushed what, and the git hooks that feed it: `webbpulse-gh-pre-push` and `webbpulse-gh-hooks` (`webbpulse.ops.gh_hooks`) | [Reviewing](#reviewing-as-the-reviewer-app-webbpulse-gh-review) |
 | `webbpulse.ops.admin` | The `webbpulse-admin` console script: operators grant, revoke and list admins in a product's identity `users` table | [Operator admin CLI](#operator-admin-cli) |
+| `webbpulse.ops.tables` | The `webbpulse-tables` console script: creates local DynamoDB tables, exports their specs for Terraform and seeds the e2e user | [Local tables CLI](#local-tables-cli) |
+| `webbpulse.presets` | The `webbpulse-presets` console script: vendors the shared ruff and pyright settings into a repository | [Lint presets CLI](#lint-presets-cli) |
 | `webbpulse.tf` | The `wp-tf` console script: device-flow login, speculative plans and run operations on the WebbPulse Terraform control plane, for what stock `terraform` cannot do | [Terraform CLI](#terraform-cli-wp-tf) |
+
+### Console scripts
+
+| Script | Use | Section |
+| --- | --- | --- |
+| `webbpulse-config` | Set a product's secret and config values | [Operator config CLI](#operator-config-cli) |
+| `webbpulse-admin` | Grant, revoke and list a product's admins | [Operator admin CLI](#operator-admin-cli) |
+| `webbpulse-tables` | Create, export and seed local DynamoDB tables | [Local tables CLI](#local-tables-cli) |
+| `webbpulse-presets` | Vendor the shared ruff and pyright settings | [Lint presets CLI](#lint-presets-cli) |
+| `webbpulse-gh`, `webbpulse-gh-token` | Call GitHub as the WebbPulse Agent App | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
+| `webbpulse-gh-review`, `webbpulse-gh-review-verify` | Submit and check reviews as the Reviewer App | [Reviewing](#reviewing-as-the-reviewer-app-webbpulse-gh-review) |
+| `webbpulse-gh-hooks`, `webbpulse-gh-pre-push` | Record which agent pushed a branch | [Reviewing](#reviewing-as-the-reviewer-app-webbpulse-gh-review) |
+| `wp-tf` | Work with WebbPulse Terraform runs and variables | [Terraform CLI](#terraform-cli-wp-tf) |
+
+## Local development
+
+uv owns the environment from `pyproject.toml` and the committed `uv.lock`. `uv sync` installs
+the `dev` group, which brings in the extras the tests need:
+
+```bash
+uv sync --locked
+source .venv/bin/activate
+ruff check src tests scripts && ruff format --check src tests scripts
+mypy
+python -m pytest -n 4 --cov=webbpulse --cov-branch
+```
+
+## Tests and CI
+
+Tests live in `tests/`, with the larger suites under `tests/domains/`. pytest turns warnings into
+errors and caps xdist at four workers. Hypothesis tests carry the `property` marker:
+
+```bash
+python -m pytest tests/test_config.py
+python -m pytest -m property
+```
+
+On every pull request `.github/workflows/ci.yml` runs the lint, format and mypy checks above, the
+tests against minimum line and branch coverage, the property tests again under a logged seed,
+`bandit`, `pip-audit`, and workflow, dependency-pin and standards checks. Changes to the identity
+package, its SSO tests, `pyproject.toml`, `uv.lock` or `ci.yml` also run SSO tests against a
+Keycloak container. The required check is `all-checks-passed`. Code scanning and a weekly mutation
+run are separate workflows.
+
+## Releasing
+
+There is no staging branch: pull requests go to `main`, and a release is part of a pull request.
+
+1. Bump the version in `src/webbpulse/_version.py`, its only source, and add a
+   [CHANGELOG.md](CHANGELOG.md) entry.
+2. End the pull request title with `, release X.Y.Z`. When the squash commit lands on `main`,
+   `release.yml` reads that subject and pushes the tag `vX.Y.Z`.
+3. The tag runs `publish.yml`, which publishes the package to CodeArtifact through the `publish`
+   GitHub Environment and attaches the status page Lambda, `status_page_generator.zip` and its
+   `.sha256`, to the GitHub release.
+
+More detail is in [CI and releases](https://standupless.dev/w/webbpulse/documents/01M9CKDPH5EVKSQAGV33C5Y9JT).
 
 ## Wiring a FastAPI domain Lambda
 
@@ -185,8 +302,9 @@ if __name__ == "__main__":
     main()
 ```
 
-`create_app` adds, in the order a request traverses them, CORS, `RequestIdMiddleware`, the
-structured error handlers, and a `GET /health` route. Every error renders in one envelope,
+`create_app` adds, in the order a request traverses them, CORS when any origins are configured,
+`RequestIdMiddleware`, the request log, gzip compression, the structured error handlers, and a
+`GET /health` route. Every error renders in one envelope,
 so a validation failure, an unhandled exception and a request to a path that does not exist
 all have the same shape and none leaks a stack trace:
 
@@ -240,8 +358,9 @@ Target options go before or after the subcommand. `--prefix` resolves both names
 (Portfolio's secret is `webbpulse-<env>/app`). `--profile` and `--region` default to the AWS
 SDK chain, so `AWS_PROFILE` and the profile's region work unchanged.
 
-Every write re-reads the current object, changes one key, keeps every other key, and checks
-the current version again just before writing. If another writer landed in between it
+Every write re-reads the current object, changes one key and keeps every other key. SSM has no
+conditional write, so a parameter write checks the version again just before writing, which
+narrows the race without closing it. If another writer landed in between it
 retries from a fresh read, and after three retries it gives up without writing. Setting a
 key to the value it already holds, or unsetting an absent key, writes nothing. Empty keys
 and empty secret values are refused, and a secret key that is not UPPER_SNAKE draws a
@@ -271,9 +390,9 @@ uv run webbpulse-admin --profile CarModPicker-Staging/AdministratorAccess \
     --prefix carmodpicker-staging grant --email someone@example.com
 uv run webbpulse-admin --profile CarModPicker-Staging/AdministratorAccess \
     --prefix carmodpicker-staging revoke --user-id 3f2c0e1a-0000-0000-0000-000000000000
-uv run webbpulse-admin --profile CarModPicker-Staging/AdministratorAccess \
+uv run webbpulse-admin --profile CarModPicker-Staging/AgentToolkit \
     --prefix carmodpicker-staging grant --email someone@example.com --dry-run
-uv run webbpulse-admin --profile CarModPicker-Staging/AdministratorAccess \
+uv run webbpulse-admin --profile CarModPicker-Staging/AgentToolkit \
     --prefix carmodpicker-staging list
 ```
 
@@ -283,8 +402,9 @@ uv run webbpulse-admin --profile CarModPicker-Staging/AdministratorAccess \
 | `revoke (--email E \| --user-id ID) [--dry-run]` | Clears `is_admin`, sets `admin_revoked_by` and `admin_revoked_at`, and removes the grant attributes |
 | `list` | Prints each admin as `<user id>\t<masked email>`, sorted by id |
 
-`--profile` is required: the tool never falls back to `AWS_PROFILE` or the default credential
-chain. `--region` defaults to the profile's region. `--prefix` resolves `<prefix>-users` and
+`list` and `--dry-run` only read, so `AgentToolkit` is enough; a `grant` or `revoke` that writes
+needs `AdministratorAccess`. `--profile` is required: the tool never falls back to `AWS_PROFILE`
+or the default credential chain. `--region` defaults to the profile's region. `--prefix` resolves `<prefix>-users` and
 `--table-name` overrides it. Target options go before or after the subcommand.
 
 Each write is one conditional `UpdateItem` requiring the row to exist and to be in the
@@ -298,6 +418,33 @@ when. There is no separate audit table. Addresses are only ever printed masked, 
 
 Data goes to stdout and diagnostics to stderr. Exit codes: `0` ok, `1` AWS or SDK error, `2`
 usage, `3` no such user, `4` the users table does not exist.
+
+## Local tables CLI
+
+`webbpulse-tables` (also `python -m webbpulse.ops.tables`) works from a product's `TableSpec`
+list, named as `module:ATTR`:
+
+| Command | Does |
+| --- | --- |
+| `create-local --specs module:ATTR` | Creates the product's tables and the identity tables on a local DynamoDB; `--no-identity` skips the identity ones |
+| `export-json --specs module:ATTR --out FILE [--check]` | Writes the specs as JSON for Terraform; `--check` fails when the file is out of date instead |
+| `seed-user [--admin] [--set KEY=VALUE]` | Creates the e2e user from `E2E_USER_EMAIL` and `E2E_USER_PASSWORD` |
+
+`create-local` and `seed-user` need `--endpoint-url` or `DYNAMODB_ENDPOINT_URL` and refuse an AWS
+host. The script needs the `dynamodb` extra, and `seed-user` also `security`. The table prefix is
+`--prefix` or `DYNAMODB_TABLE_PREFIX`. Exit codes: `0` ok, `1` DynamoDB error, `2` usage, `3` endpoint refused, `4` the exported file is out of date.
+
+## Lint presets CLI
+
+`webbpulse-presets` copies the shared settings into a repository as `.webbpulse/ruff.toml` and
+`.webbpulse/pyrightconfig.json`, and records the version in `.github/standards.toml`:
+
+```bash
+uv run webbpulse-presets sync
+uv run webbpulse-presets check
+```
+
+`sync` refuses to overwrite a copy that differs unless `--force` is given. Both take `--root`.
 
 ## GitHub token CLI (`webbpulse-gh-token`)
 
@@ -340,7 +487,8 @@ installation on `--organization` (default `WebbPulse`) unless the secret pins
 kept in the OS keyring until ten minutes before it expires, so separate shell calls reuse one
 token an hour without touching AWS; a plaintext keyring is never used, and `--no-cache` mints
 every time. The private key is never written anywhere, the token goes only to stdout, and a
-terminal on stdout is refused. Exit codes: `0` success, `1` failure, `2` stdout is a terminal.
+terminal on stdout is refused. Exit codes: `0` success, `1` failure, `2` usage, or
+stdout is a terminal.
 
 `webbpulse-gh <gh args...>` is the fail-closed form (PLAT-458). An empty `GH_TOKEN` makes `gh`
 fall back to the operator's own login, so the wrapper obtains the token in-process through the
@@ -404,6 +552,10 @@ safeguards (PLAT-916), kept under `$WEBBPULSE_GH_STATE_DIR` (default
   takes over if the first stops without a result. `run watch` with no run id still runs as a
   child restarted on each fresh token (PLAT-512).
 
+Other exit codes of the wrapper's own: `69` when `pr checks --watch` finds no checks registered
+within five minutes, which is not a pass (PLAT-562); `75` when the token expired and no fresh one
+could be obtained (PLAT-625); `130` when interrupted.
+
 ```bash
 webbpulse-gh pr checks 123 --watch
 ```
@@ -414,7 +566,8 @@ webbpulse-gh pr checks 123 --watch
 with `--stack N`) and `list` shows the repository's stacks. `merge` squash-merges through the
 async merge endpoint and then deletes each merged head branch; it takes only the bottom open pull
 request unless `--through PR` names the top of a run to merge together, and it refuses a draft, a
-merge state other than CLEAN (BLOCKED included) and any pending or red check or status. It never
+merge state other than CLEAN (BLOCKED included), any pending or red check or status, and, unless
+`--allow-unprotected` is given, a base with no required status checks. It never
 bypasses rules. `sync` fetches `origin` and moves each local stack branch to the head GitHub
 rebased it to, refusing a dirty worktree or a branch with unpushed commits; it never stashes.
 Every command takes `--repo OWNER/NAME`, defaulting to the `origin` remote.
@@ -425,7 +578,8 @@ it merged, and every required status check of the base branch's effective rules 
 on the head commit before `merged_at`. A rule-suite entry for the merge commit, if GitHub has one,
 must say `pass`. Each merged pull request prints
 `verified: checks <n>/<n> green at merge, bypass_rules=false`; any failure exits non-zero and names
-the context. A base with no required status checks fails verification, naming the base, unless
+the context. `verify` of a merge it did not send prints `bypass_rules=not recorded` instead. A base
+with no required status checks fails verification, naming the base, unless
 `--allow-unprotected` accepts it and the verdict says so. `verify PR...` runs the same checks on
 pull requests already merged, by any route, against the stack's base for a stacked pull request
 and the branch it merged into otherwise; `--base BRANCH` reads another branch's rules. Treat
@@ -449,6 +603,12 @@ ids, so two subagents of one Claude Code session can approve each other's work; 
 from 0.207.0, which names no agent, compares the session instead. An approval without an
 `--agent-id` is refused with exit `3`.
 
+`--commit SHA` names the reviewed commit, and an approval is refused unless it is the head. An
+approval is also refused for a pull request the Agent App opened with no recorded author, and for a
+closed one unless it merged into `staging`. When `WEBBPULSE_AGENT_ID` is set, `--agent-id` must
+match it. Exit codes: `0` submitted, `1` failure, `2` usage, `3` refused. `WEBBPULSE_GH_LEDGER`
+moves the ledger.
+
 An agent names itself with `WEBBPULSE_AGENT_ID` on every command that opens or pushes a pull
 request, because Claude Code gives a subagent's shell no id of its own. A script that pushes or
 opens a pull request needs it in its environment too:
@@ -471,7 +631,9 @@ webbpulse-gh-hooks install --worktree <repo>/.claude/worktrees/<slug>
 This sets only that worktree's `core.hooksPath`, to hook scripts kept in
 `~/.local/share/webbpulse/git-hooks`, which run the repository's own hooks from `.git/hooks`
 after recording the push. Inside an agent session a missing `webbpulse-gh-pre-push` aborts the
-push. `webbpulse-gh-hooks uninstall --worktree <path>` removes the setting again.
+push. `webbpulse-gh-hooks uninstall --worktree <path>` removes the setting again. Both default to
+the current worktree. `install` refuses a repository whose shared config sets `core.bare=true` or
+`core.worktree`, or where another scope sets `core.hooksPath`.
 
 `--role sec` marks a security review (PLAT-1049). It is refused unless
 `~/.config/webbpulse/review-roles.json`, which the hub writes, lists the `--agent-id`:
@@ -526,11 +688,12 @@ terraform login terraform.webbpulse.com
 wp-tf plan -w my-workspace                  # plan the current directory
 wp-tf plan infra/prod -w ws-... --detailed-exitcode --destroy
 wp-tf plan -w my-workspace --no-follow      # print the run id and return
+wp-tf plan -w my-workspace -m "Why"         # label the run; apply takes -m and --destroy too
 wp-tf apply infra/prod -w my-workspace      # legacy: plan, ask, then stream the apply
 wp-tf apply -w my-workspace --auto-approve  # legacy: apply without asking
 wp-tf confirm run-... [--comment ...] [--no-follow]
 wp-tf discard run-... [--comment ...]
-wp-tf logs run-... [--phase apply] [-f]
+wp-tf logs run-... [--phase apply] [-f] [--tail 100]
 wp-tf status run-...
 wp-tf runs my-workspace [--pr 123] [--sha 4ebd8df] [--status applied] [--limit 20] [--json]
 wp-tf wait run-... [--until planned|applied|finished] [--timeout 3600] [--interval 10]
@@ -579,7 +742,8 @@ wp-tf logout
 - **Host.** `--host` or `WP_TF_HOST` sets the host, defaulting to
   `terraform.webbpulse.com`. The API origin comes from the host's discovery document and must
   be https on the host or a subdomain. `--api-url` or `WP_TF_API_URL` can name it instead; it
-  must be https, except on a local stack (`localhost`).
+  must be https, except on a local stack (`localhost`). `login` and `logout` take `--issuer`, or
+  `WP_TF_ISSUER`, for the identity issuer.
 - **Access gate.** A gated host needs the gate's origin-verify value. `WP_TF_GATE` wins when
   set. Otherwise, with AWS credentials that can read it, `wp-tf` reads the SecureString
   `/<prefix>/access-gate/origin-verify` from SSM. The prefix comes from `--gate-prefix`, then
@@ -633,7 +797,7 @@ wp-tf logout
 - **Output and exit codes.** Log lines go to stdout and progress to stderr. It exits `0` when
   the plan or apply succeeds and `1` on any failure or a declined apply. It exits `2` under
   `--detailed-exitcode` when the plan has changes, and `130` after Ctrl-C, which cancels a
-  run that is still planning. Tokens and the gate
+  run that is still planning; Ctrl-C in `wp-tf wait` leaves the run alone. Tokens and the gate
   value are never printed.
 
 ## GitHub App client
@@ -682,8 +846,9 @@ webhook secret and tokens stay out of reprs, error messages and logs. Webhook ro
 product naming stay in the product.
 
 Typed reads cover repositories, accounts by id, commits, comparisons, pull requests with
-their commits and files, check runs and check suites, deployments and their statuses, issue
-comments, tags and releases; releases can also be created and updated. Reads retry a 5xx, a dropped connection or a refused
+their commits and files, check runs and check suites, deployments and their statuses, issues
+and their comments, labels, reviews, native stacks, tags and releases; releases can also be
+created and updated. Reads retry a 5xx, a dropped connection or a refused
 token (re-minted) up to `read_attempts` times with doubling backoff; writes never retry.
 Listings take 100 per page and stop at a short page or after `max_pages` (default 10), so a
 result of `100 * max_pages` items may be truncated. `download_tarball` and
@@ -785,7 +950,9 @@ def delete_workspace(workspace_id: str, caller=Depends(sudo)) -> None: ...
 ```
 
 A login older than the window, or a token with no `auth_time`, is refused with a 401 in the
-shared envelope and an RFC 9470 challenge, so a frontend can prompt for step-up and retry:
+shared envelope and an RFC 9470 challenge, so a frontend can prompt for step-up and retry. Pass
+`methods=SECOND_FACTOR_METHODS` (from `webbpulse.identity.recent_auth`) to also require a second
+factor or passkey:
 
 ```
 HTTP/1.1 401
@@ -856,6 +1023,8 @@ Adopt it in one PR. List the plugin after `webbpulse.e2e` in `e2e/conftest.py`, 
 the templater when your URLs carry ids of your own shape:
 
 ```python
+import pytest
+
 from webbpulse.e2e.page_budget import PathTemplater
 
 pytest_plugins = ["webbpulse.e2e", "webbpulse.e2e.page_budget"]
@@ -911,6 +1080,7 @@ quietly regress.
 | `page_budget_file` | The nearest `page-budget.json` at or above the pytest root, or none | Return a `PageBudgetFile` |
 | `page_budget_ceilings` | The file's `pages`, or none | Return a mapping of page name to `PageBudget` |
 | `page_budget_runs` | `PERF_RUNS`, else the file's `runs`, else 5 | Return an int |
+| `page_budget_cpu_benchmark_target_ms` | The file's `cpu_benchmark_target_ms`, or none | Return the target in milliseconds, or `None` for the fixed 4x |
 | `page_budget_summary_title` | `Page-load budget` | Name the product in the job summary |
 
 `slow4g` is Lighthouse's Slow 4G: 150 ms RTT, 1.6 Mbps down, 750 kbps up and a 4x CPU
@@ -924,14 +1094,16 @@ nothing. Without the fixture, `summarize`, `budget_breaches`, `critical_path`, `
 ## Hooks a consuming project implements
 
 Everything below is a seam the package deliberately leaves to the product. Only
-`IdentityHooks` is needed by a service that mounts identity; the storage ABCs all ship with
+`IdentityHooks` is needed by a service that mounts identity; the identity storage ABCs all ship with
 both a DynamoDB and an in-memory implementation, so a product subclasses one only to change
 where the data lives.
 
 | Hook | Kind | File | What the product owns |
 | --- | --- | --- | --- |
-| `IdentityHooks` | Protocol, `runtime_checkable` | `src/webbpulse/identity/hooks.py` | Who may sign in and what they may do: `load_user_by_id`, `load_user_by_email`, `may_authenticate`, `claims_for`, `on_user_created`, `create_user`, `mark_email_verified`, `user_repository`, `has_other_sign_in_method` |
-| `BaseIdentityHooks` | Concrete base class | `src/webbpulse/identity/hooks.py` | The same surface, where every unimplemented hook raises `HookNotImplemented` at the call rather than at instantiation |
+| `IdentityHooks` | Protocol, `runtime_checkable` | `src/webbpulse/identity/hooks.py` | Who may sign in and what they may do: `load_user_by_id`, `load_user_by_email`, `may_authenticate`, `claims_for`, `on_user_created`, `create_user`, `mark_email_verified`, `delete_user` (used only with ephemeral users), `user_repository`, `has_other_sign_in_method` |
+| `BaseIdentityHooks` | Concrete base class | `src/webbpulse/identity/hooks.py` | The same surface plus the optional hooks below, where a missing hook raises `HookNotImplemented` at the call rather than at instantiation. `claims_for`, `on_user_created`, `has_other_sign_in_method`, `on_provider_account_event` and `session_payload` have safe defaults instead |
+| `EmailChangeHooks` | Optional Protocol | `src/webbpulse/identity/hooks.py` | `change_email(user_id, email)`, for a product that offers email change |
+| `ProviderAccountEventHooks` | Optional Protocol | `src/webbpulse/identity/hooks.py` | `on_provider_account_event(event)`: react to a verified provider event for a linked account; returning `True` skips the package default |
 | `SessionPayloadHooks` | Optional Protocol, `runtime_checkable` | `src/webbpulse/identity/hooks.py` | `session_payload(user) -> SessionPayload \| None`: the caller's own `user` and `boot` data added to token responses. See [Session payload](#session-payload) |
 | `CredentialStore` | ABC | `src/webbpulse/identity/storage.py` | Where passwords live. `DynamoCredentialStore` and `InMemoryCredentialStore` ship |
 | `RefreshTokenStore` | ABC | `src/webbpulse/identity/storage.py` | Refresh families and their rotation state |
@@ -944,11 +1116,17 @@ where the data lives.
 | `OAuthStateStore` | ABC | `src/webbpulse/identity/oauth.py` | The in-flight authorization state |
 | `OAuthLinkStore` | ABC | `src/webbpulse/identity/oauth.py` | The provider-to-user attachment |
 | `ApiKeyStore` | ABC | `src/webbpulse/identity/api_keys.py` | Long-lived machine keys, stored as hashes. `list_page_for_tenant` answers one page of a tenant's keys and a cursor. `DynamoApiKeyStore` and `InMemoryApiKeyStore` ship |
+| `ShareTokenStore` | ABC | `src/webbpulse/identity/share_tokens.py` | Share tokens, stored as hashes |
+| `DeviceCodeStore`, `DeviceGrantStore` | ABC | `src/webbpulse/identity/device_grant_storage.py` | Pending device codes and the approved device grants |
+| `OAuthClientStore`, `AuthorizationCodeStore`, `ConsentStore` | ABC | `src/webbpulse/identity/oauth_server_storage.py` | The OAuth authorization server's clients, codes and consents |
 | `EmailSender` | ABC | `src/webbpulse/identity/email.py` | Sending mail. `SesV2EmailSender`, `RecordingEmailSender` and `CappedEmailSender` ship |
 | `KmsClient` | Protocol | `src/webbpulse/identity/tokens.py` | The KMS surface `TokenService` signs with, so a test can substitute one |
 | `KmsDataKeyClient` | Protocol | `src/webbpulse/identity/crypto.py` | The KMS surface `EnvelopeCipher` seals TOTP seeds with |
 | `HttpClient` | Protocol | `src/webbpulse/identity/oauth.py` | The OAuth provider leg. `HttpxClient` ships |
 | `SsoHooks` | ABC | `src/webbpulse/identity/sso.py` | The product's connection table, tenant lookup and `on_sso_login` policy |
+| `ScimHooks` | ABC | `src/webbpulse/identity/scim/service.py` | The product's side of SCIM user and group provisioning |
+| `IdentityEventSink` | Protocol | `src/webbpulse/identity/event_sink.py` | What the product does after the DynamoDB identity stores write something worth auditing |
+| `UserPurger` | Protocol | `src/webbpulse/identity/events.py` | Deleting every identity row for a removed user, driven by the users table's stream. `IdentityFlows` implements it |
 | `TxtResolver` | Protocol | `src/webbpulse/identity/domain_verification.py` | TXT lookups for domain verification. `DnsPythonTxtResolver` ships |
 | `SesV2Client` | Protocol | `src/webbpulse/identity/email.py` | The SES v2 surface `SesV2EmailSender` calls |
 
