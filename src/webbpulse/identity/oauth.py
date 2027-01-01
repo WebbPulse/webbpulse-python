@@ -10,9 +10,12 @@ import base64
 import hashlib
 import json
 import logging
+import random
 import secrets
+import threading
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import quote, urlencode, urlsplit
@@ -89,6 +92,19 @@ APPLE_CLIENT_SECRET_TTL_SECONDS: Final = 300
 
 PROVIDER_TOKEN_PURPOSE: Final = "oauth-provider-token"
 """The cipher purpose for a provider token, so it never opens as any other sealed secret."""
+
+REVOKE_ATTEMPTS: Final = 3
+"""How many times a provider token revoke is sent before it is given up."""
+
+REVOKE_ATTEMPT_SECONDS: Final = 3.0
+"""The longest one revoke attempt is waited for, connection and answer together."""
+
+REVOKE_RETRY_BASE_DELAY: Final = 0.25
+"""The longest first pause between revoke attempts, in seconds. Each attempt doubles it.
+
+With `REVOKE_ATTEMPTS` and `REVOKE_ATTEMPT_SECONDS` this keeps one token's revoke under ten
+seconds, whatever the provider does.
+"""
 
 PROFILE_NAME_MAX_LENGTH: Final = 200
 
@@ -807,6 +823,78 @@ def provider_key_for(keys: list[Any], kid: str) -> Any:
     return None
 
 
+def _is_transient(exc: Exception) -> bool:
+    """Whether a failed request was a timeout or a connection error, so a retry can succeed.
+
+    Args:
+        exc: What the HTTP client raised.
+
+    Returns:
+        True for a timeout or a connection that failed or was dropped.
+    """
+    if isinstance(exc, TimeoutError | ConnectionError):
+        return True
+    try:
+        import httpx  # noqa: PLC0415
+    except ImportError:
+        return False
+    return isinstance(exc, httpx.TimeoutException | httpx.NetworkError | httpx.RemoteProtocolError)
+
+
+def _answer_within(send: Callable[[], HttpResponse], seconds: float) -> HttpResponse:
+    """Run one request, waiting at most `seconds` for its answer.
+
+    The wait is on the wall clock because an `httpx` timeout bounds each phase of a request
+    rather than the whole. A request that outlasts it is left to finish on its daemon thread.
+
+    Args:
+        send: Sends the request.
+        seconds: The longest to wait.
+
+    Returns:
+        The provider's answer.
+
+    Raises:
+        TimeoutError: No answer came in time. Whatever `send` raises also propagates.
+    """
+    answer: Future[HttpResponse] = Future()
+
+    def run() -> None:
+        """Send the request and hand its outcome to the waiting caller."""
+        try:
+            answer.set_result(send())
+        except Exception as exc:
+            answer.set_exception(exc)
+
+    threading.Thread(target=run, name="provider-token-revoke", daemon=True).start()
+    return answer.result(timeout=seconds)
+
+
+def _send_with_retries(send: Callable[[], HttpResponse]) -> HttpResponse:
+    """Send a revoke, retrying a timeout, a connection error or a 5xx with jittered backoff.
+
+    Args:
+        send: Sends the request. Repeating it must be safe, as revoking a token twice is.
+
+    Returns:
+        The first answer below 500, or the last attempt's answer whatever it is.
+
+    Raises:
+        Exception: The last attempt's failure, or at once any failure a retry cannot fix.
+    """
+    for attempt in range(REVOKE_ATTEMPTS - 1):
+        try:
+            response = _answer_within(send, REVOKE_ATTEMPT_SECONDS)
+        except Exception as exc:
+            if not _is_transient(exc):
+                raise
+        else:
+            if response.status_code < 500:
+                return response
+        time.sleep(REVOKE_RETRY_BASE_DELAY * (2**attempt) * random.uniform(0.5, 1.0))
+    return _answer_within(send, REVOKE_ATTEMPT_SECONDS)
+
+
 class ProviderTokens:
     """Seal a provider's refresh token onto its link, and revoke it when the link goes.
 
@@ -871,7 +959,10 @@ class ProviderTokens:
     def revoke(self, record: OAuthLinkRecord) -> bool:
         """Revoke the token stored on this link, returning whether the provider confirmed it.
 
-        One attempt. Never raises. A link with no stored token has nothing to revoke.
+        A timeout, a connection error or a 5xx is retried, up to `REVOKE_ATTEMPTS` attempts
+        and under ten seconds in all. Any other answer is final, since a 4xx such as
+        `invalid_grant` reads the same however often it is asked. Never raises. A link with
+        no stored token has nothing to revoke.
         """
         config = PROVIDERS.get(record.provider)
         if config is None or not config.revoke_url:
@@ -888,15 +979,15 @@ class ProviderTokens:
                 self._revoke_failed(record, reason="no_cipher")
                 return False
             token = cipher.open(record.provider_token, user_id=record.user_id, purpose=PROVIDER_TOKEN_PURPOSE)
-            response = self._http.post_form(
-                config.revoke_url,
-                data={
-                    "client_id": _configured_client_id(self._settings, record.provider),
-                    "client_secret": _usable_client_secret(self._settings, self._secrets, record.provider),
-                    "token": token.decode("utf-8"),
-                    "token_type_hint": "refresh_token",
-                },
-                headers={"Accept": "application/json"},
+            url = config.revoke_url
+            form = {
+                "client_id": _configured_client_id(self._settings, record.provider),
+                "client_secret": _usable_client_secret(self._settings, self._secrets, record.provider),
+                "token": token.decode("utf-8"),
+                "token_type_hint": "refresh_token",
+            }
+            response = _send_with_retries(
+                lambda: self._http.post_form(url, data=form, headers={"Accept": "application/json"})
             )
         except Exception as exc:
             self._revoke_failed(record, reason=type(exc).__name__)

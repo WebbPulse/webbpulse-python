@@ -3480,9 +3480,13 @@ def test_a_refused_revoke_logs_and_does_not_raise(
 
 
 def test_a_network_failure_on_revoke_does_not_raise(
-    stores: IdentityStores, provider: FakeProvider, apple_key: ec.EllipticCurvePrivateKey
+    stores: IdentityStores,
+    provider: FakeProvider,
+    apple_key: ec.EllipticCurvePrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A provider that cannot be reached is the same as one that refused."""
+    """A provider that stays unreachable is the same as one that refused."""
+    monkeypatch.setattr(oauth_module, "REVOKE_RETRY_BASE_DELAY", 0.0)
 
     def unreachable(request: httpx.Request) -> httpx.Response:
         """Fail the way a blocked egress path does."""
