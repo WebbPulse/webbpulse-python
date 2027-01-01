@@ -61,6 +61,8 @@ _LINK_PATHS: Final[dict[str, str]] = {
 
 TOKEN_PARAM: Final = "token"
 
+_CURRENT_LINK_ATTRIBUTE: Final = "current_token_hash"
+
 
 class ConfirmationFailed(Exception):
     """A presented link is unknown, expired, already used, or of the wrong purpose.
@@ -116,10 +118,13 @@ class LinkService:
         attributes: Mapping[str, Any] | None = None,
         mailed: bool = True,
     ) -> IssuedLink:
-        """Mint a link for a user and write its hash.
+        """Mint a link for a user, write its hash, and revoke their earlier links of this purpose.
 
-        Does not revoke that user's outstanding links of the same purpose: `identity-tokens`
-        carries no user index, and each outstanding link is still single use and short lived.
+        `identity-tokens` carries no user index to find the earlier links by, so one more row,
+        keyed on the user and purpose, names the newest link and `confirm` refuses any other.
+        It is written after the link, so a failure between the two writes leaves the earlier
+        link working rather than none, and its TTL is the newest link's.
+
         `attributes` is stored on the record for the confirming flow, such as the address an
         email change moves to.
 
@@ -129,16 +134,27 @@ class LinkService:
         moment = now or datetime.now(UTC)
         ttl = self.ttl_for(purpose)
         token = new_token()
+        token_hash = hash_token(token)
         expires_at = int((moment + ttl).timestamp())
 
         self._store.put(
             IdentityTokenRecord(
-                token_hash=hash_token(token),
+                token_hash=token_hash,
                 purpose=purpose,
                 user_id=user_id,
                 created_at=now_iso(),
                 expires_at=expires_at,
                 attributes=dict(attributes or {}),
+            )
+        )
+        self._store.put(
+            IdentityTokenRecord(
+                token_hash=_current_link_key(user_id, purpose),
+                purpose=purpose,
+                user_id=user_id,
+                created_at=now_iso(),
+                expires_at=expires_at,
+                attributes={_CURRENT_LINK_ATTRIBUTE: token_hash},
             )
         )
         issued = IssuedLink(
@@ -214,9 +230,9 @@ class LinkService:
     ) -> IdentityTokenRecord:
         """Consume a presented link and return its record, or raise `ConfirmationFailed`.
 
-        The order is the control: look up by hash, check purpose and expiry before consuming
-        so a misdirected link is not burned, consume atomically, then re-check on the
-        consumed record. Every failure raises the same exception with the same message.
+        The order is the control: look up by hash, check purpose, expiry and that no newer link
+        replaced this one before consuming, so a misdirected link is not burned, consume
+        atomically, then re-check on the consumed record. Every failure raises the same exception with the same message.
         """
         moment = now or datetime.now(UTC)
         if not presented:
@@ -236,6 +252,9 @@ class LinkService:
             raise ConfirmationFailed(msg)
         if is_expired(existing.expires_at, now=moment):
             msg = "expired"
+            raise ConfirmationFailed(msg)
+        if self._is_superseded(existing):
+            msg = "superseded"
             raise ConfirmationFailed(msg)
 
         consumed = self._store.consume(token_hash, consumed_at=now_iso())
@@ -259,12 +278,42 @@ class LinkService:
         )
         return consumed
 
+    def _is_superseded(self, record: IdentityTokenRecord) -> bool:
+        """Whether a newer link of the same purpose was issued to this link's user.
+
+        A link with no current-link row was issued before those rows existed and nothing has
+        replaced it since, so it still works.
+
+        Args:
+            record: The stored link being confirmed.
+
+        Returns:
+            True when the user's current link of this purpose is a different one.
+        """
+        current = self._store.get(_current_link_key(record.user_id, record.purpose))
+        return current is not None and current.attributes.get(_CURRENT_LINK_ATTRIBUTE) != record.token_hash
+
     def log_refusal(self, exc: ConfirmationFailed, purpose: IdentityTokenPurpose) -> None:
         """Log why a confirmation was refused, at the one place the reason is allowed out."""
         _log.info(
             "Identity link refused.",
             extra={"event": "email.link_refused", "purpose": purpose, "reason": exc.reason},
         )
+
+
+def _current_link_key(user_id: str, purpose: IdentityTokenPurpose) -> str:
+    """The `token_hash` key of the row naming a user's newest link of a purpose.
+
+    Never the hash of a presented token, since a hash is bare hexadecimal and this is not.
+
+    Args:
+        user_id: The user the links belong to.
+        purpose: The purpose the links share.
+
+    Returns:
+        The row's key.
+    """
+    return f"current#{purpose}#{user_id}"
 
 
 def describe_expiry(ttl: timedelta) -> str:
