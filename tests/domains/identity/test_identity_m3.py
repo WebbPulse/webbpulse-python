@@ -525,7 +525,7 @@ def test_from_settings_reads_the_two_fields_section_6_1_specifies() -> None:
     SesV2EmailSender.from_settings(settings, client).send(
         EmailMessage(to=EMAIL, subject="s", text="t", html="<p>h</p>")
     )
-    assert client.requests[0]["FromEmailAddress"] == "sender@example.com"
+    assert client.requests[0]["FromEmailAddress"] == "Example <sender@example.com>"
     assert client.requests[0]["ConfigurationSetName"] == "identity-events"
 
 
