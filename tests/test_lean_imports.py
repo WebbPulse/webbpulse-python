@@ -31,6 +31,8 @@ ENTRY_MODULES: Final[tuple[str, ...]] = (
     "webbpulse.composition",
     "webbpulse.identity.claims",
     "webbpulse.identity.verifier",
+    "webbpulse.identity.request_token",
+    "webbpulse.identity.signing_keys",
     "webbpulse.identity.workload",
     "webbpulse.identity.scopes",
     "webbpulse.tenancy.core",

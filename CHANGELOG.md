@@ -5,6 +5,16 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.265.0
+
+### Added
+
+- `webbpulse.identity.request_token.RequestTokenCheckMiddleware` checks a request's bearer token inside the service as well as at the gateway: signature, issuer, audience, expiry and type, and that its claims match the ones the gateway sent (PLAT-1148). It is opt-in. `IDENTITY_REQUEST_TOKEN_CHECK` is `off` by default, `report` logs each outcome and changes no answer, and `enforce` refuses a request that fails. Add the middleware after any other that reads claims. It acts only on requests that carry identity claims from the gateway, so public routes, refreshes and API keys are untouched.
+- In `enforce`, an expired token answers 401, a token that fails the check answers 403 with the code `REQUEST_TOKEN_REFUSED`, and a token that cannot be checked yet answers 503 with `Retry-After`. The claims readers then return only the checked claims, and answer 503 if the middleware was not installed.
+- `webbpulse.identity.signing_keys.SigningKeyStore` takes public keys from `IDENTITY_SIGNING_PUBLIC_KEYS`, so a cold start needs no network call, and fetches the issuer's key set for a key it does not hold, at most once every 30 seconds. Fetched keys are used for at most an hour without a successful refresh.
+- `JwksVerifier` takes `key_source` and `accept_future_iat`. Its defaults are unchanged, and `InvalidToken` now carries a fixed `code` naming the reason.
+- `webbpulse.http.apply_cors_headers` and `adopt_request_id`, for a middleware that answers a request from outside `create_app`'s own.
+
 ## 0.264.0
 
 ### Security

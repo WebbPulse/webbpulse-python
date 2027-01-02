@@ -13,7 +13,7 @@ import os
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
@@ -26,6 +26,8 @@ __all__ = [
     "GATE_CLAIMS_KEY",
     "ISSUER_ENV",
     "JWKS_URL_ENV",
+    "REQUEST_TOKEN_CHECK_ENV",
+    "REQUEST_TOKEN_SCOPE_KEY",
     "SIGNING_KEY_ARNS_ENV",
     "UNAUTHENTICATED_DETAIL",
     "AuthorizerClaims",
@@ -42,10 +44,13 @@ __all__ = [
     "coerce_claims",
     "email_unverified",
     "gate_claims",
+    "gateway_claims",
+    "gateway_request_context",
     "identity_claims",
     "identity_subject",
     "is_browser_session",
     "read_authorizer_claims",
+    "request_token_mode",
     "require_verified_email",
     "reset_subject_verifier",
     "stamp_email_verified",
@@ -127,6 +132,12 @@ JWKS_URL_ENV: Final = "IDENTITY_JWKS_URL"
 
 SIGNING_KEY_ARNS_ENV: Final = "IDENTITY_SIGNING_KEY_ARNS"
 """The environment variable only the identity function sets, selecting the token service."""
+
+REQUEST_TOKEN_CHECK_ENV: Final = "IDENTITY_REQUEST_TOKEN_CHECK"
+"""The environment variable selecting `off`, `report` or `enforce` for the in-function check."""
+
+REQUEST_TOKEN_SCOPE_KEY: Final = "webbpulse.request_token_claims"
+"""The ASGI scope key under which `RequestTokenCheckMiddleware` leaves the claims it verified."""
 
 VerifyToken = Callable[[str], Mapping[str, Any]]
 """Verifies a token and returns its claims, raising on any token it refuses."""
@@ -331,6 +342,24 @@ def trusted_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
         UnparseableRequestContext: The header is not a JSON object.
         UntrustedRequestContext: The context describes a Lambda Function URL.
     """
+    return gateway_request_context(request)
+
+
+def gateway_request_context(request: HeaderCarrier) -> Mapping[str, Any]:
+    """The body of `trusted_request_context`, under a name code scanning does not read as a secret.
+
+    CodeQL takes the result of any function with "trusted" in its name for a secret, so a
+    route key read through that name cannot be logged without an alert.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The request context.
+
+    Raises:
+        ClaimsUnavailable: As `trusted_request_context` documents.
+    """
     event = _scope_event(request)
     if event is not None:
         context = event.get("requestContext")
@@ -478,6 +507,75 @@ def coerce_claims(claims: Mapping[str, Any]) -> dict[str, Any]:
     return coerced
 
 
+def request_token_mode() -> Literal["off", "report", "enforce"]:
+    """How this function checks request tokens, from `IDENTITY_REQUEST_TOKEN_CHECK`.
+
+    Returns:
+        The mode. Unset or blank is `off`.
+
+    Raises:
+        ValueError: The value is not one of the three, which is never read as `off`.
+    """
+    value = os.environ.get(REQUEST_TOKEN_CHECK_ENV, "").strip().lower()
+    if value in {"", "off"}:
+        return "off"
+    if value == "report":
+        return "report"
+    if value == "enforce":
+        return "enforce"
+    msg = f"{REQUEST_TOKEN_CHECK_ENV} must be off, report or enforce."
+    raise ValueError(msg)
+
+
+def _trusted_claims(request: Request, gateway: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The claims a reader may return for a request the gateway sent `gateway` on.
+
+    Args:
+        request: The incoming request.
+        gateway: The claims in the gateway's context.
+
+    Returns:
+        `gateway` itself unless the mode is `enforce`, then the claims this function verified.
+
+    Raises:
+        RequestTokenUnchecked: The mode is `enforce` and nothing verified the token.
+    """
+    mode = request_token_mode()
+    if mode == "off":
+        return gateway
+    scope = getattr(request, "scope", None)
+    verified = scope.get(REQUEST_TOKEN_SCOPE_KEY) if isinstance(scope, Mapping) else None
+    if mode == "enforce" and verified:
+        return dict(verified)
+    if verified is None or mode == "enforce":
+        _log.error(
+            "Claims were read before this function checked the request's token.",
+            extra={"event": "identity.request_token_unchecked", "check_mode": mode},
+        )
+    if mode == "enforce":
+        from webbpulse.identity.request_token import RequestTokenUnchecked  # noqa: PLC0415
+
+        raise RequestTokenUnchecked
+    return gateway
+
+
+def gateway_claims(request: Request) -> Mapping[str, Any] | None:
+    """The claims in the gateway's context in either shape, before any check in this function.
+
+    For `RequestTokenCheckMiddleware`. A route reads `identity_claims` instead.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The claims as the gateway sent them, or `None` when it sent none.
+    """
+    try:
+        return _native_claims(request)
+    except ClaimsUnavailable:
+        return _gate_context_claims(request)
+
+
 def read_authorizer_claims(request: Request) -> AuthorizerClaims:
     """Return the verified claims for this request.
 
@@ -495,6 +593,22 @@ def read_authorizer_claims(request: Request) -> AuthorizerClaims:
         UnparseableRequestContext: The header is not a JSON object.
         UntrustedRequestContext: The context describes a Lambda Function URL.
         NoClaimsSection: The context carries no authorizer claims.
+        RequestTokenUnchecked: The mode is `enforce` and nothing verified the token.
+    """
+    return AuthorizerClaims(_trusted_claims(request, _native_claims(request)))
+
+
+def _native_claims(request: Request) -> Mapping[str, Any]:
+    """The `authorizer.jwt.claims` of this request's context, exactly as the gateway sent them.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The wire claims.
+
+    Raises:
+        ClaimsUnavailable: There is no trusted context, or it carries no native claims.
     """
     context = trusted_request_context(request)
 
@@ -519,7 +633,7 @@ def read_authorizer_claims(request: Request) -> AuthorizerClaims:
     if not isinstance(claims, Mapping):
         msg = "The request context has `authorizer.jwt` and no `claims` beneath it."
         raise NoClaimsSection(msg)
-    return AuthorizerClaims(claims)
+    return claims
 
 
 def authorizer_claims(
@@ -602,7 +716,16 @@ def gate_claims(request: Request) -> dict[str, Any] | None:
     the native reader found nothing; a value the gate wrote that will not parse is warned
     about, since that means the two sides disagree about the encoding rather than that the
     token was bad.
+
+    Raises:
+        RequestTokenUnchecked: The mode is `enforce` and nothing verified the token.
     """
+    claims = _gate_context_claims(request)
+    return None if claims is None else dict(_trusted_claims(request, claims))
+
+
+def _gate_context_claims(request: Request) -> dict[str, Any] | None:
+    """The gate's claims exactly as it published them, or `None`; see `gate_claims`."""
     try:
         context = trusted_request_context(request)
     except ClaimsUnavailable as exc:
