@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.262.0
+
+### Added
+
+- `webbpulse.e2e.visual`, a pytest plugin that captures a product's listed pages at phone, tablet and desktop size in light and dark, for an agent to review on a pull request (PLAT-1131). It writes the images and a `captures.json` that also records sideways scrolling and console errors. The `visual-review.yml` workflow in WebbPulse/.github compares them with the base branch's.
+- It refuses any stage but `local`, and any web or API address that is not loopback, because a public repository's images are public.
+
 ## 0.261.1
 
 ### Fixed
