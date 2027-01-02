@@ -24,7 +24,7 @@ from webbpulse.identity import (
     build_identity_router,
     hash_token,
 )
-from webbpulse.identity.router import REFRESH_INVALID_IP_LIMIT, REFRESH_IP_LIMIT, REFRESH_SESSION_LIMIT
+from webbpulse.identity.router import REFRESH_IP_LIMIT, REFRESH_SESSION_LIMIT
 from webbpulse.ratelimit import FAILED_CLOSED_RETRY_SECONDS, RateLimitDecision, RateLimiter
 
 pytest.importorskip("cryptography")
@@ -43,8 +43,6 @@ OFFICE = "198.51.100.7"
 WINDOW_START = 1_800_000_000 // 900 * 900
 
 SESSION_LIMIT = REFRESH_SESSION_LIMIT[0]
-
-INVALID_LIMIT = REFRESH_INVALID_IP_LIMIT[0]
 
 
 class FakeKms:
@@ -145,6 +143,12 @@ class Service:
         for _ in range(SESSION_LIMIT):
             token = self.rotated(self.refresh(token))
         return token
+
+    def spend_backstop(self, address: str, *, leaving: int = 0) -> None:
+        """Record an address as having all but `leaving` of its refreshes used."""
+        limiter = RateLimiter(namespace="refresh", prefix="", region_name="us-west-2")
+        count = REFRESH_IP_LIMIT[0] - leaving
+        limiter.put({"pk": limiter._key(address, WINDOW_START), "count": count, "expires_at": 2**31})
 
 
 @pytest.fixture(scope="module")
@@ -254,43 +258,46 @@ def _expired(service: Service) -> str:
 
 
 @pytest.mark.parametrize("make", [_made_up, _revoked, _expired])
-def test_a_flood_of_bad_cookies_is_refused_without_limiting_real_sessions(service: Service, make: Any) -> None:
-    """Bad cookies spend their own count, whatever `X-Forwarded-For` says."""
-    bad = make(service)
-    for attempt in range(INVALID_LIMIT):
-        response = service.refresh(bad, headers={"X-Forwarded-For": f"203.0.113.{attempt}"})
+def test_a_dead_cookie_is_always_a_401_that_clears_it(service: Service, make: Any) -> None:
+    """Someone signed out reaches sign-in however many dead cookies their address has sent."""
+    dead = make(service)
+    for _ in range(SESSION_LIMIT + 1):
+        response = service.refresh(dead)
         assert response.status_code == 401
+        assert f'{service.cookie_name}=""' in response.headers["set-cookie"]
+        assert "Max-Age=0" in response.headers["set-cookie"]
 
-    _assert_limited(service.refresh(bad), 900)
     service.rotated(service.refresh(service.sessions.start_family("user-2").token))
-    assert service.refresh(bad, address="203.0.113.10").status_code == 401
-
-
-def test_bad_cookies_from_one_ipv6_network_share_a_count(service: Service) -> None:
-    """A host cannot rotate through its own /64 to start a new count."""
-    for attempt in range(INVALID_LIMIT):
-        service.refresh("made-up", address=f"2001:db8::{attempt + 1:x}")
-
-    _assert_limited(service.refresh("made-up", address="2001:db8::ffff"), 900)
 
 
 def test_a_request_with_no_cookie_is_told_to_sign_in_and_reads_nothing(service: Service) -> None:
-    """A signed-out visitor gets a 401 even where bad cookies have spent their limit."""
-    for _ in range(INVALID_LIMIT + 1):
-        service.refresh("made-up")
-    reads = service.store.reads
-
+    """A signed-out visitor gets a 401 that costs no session read."""
     assert service.refresh(None).status_code == 401
-    assert service.store.reads == reads
+    assert service.store.reads == 0
+
+
+@pytest.mark.parametrize("make", [_made_up, _revoked, _expired])
+def test_a_flood_of_dead_cookies_meets_the_address_backstop(service: Service, make: Any) -> None:
+    """Past the backstop a dead cookie is refused too, whatever `X-Forwarded-For` says."""
+    dead = make(service)
+    service.spend_backstop(OFFICE, leaving=1)
+
+    assert service.refresh(dead).status_code == 401
+    _assert_limited(service.refresh(dead, headers={"X-Forwarded-For": "203.0.113.9"}), 900)
+
+
+def test_one_ipv6_network_shares_a_backstop(service: Service) -> None:
+    """A host cannot rotate through its own /64 to start a new count."""
+    service.spend_backstop("2001:db8::/64")
+
+    _assert_limited(service.refresh("made-up", address="2001:db8::ffff"), 900)
+    assert service.refresh("made-up", address="2001:db8:0:1::1").status_code == 401
 
 
 @pytest.mark.parametrize("token", [None, "made-up"])
-def test_the_address_backstop_refuses_before_reading_the_token(
-    service: Service, monkeypatch: pytest.MonkeyPatch, token: str | None
-) -> None:
+def test_the_address_backstop_refuses_before_reading_the_token(service: Service, token: str | None) -> None:
     """Past the backstop a refusal costs one counter write and no session read."""
-    limiter = RateLimiter(namespace="refresh", prefix="", region_name="us-west-2")
-    limiter.put({"pk": limiter._key(OFFICE, WINDOW_START), "count": REFRESH_IP_LIMIT[0], "expires_at": 2**31})
+    service.spend_backstop(OFFICE)
 
     _assert_limited(service.refresh(token), 900)
     assert service.store.reads == 0
