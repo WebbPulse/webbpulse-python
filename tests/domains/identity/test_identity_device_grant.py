@@ -232,6 +232,16 @@ class Harness:
         return self.stores.grants.get(grant_id)
 
 
+def test_the_approval_page_answers_503_when_gateway_claims_went_unchecked(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the request token check on and not run, the page fails rather than reading as signed out."""
+    monkeypatch.setenv("IDENTITY_REQUEST_TOKEN_CHECK", "enforce")
+    context = {"x-amzn-request-context": json.dumps({"authorizer": {"jwt": {"claims": {"sub": USER}}}})}
+    answer = harness.client.get(harness.url(DEVICE_VERIFY_PATH), headers={**harness.browser(), **context})
+    assert answer.status_code == 503
+
+
 def _age_rotation(harness: Harness, grant_id: str) -> None:
     """Move the last rotation outside the grace window."""
     grants = harness.stores.grants

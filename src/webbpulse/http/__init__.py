@@ -120,6 +120,8 @@ __all__ = [
     "SignatureMismatch",
     "TrailingSlashMiddleware",
     "ValidationErrorDetail",
+    "adopt_request_id",
+    "apply_cors_headers",
     "bind_user_id",
     "client_ip",
     "conditional_response",
@@ -266,10 +268,10 @@ def request_context(request: Request) -> Mapping[str, Any] | None:
         when the header is not a JSON object, which is logged and then ignored rather than
         failing the request, or when the context describes a Function URL.
     """
-    from webbpulse.identity.claims import ClaimsUnavailable, UnparseableRequestContext, trusted_request_context  # noqa: PLC0415
+    from webbpulse.identity.claims import ClaimsUnavailable, UnparseableRequestContext, gateway_request_context  # noqa: PLC0415
 
     try:
-        return trusted_request_context(request)
+        return gateway_request_context(request)
     except UnparseableRequestContext:
         _log.warning("Could not parse %s as a JSON object; ignoring it.", REQUEST_CONTEXT_HEADER)
         return None
@@ -487,6 +489,27 @@ def request_id(request: Request) -> str:
     return value if isinstance(value, str) else "-"
 
 
+def adopt_request_id(request: Request) -> str:
+    """Give the request its id: the one it already has, the caller's `X-Request-ID`, or a new UUID4.
+
+    `RequestIdMiddleware` does this for every request it sees. A middleware outside it calls
+    this before answering a request itself, so its response carries an id too.
+
+    Args:
+        request: The request to name.
+
+    Returns:
+        The id, which `request_id` answers from then on.
+    """
+    existing = getattr(request.state, _REQUEST_ID_STATE, None)
+    if isinstance(existing, str):
+        return existing
+    incoming = request.headers.get(REQUEST_ID_HEADER, "").strip()
+    rid = incoming[:128] if incoming else str(uuid.uuid4())
+    setattr(request.state, _REQUEST_ID_STATE, rid)
+    return rid
+
+
 async def bind_user_id(user_id: object, request: Request | None = None) -> str:
     """Bind the user id for the rest of the request and return the cleaned string.
 
@@ -545,9 +568,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """Bind the request id for the call, then echo it and the route key on the response."""
-        incoming = request.headers.get(REQUEST_ID_HEADER, "").strip()
-        rid = incoming[:128] if incoming else str(uuid.uuid4())
-        setattr(request.state, _REQUEST_ID_STATE, rid)
+        rid = adopt_request_id(request)
         token = set_request_id(rid)
 
         try:
@@ -832,10 +853,10 @@ def _find_cors_middleware(app: Any) -> CORSMiddleware | None:
     return None
 
 
-def _apply_cors_headers(app: Any, scope: Mapping[str, Any], response: Response) -> None:
+def apply_cors_headers(app: Any, scope: Mapping[str, Any], response: Response) -> None:
     """Add the CORS headers the application's own `CORSMiddleware` would have added.
 
-    This middleware sits above `CORSMiddleware`, so a response it renders never passes back
+    For a middleware that sits above `CORSMiddleware`, whose own response never passes back
     out through it and would otherwise reach a browser with no `Access-Control-Allow-Origin`
     header at all. The caller would then see a CORS failure in place of the 500 the server
     actually sent, which hides the real fault behind the least informative error a browser
@@ -954,7 +975,7 @@ class ExceptionGroupMiddleware:
             raise leaf from group
 
         response = await self._render(request, leaf)
-        _apply_cors_headers(self.app, scope, response)
+        apply_cors_headers(self.app, scope, response)
         await response(scope, receive, send)
 
     async def _render(self, request: Request, leaf: BaseException) -> Response:

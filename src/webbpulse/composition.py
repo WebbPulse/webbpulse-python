@@ -587,10 +587,11 @@ def build_domain_app(
     on a clash, so a caller can override one domain's default without editing its row.
 
     `configure` runs after `create_app` and before any router is included, which is where a
-    product adds the middleware it wants inside the CORS and request id middleware
-    `create_app` installed, since Starlette runs middleware outermost-first in the order
-    added. `after_routers` runs once every router is in, for anything that must see the
-    finished route table. `settings` is passed through to `create_app` and handed to each
+    product adds its own middleware. Starlette puts the last one added outermost, so these
+    run outside the CORS and request id middleware `create_app` installed, and a response one
+    of them writes itself needs `webbpulse.http.apply_cors_headers` and `adopt_request_id`.
+    `after_routers` runs once every router is in, for anything that must see the finished
+    route table. `settings` is passed through to `create_app` and handed to each
     `load_unprefixed_routers`, and `app.state.repository_scope` is set from the served
     domains.
 

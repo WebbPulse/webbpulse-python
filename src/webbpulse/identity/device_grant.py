@@ -711,10 +711,14 @@ def build_device_grant_router(
         token by audience and by its `grant` and `client_id` claims; the second check here
         keeps that true should a product pass its own resolver.
         """
+        from starlette.exceptions import HTTPException  # noqa: PLC0415
+
         from webbpulse.identity.claims import identity_claims, is_browser_session  # noqa: PLC0415
 
         try:
             gateway = identity_claims(request)
+        except HTTPException:
+            raise
         except Exception:
             gateway = None
         if gateway is not None and not is_browser_session(gateway, settings.audience):

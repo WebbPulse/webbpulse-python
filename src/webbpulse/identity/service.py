@@ -49,10 +49,16 @@ class InvalidToken(Exception):
     to a caller, since the reason tells an attacker which half of the token to work on.
     """
 
-    def __init__(self, reason: str) -> None:
-        """Record the machine-readable reason verification failed."""
+    def __init__(self, reason: str, *, code: str = "invalid") -> None:
+        """Record why verification failed.
+
+        Args:
+            reason: What was wrong, which may quote the token's header.
+            code: A fixed word for the kind of failure, which never quotes the token.
+        """
         super().__init__(reason)
         self.reason = reason
+        self.code = code
 
 
 class TokenService:

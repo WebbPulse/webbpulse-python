@@ -54,6 +54,31 @@ _REQUIRED_CLAIMS: Final[list[str]] = ["exp", "iat", "iss", "sub"]
 _log = logging.getLogger(__name__)
 
 
+def _failure_code(exc: Exception) -> str:
+    """The fixed word for a PyJWT decoding error, which never quotes the token.
+
+    Args:
+        exc: What `jwt.decode` raised.
+
+    Returns:
+        The code of the first matching error, `"invalid"` for any other PyJWT refusal, and
+        `"error"` for a fault that is not about the token.
+    """
+    import jwt  # noqa: PLC0415
+
+    codes: tuple[tuple[type[Exception], str], ...] = (
+        (jwt.ExpiredSignatureError, "expired"),
+        (jwt.InvalidSignatureError, "signature"),
+        (jwt.InvalidIssuerError, "issuer"),
+        (jwt.InvalidAudienceError, "audience"),
+        (jwt.InvalidIssuedAtError, "issued_at"),
+        (jwt.ImmatureSignatureError, "not_yet_valid"),
+        (jwt.MissingRequiredClaimError, "claim_missing"),
+    )
+    fallback = "invalid" if isinstance(exc, jwt.PyJWTError) else "error"
+    return next((code for kind, code in codes if isinstance(exc, kind)), fallback)
+
+
 def discovery_jwks_uri(issuer: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
     """The `jwks_uri` the issuer's discovery document advertises.
 
@@ -99,11 +124,18 @@ class JwksVerifier:
         cooldown: float = DEFAULT_COOLDOWN,
         timeout: float = DEFAULT_TIMEOUT,
         client: Any | None = None,
+        key_source: Callable[[str], Any] | None = None,
+        accept_future_iat: bool = False,
     ) -> None:
         """Resolve the JWKS URI and build the cached key client.
 
         `jwks_uri` skips the discovery fetch, which is what a caller holding the URL
         directly should pass. `client` is for tests and is used as given.
+
+        `key_source` takes a `kid` and returns its public key, such as `SigningKeyStore.get`,
+        and replaces the key client. It is called without this verifier's lock, so it must be
+        safe to call from several threads. `accept_future_iat` accepts a token whose `iat` is
+        ahead of this clock, which must still be a number; the caller decides what to do.
         """
         if not issuer.strip():
             msg = "issuer is required"
@@ -116,6 +148,13 @@ class JwksVerifier:
         self._audience = audience
         self._leeway = leeway
         self._lock = threading.Lock()
+        self._key_source = key_source
+        self._accept_future_iat = accept_future_iat
+
+        if key_source is not None:
+            self._client: Any = None
+            self._jwks_uri = jwks_uri or ""
+            return
 
         if client is not None:
             self._client = client
@@ -168,16 +207,16 @@ class JwksVerifier:
             header = jwt.get_unverified_header(token)
         except Exception as exc:
             msg = f"malformed token header: {exc}"
-            raise InvalidToken(msg) from exc
+            raise InvalidToken(msg, code="malformed") from exc
 
         if header.get("alg") != JWS_ALGORITHM:
             msg = f"unexpected alg {header.get('alg')!r}"
-            raise InvalidToken(msg)
+            raise InvalidToken(msg, code="algorithm")
         if not header.get("kid"):
             msg = "token header carries no kid"
-            raise InvalidToken(msg)
+            raise InvalidToken(msg, code="kid_missing")
 
-        key = self._signing_key(token)
+        key = self._signing_key(token) if self._key_source is None else self._key_source(header["kid"])
 
         try:
             claims: dict[str, Any] = jwt.decode(
@@ -191,18 +230,22 @@ class JwksVerifier:
                     "require": _REQUIRED_CLAIMS,
                     "verify_exp": True,
                     "verify_nbf": True,
-                    "verify_iat": True,
+                    "verify_iat": not self._accept_future_iat,
                     "verify_aud": True,
                     "verify_iss": True,
                     "verify_signature": True,
                 },
             )
         except Exception as exc:
-            raise InvalidToken(str(exc)) from exc
+            raise InvalidToken(str(exc), code=_failure_code(exc)) from exc
 
+        issued_at = claims["iat"]
+        if self._accept_future_iat and (isinstance(issued_at, bool) or not isinstance(issued_at, int | float)):
+            msg = "iat is not a number"
+            raise InvalidToken(msg, code="issued_at")
         if expected_type is not None and claims.get("typ") != expected_type:
             msg = f"expected typ {expected_type!r}, got {claims.get('typ')!r}"
-            raise InvalidToken(msg)
+            raise InvalidToken(msg, code="type")
         return claims
 
     def _signing_key(self, token: str) -> Any:
