@@ -30,6 +30,7 @@ __all__ = [
     "MFA_TICKET_TYPE",
     "REGISTERED_CLAIMS",
     "InvalidToken",
+    "SigningKeyUnavailable",
     "TokenService",
 ]
 
@@ -55,6 +56,10 @@ class InvalidToken(Exception):
         """Record the machine-readable reason verification failed."""
         super().__init__(reason)
         self.reason = reason
+
+
+class SigningKeyUnavailable(Exception):
+    """A token could not be checked, because a configured signing key did not load."""
 
 
 class TokenService:
@@ -295,6 +300,8 @@ class TokenService:
 
         Raises:
             InvalidToken: The token is not a session access token this service signed.
+            SigningKeyUnavailable: No loaded key has the token's `kid`, and a configured key
+                did not load, so whose token it is cannot be told.
         """
         claims = self._verified_claims(
             token, audience=self._settings.audience, find_key=self._jwk_by_kid_for_sign_out, check_expiry=False
@@ -361,13 +368,24 @@ class TokenService:
         return None
 
     def _jwk_by_kid_for_sign_out(self, kid: str) -> dict[str, str] | None:
-        """`_jwk_by_kid`, skipping any key whose load failed in the last minute."""
+        """`_jwk_by_kid`, skipping any key whose load failed in the last minute.
+
+        Raises `SigningKeyUnavailable` rather than answering `None` when a key was skipped or
+        failed to load, since the `kid` may be that key's.
+        """
         now = time.monotonic()
+        unavailable = False
         for key_id in self._settings.signing_key_arns:
             failed_at = self._jwk_failed_at.get(key_id)
             if key_id not in self._jwk_cache and failed_at is not None and now - failed_at < SIGN_OUT_KEY_RETRY_SECONDS:
+                unavailable = True
                 continue
             jwk = self._jwk_for(key_id)
-            if jwk is not None and jwk.get("kid") == kid:
+            if jwk is None:
+                unavailable = True
+            elif jwk.get("kid") == kid:
                 return jwk
+        if unavailable:
+            msg = "A configured signing key did not load."
+            raise SigningKeyUnavailable(msg)
         return None

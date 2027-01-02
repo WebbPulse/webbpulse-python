@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +37,8 @@ from httpx2 import Response
 
 KEY_ID = "arn:aws:kms:us-west-2:111122223333:key/aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa"
 
+RETIRED_KEY_ID = "arn:aws:kms:us-west-2:111122223333:key/bbbbbbbb-2222-2222-2222-bbbbbbbbbbbb"
+
 ISSUER = "https://api.example.com/api/auth"
 
 AUDIENCE = "webbpulse-test"
@@ -51,12 +53,13 @@ class FakeKms:
         """Generate the key. While `broken` is set, every key load fails."""
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.broken = False
+        self.unloadable: set[str] = set()
         self.loads = 0
 
     def get_public_key(self, *, KeyId: str) -> dict[str, Any]:
         """Return a `kms:GetPublicKey` shaped response."""
         self.loads += 1
-        if self.broken:
+        if self.broken or KeyId in self.unloadable:
             msg = "KMS is unreachable"
             raise RuntimeError(msg)
         der = self.key.public_key().public_bytes(
@@ -158,13 +161,13 @@ class Service:
         return not record.revoked
 
 
-def build(kms: FakeKms) -> Service:
+def build(kms: FakeKms, signing_key_arns: Sequence[str] = (KEY_ID,)) -> Service:
     """Build the app over fresh stores."""
     settings = IdentitySettings(
         environment="test",
         issuer=ISSUER,
         audience=AUDIENCE,
-        signing_key_arns=[KEY_ID],
+        signing_key_arns=list(signing_key_arns),
         email_verification_required=False,
     )
     store = RefreshStore()
@@ -370,19 +373,48 @@ def test_forged_key_ids_load_each_signing_key_once(service: Service) -> None:
     assert service.kms.loads <= 1
 
 
-def test_a_key_that_will_not_load_is_retried_after_a_pause(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A KMS outage is not made worse, and the route recovers from it."""
+def test_a_key_that_will_not_load_is_a_503_until_it_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A token that cannot be checked ends nothing, and the repeat ends its own session only."""
     service = build(FakeKms())
     clock = [1000.0]
     monkeypatch.setattr("webbpulse.identity.service.time.monotonic", lambda: clock[0])
-    bob = service.sessions.start_family("bob")
-    bearer = service.signed()
+    alice, bob = service.sessions.start_family("alice"), service.sessions.start_family("bob")
+    bearer = service.token("alice", alice)
     service.kms.broken = True
     service.kms.loads = 0
-    for _ in range(5):
-        service.post("/logout", bearer=bearer)
-    assert service.kms.loads == 1
+    for _ in range(3):
+        assert_unfinished(service.post("/logout", cookie=bob.token, bearer=bearer))
     service.kms.broken = False
+    assert_unfinished(service.post("/logout", cookie=bob.token, bearer=bearer))
+    assert service.kms.loads == 1
+    assert service.live(alice)
+    assert service.live(bob)
+
     clock[0] += SIGN_OUT_KEY_RETRY_SECONDS
     assert_left_alone(service.post("/logout", cookie=bob.token, bearer=bearer))
+    assert not service.live(alice)
+    assert service.live(bob)
+
+
+def test_an_unreadable_bearer_still_signs_the_cookie_out_while_no_key_loads() -> None:
+    """Only a token that might be this service's own waits for the key."""
+    service = build(FakeKms())
+    service.kms.broken = True
+    wrong_algorithm = jwt.encode({"sub": "alice"}, "k" * 32, algorithm="HS256", headers={"kid": "any"})
+    for bearer in ("", "not-a-token", wrong_algorithm):
+        bob = service.sessions.start_family("bob")
+        assert_cleared(service.post("/logout", cookie=bob.token, bearer=bearer))
+        assert not service.live(bob)
+
+
+def test_a_loaded_key_still_answers_while_another_will_not_load() -> None:
+    """The active key's tokens are checked as usual when a retired key cannot load."""
+    service = build(FakeKms(), signing_key_arns=[KEY_ID, RETIRED_KEY_ID])
+    service.kms.unloadable = {RETIRED_KEY_ID}
+    alice, bob = service.sessions.start_family("alice"), service.sessions.start_family("bob")
+
+    assert_left_alone(service.post("/logout", cookie=bob.token, bearer=service.token("alice", alice)))
+    assert not service.live(alice)
+
+    assert_unfinished(service.post("/logout", cookie=bob.token, bearer=service.signed(kid="retired")))
     assert service.live(bob)

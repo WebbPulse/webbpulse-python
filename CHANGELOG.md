@@ -14,7 +14,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `POST /logout` answers 503 with the code `SIGN_OUT_INCOMPLETE`, and keeps the cookie, when a session it should end could not be ended. It was a 500. Both sessions are attempted either way, and repeating the request is safe.
+- `POST /logout` answers 503 with the code `SIGN_OUT_INCOMPLETE`, and keeps the cookie, when a session it should end could not be ended. It was a 500. Both sessions are attempted either way, and repeating the request is safe. It answers the same, and ends nothing, when a signing key did not load and the bearer token cannot be checked.
 - `IdentityFlows.logout` returns a `SignOutResult` instead of a count, and `SignedOutEverywhere` gains `clear_cookie`. Both say whether the refresh cookie is the caller's to clear.
 - Since 0.266.0, `POST /logout-all` also ends the sessions of connected OAuth clients, such as MCP clients, because they belong to the same user.
 

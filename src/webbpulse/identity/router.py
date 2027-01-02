@@ -958,7 +958,8 @@ def _mount_flows(
         """End the cookie's session and the bearer's own, and clear the refresh cookie.
 
         A cookie that belongs to another account than the bearer's is left alone. Answers 503,
-        keeping the cookie, when either session could not be ended; the call is safe to repeat.
+        keeping the cookie, when either session could not be ended or the bearer could not be
+        checked; the call is safe to repeat.
         """
         if not _fetch_site_allowed(request):
             return rejected(
@@ -1902,9 +1903,13 @@ def _signing_out_caller(request: Request, tokens: TokenService) -> tuple[str, st
 
     Both are empty without a browser session token this service signed. They only say whose
     session to end and must not authorise anything.
+
+    Raises:
+        LoginRejected: A 503, when a signing key did not load and the token cannot be checked.
     """
     from webbpulse.identity.claims import is_browser_session  # noqa: PLC0415
-    from webbpulse.identity.service import InvalidToken  # noqa: PLC0415
+    from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.service import InvalidToken, SigningKeyUnavailable  # noqa: PLC0415
 
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token:
@@ -1913,6 +1918,9 @@ def _signing_out_caller(request: Request, tokens: TokenService) -> tuple[str, st
         claims = tokens.identify_expired_session_for_sign_out(token)
     except InvalidToken:
         return "", ""
+    except SigningKeyUnavailable as exc:
+        msg = "Signing out did not finish. Try again."
+        raise LoginRejected(msg, error_code="SIGN_OUT_INCOMPLETE", status_code=503) from exc
     if not is_browser_session(claims, tokens.settings.audience):
         return "", ""
     return str(claims["sub"]), str(claims.get("sid") or "")
