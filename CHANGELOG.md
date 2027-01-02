@@ -10,6 +10,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Security
 
 - `POST /refresh` answers an unknown, revoked or expired cookie with the 401 that clears it, however many its address has sent (PLAT-1150). In 0.264.0 the 121st in 15 minutes got a 429 that kept the cookie, so a client that waits on a 429 could hold someone off the sign-in page. The limits of 120 per session and 3,000 per address are unchanged.
+- `TokenService.mint_access_token` raises `ValueError` for a subject that is empty or only whitespace, and signs nothing (PLAT-1154). The shared sign-in flow already refused an empty account id; this covers code that calls it directly.
 
 ### Removed
 

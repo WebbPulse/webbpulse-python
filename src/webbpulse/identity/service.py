@@ -137,9 +137,15 @@ class TokenService:
         than honoured. No `nbf` is set, since `iat` and `exp` already bound the window.
         `ttl` overrides `access_token_ttl` for one token and may not exceed
         `MAX_ACCESS_TOKEN_TTL`.
+
+        Raises:
+            ValueError: `subject` is empty or only whitespace, or the lifetime is out of range.
         """
         from webbpulse.identity.settings import MAX_ACCESS_TOKEN_TTL  # noqa: PLC0415
 
+        if not subject.strip():
+            msg = "An access token needs a subject."
+            raise ValueError(msg)
         issued_at = int(time.time()) if now is None else now
         lifetime = self._settings.access_token_ttl if ttl is None else ttl
         if not timedelta(0) < lifetime <= MAX_ACCESS_TOKEN_TTL:
