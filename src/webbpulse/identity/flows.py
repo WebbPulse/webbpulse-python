@@ -1458,7 +1458,7 @@ class IdentityFlows:
 
         Every refusal is the same 401, whatever the outcome. Re-reads the user and re-runs
         `may_authenticate` on each rotation, which is the only revocation the design has.
-        `admit` is `SessionService.rotate`'s, and is not called when no token was presented.
+        `admit` is `SessionService.rotate`'s, and is not called for a token that is missing or dead.
         """
         if not presented:
             msg = "Your session has ended. Sign in again."

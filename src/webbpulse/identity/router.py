@@ -59,7 +59,6 @@ __all__ = [
     "PASSWORD_CHANGE_IP_LIMIT",
     "PASSWORD_PATH",
     "RECOVERY_CODES_PATH",
-    "REFRESH_INVALID_IP_LIMIT",
     "REFRESH_IP_LIMIT",
     "REFRESH_PATH",
     "REFRESH_SESSION_LIMIT",
@@ -123,7 +122,6 @@ LOGIN_IP_LIMIT: Final = (20, 900)
 LOGIN_EMAIL_LIMIT: Final = (10, 900)
 REFRESH_IP_LIMIT: Final = (3000, 900)
 REFRESH_SESSION_LIMIT: Final = (120, 900)
-REFRESH_INVALID_IP_LIMIT: Final = (120, 900)
 REGISTER_IP_LIMIT: Final = (5, 3600)
 PASSWORD_CHANGE_IP_LIMIT: Final = (10, 900)
 
@@ -495,9 +493,9 @@ def _refresh_admission(limiter_enabled: bool) -> Callable[[Request], Callable[[s
     """A builder for the count `POST /refresh` makes once it knows whose session it has.
 
     A usable session counts against its stored `family_id`, which no header or rotated
-    cookie changes. Anything else counts against the address in a separate counter, so a
-    flood of bad cookies cannot use up the sessions sharing that address. A counter that
-    cannot be reached refuses, as on every other identity route.
+    cookie changes. An unknown, revoked or expired cookie is not counted here: its 401
+    costs no more than a 429 would, and a client waits on a 429 rather than signing in. A
+    counter that cannot be reached refuses, as on every other identity route.
 
     Args:
         limiter_enabled: Whether this deployment applies rate limits.
@@ -509,28 +507,18 @@ def _refresh_admission(limiter_enabled: bool) -> Callable[[Request], Callable[[s
     if not limiter_enabled:
         return lambda _request: None
 
-    from webbpulse.ratelimit import (  # noqa: PLC0415
-        RateLimiter,
-        identity_from_ip_prefix,
-        rate_limit_headers,
-        rate_limit_refusal,
-    )
+    from webbpulse.ratelimit import RateLimiter, rate_limit_headers, rate_limit_refusal  # noqa: PLC0415
 
-    by_session = RateLimiter(namespace="refresh-session")
-    by_address = RateLimiter(namespace="refresh-invalid")
+    name = "refresh-session"
+    limiter = RateLimiter(namespace=name)
+    limit, window = REFRESH_SESSION_LIMIT
 
     def for_request(request: Request) -> Callable[[str], None]:
         """Bind the count to one request."""
 
         def admit(family_id: str) -> None:
-            """Count one refresh, raising the 429 when its limit is spent."""
-            if family_id:
-                name, limiter, identity = "refresh-session", by_session, family_id
-                limit, window = REFRESH_SESSION_LIMIT
-            else:
-                name, limiter, identity = "refresh-invalid", by_address, identity_from_ip_prefix(request)
-                limit, window = REFRESH_INVALID_IP_LIMIT
-            decision = limiter.check(identity, limit=limit, window_seconds=window)
+            """Count one refresh, raising the 429 when the session's limit is spent."""
+            decision = limiter.check(family_id, limit=limit, window_seconds=window)
             request.state.rate_limit_headers = rate_limit_headers(decision, policy_name=name)
             if not decision.allowed:
                 raise rate_limit_refusal(decision, policy_name=name)
@@ -942,8 +930,8 @@ def _mount_flows(
 
         The address backstop is counted before the token is read, then `admit_refresh`
         counts the session it belongs to. Either limit's 429 leaves the cookie alone. A
-        request with no cookie meets only the backstop, so a signed-out visitor at a busy
-        address is told 401, not to wait.
+        request whose cookie is missing or dead meets only the backstop, so someone signed
+        out at a busy address is told 401, not to wait.
         """
         if not _fetch_site_allowed(request):
             return rejected(

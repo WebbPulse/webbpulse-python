@@ -55,7 +55,6 @@ from webbpulse.identity.router import (
     LOGIN_EMAIL_LIMIT,
     LOGIN_IP_LIMIT,
     PASSWORD_CHANGE_IP_LIMIT,
-    REFRESH_INVALID_IP_LIMIT,
     REFRESH_IP_LIMIT,
     REFRESH_PATH,
     REFRESH_SESSION_LIMIT,
@@ -1816,7 +1815,6 @@ def test_the_rate_limits_match_the_table_in_section_five_one() -> None:
     assert LOGIN_EMAIL_LIMIT == (10, 900)
     assert REFRESH_IP_LIMIT == (3000, 900)
     assert REFRESH_SESSION_LIMIT == (120, 900)
-    assert REFRESH_INVALID_IP_LIMIT == (120, 900)
     assert REGISTER_IP_LIMIT == (5, 3600)
 
 
