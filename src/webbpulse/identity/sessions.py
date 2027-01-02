@@ -431,17 +431,17 @@ class SessionService:
         successor records `ip` as where the session was last seen, and a family started
         before its client, platform and browser were recorded takes them from `user_agent`.
 
-        `admit` is called once after the token is read and before anything is written, with
-        the stored `family_id` of a usable token or `""` for an unknown, revoked or expired
-        one. It refuses by raising, which leaves the token and its family as they were. A
-        spent token outside the grace window skips it, so a limit never delays revoking a
+        `admit` is called with the stored `family_id` after the token is read and before
+        anything is written, and only for a token that can still be rotated or replayed. It
+        refuses by raising, which leaves the token and its family as they were. Every other
+        token skips it, so a limit never hides that a session has ended or delays revoking a
         stolen family.
         """
         moment = now or datetime.now(UTC)
         token_hash = hash_token(presented)
         record = self._store.get(token_hash)
-        if admit is not None and not self._is_reuse(record, moment):
-            admit(record.family_id if record is not None and self._is_usable(record, moment) else "")
+        if admit is not None and record is not None and self._is_redeemable(record, moment):
+            admit(record.family_id)
 
         if record is None:
             return RotationResult(outcome="unknown")
@@ -753,20 +753,11 @@ class SessionService:
             and bool(record.successor_hash)
         )
 
-    def _is_usable(self, record: RefreshTokenRecord, moment: datetime) -> bool:
-        """Whether a stored token's family is neither revoked, expired nor past its cap."""
-        return not (
-            record.revoked or is_expired(record.expires_at, now=moment) or self._past_absolute_cap(record, moment)
-        )
-
-    def _is_reuse(self, record: RefreshTokenRecord | None, moment: datetime) -> bool:
-        """Whether rotating this token will revoke its family as reuse."""
-        return (
-            record is not None
-            and self._is_usable(record, moment)
-            and record.is_consumed
-            and not self._within_grace(record, moment)
-        )
+    def _is_redeemable(self, record: RefreshTokenRecord, moment: datetime) -> bool:
+        """Whether a stored token can still be rotated, or replayed inside the grace window."""
+        if record.revoked or is_expired(record.expires_at, now=moment) or self._past_absolute_cap(record, moment):
+            return False
+        return not record.is_consumed or self._within_grace(record, moment)
 
     def _past_absolute_cap(self, record: RefreshTokenRecord, moment: datetime) -> bool:
         """Whether this family has outlived `refresh_absolute_ttl`."""

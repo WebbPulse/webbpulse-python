@@ -52,7 +52,30 @@ def tokens(settings: IdentitySettings, fake_kms: FakeKms) -> TokenService:
 
 
 class TestMinting:
-    """Lifetimes a token may not be minted with."""
+    """Subjects and lifetimes a token may not be minted with."""
+
+    @pytest.mark.parametrize("subject", ["", "   ", "\t\n"])
+    def test_a_blank_subject_is_refused_before_signing(
+        self, tokens: TokenService, fake_kms: FakeKms, monkeypatch: pytest.MonkeyPatch, subject: str
+    ) -> None:
+        """A token that names nobody is never signed.
+
+        Args:
+            tokens: The token service.
+            fake_kms: The KMS stand-in behind it.
+            monkeypatch: Replaces the signing call.
+            subject: The blank subject to request.
+        """
+        signed: list[dict[str, Any]] = []
+        monkeypatch.setattr(fake_kms, "sign", lambda **kwargs: signed.append(kwargs))
+
+        with pytest.raises(ValueError, match="needs a subject"):
+            tokens.mint_access_token(subject)
+        assert signed == []
+
+    def test_a_subject_is_signed_as_given(self, tokens: TokenService) -> None:
+        """An ordinary subject comes back as the token's `sub`."""
+        assert tokens.verify_access_token(tokens.mint_access_token(SUBJECT))["sub"] == SUBJECT
 
     @pytest.mark.parametrize("ttl", [timedelta(0), timedelta(days=1)])
     def test_an_out_of_range_lifetime_is_refused(self, tokens: TokenService, ttl: timedelta) -> None:
