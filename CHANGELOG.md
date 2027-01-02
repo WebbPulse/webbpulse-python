@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.266.0
+
+### Security
+
+- `TokenService.mint_access_token` raises `ValueError` for a subject that is empty or only whitespace, and signs nothing (PLAT-1154). The shared sign-in flow already refused an empty account id; this covers code that calls it directly.
+
 ## 0.265.0
 
 ### Security
