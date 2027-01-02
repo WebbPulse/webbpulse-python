@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.266.0
+
+### Security
+
+- `POST /logout-all` ends every session the caller has. Before, it ended only the sessions the request itself named. The session that asked is still revoked directly as well.
+
+### Changed
+
+- `POST /logout-all` answers `partial` beside `signed_out`. It is `true` only when the refresh store has no user index and so cannot list the caller's sessions; only the session that asked has ended then.
+- `IdentityFlows.logout_all` returns `SignedOutEverywhere(revoked, complete)` instead of a count, and its `family_ids` add to the sessions the store finds rather than replacing them.
+
 ## 0.265.0
 
 ### Security

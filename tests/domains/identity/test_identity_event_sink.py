@@ -24,9 +24,11 @@ from webbpulse.identity import (
     DynamoLoginAttemptStore,
     DynamoRefreshTokenStore,
     IdentityEventSink,
+    IdentitySettings,
     IgnoreIdentityEvents,
     LoginAttempt,
     RefreshTokenRecord,
+    SessionService,
     email_key,
     ip_key,
     lockout_state,
@@ -322,6 +324,27 @@ def test_revoking_every_family_reports_each_live_one_but_the_spared() -> None:
 
     assert sorted(subject.family_id for _, subject in sink.events) == ["fam-a", "fam-b"]
     assert {name for name, _ in sink.events} == {"refresh_token_revoked"}
+
+
+@pytest.mark.usefixtures("refresh_tables")
+def test_signing_out_everywhere_reports_a_named_family_once() -> None:
+    """A session both named and found by the store is reported once, like every other live one."""
+    sink = RecordingSink()
+    store = DynamoRefreshTokenStore(_repo(REFRESH_TOKENS_TABLE), events=sink)
+    store.put(_token("a", "fam-a"))
+    store.put(_token("b", "fam-b"))
+    sink.events.clear()
+    settings = IdentitySettings(
+        issuer="https://api.example.com", audience="https://api.example.com", signing_key_arns=["key-a"]
+    )
+
+    result = SessionService(settings, store).sign_out_everywhere(USER, family_ids=["fam-a", "fam-a", ""])
+
+    assert (result.revoked, result.complete) == (2, True)
+    assert sorted((subject.user_id, subject.family_id) for _, subject in sink.events) == [
+        (USER, "fam-a"),
+        (USER, "fam-b"),
+    ]
 
 
 @pytest.mark.usefixtures("refresh_tables")

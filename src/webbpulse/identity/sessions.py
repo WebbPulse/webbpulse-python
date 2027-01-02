@@ -35,6 +35,7 @@ __all__ = [
     "RotationResult",
     "SessionService",
     "SessionSummary",
+    "SignedOutEverywhere",
     "browser_from_user_agent",
     "client_from_user_agent",
     "oauth_client_of_device",
@@ -244,6 +245,20 @@ class SessionSummary:
     platform: str = ""
     client_id: str = ""
     browser: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SignedOutEverywhere:
+    """What signing a user out everywhere reached.
+
+    Attributes:
+        revoked: How many refresh records were revoked.
+        complete: `False` when the store could not enumerate the user's families, so a
+            session nobody named may still be live.
+    """
+
+    revoked: int
+    complete: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,6 +686,31 @@ class SessionService:
                 },
             )
             return 0
+
+    def sign_out_everywhere(self, user_id: str, *, family_ids: Sequence[str] = ()) -> SignedOutEverywhere:
+        """Revoke every family for a user, naming `family_ids` as well as asking the store.
+
+        The named families are revoked first and directly, so the caller's own session ends
+        on a store that cannot enumerate a user's families, and when the user index has not
+        caught up with a session that has just started.
+
+        Args:
+            user_id: Whose families to revoke.
+            family_ids: Families to revoke whatever the store can enumerate.
+
+        Returns:
+            How many records were revoked, and whether the store could reach every family.
+        """
+        revoked = sum(self._store.revoke_family(family_id) for family_id in dict.fromkeys(family_ids) if family_id)
+        try:
+            revoked += self._store.revoke_all_for_user(user_id)
+        except NotImplementedError:
+            _log.warning(
+                "This store cannot enumerate a user's families, so only the named ones were revoked.",
+                extra={"event": "session.revoke_all_unsupported", "user_id": user_id},
+            )
+            return SignedOutEverywhere(revoked=revoked, complete=False)
+        return SignedOutEverywhere(revoked=revoked, complete=True)
 
     def list_for_user(self, user_id: str, *, now: datetime | None = None) -> list[SessionSummary]:
         """The user's live sessions, most recently active first.

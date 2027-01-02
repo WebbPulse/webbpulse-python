@@ -971,7 +971,11 @@ def _mount_flows(
 
     @router.post(f"{prefix}{LOGOUT_ALL_PATH}")
     async def logout_all(request: _FastAPIRequest) -> JSONResponse:
-        """Revoke every session and device login for the caller and clear the refresh cookie."""
+        """Revoke every session and device login for the caller and clear the refresh cookie.
+
+        `partial` is true when the store cannot list the caller's sessions, so only the one
+        that asked was ended.
+        """
         subject = _subject_from_request(request, tokens)
         if not subject:
             return rejected(
@@ -985,12 +989,12 @@ def _mount_flows(
         ip, _ = context(request)
         session_id = _session_from_request(request, tokens)
         presented = request.cookies.get(settings.cookie_name, "")
-        await run_sync(
+        result = await run_sync(
             lambda: flows.logout_all(subject, ip=ip, family_ids=[session_id] if session_id else [], presented=presented)
         )
         if device_grant_stores is not None:
             await run_sync(lambda: device_grant_stores.grants.revoke_all_for_user(subject))
-        return clear_refresh_cookie(JSONResponse({"signed_out": True}))
+        return clear_refresh_cookie(JSONResponse({"signed_out": True, "partial": not result.complete}))
 
     @router.get(f"{prefix}{SESSIONS_PATH}")
     async def list_sessions(request: _FastAPIRequest) -> JSONResponse:
