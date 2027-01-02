@@ -60,7 +60,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.identity.hooks import IdentityHooks, SessionPayload
     from webbpulse.identity.passkeys import PasskeyService, RegistrationChallenge
     from webbpulse.identity.service import TokenService
-    from webbpulse.identity.sessions import SessionSummary
+    from webbpulse.identity.sessions import SessionSummary, SignedOutEverywhere
     from webbpulse.identity.settings import IdentitySettings
     from webbpulse.identity.storage import IdentityStores, IdentityTokenPurpose, IdentityTokenRecord, PasskeyRecord
     from webbpulse.identity.verification import LinkService
@@ -1567,29 +1567,27 @@ class IdentityFlows:
         ip: str = "",
         family_ids: list[str] | None = None,
         presented: str = "",
-    ) -> int:
+    ) -> SignedOutEverywhere:
         """Revoke every family for a user. The sign-out-everywhere button.
 
-        See `SessionService.revoke_all_for_user` for when the family ids have to come from
-        the caller, which is a store whose table carries no user index. `presented` is a
-        refresh token whose own family is resolved through the store and revoked too.
+        `family_ids` are revoked as well as, never instead of, the ones the store finds. They
+        are all that ends on a store whose table carries no user index, and the result then
+        says it is not complete. `presented` is a refresh token whose own family is resolved
+        through the store and revoked too.
         """
-        targets = list(family_ids) if family_ids is not None else None
-        if presented:
-            family = self._sessions.family_of(presented)
-            if family:
-                targets = (targets or []) + [family]
-        revoked = self._revoke_families(user_id, family_ids=targets)
+        targets = [*(family_ids or []), self._sessions.family_of(presented)]
+        result = self._sessions.sign_out_everywhere(user_id, family_ids=targets)
         _log.info(
-            "Signed out of every session.",
+            "Signed out of every session." if result.complete else "Signed out of the sessions that were named.",
             extra={
                 "event": "session.logout_all",
                 "user_id": user_id,
-                "revoked_records": revoked,
+                "revoked_records": result.revoked,
+                "complete": result.complete,
                 "ip": ip,
             },
         )
-        return revoked
+        return result
 
     def create_ephemeral_user(
         self,

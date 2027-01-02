@@ -1968,7 +1968,7 @@ def test_logout_all_succeeds_when_the_refresh_store_has_no_user_index(
 
     response = no_user_index_client.post("/api/auth/logout-all", headers={"Authorization": f"Bearer {access}"})
     assert response.status_code == 200
-    assert response.json() == {"signed_out": True}
+    assert response.json() == {"signed_out": True, "partial": True}
 
 
 def test_logout_all_revokes_the_caller_own_family(
@@ -1984,6 +1984,119 @@ def test_logout_all_revokes_the_caller_own_family(
         == 200
     )
     assert no_user_index_client.post("/api/auth/refresh").status_code == 401
+
+
+def _sign_in(client: TestClient) -> tuple[str, str]:
+    """Sign in once more, and return the access token and the refresh cookie it set."""
+    client.cookies.clear()
+    response = client.post("/api/auth/login", json={"email": EMAIL, "password": PASSWORD})
+    cookie = next(iter(client.cookies.values()))
+    client.cookies.clear()
+    return response.json()["access_token"], cookie
+
+
+@pytest.mark.parametrize("send_cookie", [True, False])
+def test_logout_all_ends_the_sessions_the_request_did_not_name(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores, send_cookie: bool
+) -> None:
+    """Every session of the caller ends, with or without the refresh cookie on the request."""
+    seed_account(hooks, stores)
+    _, elsewhere = _sign_in(client)
+    access, own = _sign_in(client)
+    headers = {"Authorization": f"Bearer {access}"}
+    if send_cookie:
+        headers["Cookie"] = f"{make_settings().cookie_name}={own}"
+
+    response = client.post("/api/auth/logout-all", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"signed_out": True, "partial": False}
+    refresh_tokens = stores.require_refresh_tokens()
+    for token in (elsewhere, own):
+        record = refresh_tokens.get(hash_token(token))
+        assert record is not None
+        assert record.revoked
+
+
+def test_signing_out_everywhere_refuses_the_next_refresh_of_both_sessions(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores
+) -> None:
+    """Neither session refreshes again, while an access token already issued lasts until it expires."""
+    seed_account(hooks, stores)
+    other_access, other_cookie = _sign_in(client)
+    own_access, own_cookie = _sign_in(client)
+
+    signed_out = client.post("/api/auth/logout-all", headers={"Authorization": f"Bearer {own_access}"})
+
+    refreshes = {}
+    for name, cookie in (("other", other_cookie), ("own", own_cookie)):
+        client.cookies.clear()
+        refresh = client.post("/api/auth/refresh", headers={"Cookie": f"{make_settings().cookie_name}={cookie}"})
+        refreshes[name] = refresh.status_code
+    client.cookies.clear()
+    calls = {
+        name: client.get("/api/auth/sessions", headers={"Authorization": f"Bearer {access}"}).status_code
+        for name, access in (("other", other_access), ("own", own_access))
+    }
+    assert signed_out.status_code == 200
+    assert refreshes == {"other": 401, "own": 401}
+    assert calls == {"other": 200, "own": 200}
+
+
+def test_logout_all_leaves_another_account_signed_in(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores, sessions: SessionService
+) -> None:
+    """Only the caller's own sessions end."""
+    seed_account(hooks, stores)
+    other = sessions.start_family("somebody-else")
+    access, _ = _sign_in(client)
+
+    client.post("/api/auth/logout-all", headers={"Authorization": f"Bearer {access}"})
+
+    record = stores.require_refresh_tokens().get(hash_token(other.token))
+    assert record is not None
+    assert not record.revoked
+
+
+@pytest.mark.parametrize("failing", ["revoke_family", "revoke_all_for_user"])
+def test_logout_all_does_not_claim_a_sign_out_it_failed_to_make(
+    client: TestClient, hooks: FakeHooks, stores: IdentityStores, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """A write that fails while ending sessions is a server error, and the cookie is kept for a retry."""
+    seed_account(hooks, stores)
+    access, _ = _sign_in(client)
+
+    def refuse(*_args: object, **_kwargs: object) -> int:
+        """Fail the way a store does when its table refuses a write."""
+        msg = "the table refused the write"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(stores.require_refresh_tokens(), failing, refuse)
+    reporting = TestClient(client.app, base_url="https://api.example.com", raise_server_exceptions=False)
+
+    response = reporting.post("/api/auth/logout-all", headers={"Authorization": f"Bearer {access}"})
+
+    assert response.status_code == 500
+    assert "signed_out" not in response.text
+    assert "set-cookie" not in response.headers
+
+
+def test_a_partial_logout_all_leaves_the_sessions_it_could_not_list(
+    no_user_index_client: TestClient, hooks: FakeHooks, no_user_index_stores: IdentityStores
+) -> None:
+    """The answer is partial because another session really is still live."""
+    seed_account(hooks, no_user_index_stores)
+    _, elsewhere = _sign_in(no_user_index_client)
+    access, own = _sign_in(no_user_index_client)
+
+    response = no_user_index_client.post("/api/auth/logout-all", headers={"Authorization": f"Bearer {access}"})
+
+    assert response.json() == {"signed_out": True, "partial": True}
+    refresh_tokens = no_user_index_stores.require_refresh_tokens()
+    other_record, own_record = refresh_tokens.get(hash_token(elsewhere)), refresh_tokens.get(hash_token(own))
+    assert other_record is not None
+    assert own_record is not None
+    assert (other_record.revoked, own_record.revoked) == (False, True)
 
 
 def test_family_of_resolves_a_presented_refresh_token(sessions: SessionService) -> None:
