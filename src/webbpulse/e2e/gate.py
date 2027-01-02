@@ -23,7 +23,11 @@ cookies exactly. The `gate_cookies` fixture signs with `FIXTURE_HASH_ALGORITHM`,
 product must run `staging-access-gate` 2.89.0 or later, whose API authorizer verifies both
 algorithms, before it takes this release.
 
-Nothing here prints, logs or puts a PEM or a cookie value into an error message.
+Nothing here puts a PEM or a cookie value into an error message, but other libraries do: a
+failed Playwright request quotes its `cookie` header. So the policy and the signature are
+registered with the GitHub Actions runner as masked values when they are minted. The key
+pair id is public and stays unmasked, because the shared e2e workflow hands it to a later
+job and GitHub drops a job output that holds a masked value.
 """
 
 from __future__ import annotations
@@ -36,6 +40,8 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 import pytest
+
+from .masking import mask_in_runner_log
 
 __all__ = [
     "COOKIE_NAMES",
@@ -237,7 +243,8 @@ def mint_gate_cookies(
     for a production the environment has declared gated, and the fixture passes it only on
     the anonymous read-only smoke. The parameter is read with decryption through the
     caller's own credentials and its value is never returned, logged or interpolated into
-    a message.
+    a message. Under GitHub Actions the signed policy and signature are masked in the
+    runner's log before they are returned.
 
     Args:
         ssm_client: A boto3 SSM client, or anything with its `get_parameter`.
@@ -266,6 +273,7 @@ def mint_gate_cookies(
     pem = str(response["Parameter"]["Value"])
     expires = int(time.time() if now is None else now) + int(session_seconds)
     policy, signature = sign_gate_policy(pem, domain, expires, hash_algorithm=hash_algorithm)
+    mask_in_runner_log(policy, signature)
     return GateCookies(
         policy=policy,
         signature=signature,
