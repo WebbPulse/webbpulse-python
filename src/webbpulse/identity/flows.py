@@ -1452,17 +1452,19 @@ class IdentityFlows:
         ip: str = "",
         user_agent: str = "",
         now: datetime | None = None,
+        admit: Callable[[str], None] | None = None,
     ) -> AuthResult:
         """Rotate a refresh token and mint a new access token.
 
         Every refusal is the same 401, whatever the outcome. Re-reads the user and re-runs
         `may_authenticate` on each rotation, which is the only revocation the design has.
+        `admit` is `SessionService.rotate`'s, and is not called when no token was presented.
         """
         if not presented:
             msg = "Your session has ended. Sign in again."
             raise LoginRejected(msg, error_code="NO_SESSION")
 
-        result = self._sessions.rotate(presented, ip=ip, user_agent=user_agent, now=now)
+        result = self._sessions.rotate(presented, ip=ip, user_agent=user_agent, now=now, admit=admit)
         if result.issued is None:
             _log.info(
                 "Refresh refused.",

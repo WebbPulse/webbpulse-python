@@ -5,6 +5,23 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.264.0
+
+### Security
+
+- `POST /refresh` counts by session, so people sharing one office address no longer use up each other's refreshes (PLAT-1149). The limits per 15 minutes are 120 for a session, counted by its stored `family_id`; 120 per address for cookies that are unknown, revoked or expired; and 3,000 per address for every refresh, checked before the token is read. IPv6 addresses are grouped by /64.
+- A 429 from any of them carries `Retry-After`, keeps the cookie and leaves the session as it was. A request with no cookie meets only the 3,000 limit. A counter that cannot be reached still refuses with a 429 and a wait of at most 5 seconds.
+- A product with its own limiter on this path must raise or exempt it, or that lower limit still applies.
+
+### Changed
+
+- `webbpulse.identity.router.REFRESH_IP_LIMIT` is now the 3,000 limit. `REFRESH_SESSION_LIMIT` and `REFRESH_INVALID_IP_LIMIT` are new.
+
+### Added
+
+- `webbpulse.ratelimit.rate_limit_refusal` builds the 429 `rate_limit` raises, for a route that counts inside its handler.
+- `SessionService.rotate` and `IdentityFlows.refresh` take `admit`, called after the token is read and before anything is written.
+
 ## 0.263.0
 
 ### Added
