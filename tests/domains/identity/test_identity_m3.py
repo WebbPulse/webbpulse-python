@@ -49,6 +49,7 @@ from webbpulse.identity import (
     LinkService,
     PasswordRejected,
     RecordingEmailSender,
+    SessionService,
     SesV2EmailSender,
     TokenService,
     build_identity_router,
@@ -1021,11 +1022,10 @@ def test_confirming_a_reset_writes_the_new_password_and_revokes_everything(
     seed_account(hooks, stores)
     first = flows.login(email=EMAIL, password=PASSWORD)
     second = flows.login(email=EMAIL, password=PASSWORD)
-    families = [first.family_id, second.family_id]
     sender.clear()
 
     flows.request_password_reset(EMAIL)
-    user_id = flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD, family_ids=families)
+    user_id = flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD)
 
     assert user_id == USER_ID
     with pytest.raises(LoginRejected):
@@ -1041,11 +1041,11 @@ def test_a_reset_marks_the_address_verified(
 ) -> None:
     """A completed reset also marks the address verified, since it proves mailbox control."""
     seed_account(hooks, stores)
-    login = flows.login(email=EMAIL, password=PASSWORD)
+    flows.login(email=EMAIL, password=PASSWORD)
     sender.clear()
 
     flows.request_password_reset(EMAIL)
-    flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD, family_ids=[login.family_id])
+    flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD)
 
     assert hooks.verified == [USER_ID]
 
@@ -1055,17 +1055,45 @@ def test_a_reset_succeeds_even_when_marking_verified_raises(
 ) -> None:
     """A raising `mark_email_verified` does not fail the reset: the new password works."""
     seed_account(hooks, stores)
-    login = flows.login(email=EMAIL, password=PASSWORD)
+    flows.login(email=EMAIL, password=PASSWORD)
     sender.clear()
     flows.request_password_reset(EMAIL)
     hooks.verify_raises = True
 
-    user_id = flows.confirm_password_reset(
-        token=token_from(sender), new_password=NEW_PASSWORD, family_ids=[login.family_id]
-    )
+    user_id = flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD)
 
     assert user_id == USER_ID
     assert flows.login(email=EMAIL, password=NEW_PASSWORD).access_token
+
+
+def test_the_password_changed_notice_claims_ended_sessions_only_when_they_were_found(
+    flows: IdentityFlows,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    sender: RecordingEmailSender,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store that cannot list an account's sessions gets a notice that does not say they ended."""
+    seed_account(hooks, stores)
+    texts: list[str] = []
+    for listable in (True, False):
+        if not listable:
+            monkeypatch.setattr(stores.refresh_tokens, "revoke_all_for_user", _cannot_list)
+        sender.clear()
+        flows.request_password_reset(EMAIL)
+        flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD)
+        message = sender.last_for(EMAIL)
+        assert message is not None
+        texts.append(message.text + message.html)
+
+    assert "session was ended" in texts[0]
+    assert "session was ended" not in texts[1]
+    assert "password" in texts[1]
+
+
+def _cannot_list(user_id: str, *, except_family_id: str = "") -> int:
+    """Refuse the way a store with no user index does."""
+    raise NotImplementedError
 
 
 def test_a_reset_sends_the_password_changed_notice(
@@ -1075,7 +1103,7 @@ def test_a_reset_sends_the_password_changed_notice(
     seed_account(hooks, stores)
     sender.clear()
     flows.request_password_reset(EMAIL)
-    flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD, family_ids=[])
+    flows.confirm_password_reset(token=token_from(sender), new_password=NEW_PASSWORD)
 
     message = sender.last_for(EMAIL)
     assert message is not None
@@ -1113,10 +1141,10 @@ def test_the_link_is_spent_even_when_the_new_password_is_refused(
     token = token_from(sender)
 
     with pytest.raises(PasswordRejected):
-        flows.confirm_password_reset(token=token, new_password="short", family_ids=[])
+        flows.confirm_password_reset(token=token, new_password="short")
 
     with pytest.raises(ConfirmationFailed):
-        flows.confirm_password_reset(token=token, new_password=NEW_PASSWORD, family_ids=[])
+        flows.confirm_password_reset(token=token, new_password=NEW_PASSWORD)
     assert flows.login(email=EMAIL, password=PASSWORD).access_token
 
 
@@ -1131,7 +1159,7 @@ def test_a_reset_link_cannot_be_used_for_verification(
 
     with pytest.raises(ConfirmationFailed):
         flows.confirm_verification(token)
-    flows.confirm_password_reset(token=token, new_password=NEW_PASSWORD, family_ids=[])
+    flows.confirm_password_reset(token=token, new_password=NEW_PASSWORD)
 
 
 @pytest.fixture
@@ -2116,3 +2144,53 @@ def test_an_ordinary_registration_still_reaches_ses(
     assert refusal[1] == "EMAIL_VERIFICATION_REQUIRED"
     assert len(ses.requests) == 1
     assert "email.verification_sent" in _logged_events(caplog)
+
+
+@pytest.mark.parametrize("listed", [None, [], ["unknown"], ["bystander"], ["own"]], ids=str)
+@pytest.mark.parametrize("route", ["change", "reset"])
+def test_a_new_password_ends_the_accounts_sessions_whatever_the_body_lists(
+    client: TestClient,
+    hooks: FakeHooks,
+    stores: IdentityStores,
+    sender: RecordingEmailSender,
+    route: str,
+    listed: list[str] | None,
+) -> None:
+    """A change spares only the session it came from, a reset spares none, and no one else is touched."""
+    seed_account(hooks, stores)
+    refresh_store = stores.refresh_tokens
+    assert refresh_store is not None
+    sessions = SessionService(make_settings(), refresh_store)
+    own, other = (sign_in(client) for _ in range(2))
+    bystander = sessions.start_family("someone-else")
+    named = {"bystander": bystander.family_id, "own": sessions.family_of(own[1])}
+    body: dict[str, object] = {"new_password": NEW_PASSWORD}
+    if listed is not None:
+        body["family_ids"] = [named.get(name, name) for name in listed]
+
+    if route == "change":
+        body["current_password"] = PASSWORD
+        answer = client.post(f"{prefix()}/password", json=body, headers={"Authorization": f"Bearer {own[0]}"})
+    else:
+        sender.clear()
+        client.post(f"{prefix()}{RESET_REQUEST_PATH}", json={"email": EMAIL})
+        answer = client.post(f"{prefix()}{RESET_CONFIRM_PATH}", json={**body, "token": token_from(sender)})
+    assert answer.status_code == 200, answer.text
+
+    still_valid = client.get(f"{prefix()}/sessions", headers={"Authorization": f"Bearer {other[0]}"})
+    assert still_valid.status_code == 200, "an access token already issued lasts until it expires"
+    refreshes = {
+        name: client.post(f"{prefix()}/refresh", headers={"Cookie": f"wp_refresh={token}"}).status_code
+        for name, token in (("own", own[1]), ("other", other[1]))
+    }
+    assert refreshes == {"own": 200 if route == "change" else 401, "other": 401}
+    assert sessions.rotate(bystander.token).outcome == "rotated"
+
+
+def sign_in(client: TestClient) -> tuple[str, str]:
+    """Sign in over HTTP, returning the access token and refresh cookie and keeping neither."""
+    answer = client.post(f"{prefix()}/login", json={"email": EMAIL, "password": PASSWORD})
+    assert answer.status_code == 200, answer.text
+    cookie = answer.cookies["wp_refresh"]
+    client.cookies.clear()
+    return str(answer.json()["access_token"]), cookie

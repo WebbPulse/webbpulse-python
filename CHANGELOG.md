@@ -5,6 +5,17 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.268.0
+
+### Security
+
+- `POST /password` ends every session but the one that asked, and `POST /reset/confirm` ends every session, always from what the store finds for the account (PLAT-1158). Both ignore `family_ids` in the request body, which older clients may still send.
+
+### Changed
+
+- The password changed email says the other sessions ended only when the store could find them.
+- `IdentityFlows.change_password` and `confirm_password_reset` no longer take `family_ids`.
+
 ## 0.267.0
 
 ### Security
