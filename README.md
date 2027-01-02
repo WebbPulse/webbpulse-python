@@ -153,6 +153,7 @@ its dev dependencies.
 | `webbpulse.e2e.isolation` | `check_app_isolation`, `run_isolation`: calls every route as one org with another org's ids and expects a refusal. `webbpulse.isolation_markers` has `isolation_public` and `isolation_exempt`, which mark a route as not org-scoped without importing pytest | |
 | `webbpulse.e2e.iam_probes` | `probe_org_isolation`, `assume_org_session`: checks that a session tagged for one org cannot reach another org's data through IAM | |
 | `webbpulse.e2e.page_budget` | `PageBudgetHarness`: page-load measurements for a staging e2e case | [Page-load budget](#page-load-budget) |
+| `webbpulse.e2e.visual` | `VisualReview`: images of the product's pages from a local e2e stack, for review on a pull request | [Visual review](#visual-review) |
 | `webbpulse.status_page` | A Lambda that renders a status page to S3 from CloudWatch alarms and operator incidents, deployed by the `status-page` Terraform module; the handler is `webbpulse.status_page.handler.handler` | |
 | `webbpulse.ops.config` | The `webbpulse-config` console script: operators set keys in the `<prefix>/app` secret and the `/<prefix>/config` parameter | [Operator config CLI](#operator-config-cli) |
 | `webbpulse.ops.gh` | The `webbpulse-gh` console script: runs `gh` with the App token, failing closed when no usable token can be obtained, plus its own `stack` command (`webbpulse.ops.gh_stack`) for native stacked pull requests | [GitHub token CLI](#github-token-cli-webbpulse-gh-token) |
@@ -1091,6 +1092,71 @@ API call at all, raising `PageMeasurementError`, because that means the filter m
 nothing. Without the fixture, `summarize`, `budget_breaches`, `critical_path`, `duplicates`,
 `fan_outs`, `trend_row`, `write_step_summary` and `append_result` work on any list of
 `ApiCall`s. Importing the module does not import Playwright.
+
+## Visual review
+
+`webbpulse.e2e.visual` takes an image of each page you list at phone, tablet and desktop size,
+in light and dark, so an agent can see what a pull request did to the interface. It also records
+pages that scroll sideways and errors in the console. The `visual-review.yml` workflow in
+WebbPulse/.github compares the images with the base branch's and comments on the pull request.
+
+List the plugin in `e2e/conftest.py`:
+
+```python
+pytest_plugins = ["webbpulse.e2e", "webbpulse.e2e.visual"]
+```
+
+Then list the pages in `e2e/visual_review.py`. The name keeps the suite from collecting it, so
+the pages are captured only when the workflow asks:
+
+```python
+import pytest
+
+from webbpulse.e2e.visual import VisualPage, VisualReview
+
+PAGES = (
+    VisualPage("sign-in", "/login", ready="input[type=password]", signed_in=False),
+    VisualPage("issue", "/w/{slug}/issues/{issue}", ready='text="Reproduced twice"'),
+)
+
+
+@pytest.fixture(scope="module")
+def seeded(api_client) -> dict[str, str]:
+    """Create what the pages show and return the values their paths need."""
+
+
+@pytest.mark.parametrize("visual_page", PAGES, ids=lambda page: page.name)
+def test_capture(visual_review: VisualReview, visual_page: VisualPage, seeded: dict[str, str]) -> None:
+    """Capture one page at every size."""
+    visual_review.capture(visual_page, seeded)
+```
+
+`ready` is a selector for something that appears only once the page's data has loaded, such as
+a seeded title. To see the images, run the file against a local stack and look in `e2e-visual`:
+`uv run pytest e2e/visual_review.py -o addopts=`.
+
+An unchanged page must give the same image twice. The browser's clock is fixed, the API's
+timestamps move onto it, animations and the caret are off, other hosts are blocked, and an
+image is kept once two frames in a row match. The seed has to do its part:
+
+- Give it fixed names.
+- Put a date without a time, such as `2026-06-19`, near `FIXED_NOW`. It is shown as it is.
+- Set a date with a time relative to the real now, such as `datetime.now(UTC) + timedelta(days=14)`.
+  It keeps that distance from `FIXED_NOW`. A fixed one would read differently on every run.
+- List a selector in `masks` for anything still random.
+
+It runs against a `local` stage only, with its web app and API on a loopback address. Images from a public repository are public, so they may
+only ever show seeded data.
+
+| Fixture | Default | Override to |
+| --- | --- | --- |
+| `visual_viewports` | `DEFAULT_VIEWPORTS`: 390, 820 and 1440 pixels wide | Return other `Viewport`s |
+| `visual_init_script` | Nothing | Return JavaScript to run before the app, for an app that stores its own theme |
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `E2E_VISUAL_DIR` | `e2e-visual` | Where the images and `captures.json` go |
+| `TARGET_SHA` | `GITHUB_SHA` | The commit `captures.json` names |
 
 ## Hooks a consuming project implements
 
