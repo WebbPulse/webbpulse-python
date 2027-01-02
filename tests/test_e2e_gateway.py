@@ -11,7 +11,8 @@ from __future__ import annotations
 import io
 import json
 import zipfile
-from typing import Any
+from collections.abc import Callable
+from typing import Any, ClassVar
 
 import pytest
 from botocore.exceptions import ClientError
@@ -66,6 +67,72 @@ class FakeApiGateway:
         self.calls.append(kwargs)
         index = int(kwargs.get("NextToken", "0"))
         return self.pages[index]
+
+
+class ThrottledApiGateway(FakeApiGateway):
+    """A client whose first calls fail with an AWS error code before any page is served."""
+
+    def __init__(self, pages: list[dict[str, Any]], *, code: str, failures: int) -> None:
+        """Hold the pages, the error `code` to raise and how many calls raise it."""
+        super().__init__(pages)
+        self.code = code
+        self.failures = failures
+        self.attempts = 0
+
+    def _fail_or_pass(self) -> None:
+        """Raise the configured error until `failures` calls have been refused."""
+        self.attempts += 1
+        if self.attempts <= self.failures:
+            raise ClientError({"Error": {"Code": self.code, "Message": "refused"}}, "GetRoutes")
+
+    def get_routes(self, **kwargs: Any) -> dict[str, Any]:
+        """Refuse the call while failures remain, then answer as the parent does."""
+        self._fail_or_pass()
+        return super().get_routes(**kwargs)
+
+    def get_authorizers(self, **kwargs: Any) -> dict[str, Any]:
+        """Refuse the call while failures remain, then answer as the parent does."""
+        self._fail_or_pass()
+        return super().get_authorizers(**kwargs)
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record each backoff instead of sleeping through it."""
+    recorded: list[float] = []
+    monkeypatch.setattr("webbpulse.e2e.gateway.time.sleep", recorded.append)
+    return recorded
+
+
+class TestThrottledReads:
+    """A throttled gateway read is waited out, and every other failure is raised at once."""
+
+    PAGES: ClassVar[list[dict[str, Any]]] = [{"Items": [{"RouteKey": "GET /a", "AuthorizerId": "a", "Name": "a"}]}]
+
+    @pytest.mark.parametrize("fetch", [fetch_routes, fetch_authorizers])
+    def test_a_throttled_read_is_retried_with_a_growing_wait(
+        self, fetch: Callable[[Any, str], tuple[object, ...]], waits: list[float]
+    ) -> None:
+        """Two throttles cost two waits, and the whole answer still arrives."""
+        client = ThrottledApiGateway(self.PAGES, code="TooManyRequestsException", failures=2)
+        assert len(fetch(client, "api-1")) == 1
+        assert waits == [1.0, 2.0]
+
+    @pytest.mark.parametrize("code", ["AccessDeniedException", "NotFoundException", "InternalServerError"])
+    def test_any_other_error_is_raised_on_the_first_call(self, code: str, waits: list[float]) -> None:
+        """A failure that is not a throttle is never retried."""
+        client = ThrottledApiGateway(self.PAGES, code=code, failures=1)
+        with pytest.raises(ClientError, match=code):
+            fetch_routes(client, "api-1")
+        assert client.attempts == 1
+        assert waits == []
+
+    def test_a_throttle_that_never_ends_fails(self, waits: list[float]) -> None:
+        """The wait is bounded, and the throttle itself is the error reported."""
+        client = ThrottledApiGateway(self.PAGES, code="TooManyRequestsException", failures=100)
+        with pytest.raises(ClientError, match="TooManyRequestsException"):
+            fetch_routes(client, "api-1")
+        assert waits == [1.0, 2.0, 4.0, 8.0, 16.0, 20.0]
 
 
 class TestPrecedence:
