@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.262.1
+
+### Security
+
+- `mint_gate_cookies` masks the signed `CloudFront-Policy` and `CloudFront-Signature` values in the GitHub Actions log as it mints them (PLAT-1111). A failed Playwright request quotes its `cookie` header, which put a usable staging session in a public log until it expired an hour later. `CloudFront-Key-Pair-Id` is a public id and is not masked.
+
 ## 0.262.0
 
 ### Added

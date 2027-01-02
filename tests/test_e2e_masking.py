@@ -12,10 +12,13 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from webbpulse.e2e import identity
 from webbpulse.e2e.client import E2EClient
 from webbpulse.e2e.ephemeral import attempt_ephemeral_user
+from webbpulse.e2e.gate import mint_gate_cookies
 from webbpulse.e2e.identity import (
     DEFAULT_LOGIN_PATH,
     DEFAULT_REFRESH_PATH,
@@ -236,3 +239,36 @@ class TestRotatedCredentialsAreMasked:
         capfd.readouterr()
         step_up(session, "synthetic-step-up-password")
         assert {STEPPED_ACCESS, ROTATED_ACCESS, ROTATED_REFRESH} <= set(masked(capfd))
+
+
+class ThrowawayKeySsm:
+    """An SSM client that answers every parameter with a signing key made for the test."""
+
+    def get_parameter(self, **_: object) -> dict[str, dict[str, str]]:
+        """Answer a fresh unencrypted PEM."""
+        pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        return {"Parameter": {"Value": pem.decode("ascii")}}
+
+
+class TestGateSession:
+    """The signed cookies that open the staging gate, which a failed Playwright request prints."""
+
+    @pytest.mark.usefixtures("on_actions")
+    def test_minting_masks_the_policy_and_the_signature(self, capfd: pytest.CaptureFixture[str]) -> None:
+        """Both signed values are hidden, and the public key id is not.
+
+        The shared workflow passes the key id between jobs, and GitHub drops a job output
+        that holds a masked value.
+        """
+        cookies = mint_gate_cookies(
+            ssm_client=ThrowawayKeySsm(),
+            parameter_name="/example/access-gate/signing-private-key",
+            key_pair_id="KEXAMPLEKEYID",
+            domain="staging.example.invalid",
+            environment="staging",
+        )
+        assert masked(capfd) == [cookies.policy, cookies.signature]
