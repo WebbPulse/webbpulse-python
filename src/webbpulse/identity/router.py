@@ -888,7 +888,11 @@ def _mount_flows(
         dependencies=limits(("password-change", PASSWORD_CHANGE_IP_LIMIT, "ip")),
     )
     async def change_password(request: _FastAPIRequest, payload: dict[str, Any] = Body(...)) -> JSONResponse:
-        """Change the caller's password, taking the subject from the verified claims."""
+        """Change the caller's password and end every session but the one that asked.
+
+        The subject and that session come from the verified claims. A `family_ids` in the body
+        is accepted from older clients and ignored.
+        """
         subject = _subject_from_request(request, tokens)
         if not subject:
             return rejected(
@@ -910,7 +914,6 @@ def _mount_flows(
                     ip=ip,
                     user_agent=user_agent,
                     keep_family_id=session_id,
-                    family_ids=_string_list(payload.get("family_ids")),
                 )
             )
         except PasswordRejected as exc:
@@ -1281,7 +1284,10 @@ def _mount_flows(
 
     @router.post(f"{prefix}{RESET_CONFIRM_PATH}")
     async def confirm_password_reset(request: _FastAPIRequest, payload: dict[str, Any] = Body(...)) -> JSONResponse:
-        """Spend a reset token, set the new password and clear the refresh cookie."""
+        """Spend a reset token, set the new password, end every session and clear the refresh cookie.
+
+        A `family_ids` in the body is accepted from older clients and ignored.
+        """
         ip, _ = context(request)
         try:
             await run_sync(
@@ -1289,7 +1295,6 @@ def _mount_flows(
                     token=str(payload.get("token", "")),
                     new_password=str(payload.get("new_password", "")),
                     ip=ip,
-                    family_ids=_string_list(payload.get("family_ids")),
                 )
             )
         except ConfirmationFailed as exc:
@@ -1808,19 +1813,6 @@ def _required_code(payload: Mapping[str, Any]) -> str:
             ]
         )
     return value
-
-
-def _string_list(value: object) -> list[str] | None:
-    """A JSON array of strings from a request body, or `None`.
-
-    `None` and an empty list mean different things to `confirm_password_reset`: `None`
-    falls through to the store, an empty list revokes exactly nothing.
-    """
-    if value is None:
-        return None
-    if isinstance(value, list):
-        return [str(item) for item in value if str(item)]
-    return None
 
 
 async def run_sync[T](work: Callable[[], T]) -> T:

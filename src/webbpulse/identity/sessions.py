@@ -697,7 +697,9 @@ class SessionService:
             )
             return 0
 
-    def sign_out_everywhere(self, user_id: str, *, family_ids: Sequence[str] = ()) -> SignedOutEverywhere:
+    def sign_out_everywhere(
+        self, user_id: str, *, family_ids: Sequence[str] = (), except_family_id: str = ""
+    ) -> SignedOutEverywhere:
         """Revoke every family for a user, naming `family_ids` as well as asking the store.
 
         The named families are revoked first and directly, so the caller's own session ends
@@ -707,13 +709,14 @@ class SessionService:
         Args:
             user_id: Whose families to revoke.
             family_ids: Families to revoke whatever the store can enumerate.
+            except_family_id: A family to spare among those the store finds.
 
         Returns:
             How many records were revoked, and whether the store could reach every family.
         """
         revoked = sum(self._store.revoke_family(family_id) for family_id in dict.fromkeys(family_ids) if family_id)
         try:
-            revoked += self._store.revoke_all_for_user(user_id)
+            revoked += self._store.revoke_all_for_user(user_id, except_family_id=except_family_id)
         except NotImplementedError:
             _log.warning(
                 "This store cannot enumerate a user's families, so only the named ones were revoked.",

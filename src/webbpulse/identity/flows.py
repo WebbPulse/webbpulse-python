@@ -1189,7 +1189,6 @@ class IdentityFlows:
         ip: str = "",
         user_agent: str = "",
         keep_family_id: str = "",
-        family_ids: list[str] | None = None,
         now: datetime | None = None,
     ) -> int:
         """Change a signed-in user's password and revoke their other sessions.
@@ -1198,9 +1197,8 @@ class IdentityFlows:
         The current password is checked under the same lockout key as login and step-up, so a
         stolen token cannot guess it faster than a sign-in form could, and a wrong one counts
         toward the account's lockout.
-        `keep_family_id` spares the caller's own family. `family_ids` names the families to
-        revoke, for the same reason `logout_all` takes them: a store whose table carries no
-        user index cannot enumerate them, and then nothing but the named families is revoked.
+        `keep_family_id` spares the caller's own family, and every other one the store finds is
+        revoked. A store whose table carries no user index finds none, which is logged.
         Returns the number of records revoked. An account `may_authenticate` bars is refused
         once the current password is proven, as login refuses it.
         """
@@ -1246,8 +1244,8 @@ class IdentityFlows:
             )
         )
 
-        revoked = self._revoke_families(user_id, keep_family_id=keep_family_id, family_ids=family_ids)
-        revoked += self._revoke_device_grants(user_id)
+        ended = self._sessions.sign_out_everywhere(user_id, except_family_id=keep_family_id)
+        revoked = ended.revoked + self._revoke_device_grants(user_id)
         _log.info(
             "Password changed.",
             extra={
@@ -1257,7 +1255,7 @@ class IdentityFlows:
                 "revoked_records": revoked,
             },
         )
-        self._send_password_changed(user_id)
+        self._send_password_changed(user_id, sessions_ended=ended.complete)
         return revoked
 
     def request_verification(self, email: str, *, ip: str = "") -> None:
@@ -1400,7 +1398,6 @@ class IdentityFlows:
         token: str,
         new_password: str,
         ip: str = "",
-        family_ids: list[str] | None = None,
     ) -> str:
         """Consume a reset link, set a new password, and end every session. Returns the id.
 
@@ -1436,8 +1433,8 @@ class IdentityFlows:
             )
         )
 
-        revoked = self._revoke_families(record.user_id, family_ids=family_ids)
-        revoked += self._revoke_device_grants(record.user_id)
+        ended = self._sessions.sign_out_everywhere(record.user_id)
+        revoked = ended.revoked + self._revoke_device_grants(record.user_id)
 
         try:
             self._hooks.mark_email_verified(record.user_id)
@@ -1447,7 +1444,7 @@ class IdentityFlows:
                 extra={"event": "password.reset_completed", "user_id": record.user_id},
             )
 
-        self._send_password_changed(record.user_id)
+        self._send_password_changed(record.user_id, sessions_ended=ended.complete)
         _log.info(
             "Password reset completed.",
             extra={
@@ -2449,11 +2446,12 @@ class IdentityFlows:
             best_effort=best_effort,
         )
 
-    def _send_password_changed(self, user_id: str) -> None:
+    def _send_password_changed(self, user_id: str, *, sessions_ended: bool) -> None:
         """Tell a user their password changed. Always best effort.
 
         A notification, not a control: the password is already changed, so failing the request
-        would undo nothing. No address on the user record means no notice.
+        would undo nothing. No address on the user record means no notice. The notice says the
+        other sessions ended only when `sessions_ended` is true.
         """
         if not self.email_enabled:
             return
@@ -2471,6 +2469,7 @@ class IdentityFlows:
                 self._settings,
                 to=address,
                 link=self._require_links().page_for("reset_password"),
+                sessions_ended=sessions_ended,
             ),
             best_effort=True,
         )

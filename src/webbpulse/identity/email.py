@@ -1009,23 +1009,25 @@ def render_registration_notice(settings: IdentitySettings, *, to: str, link: str
     )
 
 
-def render_password_changed(settings: IdentitySettings, *, to: str, link: str) -> EmailMessage:
+def render_password_changed(
+    settings: IdentitySettings, *, to: str, link: str, sessions_ended: bool = True
+) -> EmailMessage:
     """Render the notice sent after a password is changed or reset.
 
     A change notification is the one signal a user has that a takeover happened, and the link
-    is the reset link, which is the remedy.
+    is the reset link, which is the remedy. `sessions_ended` is `False` when the other sessions
+    could not be found to end, and the notice then does not say they were.
     """
     product = _product(settings)
+    changed = f"The password on your {product} account was just changed"
     return render_branded(
         email_brand(settings),
         to=to,
         subject=f"Your {settings.product_name} password was changed".strip(),
-        preheader="Every other signed-in session was ended.",
+        preheader="Every other signed-in session was ended." if sessions_ended else "If it was not you, act now.",
         blocks=[
             Heading("Your password was changed"),
-            Paragraph(
-                f"The password on your {product} account was just changed, and every other signed-in session was ended."
-            ),
+            Paragraph(f"{changed}, and every other signed-in session was ended." if sessions_ended else f"{changed}."),
             Paragraph("If this was you, there is nothing to do."),
             Paragraph("If it was not you, reset your password immediately and then contact us."),
             Button("Reset your password", link),

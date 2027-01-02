@@ -1305,33 +1305,6 @@ def test_change_password_route_answers_changed_on_a_store_with_no_user_index(
         assert client.post("/api/auth/refresh").status_code == 200
 
 
-def test_change_password_revokes_the_named_families_on_a_store_with_no_user_index(
-    kms: FakeKms,
-    hooks: FakeHooks,
-    no_index_stores: IdentityStores,
-    attempts: InMemoryLoginAttemptStore,
-) -> None:
-    """Passing `family_ids` revokes those families and still spares `keep_family_id`."""
-    settings = make_settings()
-    flows = IdentityFlows(settings, hooks, no_index_stores, TokenService(settings, kms), attempts=attempts)
-    seed_account(hooks, no_index_stores)
-    elsewhere = flows.login(email=EMAIL, password=PASSWORD)
-    here = flows.login(email=EMAIL, password=PASSWORD)
-
-    revoked = flows.change_password(
-        user_id=USER_ID,
-        current_password=PASSWORD,
-        new_password=OTHER_PASSWORD,
-        keep_family_id=here.family_id,
-        family_ids=[elsewhere.family_id, here.family_id],
-    )
-
-    assert revoked == 1
-    with pytest.raises(LoginRejected):
-        flows.refresh(elsewhere.refresh_token)
-    assert flows.refresh(here.refresh_token).access_token
-
-
 @pytest.fixture
 def client(
     kms: FakeKms,
