@@ -184,6 +184,22 @@ def test_a_dynamodb_failure_is_answered_by_on_error(
     assert decision.crossed(80) is False
 
 
+@pytest.mark.parametrize("amount", [1, 200])
+@pytest.mark.parametrize("on_error", ["closed", "open"])
+def test_a_refusal_stands_when_the_total_cannot_be_read(
+    rate_limit_table: Any, monkeypatch: pytest.MonkeyPatch, on_error: ratelimit.OnError, amount: int
+) -> None:
+    """`on_error` decides only calls that were not judged, and a spent limit already judged this one."""
+    assert rate_limit_table is not None
+    allowance = _allowance(on_error=on_error)
+    allowance.take("ws1", 100, limit=100, now=NOW)
+    monkeypatch.setattr(allowance, "get", _explode)
+
+    decision = allowance.take("ws1", amount, limit=100, now=NOW)
+
+    assert (decision.allowed, decision.failed, decision.used) == (False, False, None)
+
+
 @pytest.mark.parametrize(
     ("used", "amount", "crossed"),
     [(79, 10, False), (80, 1, True), (80, 80, True), (95, 20, True), (95, 15, False), (100, 5, False)],
