@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.264.1
+
+### Fixed
+
+- The end-to-end suite waits when API Gateway throttles its route and authorizer reads, instead of failing before any test runs (PLAT-1151). A Terraform plan on the same account spends the same quota. Each page is retried up to six times over at most 51 seconds, and only for a throttling error: any other error still fails on the first call.
+
 ## 0.264.0
 
 ### Security

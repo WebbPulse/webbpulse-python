@@ -30,6 +30,11 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from webbpulse.e2e.throttling import (
+    DEFAULT_THROTTLE_BACKOFF_SECONDS,
+    DEFAULT_THROTTLE_RETRIES,
+    call_through_throttling,
+)
 from webbpulse.pagination import PageResult, PageSource, iter_all
 
 if TYPE_CHECKING:
@@ -55,15 +60,9 @@ LOOKBACK_MILLISECONDS = 120_000
 WINDOW_MARGIN_MILLISECONDS = 10_000
 SCAN_PAGE_LIMIT = 10_000
 CLIENT_MAX_ATTEMPTS = 10
-DEFAULT_THROTTLE_RETRIES = 6
-DEFAULT_THROTTLE_BACKOFF_SECONDS = 1.0
-THROTTLE_BACKOFF_CAP_SECONDS = 20.0
 DEFAULT_READ_PACE_SECONDS = 0.25
 FILTER_PATTERN_MAX_CHARS = 1024
 MAX_FALLBACK_READS = 8
-THROTTLING_ERROR_CODES = frozenset(
-    {"ThrottlingException", "Throttling", "TooManyRequestsException", "RequestLimitExceeded"}
-)
 
 
 class FilterLogEventsClient(Protocol):
@@ -99,22 +98,6 @@ def logs_client(session: Any) -> FilterLogEventsClient:
     """
     client: FilterLogEventsClient = session.client("logs", config=logs_client_config())
     return client
-
-
-def _is_throttling(error: Exception) -> bool:
-    """Whether `error` is a botocore client error CloudWatch raised for a throttled request.
-
-    Args:
-        error: The exception a `filter_log_events` call raised.
-
-    Returns:
-        True when the error code is one of `THROTTLING_ERROR_CODES`.
-    """
-    from botocore.exceptions import ClientError  # noqa: PLC0415
-
-    if not isinstance(error, ClientError):
-        return False
-    return str(error.response.get("Error", {}).get("Code", "")) in THROTTLING_ERROR_CODES
 
 
 @dataclass(frozen=True)
@@ -368,15 +351,12 @@ class AccessLogLookup:
             botocore.exceptions.ClientError: The throttle outlasted `throttle_retries`, or the
                 read failed for any other reason, which is never retried here.
         """
-        attempt = 0
-        while True:
-            try:
-                return self._client.filter_log_events(**kwargs)
-            except Exception as error:
-                if attempt >= self._throttle_retries or not _is_throttling(error):
-                    raise
-            self._sleep(min(self._throttle_backoff_seconds * 2**attempt, THROTTLE_BACKOFF_CAP_SECONDS))
-            attempt += 1
+        return call_through_throttling(
+            lambda: self._client.filter_log_events(**kwargs),
+            retries=self._throttle_retries,
+            backoff_seconds=self._throttle_backoff_seconds,
+            sleeper=self._sleep,
+        )
 
     def _absorb(self, events: Any) -> None:
         """Cache every event that parses as an access log entry."""

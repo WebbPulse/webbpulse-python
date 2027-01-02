@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from webbpulse.e2e.throttling import call_through_throttling
 from webbpulse.pagination import PageResult, PageSource, iter_all
 
 __all__ = [
@@ -163,6 +165,9 @@ class Authorizer:
 def _token_pages(call: Callable[..., Mapping[str, Any]], **kwargs: Any) -> PageSource[Mapping[str, Any], str]:
     """An `apigatewayv2` list call as a page source, its cursor the response's `NextToken`.
 
+    Each page is retried while API Gateway throttles it, because a Terraform plan on the
+    same account spends the same quota.
+
     Args:
         call: The client method, such as `get_routes`.
         **kwargs: Its arguments, sent with every page.
@@ -180,7 +185,8 @@ def _token_pages(call: Callable[..., Mapping[str, Any]], **kwargs: Any) -> PageS
         Returns:
             The page's items and its `NextToken`, `None` at the end.
         """
-        response = call(**kwargs, NextToken=token) if token else call(**kwargs)
+        page_kwargs = {**kwargs, "NextToken": token} if token else kwargs
+        response = call_through_throttling(lambda: call(**page_kwargs), sleeper=time.sleep)
         next_token = response.get("NextToken")
         return PageResult(items=list(response.get("Items", [])), next_cursor=str(next_token) if next_token else None)
 
