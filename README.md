@@ -1128,7 +1128,7 @@ where the data lives.
 | `IdentityEventSink` | Protocol | `src/webbpulse/identity/event_sink.py` | What the product does after the DynamoDB identity stores write something worth auditing |
 | `UserPurger` | Protocol | `src/webbpulse/identity/events.py` | Deleting every identity row for a removed user, driven by the users table's stream. `IdentityFlows` implements it |
 | `TxtResolver` | Protocol | `src/webbpulse/identity/domain_verification.py` | TXT lookups for domain verification. `DnsPythonTxtResolver` ships |
-| `SesV2Client` | Protocol | `src/webbpulse/identity/email.py` | The SES v2 surface `SesV2EmailSender` calls |
+| `SesV2Client` | Protocol | `src/webbpulse/identity/email.py` | The SES v2 surface `SesV2EmailSender` calls; `build_ses_client` builds one with short time limits |
 
 `IdentityStores` in `src/webbpulse/identity/storage.py` is the container that carries the
 store instances into `build_identity_router`:

@@ -350,7 +350,7 @@ def test_build_email_sender_builds_a_client_when_none_is_given(monkeypatch: pyte
     built: list[tuple[str, str | None]] = []
     client = CapturingSesClient()
 
-    def fake_client(service: str, region_name: str | None = None) -> CapturingSesClient:
+    def fake_client(service: str, region_name: str | None = None, config: object = None) -> CapturingSesClient:
         """Record the client request and hand back the capturing client."""
         built.append((service, region_name))
         return client
