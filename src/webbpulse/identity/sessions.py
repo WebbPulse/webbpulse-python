@@ -23,7 +23,7 @@ from webbpulse.identity.storage import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from webbpulse.identity.settings import IdentitySettings
 
@@ -421,18 +421,27 @@ class SessionService:
         ip: str = "",
         user_agent: str = "",
         now: datetime | None = None,
+        admit: Callable[[str], None] | None = None,
     ) -> RotationResult:
         """Consume a presented refresh token and mint its successor, or refuse.
 
         States are checked in order: unknown, revoked, expired or past the absolute cap, then
-        the conditional consume that decides rotation from the grace-or-reuse branch. Never
-        raises: every refusal is a result the caller renders as one identical 401. The
+        the conditional consume that decides rotation from the grace-or-reuse branch. Every
+        refusal is a result the caller renders as one identical 401, never an exception. The
         successor records `ip` as where the session was last seen, and a family started
         before its client, platform and browser were recorded takes them from `user_agent`.
+
+        `admit` is called once after the token is read and before anything is written, with
+        the stored `family_id` of a usable token or `""` for an unknown, revoked or expired
+        one. It refuses by raising, which leaves the token and its family as they were. A
+        spent token outside the grace window skips it, so a limit never delays revoking a
+        stolen family.
         """
         moment = now or datetime.now(UTC)
         token_hash = hash_token(presented)
         record = self._store.get(token_hash)
+        if admit is not None and not self._is_reuse(record, moment):
+            admit(record.family_id if record is not None and self._is_usable(record, moment) else "")
 
         if record is None:
             return RotationResult(outcome="unknown")
@@ -493,16 +502,7 @@ class SessionService:
         if current.revoked:
             return RotationResult(outcome="revoked", family_id=current.family_id, user_id=current.user_id)
 
-        consumed_at = _parse(current.consumed_at)
-        grace = self._settings.refresh_reuse_grace
-        within_grace = (
-            consumed_at is not None
-            and grace > timedelta(0)
-            and moment - consumed_at <= grace
-            and bool(current.successor_hash)
-        )
-
-        if not within_grace:
+        if not self._within_grace(current, moment):
             revoked = self._store.revoke_family(current.family_id)
             _log.warning(
                 "Refresh token reuse detected; the family has been revoked.",
@@ -741,6 +741,32 @@ class SessionService:
         if record.auth_time > 0:
             return record.auth_time
         return int(self._family_started_at(record).timestamp())
+
+    def _within_grace(self, record: RefreshTokenRecord, moment: datetime) -> bool:
+        """Whether a spent token is recent enough to be a concurrent refresh, not a theft."""
+        consumed_at = _parse(record.consumed_at)
+        grace = self._settings.refresh_reuse_grace
+        return (
+            consumed_at is not None
+            and grace > timedelta(0)
+            and moment - consumed_at <= grace
+            and bool(record.successor_hash)
+        )
+
+    def _is_usable(self, record: RefreshTokenRecord, moment: datetime) -> bool:
+        """Whether a stored token's family is neither revoked, expired nor past its cap."""
+        return not (
+            record.revoked or is_expired(record.expires_at, now=moment) or self._past_absolute_cap(record, moment)
+        )
+
+    def _is_reuse(self, record: RefreshTokenRecord | None, moment: datetime) -> bool:
+        """Whether rotating this token will revoke its family as reuse."""
+        return (
+            record is not None
+            and self._is_usable(record, moment)
+            and record.is_consumed
+            and not self._within_grace(record, moment)
+        )
 
     def _past_absolute_cap(self, record: RefreshTokenRecord, moment: datetime) -> bool:
         """Whether this family has outlived `refresh_absolute_ttl`."""

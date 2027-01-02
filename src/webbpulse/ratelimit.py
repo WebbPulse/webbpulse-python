@@ -43,7 +43,7 @@ from webbpulse.messages import monthly_limit_reached, rate_limited
 from webbpulse.metrics import emit, metrics_enabled_from_env
 
 if TYPE_CHECKING:  # pragma: no cover
-    from fastapi import Request
+    from fastapi import HTTPException, Request
     from starlette.responses import Response
 
 __all__ = [
@@ -78,6 +78,7 @@ __all__ = [
     "rate_limit",
     "rate_limit_headers",
     "rate_limit_middleware",
+    "rate_limit_refusal",
     "require_rate_limit_table",
     "verify_rate_limit_table",
 ]
@@ -1233,6 +1234,28 @@ class TieredRateLimiter(RateLimiter):
         )
 
 
+def rate_limit_refusal(decision: RateLimitDecision, *, policy_name: str | None = None) -> HTTPException:
+    """The 429 `rate_limit` raises, for a route that has to count inside its handler.
+
+    Args:
+        decision: The refusing decision.
+        policy_name: The policy named in the RateLimit headers.
+
+    Returns:
+        An exception carrying `Retry-After` and the RateLimit headers.
+    """
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    return HTTPException(
+        status_code=429,
+        detail=rate_limited(),
+        headers={
+            **rate_limit_headers(decision, policy_name=policy_name),
+            "Retry-After": str(decision.reset_after),
+        },
+    )
+
+
 def rate_limit(
     key_fn: Callable[[Request], str] | Callable[[Request], Awaitable[str]] = identity_from_ip,
     *,
@@ -1252,7 +1275,6 @@ def rate_limit(
     `on_error="open"` to serve it uncounted where that is the lesser harm. A `limiter` passed
     in keeps its own `namespace` and `on_error`.
     """
-    from fastapi import HTTPException  # noqa: PLC0415
     from starlette.concurrency import run_in_threadpool  # noqa: PLC0415
 
     resolved = limiter if limiter is not None else RateLimiter(namespace=namespace, on_error=on_error)
@@ -1275,11 +1297,7 @@ def rate_limit(
         request.state.rate_limit_headers = headers
 
         if not decision.allowed:
-            raise HTTPException(
-                status_code=429,
-                detail=rate_limited(),
-                headers={**headers, "Retry-After": str(decision.reset_after)},
-            )
+            raise rate_limit_refusal(decision, policy_name=namespace)
         return decision
 
     return dependency
