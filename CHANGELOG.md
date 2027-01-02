@@ -5,6 +5,13 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.261.0
+
+### Added
+
+- `webbpulse.allowance.MonthlyAllowance` takes an amount, such as the bytes of a file, from a tenant's limit for the UTC calendar month in one conditional write on the `rate-limits` table (PLAT-1126). `AllowanceDecision.crossed(percent)` is true for the one call that passes a share of the limit, so a product can warn once. With `overshoot=True` the call that passes the limit is allowed and later ones are refused. `month_resets_at(now)` is when the month ends.
+- `webbpulse.storage.presigned_get` takes `response_cache_control`, signed in like the other response headers.
+
 ## 0.260.0
 
 ### Added

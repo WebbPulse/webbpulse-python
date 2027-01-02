@@ -215,6 +215,20 @@ def test_both_response_headers_reach_the_signature_together() -> None:
     assert (params["ResponseContentType"], params["ResponseContentDisposition"]) == (CONTENT_TYPE, "inline")
 
 
+def test_the_response_cache_control_is_signed_in() -> None:
+    """`ResponseCacheControl` reaches the signature, and is absent unless asked for."""
+    _, presigner = download(response_cache_control="private, max-age=600")
+    assert presigner.calls[0]["Params"]["ResponseCacheControl"] == "private, max-age=600"
+    _, plain = download()
+    assert "ResponseCacheControl" not in plain.calls[0]["Params"]
+
+
+def test_an_empty_response_cache_control_is_refused() -> None:
+    """An empty override is a wiring mistake, so it never reaches a signature."""
+    with pytest.raises(ValueError, match="response_cache_control"):
+        presigned_get(BUCKET, KEY, response_cache_control="", client=FakePresigner())
+
+
 def test_a_download_lifetime_past_the_sigv4_ceiling_is_refused() -> None:
     """SigV4 caps a presigned URL at seven days; more would sign a URL S3 rejects."""
     with pytest.raises(ValueError, match="between 1 and"):

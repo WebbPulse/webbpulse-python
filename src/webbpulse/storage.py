@@ -364,6 +364,7 @@ def presigned_get(
     *,
     response_content_type: str | None = None,
     response_content_disposition: str | None = None,
+    response_cache_control: str | None = None,
     client: S3Presigner | None = None,
     region_name: str | None = None,
     endpoint_url: str | None = None,
@@ -376,8 +377,8 @@ def presigned_get(
     it is a bearer credential until it expires, so the window is the whole guard.
 
     The optional response headers are signed in the same way the upload's bounds are, as
-    `ResponseContentType` and `ResponseContentDisposition`. S3 then returns them with the
-    object, which is how a stored key serves under a human filename or is forced to download
+    `ResponseContentType`, `ResponseContentDisposition` and `ResponseCacheControl`. S3 then
+    returns them with the object, which is how a stored key serves under a human filename or is forced to download
     rather than render inline. Because they are inside the signature, a holder of the URL
     cannot change them to have S3 serve the same bytes under a different type.
 
@@ -388,12 +389,14 @@ def presigned_get(
         response_content_type: A `Content-Type` S3 returns with the object, signed in.
         response_content_disposition: A `Content-Disposition` S3 returns with the object,
             signed in, for a download filename or an attachment.
+        response_cache_control: A `Cache-Control` S3 returns with the object, signed in, so a
+            browser may keep the bytes for as long as it holds this URL.
         client: An S3 client or a fake. Defaults to one cached per region and endpoint.
         region_name: Region for the default client.
         endpoint_url: Endpoint for the default client, for a local S3 stand-in.
 
     Raises:
-        ValueError: When `bucket` or `key` is empty, when either response header is given as
+        ValueError: When `bucket` or `key` is empty, when any response header is given as
             an empty string, or when `expires_in` is outside 1 to `MAX_EXPIRES_IN`. Each would
             mint a URL that S3 rejects or that names nothing, so it is refused before signing.
     """
@@ -409,6 +412,9 @@ def presigned_get(
     if response_content_disposition is not None and not response_content_disposition:
         msg = "response_content_disposition was given as empty; omit it instead."
         raise ValueError(msg)
+    if response_cache_control is not None and not response_cache_control:
+        msg = "response_cache_control was given as empty; omit it instead."
+        raise ValueError(msg)
     if not 1 <= expires_in <= MAX_EXPIRES_IN:
         msg = f"expires_in must be between 1 and {MAX_EXPIRES_IN} seconds, got {expires_in}."
         raise ValueError(msg)
@@ -418,6 +424,8 @@ def presigned_get(
         params["ResponseContentType"] = response_content_type
     if response_content_disposition is not None:
         params["ResponseContentDisposition"] = response_content_disposition
+    if response_cache_control is not None:
+        params["ResponseCacheControl"] = response_cache_control
 
     presigner = client if client is not None else _client(region_name, endpoint_url)
     url = presigner.generate_presigned_url(
