@@ -24,6 +24,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from webbpulse.identity.consent_page import ConsentTheme
     from webbpulse.identity.device_grant_storage import DeviceGrantStores
     from webbpulse.identity.email import EmailSender
+    from webbpulse.identity.flows import SignOutResult
     from webbpulse.identity.hooks import IdentityHooks
     from webbpulse.identity.lockout import LoginAttemptStore
     from webbpulse.identity.mfa import MfaRejected
@@ -954,7 +955,12 @@ def _mount_flows(
 
     @router.post(f"{prefix}{LOGOUT_PATH}")
     async def logout(request: _FastAPIRequest) -> JSONResponse:
-        """End the presented session and clear the refresh cookie. Always succeeds."""
+        """End the cookie's session and the bearer's own, and clear the refresh cookie.
+
+        A cookie that belongs to another account than the bearer's is left alone. Answers 503,
+        keeping the cookie, when either session could not be ended or the bearer could not be
+        checked; the call is safe to repeat.
+        """
         if not _fetch_site_allowed(request):
             return rejected(
                 request,
@@ -966,12 +972,22 @@ def _mount_flows(
             )
         ip, _ = context(request)
         presented = request.cookies.get(settings.cookie_name, "")
-        await run_sync(lambda: flows.logout(presented, ip=ip))
-        return clear_refresh_cookie(JSONResponse({"signed_out": True}))
+
+        def sign_out() -> SignOutResult:
+            """Identify the tab and end its session, off the event loop."""
+            account, session_id = _signing_out_caller(request, tokens)
+            return flows.logout(presented, ip=ip, account=account, session_id=session_id)
+
+        try:
+            result = await run_sync(sign_out)
+        except LoginRejected as exc:
+            return rejected(request, exc)
+        response = JSONResponse({"signed_out": True})
+        return clear_refresh_cookie(response) if result.clear_cookie else response
 
     @router.post(f"{prefix}{LOGOUT_ALL_PATH}")
     async def logout_all(request: _FastAPIRequest) -> JSONResponse:
-        """Revoke every session and device login for the caller and clear the refresh cookie.
+        """Revoke the caller's sessions and device logins, and clear the refresh cookie if it is theirs.
 
         `partial` is true when the store cannot list the caller's sessions, so only the one
         that asked was ended.
@@ -994,7 +1010,8 @@ def _mount_flows(
         )
         if device_grant_stores is not None:
             await run_sync(lambda: device_grant_stores.grants.revoke_all_for_user(subject))
-        return clear_refresh_cookie(JSONResponse({"signed_out": True, "partial": not result.complete}))
+        response = JSONResponse({"signed_out": True, "partial": not result.complete})
+        return clear_refresh_cookie(response) if result.clear_cookie else response
 
     @router.get(f"{prefix}{SESSIONS_PATH}")
     async def list_sessions(request: _FastAPIRequest) -> JSONResponse:
@@ -1879,6 +1896,34 @@ def _subject_from_request(request: Request, tokens: TokenService) -> str:
 def _session_from_request(request: Request, tokens: TokenService) -> str:
     """The `sid` session claim of the calling request, or an empty string."""
     return _claims_from_request(request, tokens).get("sid", "")
+
+
+def _signing_out_caller(request: Request, tokens: TokenService) -> tuple[str, str]:
+    """The account and session id a tab is signing out of, even when its token has expired.
+
+    Both are empty without a browser session token this service signed. They only say whose
+    session to end and must not authorise anything.
+
+    Raises:
+        LoginRejected: A 503, when a signing key did not load and the token cannot be checked.
+    """
+    from webbpulse.identity.claims import is_browser_session  # noqa: PLC0415
+    from webbpulse.identity.flows import LoginRejected  # noqa: PLC0415
+    from webbpulse.identity.service import InvalidToken, SigningKeyUnavailable  # noqa: PLC0415
+
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return "", ""
+    try:
+        claims = tokens.identify_expired_session_for_sign_out(token)
+    except InvalidToken:
+        return "", ""
+    except SigningKeyUnavailable as exc:
+        msg = "Signing out did not finish. Try again."
+        raise LoginRejected(msg, error_code="SIGN_OUT_INCOMPLETE", status_code=503) from exc
+    if not is_browser_session(claims, tokens.settings.audience):
+        return "", ""
+    return str(claims["sub"]), str(claims.get("sid") or "")
 
 
 def _claims_from_request(request: Request, tokens: TokenService) -> dict[str, str]:

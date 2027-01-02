@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Mapping as RuntimeMapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
@@ -78,6 +78,7 @@ __all__ = [
     "MfaChallengeRequired",
     "PurgeResult",
     "RateLimited",
+    "SignOutResult",
     "is_e2e_user",
 ]
 
@@ -160,6 +161,19 @@ class MfaChallengeRequired(Exception):
         """Carry the challenge the router renders as an `mfa_required` body."""
         super().__init__("Multi-factor authentication is required.")
         self.challenge = challenge
+
+
+@dataclass(frozen=True, slots=True)
+class SignOutResult:
+    """What a sign-out did, and whether its refresh cookie is the caller's to clear.
+
+    Attributes:
+        revoked: How many refresh records were revoked.
+        clear_cookie: `False` when the cookie holds another account's session.
+    """
+
+    revoked: int
+    clear_cookie: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1539,26 +1553,69 @@ class IdentityFlows:
             session_payload=session_payload,
         )
 
-    def logout(self, presented: str, *, ip: str = "") -> int:
-        """Revoke the family the presented cookie belongs to. Always succeeds.
+    def logout(self, presented: str, *, ip: str = "", account: str = "", session_id: str = "") -> SignOutResult:
+        """End the presented cookie's session and the session the caller's own token names.
 
-        Tolerant of an unknown, expired or already-revoked token, because the caller's intent
-        is to end up signed out.
+        Tolerant of an unknown, expired or already-revoked token or session, because the
+        caller's intent is to end up signed out, so a repeat after a failure is safe. Both
+        sessions are attempted even when the first one fails.
+
+        Args:
+            presented: The refresh cookie's value, empty when there is none.
+            ip: The caller's address, for the log.
+            account: Who the caller's token says they are. Another user's cookie is left alone.
+            session_id: The session that token names, ended only when it is `account`'s.
+
+        Returns:
+            What was revoked, and whether the cookie is the caller's to clear.
+
+        Raises:
+            LoginRejected: A 503, when a session that should have ended may still be live.
         """
-        if not presented:
-            return 0
-        result = self._sessions.revoke_presented(presented)
-        _log.info(
-            "Logout.",
-            extra={
-                "event": "session.revoked",
-                "user_id": result.user_id,
-                "family_id": result.family_id,
-                "revoked_records": result.revoked,
-                "ip": ip,
-            },
+        revoked = 0
+        clear_cookie = True
+        failed = False
+        cookie_family = ""
+        if presented:
+            try:
+                result = self._sessions.revoke_presented(presented, account=account)
+            except Exception:
+                failed = True
+                self._log_failed_sign_out("cookie", ip=ip)
+            else:
+                clear_cookie = result.outcome != "other_account"
+                if clear_cookie:
+                    cookie_family = result.family_id
+                    revoked = result.revoked
+                    _log.info(
+                        "Logout.",
+                        extra={
+                            "event": "session.revoked",
+                            "user_id": result.user_id,
+                            "family_id": result.family_id,
+                            "revoked_records": result.revoked,
+                            "ip": ip,
+                        },
+                    )
+        if account and session_id and session_id != cookie_family:
+            try:
+                revoked += int(self.revoke_session(account, session_id, ip=ip, require_listing=True))
+            except Exception:
+                failed = True
+                self._log_failed_sign_out("bearer", ip=ip)
+        if failed:
+            msg = "Signing out did not finish. Try again."
+            raise LoginRejected(msg, error_code="SIGN_OUT_INCOMPLETE", status_code=503)
+        return SignOutResult(revoked=revoked, clear_cookie=clear_cookie)
+
+    @staticmethod
+    def _log_failed_sign_out(source: str, *, ip: str) -> None:
+        """Log the exception that stopped the session named by `source` from ending."""
+        _log.warning(
+            "A session could not be ended at sign-out.",
+            extra={"event": "session.sign_out_failed", "source": source, "ip": ip},
+            exc_info=True,
         )
-        return result.revoked
 
     def logout_all(
         self,
@@ -1573,9 +1630,11 @@ class IdentityFlows:
         `family_ids` are revoked as well as, never instead of, the ones the store finds. They
         are all that ends on a store whose table carries no user index, and the result then
         says it is not complete. `presented` is a refresh token whose own family is resolved
-        through the store and revoked too.
+        through the store and revoked too, unless it belongs to another user.
         """
-        targets = [*(family_ids or []), self._sessions.family_of(presented)]
+        owner, family = self._sessions.owner_of(presented)
+        others_cookie = bool(family) and owner != user_id
+        targets = [*(family_ids or []), "" if others_cookie else family]
         result = self._sessions.sign_out_everywhere(user_id, family_ids=targets)
         _log.info(
             "Signed out of every session." if result.complete else "Signed out of the sessions that were named.",
@@ -1587,7 +1646,7 @@ class IdentityFlows:
                 "ip": ip,
             },
         )
-        return result
+        return replace(result, clear_cookie=not others_cookie)
 
     def create_ephemeral_user(
         self,
@@ -2010,12 +2069,14 @@ class IdentityFlows:
         """The caller's live sign-in sessions, most recently active first."""
         return self._sessions.list_for_user(user_id)
 
-    def revoke_session(self, user_id: str, family_id: str, *, ip: str = "") -> bool:
+    def revoke_session(self, user_id: str, family_id: str, *, ip: str = "", require_listing: bool = False) -> bool:
         """Sign one of the caller's own sessions out. `False` when no such session is theirs.
 
         Scoped to `user_id`, so another user's session id answers exactly as an unknown one.
+        `require_listing` raises `NotImplementedError` on a store that cannot list a user's
+        sessions, where `False` would hide a session that is still live.
         """
-        revoked = self._sessions.revoke_owned_family(user_id, family_id)
+        revoked = self._sessions.revoke_owned_family(user_id, family_id, require_listing=require_listing)
         if revoked is None:
             return False
         _log.info(

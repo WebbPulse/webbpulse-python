@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -30,6 +30,7 @@ __all__ = [
     "MFA_TICKET_TYPE",
     "REGISTERED_CLAIMS",
     "InvalidToken",
+    "SigningKeyUnavailable",
     "TokenService",
 ]
 
@@ -38,6 +39,8 @@ REGISTERED_CLAIMS: Final[frozenset[str]] = frozenset({"iss", "sub", "aud", "exp"
 ACCESS_TOKEN_TYPE: Final = "access"
 
 MFA_TICKET_TYPE: Final = "mfa_ticket"
+
+SIGN_OUT_KEY_RETRY_SECONDS: Final = 60.0
 
 _log = logging.getLogger(__name__)
 
@@ -55,6 +58,10 @@ class InvalidToken(Exception):
         self.reason = reason
 
 
+class SigningKeyUnavailable(Exception):
+    """A token could not be checked, because a configured signing key did not load."""
+
+
 class TokenService:
     """Mints and verifies access tokens, and serves the JWKS and discovery documents.
 
@@ -68,6 +75,7 @@ class TokenService:
         self._client = client
         self._signer = KmsSigner(client, settings.active_signing_key_arn)
         self._jwk_cache: dict[str, dict[str, str]] = {}
+        self._jwk_failed_at: dict[str, float] = {}
         self._discovery = build_discovery_document(settings.issuer)
 
     @property
@@ -117,6 +125,7 @@ class TokenService:
                 key_id,
                 exc_info=True,
             )
+            self._jwk_failed_at[key_id] = time.monotonic()
             return None
         self._jwk_cache[key_id] = jwk
         return jwk
@@ -264,6 +273,56 @@ class TokenService:
         Not the production path: behind API Gateway the authorizer has already checked this.
         Selects by the header `kid`; an unknown `kid` is rejected. Raises `InvalidToken`.
         """
+        claims = self._verified_claims(
+            token,
+            audience=audience if audience is not None else self._settings.audience,
+            find_key=self._jwk_by_kid,
+            check_expiry=True,
+        )
+        if now is not None and now >= int(claims["exp"]) + self._settings.clock_skew_leeway.total_seconds():
+            msg = "token has expired"
+            raise InvalidToken(msg)
+        return claims
+
+    def identify_expired_session_for_sign_out(self, token: str) -> dict[str, Any]:
+        """The claims of a session access token that may have expired, for `POST /logout` only.
+
+        Proves who a tab was signed in as, never that they still are, so nothing may be
+        authorised by it. Everything but expiry is checked, the `typ` included. A key that
+        recently failed to load is not fetched again for `SIGN_OUT_KEY_RETRY_SECONDS`, since
+        anyone can call the route.
+
+        Args:
+            token: The presented bearer token.
+
+        Returns:
+            The verified claims.
+
+        Raises:
+            InvalidToken: The token is not a session access token this service signed.
+            SigningKeyUnavailable: No loaded key has the token's `kid`, and a configured key
+                did not load, so whose token it is cannot be told.
+        """
+        claims = self._verified_claims(
+            token, audience=self._settings.audience, find_key=self._jwk_by_kid_for_sign_out, check_expiry=False
+        )
+        if claims.get("typ") != ACCESS_TOKEN_TYPE:
+            msg = f"unexpected typ {claims.get('typ')!r}"
+            raise InvalidToken(msg)
+        return claims
+
+    def _verified_claims(
+        self,
+        token: str,
+        *,
+        audience: str | Sequence[str],
+        find_key: Callable[[str], dict[str, str] | None],
+        check_expiry: bool,
+    ) -> dict[str, Any]:
+        """Check a token's algorithm, key, signature and registered claims.
+
+        Raises `InvalidToken`. `exp` must be present even when `check_expiry` is off.
+        """
         import jwt  # noqa: PLC0415
 
         try:
@@ -280,30 +339,24 @@ class TokenService:
             msg = f"unexpected alg {header.get('alg')!r}"
             raise InvalidToken(msg)
 
-        jwk = self._jwk_by_kid(kid)
+        jwk = find_key(kid)
         if jwk is None:
             msg = f"unknown kid {kid!r}"
             raise InvalidToken(msg)
 
-        expected_audience = audience if audience is not None else self._settings.audience
-        leeway = self._settings.clock_skew_leeway.total_seconds()
         try:
             key = jwt.PyJWK(dict(jwk), algorithm=JWS_ALGORITHM).key
             claims: dict[str, Any] = jwt.decode(
                 token,
                 key=key,
                 algorithms=[JWS_ALGORITHM],
-                audience=expected_audience,
+                audience=audience,
                 issuer=self._settings.issuer,
-                leeway=leeway,
-                options={"require": ["exp", "iat", "iss", "sub"]},
+                leeway=self._settings.clock_skew_leeway.total_seconds(),
+                options={"require": ["exp", "iat", "iss", "sub"], "verify_exp": check_expiry},
             )
         except Exception as exc:
             raise InvalidToken(str(exc)) from exc
-
-        if now is not None and now >= int(claims["exp"]) + leeway:
-            msg = "token has expired"
-            raise InvalidToken(msg)
         return claims
 
     def _jwk_by_kid(self, kid: str) -> dict[str, str] | None:
@@ -312,4 +365,27 @@ class TokenService:
             jwk = self._jwk_for(key_id)
             if jwk is not None and jwk.get("kid") == kid:
                 return jwk
+        return None
+
+    def _jwk_by_kid_for_sign_out(self, kid: str) -> dict[str, str] | None:
+        """`_jwk_by_kid`, skipping any key whose load failed in the last minute.
+
+        Raises `SigningKeyUnavailable` rather than answering `None` when a key was skipped or
+        failed to load, since the `kid` may be that key's.
+        """
+        now = time.monotonic()
+        unavailable = False
+        for key_id in self._settings.signing_key_arns:
+            failed_at = self._jwk_failed_at.get(key_id)
+            if key_id not in self._jwk_cache and failed_at is not None and now - failed_at < SIGN_OUT_KEY_RETRY_SECONDS:
+                unavailable = True
+                continue
+            jwk = self._jwk_for(key_id)
+            if jwk is None:
+                unavailable = True
+            elif jwk.get("kid") == kid:
+                return jwk
+        if unavailable:
+            msg = "A configured signing key did not load."
+            raise SigningKeyUnavailable(msg)
         return None

@@ -44,7 +44,7 @@ __all__ = [
 
 _log = logging.getLogger(__name__)
 
-type RotationOutcome = Literal["rotated", "replayed", "reuse", "expired", "revoked", "unknown"]
+type RotationOutcome = Literal["rotated", "replayed", "reuse", "expired", "revoked", "unknown", "other_account"]
 
 UNKNOWN_DEVICE: Final = "unknown"
 
@@ -255,10 +255,12 @@ class SignedOutEverywhere:
         revoked: How many refresh records were revoked.
         complete: `False` when the store could not enumerate the user's families, so a
             session nobody named may still be live.
+        clear_cookie: `False` when the refresh cookie holds another account's session.
     """
 
     revoked: int
     complete: bool
+    clear_cookie: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -612,15 +614,19 @@ class SessionService:
         """
         return self._store.revoke_family(family_id)
 
-    def revoke_presented(self, presented: str) -> RotationResult:
+    def revoke_presented(self, presented: str, *, account: str = "") -> RotationResult:
         """Revoke the family a presented token belongs to, without rotating it.
 
         Deliberately tolerant: an unknown, expired or already-revoked token still reports
-        success, so a logout never tells an attacker whether their cookie is live.
+        success, so a logout never tells an attacker whether their cookie is live. Given an
+        `account`, a token stored for any other user is left alone and answers
+        `other_account`, whatever state its family is in.
         """
         record = self._store.get(hash_token(presented))
         if record is None:
             return RotationResult(outcome="unknown")
+        if account and record.user_id != account:
+            return RotationResult(outcome="other_account", family_id=record.family_id, user_id=record.user_id)
         revoked = self._store.revoke_family(record.family_id)
         return RotationResult(
             outcome="revoked",
@@ -653,8 +659,12 @@ class SessionService:
         """
         if not presented:
             return ""
-        record = self._store.get(hash_token(presented))
-        return record.family_id if record is not None else ""
+        return self.owner_of(presented)[1]
+
+    def owner_of(self, presented: str) -> tuple[str, str]:
+        """The user id and family id a presented token was stored with, both empty if unknown."""
+        record = self._store.get(hash_token(presented)) if presented else None
+        return (record.user_id, record.family_id) if record is not None else ("", "")
 
     def revoke_all_for_user(
         self,
@@ -712,17 +722,22 @@ class SessionService:
             return SignedOutEverywhere(revoked=revoked, complete=False)
         return SignedOutEverywhere(revoked=revoked, complete=True)
 
-    def list_for_user(self, user_id: str, *, now: datetime | None = None) -> list[SessionSummary]:
+    def list_for_user(
+        self, user_id: str, *, now: datetime | None = None, require_listing: bool = False
+    ) -> list[SessionSummary]:
         """The user's live sessions, most recently active first.
 
         A family is live when its newest generation is neither revoked, expired nor past the
         absolute cap. A store that cannot enumerate a user's families reports none rather
-        than failing the call, exactly as `revoke_all_for_user` does.
+        than failing the call, exactly as `revoke_all_for_user` does, unless `require_listing`
+        asks for its `NotImplementedError`.
         """
         moment = now or datetime.now(UTC)
         try:
             records = self._store.latest_by_family_for_user(user_id)
         except NotImplementedError:
+            if require_listing:
+                raise
             _log.warning(
                 "This store cannot enumerate a user's families, so no session was listed.",
                 extra={"event": "session.list_unsupported", "user_id": user_id},
@@ -750,15 +765,18 @@ class SessionService:
         ]
         return sorted(summaries, key=lambda summary: summary.last_active_at, reverse=True)
 
-    def revoke_owned_family(self, user_id: str, family_id: str, *, now: datetime | None = None) -> int | None:
+    def revoke_owned_family(
+        self, user_id: str, family_id: str, *, now: datetime | None = None, require_listing: bool = False
+    ) -> int | None:
         """Revoke one of the user's own live sessions, returning how many rows changed.
 
         `None` when no live family of that id belongs to this user, so somebody else's
-        session id reads exactly like one that never existed.
+        session id reads exactly like one that never existed. `require_listing` raises
+        `NotImplementedError` on a store that cannot tell.
         """
         if not family_id:
             return None
-        owned = {summary.family_id for summary in self.list_for_user(user_id, now=now)}
+        owned = {summary.family_id for summary in self.list_for_user(user_id, now=now, require_listing=require_listing)}
         if family_id not in owned:
             return None
         return self._store.revoke_family(family_id)
