@@ -219,6 +219,13 @@ There is no staging branch: pull requests go to `main`, and a release is part of
 3. The tag runs `publish.yml`, which publishes the package to CodeArtifact through the `publish`
    GitHub Environment and attaches the status page Lambda, `status_page_generator.zip` and its
    `.sha256`, to the GitHub release.
+4. Once the tag exists, sync the lint presets. The shared Standards check reads them from a copy
+   in [WebbPulse/.github](https://github.com/WebbPulse/.github), and a repository that pins a
+   version missing there fails its check. In a worktree of that repository, run
+   `python3 actions/standards/sync_presets.py --write` and open a pull request, or update the
+   sync pull request that is already open. Read the preset diff, not only the green comparison,
+   which proves the copy is exact and not that the rules are good, and call out any loosened
+   rule in the pull request body.
 
 More detail is in [CI and releases](https://standupless.dev/w/webbpulse/documents/01M9CKDPH5EVKSQAGV33C5Y9JT).
 
