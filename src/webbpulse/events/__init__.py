@@ -18,16 +18,25 @@ in and `enqueue` puts one on an SQS queue. `deserialize_image` reads a DynamoDB 
 record image back into plain Python values, `source_table` says which table a record came
 from, for a consumer reading more than one stream, and `record_sequence` reads the sequence
 number a consumer orders and dedupes on.
+
+A handler that cannot finish yet through no fault of the message, because an API it calls is
+rate limited or down, raises `RetryLater`. An SQS record is then sent back to its own queue
+with a delay and the received copy succeeds, so the wait spends none of the queue's receive
+count and only a real failure reaches the dead letter queue.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import math
 import os
+import random
+import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
@@ -42,12 +51,16 @@ __all__ = [
     "EVENTS_PATH_ENV",
     "FAILURE_ITEM_KEY",
     "LWA_PASS_THROUGH_PATH_ENV",
+    "RETRY_ATTRIBUTE",
+    "RETRY_LATER_MAX_AGE_SECONDS",
+    "SQS_MAX_DELAY_SECONDS",
     "BatchHandler",
     "EnqueueResult",
     "EventEnvelope",
     "ImageName",
     "QueueClient",
     "RecordHandler",
+    "RetryLater",
     "arrived_through_api_gateway",
     "batch_item_failures",
     "deserialize_image",
@@ -55,9 +68,11 @@ __all__ = [
     "event_records",
     "events_path",
     "handle_records",
+    "original_message_id",
     "record_id",
     "record_sequence",
     "register_stream_consumer",
+    "requeue_record",
     "source_table",
     "stream_consumer_app",
 ]
@@ -87,6 +102,32 @@ type ImageName = Literal["NewImage", "OldImage"]
 
 DEFAULT_EVENT_VERSION: Final = 1
 
+SQS_MAX_DELAY_SECONDS: Final = 900
+"""The longest `DelaySeconds` SQS accepts. A longer wait is made of several sends."""
+
+RETRY_LATER_MAX_AGE_SECONDS: Final = 86_400
+"""How long after it was first queued a record may still be deferred, one day.
+
+Past it a `RetryLater` counts as a failure, so a message that can never succeed still
+reaches the dead letter queue.
+"""
+
+RETRY_ATTRIBUTE: Final = "webbpulse-retry"
+"""The one message attribute a deferred record gains, holding what its next receipt needs to know.
+
+One rather than several, because SQS allows a message only ten.
+"""
+
+_RETRY_BASE_SECONDS: Final = 60
+
+_RETRY_SPREAD_SHARE: Final = 0.25
+
+_RETRY_SPREAD_MIN_SECONDS: Final = 10.0
+
+_RETRY_SPREAD_MAX_SECONDS: Final = 60.0
+
+_SQS_ARN_PARTS: Final = 6
+
 
 class QueueClient(Protocol):
     """The one SQS call `enqueue` makes.
@@ -98,6 +139,32 @@ class QueueClient(Protocol):
     def send_message(self, **kwargs: Any) -> Mapping[str, Any]:
         """Send one message, returning at least `MessageId`."""
         ...
+
+
+class RetryLater(Exception):
+    """Raised by a record handler when the record cannot be handled yet but is not at fault.
+
+    The case is an upstream API that is rate limited, down or timing out. `handle_records`
+    sends an SQS record back to its queue with a delay instead of reporting it failed, so
+    the wait spends none of the queue's receive count. Every other exception is a failure.
+
+    The copy is sent before the original is dropped, so a record is never lost, but a
+    function stopped between the two leaves both and the job can run twice. A handler that
+    raises this must be safe to run again. Every copy keeps the body and answers the same
+    `original_message_id`, which is what a handler can use to spot a repeat.
+    """
+
+    def __init__(self, reason: str, *, after: float | None = None) -> None:
+        """Describe the wait.
+
+        Args:
+            reason: Why the record cannot be handled yet. It reaches the logs, so it names
+                no customer content.
+            after: Seconds the upstream asked to wait. `None` backs off from one minute to
+                fifteen, doubling with each deferral of the same record.
+        """
+        super().__init__(reason)
+        self.after = after
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,11 +301,11 @@ def enqueue(
     return EnqueueResult(message_id=message_id, event_id=envelope.event_id)
 
 
-def _sqs_client() -> Any:
-    """An SQS client built on demand, never at import time."""
+def _sqs_client(region: str | None = None) -> Any:
+    """An SQS client built on demand, never at import time, for `region` or the ambient one."""
     import boto3  # noqa: PLC0415
 
-    return boto3.client("sqs")
+    return boto3.client("sqs", region_name=region)
 
 
 def deserialize_image(record: Mapping[str, Any], image: ImageName = "NewImage") -> dict[str, Any]:
@@ -452,12 +519,240 @@ def batch_item_failures(ids: Sequence[str]) -> dict[str, list[dict[str, str]]]:
     return {BATCH_FAILURES_KEY: [{FAILURE_ITEM_KEY: item_id} for item_id in ids]}
 
 
+def _queue_location(record: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The region and URL of the standard queue a record came from, or `None` for anything else.
+
+    A FIFO queue answers `None`: it takes no per-message delay, and sending a record to its
+    back would break the order the queue exists to keep.
+    """
+    raw = record.get("eventSourceARN")
+    parts = raw.split(":") if isinstance(raw, str) else []
+    if len(parts) != _SQS_ARN_PARTS or parts[0] != "arn" or parts[2] != "sqs" or not all(parts):
+        return None
+    _, partition, _, region, account, name = parts
+    if name.endswith(".fifo"):
+        return None
+    domain = "amazonaws.com.cn" if partition == "aws-cn" else "amazonaws.com"
+    return region, f"https://sqs.{region}.{domain}/{account}/{name}"
+
+
+def _message_attributes(record: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """A received record's message attributes in the shape `send_message` takes them.
+
+    Lambda delivers `stringValue` and a base64 `binaryValue` where SQS takes `StringValue`
+    and raw bytes.
+    """
+    raw = record.get("messageAttributes")
+    if not isinstance(raw, Mapping):
+        return {}
+    attributes: dict[str, dict[str, Any]] = {}
+    for name, value in raw.items():
+        if not isinstance(value, Mapping):
+            continue
+        data_type = str(value.get("dataType", "String"))
+        if isinstance(value.get("stringValue"), str):
+            attributes[str(name)] = {"DataType": data_type, "StringValue": value["stringValue"]}
+        elif isinstance(value.get("binaryValue"), str):
+            attributes[str(name)] = {
+                "DataType": data_type,
+                "BinaryValue": base64.b64decode(value["binaryValue"], validate=True),
+            }
+    return attributes
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryState:
+    """What a deferred record carries from one send to the next."""
+
+    message_id: str
+    since: int
+    not_before: int = 0
+    count: int = 0
+
+    def to_json(self) -> str:
+        """The value of the retry attribute."""
+        return json.dumps(
+            {"id": self.message_id, "since": self.since, "not_before": self.not_before, "count": self.count},
+            separators=(",", ":"),
+        )
+
+
+def _first_queued(record: Mapping[str, Any], now: float) -> int:
+    """When SQS first took the record, in epoch seconds, or `now` when it does not say."""
+    system = record.get("attributes")
+    try:
+        return int(system["SentTimestamp"]) // 1000 if isinstance(system, Mapping) else int(now)
+    except (KeyError, TypeError, ValueError):
+        return int(now)
+
+
+def _retry_state(record: Mapping[str, Any], now: float) -> _RetryState:
+    """The state an earlier deferral wrote on the record, or a fresh one for its first."""
+    fresh = _RetryState(message_id=record_id(record), since=_first_queued(record, now))
+    attributes = record.get("messageAttributes")
+    attribute = attributes.get(RETRY_ATTRIBUTE) if isinstance(attributes, Mapping) else None
+    raw = attribute.get("stringValue") if isinstance(attribute, Mapping) else None
+    if not isinstance(raw, str):
+        return fresh
+    try:
+        state = json.loads(raw)
+        return _RetryState(
+            message_id=str(state["id"]),
+            since=max(0, min(int(state["since"]), int(now))),
+            not_before=int(state["not_before"]),
+            count=max(0, int(state["count"])),
+        )
+    except (KeyError, OverflowError, RecursionError, TypeError, ValueError):
+        return fresh
+
+
+def original_message_id(record: Mapping[str, Any]) -> str:
+    """The message id an SQS record had when it was first queued, whatever copy this is.
+
+    SQS gives each copy `requeue_record` sends a new `messageId`. This one stays the same
+    across them, so a handler can key its own record of finished work on it.
+
+    Args:
+        record: The Lambda SQS record.
+
+    Returns:
+        The first `messageId`, which is the record's own when it was never deferred.
+    """
+    return _retry_state(record, time.time()).message_id
+
+
+def _spread(seconds: float) -> float:
+    """`seconds` plus up to a quarter, between ten seconds and a minute, so held records do not return together."""
+    most = min(_RETRY_SPREAD_MAX_SECONDS, max(_RETRY_SPREAD_MIN_SECONDS, seconds * _RETRY_SPREAD_SHARE))
+    return seconds + random.uniform(0, most)
+
+
+def _send_back(record: Mapping[str, Any], state: _RetryState, *, now: float, client: QueueClient | None) -> bool:
+    """Send a copy of a received record to its own queue, hidden until it is due or as near as SQS allows."""
+    location = _queue_location(record)
+    body = record.get("body")
+    if location is None or not isinstance(body, str):
+        _log.warning(
+            "A record's source takes no delay, so its own retry applies.",
+            extra={"event": "events.requeue_unsupported", "record_id": record_id(record)},
+        )
+        return False
+    region, queue_url = location
+    system = record.get("attributes")
+    trace = system.get("AWSTraceHeader") if isinstance(system, Mapping) else None
+    try:
+        request: dict[str, Any] = {
+            "QueueUrl": queue_url,
+            "MessageBody": body,
+            "DelaySeconds": max(0, min(SQS_MAX_DELAY_SECONDS, math.ceil(state.not_before - now))),
+            "MessageAttributes": {
+                **_message_attributes(record),
+                RETRY_ATTRIBUTE: {"DataType": "String", "StringValue": state.to_json()},
+            },
+        }
+        if isinstance(trace, str) and trace:
+            request["MessageSystemAttributes"] = {"AWSTraceHeader": {"DataType": "String", "StringValue": trace}}
+        sqs = client if client is not None else _sqs_client(region)
+        sqs.send_message(**request)
+    except Exception:
+        _log.warning(
+            "Could not send a record back to its queue; the queue's own retry applies.",
+            extra={"event": "events.requeue_failed", "record_id": record_id(record)},
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def requeue_record(
+    record: Mapping[str, Any],
+    *,
+    after: float | None = None,
+    client: QueueClient | None = None,
+) -> bool:
+    """Send a received SQS record back to its own queue to be handled no sooner than `after` seconds.
+
+    The copy carries the same body, attributes and trace header and starts with a fresh
+    receive count, so the caller then lets the received one succeed. SQS delays a message 15
+    minutes at most; a longer wait is written on the copy, and `handle_records` sends it
+    round again until the moment has come. The function's role needs `sqs:SendMessage` on
+    the queue.
+
+    The send comes first, so a function stopped before the received record is dropped leaves
+    both and the job runs twice. `original_message_id` is the same for each.
+
+    A record is never held past `RETRY_LATER_MAX_AGE_SECONDS` from when it was first queued:
+    a longer wait is cut short there for one last try. A record redriven from a dead letter
+    queue keeps its first queue time, so one that was ever deferred gets no new day. The copy
+    carries one attribute more, and SQS allows ten, so a record with ten of its own cannot be
+    sent back.
+
+    Args:
+        record: The Lambda SQS record, carrying `body` and `eventSourceARN`.
+        after: Seconds to wait. `None` backs off from one minute to fifteen, doubling with
+            each deferral of the same record. Some spread is added to either.
+        client: The SQS client to send through, built for the queue's region when omitted.
+
+    Returns:
+        Whether the copy was sent. `False` means the record must be reported failed: it is
+        from a FIFO queue or a stream, SQS refused the send, or the record was first queued
+        more than `RETRY_LATER_MAX_AGE_SECONDS` ago.
+    """
+    now = time.time()
+    state = _retry_state(record, now)
+    if now - state.since >= RETRY_LATER_MAX_AGE_SECONDS:
+        _log.warning(
+            "A record was deferred for too long and now counts as failed.",
+            extra={"event": "events.requeue_expired", "record_id": record_id(record), "deferrals": state.count},
+        )
+        return False
+
+    if after is None or not math.isfinite(after):
+        after = min(SQS_MAX_DELAY_SECONDS, _RETRY_BASE_SECONDS * 2 ** min(state.count, 4))
+    wait = _spread(min(RETRY_LATER_MAX_AGE_SECONDS, max(1.0, after)))
+    not_before = min(math.ceil(now + wait), state.since + RETRY_LATER_MAX_AGE_SECONDS)
+    due = replace(state, not_before=not_before, count=state.count + 1)
+    sent = _send_back(record, due, now=now, client=client)
+    if sent:
+        _log.info(
+            "Sent a record back to its queue to be handled later.",
+            extra={
+                "event": "events.requeued",
+                "record_id": record_id(record),
+                "original_message_id": due.message_id,
+                "seconds": math.ceil(not_before - now),
+                "deferrals": due.count,
+            },
+        )
+    return sent
+
+
+def _held_back(record: Mapping[str, Any], client: QueueClient | None) -> bool:
+    """Send a record round again when it arrived before the moment it was deferred to.
+
+    It runs for every record of every consumer, so it never raises. A send that SQS refuses
+    answers `False`, and the record is handled early rather than lost.
+    """
+    try:
+        now = time.time()
+        state = _retry_state(record, now)
+        due = min(state.not_before, state.since + RETRY_LATER_MAX_AGE_SECONDS)
+        return due > now and _send_back(record, replace(state, not_before=due), now=now, client=client)
+    except Exception:
+        _log.exception(
+            "Could not read when a record is due, so it is handled now.",
+            extra={"event": "events.hold_unreadable", "record_id": record_id(record)},
+        )
+        return False
+
+
 def handle_records(
     event: Any,
     handler: RecordHandler,
     *,
     event_names: Collection[str] | None = None,
     log_event: str = "stream.batch",
+    client: QueueClient | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Run `handler` once per record of one batch and answer the batch failure envelope.
 
@@ -466,11 +761,17 @@ def handle_records(
     its own. A record whose handler raises is logged and named in `batchItemFailures`, so the
     event source mapping retries it alone; the rest of the batch still runs.
 
+    A handler that raises `RetryLater` has its SQS record sent back to the queue by
+    `requeue_record` and is not reported, so waiting for an upstream never uses up the
+    queue's receive count. A record that cannot be sent back is reported as failed.
+
     Args:
         event: The Lambda event. Anything without a `Records` list is an empty batch.
         handler: Called once per record that passes the `event_names` filter.
         event_names: When given, only records whose `eventName` is one of these are handled.
         log_event: The structured `event` name of the batch summary log line.
+        client: The SQS client deferred records are sent through, built when first needed
+            when omitted.
 
     Returns:
         The `ReportBatchItemFailures` envelope naming the records that raised.
@@ -479,12 +780,26 @@ def handle_records(
     records = event_records(event)
     failures: list[str] = []
     handled = 0
+    deferred = 0
 
     for record in records:
         if wanted is not None and record.get("eventName") not in wanted:
             continue
+        if _held_back(record, client):
+            deferred += 1
+            continue
         try:
             handler(record)
+        except RetryLater as later:
+            if requeue_record(record, after=later.after, client=client):
+                deferred += 1
+                continue
+            _log.warning(
+                "A record could not be deferred; the event source mapping will retry it.",
+                extra={"event": f"{log_event}.record_failed", "record_id": record_id(record)},
+                exc_info=True,
+            )
+            failures.append(record_id(record))
         except Exception:
             _log.exception(
                 "Handling a stream record failed; the event source mapping will retry it.",
@@ -503,6 +818,7 @@ def handle_records(
             "event": log_event,
             "records": len(records),
             "handled": handled,
+            "deferred": deferred,
             "failed": len(failures),
         },
     )

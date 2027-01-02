@@ -5,6 +5,14 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.263.0
+
+### Added
+
+- `webbpulse.events.RetryLater` lets a queue consumer wait for an API that is rate limited or down without using up the queue's receive count (PLAT-367). `handle_records` sends the SQS record back to its own queue with the delay the handler names, or a backoff from one minute to fifteen, and reports the received copy as handled. A record still being deferred a day after it was first queued counts as failed, so it reaches the dead letter queue. The consumer's role needs `sqs:SendMessage` on its queue, and its handler must be safe to run twice. FIFO queues and streams keep their own retry.
+- `webbpulse.events.requeue_record` does the same for a consumer that runs its own loop.
+- `webbpulse.events.original_message_id` is the same for every copy of a deferred record, so a handler can spot a repeat.
+
 ## 0.262.1
 
 ### Security
