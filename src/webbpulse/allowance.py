@@ -18,7 +18,8 @@ the limit. Takes are serialised by the item, so exactly one call sees it for a g
 which lets a product warn once without storing that it did.
 
 A DynamoDB failure refuses the call, or allows it uncounted with `on_error="open"`. `take`
-never raises for one. On Lambda an allowance that fails closed raises when it is built if its
+never raises for one. A call already refused stays refused when the total cannot be read
+afterwards, and its `used` is None. On Lambda an allowance that fails closed raises when it is built if its
 table is missing or not granted.
 """
 
@@ -175,7 +176,6 @@ class MonthlyAllowance(Repository):
             used = self._add(key, amount, room, resets_at) if room >= 0 else None
             if used is not None:
                 return AllowanceDecision(True, amount, limit, used, resets_at)
-            return AllowanceDecision(False, amount, limit, self._read(key), resets_at)
         except Exception as exc:
             allowed = self.on_error == "open"
             _log.warning(
@@ -190,6 +190,7 @@ class MonthlyAllowance(Repository):
                 },
             )
             return AllowanceDecision(allowed, amount, limit, None, resets_at, failed=True)
+        return AllowanceDecision(False, amount, limit, self._read_if_possible(key), resets_at)
 
     def used(self, tenant: str, *, now: datetime | None = None) -> int:
         """The tenant's total so far this month.
@@ -219,6 +220,21 @@ class MonthlyAllowance(Repository):
         """The total one month's item holds."""
         item = self.get({"pk": key})
         return 0 if item is None else int(item.get(_USED_ATTRIBUTE, 0))
+
+    def _read_if_possible(self, key: str) -> int | None:
+        """The total one month's item holds, or None when it cannot be read."""
+        try:
+            return self._read(key)
+        except Exception as exc:
+            _log.warning(
+                "Monthly allowance total could not be read after a refusal.",
+                extra={
+                    "event": "allowance.read_failed",
+                    "allowance_namespace": self.namespace,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return None
 
     def _add(self, key: str, amount: int, room: int, resets_at: datetime) -> int | None:
         """Add `amount` if the total is at most `room`, answering the new total, or None when it is not."""

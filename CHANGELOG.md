@@ -5,6 +5,12 @@ Notable changes to the `webbpulse` package. The version here is the one in
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.261.1
+
+### Fixed
+
+- `MonthlyAllowance.take` keeps a refusal when the month's total cannot be read afterwards, and answers `used=None` (PLAT-1134). With `on_error="open"` it used to allow that call past a spent limit.
+
 ## 0.261.0
 
 ### Added
